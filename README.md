@@ -37,11 +37,28 @@ and `lib`. For example, on Apple Silicon with GitHub CLI and Xcode command line 
 mkdir -p .local/wgpu
 gh release download v29.0.1.1 -R gfx-rs/wgpu-native -p wgpu-macos-aarch64-release.zip -D .local
 unzip .local/wgpu-macos-aarch64-release.zip -d .local/wgpu
+```
+
+On macOS 14 or later, launch the interactive ocean example with
+
+```sh
+scripts/build window
+open out/Velox.app
+```
+
+Drag to look around, press Space to pause or resume, and press Esc to quit.
+The [AppKit host](examples/velox/window.m) requests wgpu-native’s Metal backend
+and presents directly to a CAMetalLayer. [Blood](examples/velox/window.blood)
+drives the camera and renders the open ocean and sky with the Thalassa style.
+
+For the offscreen example, run
+
+```sh
 scripts/build native
 out/velox out/card.rgba out/sky.rgba
 ```
 
-The native example checks a red panel, a warmed frame and the sky after
+The offscreen example checks a red panel, a warmed frame and the sky after
 moving the panel. Output paths are optional. The files are 256×192 RGBA8
 with no padding. The native script targets Unix-like systems and has been
 exercised on macOS arm64. Keep the wgpu-native shared library available.
