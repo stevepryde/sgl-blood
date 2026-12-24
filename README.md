@@ -63,6 +63,46 @@ moving the panel. Output paths are optional. The files are 256×192 RGBA8
 with no padding. The native script targets Unix-like systems and has been
 exercised on macOS arm64. Keep the wgpu-native shared library available.
 
+### Thalassa Sanctum on macOS
+
+The [Blood tour](examples/velox/tour.blood) runs for 48 seconds and loops.
+Blood assembles the [island](examples/velox/island.blood), places vegetation
+and lights, generates shoreline data and animates the camera and particles.
+The AppKit host uploads textures, presents each frame through Metal and
+uses the original score as the playback clock.
+
+Use the native tools above and Python 3 with NumPy and Pillow. Supply the
+17 GLBs and `score.wav` from the [matching sgl-tech revision](pkg/velox/PROVENANCE.md).
+The [build-time converter](scripts/prepare-thalassa.py) prepares interleaved
+geometry and texture mip levels. Assets stay local to the app bundle.
+
+```sh
+scripts/build thalassa ../sgl-tech/assets/thalassa
+open out/Thalassa.app
+```
+
+Drag to look around. Space pauses or resumes, Left and Right seek five
+seconds, R resets the view and clock, M toggles sound and Esc quits.
+
+#### Offscreen benchmark
+
+Once the app is built, use an adapter with timestamp queries. The benchmark
+reads only the prepared scene data. It opens no window and plays no audio.
+
+```sh
+scripts/build benchmark
+mkdir -p out/timings
+out/benchmark out/Thalassa.app/Contents/Resources out/timings
+```
+
+At 1920×1080 and 1280×720 the benchmark warms each of six fixed views once
+and records 12 frames per view in `bench.csv`. `encode_ms` covers CPU frame
+preparation and command recording up to encoder finish. `gpu_ms` measures
+the first through last render pass. `wall_ms` includes submission, GPU
+completion and timestamp readback. The six 1080p BGRA8 captures are written
+separately. Shadows can stay cached between samples, so these measurements
+do not predict frame rate along the moving tour.
+
 ### Browser
 
 Use Clang with Wasm support and wasm-ld. On macOS, point `BLOOD_CC` and

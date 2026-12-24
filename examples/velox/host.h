@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Shared startup and texture helpers for the two native example hosts.
+// Shared startup and texture helpers for the native example hosts.
 #pragma once
 #include <webgpu/wgpu.h>
 #include <stdint.h>
@@ -47,7 +47,7 @@ static void device_error(WGPUDevice const *device, WGPUErrorType type, WGPUStrin
     fail_gpu("WebGPU", message);
 }
 
-static WGPUTextureView solid(WGPUDevice device, WGPUQueue queue,
+static inline WGPUTextureView solid(WGPUDevice device, WGPUQueue queue,
                              WGPUTextureFormat format, const uint8_t rgba[4]) {
     WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
     d.format = format;
@@ -74,9 +74,14 @@ static WGPUAdapter request_adapter(WGPUInstance instance, const WGPURequestAdapt
     return adapter;
 }
 
-static WGPUDevice request_device(WGPUInstance instance, WGPUAdapter adapter) {
+static WGPUDevice request_device(WGPUInstance instance, WGPUAdapter adapter, bool timestamps) {
     WGPUDevice device = NULL;
     WGPUDeviceDescriptor desc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    const WGPUFeatureName feature = WGPUFeatureName_TimestampQuery;
+    if (timestamps) {
+        desc.requiredFeatureCount = 1;
+        desc.requiredFeatures = &feature;
+    }
     desc.uncapturedErrorCallbackInfo.callback = device_error;
     WGPURequestDeviceCallbackInfo rd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     rd.mode = WGPUCallbackMode_AllowProcessEvents;

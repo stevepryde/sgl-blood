@@ -2,10 +2,12 @@
 // The application owns the NSWindow, Metal surface and submission loop.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
-#include "host.h"
+#import <AVFAudio/AVFAudio.h>
+#include "assets.h"
 
 @interface VeloxView : NSView <NSApplicationDelegate> {
     CADisplayLink *displayLink;
+    AVAudioPlayer *score;
     WGPUInstance instance;
     WGPUAdapter adapter;
     WGPUDevice device;
@@ -30,9 +32,23 @@
 }
 
 - (void)keyDown:(NSEvent *)event {
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     if (event.keyCode == 53) [self.window performClose:nil];
-    else if ([event.charactersIgnoringModifiers isEqualToString:@" "]) {
-        if (!event.isARepeat) paused = !paused;
+    else if ([key isEqualToString:@" "]) {
+        if (!event.isARepeat) {
+            paused = !paused;
+            if (paused) [score pause];
+        }
+    } else if (score && [key isEqualToString:@"m"]) {
+        if (!event.isARepeat) score.volume = score.volume ? 0.0 : 1.0;
+    } else if (score && [key isEqualToString:@"r"]) {
+        yaw = pitch = 0;
+        score.currentTime = 0;
+        dirty = YES;
+    } else if (score && (event.keyCode == 123 || event.keyCode == 124)) {
+        double jump = event.keyCode == 123 ? -5.0 : 5.0;
+        score.currentTime = fmod(score.currentTime + jump + score.duration, score.duration);
+        dirty = YES;
     } else [super keyDown:event];
 }
 
@@ -59,10 +75,22 @@
         fputs("Metal adapter unavailable\n", stderr);
         exit(1);
     }
-    self.window.title = [NSString stringWithFormat:@"Velox · Blood · Metal — %.*s",
+    NSBundle *bundle = NSBundle.mainBundle;
+    if ([bundle objectForInfoDictionaryKey:@"ThalassaTour"]) {
+        NSURL *url = [bundle URLForResource:@"score" withExtension:@"wav"];
+        NSError *error = nil;
+        if (url) score = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error];
+        if (!score || ![score prepareToPlay]) {
+            fprintf(stderr, "Cannot prepare score.wav: %s\n", error.localizedDescription.UTF8String ?: "missing audio");
+            exit(1);
+        }
+        score.numberOfLoops = -1;
+    }
+    self.window.title = [NSString stringWithFormat:@"%@ · Blood · Metal — %.*s",
+                         score ? @"Thalassa Sanctum" : @"Velox",
                          (int)info.device.length, info.device.data];
     wgpuAdapterInfoFreeMembers(info);
-    device = request_device(instance, adapter);
+    device = request_device(instance, adapter, false);
     queue = wgpuDeviceGetQueue(device);
 
     [self.window makeFirstResponder:self];
@@ -85,7 +113,11 @@
     wgpuSurfaceConfigure(surface, &config);
 
     if (renderer) {
-        check_blood("demo_resize", demo_resize(renderer, width, height));
+        check_blood("demo_window_resize", demo_window_resize(renderer, width, height));
+    } else if (score) {
+        @autoreleasepool {
+            renderer = load_tour(device, queue, NSBundle.mainBundle.resourceURL, width, height);
+        }
     } else {
         WGPUTextureView coast = solid(device, queue, WGPUTextureFormat_RGBA8Unorm,
                                       (uint8_t[]){255, 255, 255, 255});
@@ -98,9 +130,12 @@
 
 - (void)drawFrame:(CADisplayLink *)link {
     double now = link.timestamp;
-    if (!paused && lastTick) seconds += now - lastTick;
+    if (!score && !paused && lastTick) seconds += now - lastTick;
     lastTick = now;
-    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        if (score.playing) [score pause];
+        return;
+    }
     NSSize size = [self convertRectToBacking:self.bounds].size;
     if (size.width < 1 || size.height < 1) return;
     if (size.width != width || size.height != height) [self configure:size];
@@ -127,10 +162,12 @@
             exit(1);
     }
 
+    // The score is the tour clock, including after pause, seek and loop.
+    if (score) seconds = score.currentTime;
     WGPUTextureView target = wgpuTextureCreateView(frame.texture, NULL);
     WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
     check_blood("demo_window_frame", demo_window_frame(renderer, HANDLE(queue), HANDLE(encoder),
-                                                       HANDLE(target), seconds, yaw, pitch));
+                                                       HANDLE(target), seconds, yaw, pitch, 0));
     WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
     wgpuQueueSubmit(queue, 1, &commands);
     if (wgpuSurfacePresent(surface) != WGPUStatus_Success) {
@@ -141,6 +178,10 @@
     wgpuCommandEncoderRelease(encoder);
     wgpuTextureViewRelease(target);
     wgpuTextureRelease(frame.texture);
+    if (score && !paused && !score.playing && ![score play]) {
+        fputs("Cannot start Thalassa playback\n", stderr);
+        exit(1);
+    }
     if (reportSize) {
         fprintf(stderr, "%s presented %u × %u\n", self.window.title.UTF8String, width, height);
         reportSize = NO;
@@ -156,9 +197,10 @@
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
     [displayLink invalidate];
+    [score stop];
     if (renderer) {
-        demo_drop(renderer);
-        check_blood("demo_drop", 1);
+        demo_window_drop(renderer);
+        check_blood("demo_window_drop", 1);
     }
     if (width) wgpuSurfaceUnconfigure(surface);
     wgpuSurfaceRelease(surface);
@@ -174,16 +216,18 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        BOOL tour = [NSBundle.mainBundle objectForInfoDictionaryKey:@"ThalassaTour"] != nil;
+        NSString *name = tour ? @"Thalassa" : @"Velox";
         NSMenu *menu = [[NSMenu alloc] init];
-        NSMenuItem *app = [menu addItemWithTitle:@"Velox" action:NULL keyEquivalent:@""];
-        app.submenu = [[NSMenu alloc] initWithTitle:@"Velox"];
-        [app.submenu addItemWithTitle:@"Quit Velox" action:@selector(terminate:) keyEquivalent:@"q"];
+        NSMenuItem *app = [menu addItemWithTitle:name action:NULL keyEquivalent:@""];
+        app.submenu = [[NSMenu alloc] initWithTitle:name];
+        [app.submenu addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
         NSApp.mainMenu = menu;
 
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
         NSWindow *window __attribute__((objc_precise_lifetime)) =
-            [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1024, 640)
+            [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, tour ? 960 : 1024, tour ? 540 : 640)
                                         styleMask:style backing:NSBackingStoreBuffered defer:NO];
         window.releasedWhenClosed = NO;
         window.contentMinSize = NSMakeSize(320, 200);

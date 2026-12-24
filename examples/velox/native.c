@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
     if (blood_thread_enter() != 0) return 1;
     WGPUInstance instance = wgpuCreateInstance(NULL);
     WGPUAdapter adapter = request_adapter(instance, NULL);
-    WGPUDevice device = request_device(instance, adapter);
+    WGPUDevice device = request_device(instance, adapter, false);
     WGPUQueue queue = wgpuDeviceGetQueue(device);
 
     WGPUTextureView base = solid(device, queue, WGPUTextureFormat_RGBA8UnormSrgb, (uint8_t[]){224, 36, 20, 255});
