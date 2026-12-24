@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.velox
+
+// Explicit little-endian packing also works on Wasm without pointer casts.
+priv fn floats(mut dst: Vec<u8>, values: [f32]) {
+    for v in values { dst.push_u32_le(v.to_bits()) }
+}
+
+priv fn upload(device: u64, queue: u64, usage: u32, bytes: [u8]) -> u64 needs { sgl.gpu.Driver } {
+    let buffer = sgl.gpu.Driver.buffer(device, bytes.len(), usage | sgl.gpu.BUF_COPY_DST)
+    sgl.gpu.Driver.write(queue, buffer, bytes)
+    buffer
+}
+
+priv const SAMPLED_TARGET: u32 = sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_SAMPLED
+
+priv fn target(device: u64, w: u32, h: u32, format: u32, samples: u32) -> u64 needs { sgl.gpu.Driver } {
+    let usage: u32 = if samples == 1 { SAMPLED_TARGET } else { sgl.gpu.TEX_RENDER_ATTACHMENT }
+    let t = sgl.gpu.Driver.texture(device, w, h, 1, format, samples, usage)
+    let v = sgl.gpu.Driver.view(t, 0, 1)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, t)
+    v
+}
+
+@derive(Copy)
+priv struct Draw {
+    vertices: u64
+    indices: u64
+    count: u32
+    material: u64
+}
+
+priv fn Draw.new(device: u64, queue: u64, layout: u64, sampler: u64, mesh: Mesh) -> Draw needs { sgl.gpu.Driver } {
+    let data = Vec.with_capacity<u8>(56 * mesh.vertices.len())
+    for v in mesh.vertices {
+        floats(mut data, v.position)
+        floats(mut data, v.normal)
+        floats(mut data, v.uv)
+        floats(mut data, v.tangent)
+        for c in v.color { data.push_u16_le(c) }
+    }
+    let vertices = upload(device, queue, sgl.gpu.BUF_VERTEX, data)
+    data.clear()
+    for i in mesh.indices { data.push_u32_le(i) }
+    let indices = upload(device, queue, sgl.gpu.BUF_INDEX, data)
+    data.clear()
+    let m = mesh.material
+    floats(mut data, [m.variant.to_f32(), m.alpha_cutoff, m.parameters[0], m.parameters[1]])
+    let params = upload(device, queue, sgl.gpu.BUF_UNIFORM, data)
+    let material = sgl.gpu.Driver.group(device, layout, [
+        0, 1, params, 1, 3, mesh.textures[0], 2, 2, sampler,
+        3, 3, mesh.textures[1], 4, 3, mesh.textures[2]
+    ])
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, params)
+    Draw { vertices, indices, material, count: mesh.indices.len().to_u32() }
+}
+
+priv struct Geometry {
+    draws: Vec<Draw>
+    instances: Vec<Instance>
+    radius: f32
+    max_displacement: f32
+    blend: bool
+    cast_shadows: bool
+    reflect: bool
+    max_distance: Option<f32>
+}
+
+@derive(Copy)
+priv struct Shadow {
+    flux: u64
+    depth: u64
+    bindings: u64
+}
+
+priv struct Resources {
+    params: [u64; 8]
+    batches: Vec<Geometry>
+    shadows: Vec<Shadow>
+    grid: u64
+    irradiance: u64
+    coast: u64
+    ocean_indices: u64
+    sm: u64
+    lamps: u64
+    linear_sampler: u64
+    cmp: u64
+}
+
+priv fn ocean_count() -> u32 { (GRID_WIDTH - 1) * (GRID_WIDTH - 1) * 6 }
+
+priv fn ocean_indices(device: u64, queue: u64) -> u64 needs { sgl.gpu.Driver } {
+    let data = Vec.with_capacity<u8>(ocean_count().to_u64() * 4)
+    for j in 1..GRID_WIDTH {
+        for i in 1..GRID_WIDTH {
+            let a = j * GRID_WIDTH + i
+            for index in [a - GRID_WIDTH - 1, a - 1, a - GRID_WIDTH, a - GRID_WIDTH, a - 1, a] {
+                data.push_u32_le(index)
+            }
+        }
+    }
+    upload(device, queue, sgl.gpu.BUF_INDEX, data)
+}
+
+priv fn new_resources(device: u64, queue: u64, p: Programs, scene: Scene) -> Resources needs { sgl.gpu.Driver } {
+    let linear_sampler = sgl.gpu.Driver.sampler(device, 0, 0, 1)
+    let cmp = sgl.gpu.Driver.sampler(device, 1, 0, 1)
+    let tiled = sgl.gpu.Driver.sampler(device, 0, 1, 8)
+    let batches: Vec<Geometry> = []
+    for b in scene.batches {
+        let draws: Vec<Draw> = []
+        for mesh in b.meshes { draws.push(Draw.new(device, queue, p.material, tiled, mesh)) }
+        batches.push(Geometry {
+            draws: move draws, instances: b.instances.clone(), radius: radius(b)
+            max_displacement: b.max_displacement, blend: b.blend, cast_shadows: b.cast_shadows
+            reflect: b.reflect, max_distance: b.max_distance
+        })
+    }
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER, tiled)
+    let params: [u64; 8] = [0; 8]
+    for i in 0..8 { params[i] = sgl.gpu.Driver.buffer(device, 176, sgl.gpu.BUF_UNIFORM | sgl.gpu.BUF_COPY_DST) }
+    let layers: u32 = if scene.spot is .Some(_) { 5 } else { 4 }
+    let depth = sgl.gpu.Driver.texture(device, SHADOW_SIZE, SHADOW_SIZE, layers, DEPTH_FORMAT, 1, SAMPLED_TARGET)
+    let flux = sgl.gpu.Driver.texture(device, SHADOW_SIZE, SHADOW_SIZE, layers, 1, 1, SAMPLED_TARGET)
+    let sm = sgl.gpu.Driver.view(depth, 0, layers)
+    let flux_view = sgl.gpu.Driver.view(flux, 0, layers)
+    let shadows: Vec<Shadow> = []
+    for i in 0..layers {
+        shadows.push(Shadow {
+            depth: sgl.gpu.Driver.view(depth, i, 1)
+            flux: sgl.gpu.Driver.view(flux, i, 1)
+            bindings: sgl.gpu.Driver.group(device, p.shadow.layout, [0, 1, params[i.to_u64()]])
+        })
+    }
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, depth)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, flux)
+    let data: Vec<u8> = []
+    for l in scene.lights {
+        floats(mut data, l.position)
+        floats(mut data, [l.range])
+        floats(mut data, l.color)
+        floats(mut data, [l.intensity, l.radius, l.specular, 0.0, 0.0])
+    }
+    if data.is_empty() { floats(mut data, [0.0f32; 12]) }
+    let lamps = upload(device, queue, sgl.gpu.BUF_STORAGE, data)
+    data.clear()
+    for e in scene.emitters {
+        floats(mut data, e.position)
+        floats(mut data, [e.power])
+        floats(mut data, e.color)
+        floats(mut data, [e.phase])
+    }
+    if data.is_empty() { floats(mut data, [0.0f32; 8]) }
+    let emitters = upload(device, queue, sgl.gpu.BUF_STORAGE, data)
+    let grid = target(device, 32, 384, HDR_FORMAT, 1)
+    let irradiance = sgl.gpu.Driver.group(device, p.irradiance.layout, [
+        0, 1, params[MAIN], 2, 3, sm, 10, 3, flux_view, 11, 1, emitters
+    ])
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, flux_view)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, emitters)
+    let coast: u64 = 0
+    let indices: u64 = 0
+    if scene.water is .Some(w) {
+        coast = w.coast
+        sgl.gpu.Driver.retain_view(coast)
+        indices = ocean_indices(device, queue)
+    }
+    Resources {
+        params, batches: move batches, shadows: move shadows, sm, grid, lamps, linear_sampler,
+        cmp, irradiance, coast, ocean_indices: indices
+    }
+}
+
+priv fn release_resources(move r: Resources) needs { sgl.gpu.Driver } {
+    for b in r.batches {
+        for d in b.draws {
+            sgl.gpu.Driver.release(sgl.gpu.GROUP, d.material)
+            sgl.gpu.Driver.release(sgl.gpu.BUFFER, d.vertices)
+            sgl.gpu.Driver.release(sgl.gpu.BUFFER, d.indices)
+        }
+    }
+    for s in r.shadows {
+        sgl.gpu.Driver.release(sgl.gpu.GROUP, s.bindings)
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, s.flux)
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, s.depth)
+    }
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, r.irradiance)
+    if r.coast != 0 {
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, r.coast)
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER, r.ocean_indices)
+    }
+    for id in r.params { sgl.gpu.Driver.release(sgl.gpu.BUFFER, id) }
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, r.grid)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, r.sm)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, r.lamps)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER, r.linear_sampler)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER, r.cmp)
+}

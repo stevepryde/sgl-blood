@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Replace all resolution-dependent views and their groups together on resize.
+/// The programs, material groups, shadows and scene buffers remain resident.
+namespace sgl.velox
+
+@derive(Copy)
+priv struct ViewBindings { sky: u64, geometry: u64 }
+@derive(Copy)
+priv struct ReflectedView { color: u64, bindings: ViewBindings }
+priv struct Reflections {
+    views: [ReflectedView; 2]
+    depth: u64
+    opaque: u64
+    ocean: u64
+}
+
+@derive(Copy)
+priv struct Quad {
+    program: Program
+    group: u64
+    output: u64
+    add: bool
+}
+
+priv struct Targets {
+    width: u32
+    height: u32
+    main: ViewBindings
+    ms: u64
+    depth: u64
+    hdr: u64
+    reflections: Option<Reflections>
+    post: Vec<Quad>
+    display: u64
+}
+
+priv fn view_bindings(device: u64, p: ViewPrograms, res: Resources, i: u64,
+                      ocean: u64, secondary: u64) -> ViewBindings needs { sgl.gpu.Driver } {
+    let frame = res.params[i]
+    let bindings: [u64; 24] = [
+        0, 1, frame, 1, 2, res.linear_sampler, 2, 3, res.sm, 3, 2, res.cmp,
+        4, 1, res.lamps, 5, 3, res.grid, 6, 3, ocean, 7, 3, secondary,
+    ]
+    // Reflected geometry never reads either reflection target.
+    let n: u64 = if i == MAIN { 24 } else { 18 }
+    ViewBindings {
+        sky: sgl.gpu.Driver.group(device, p.sky.layout, [0, 1, frame]),
+        geometry: sgl.gpu.Driver.group(device, p.opaque.layout, bindings[..n]),
+    }
+}
+
+priv fn ReflectedView.new(device: u64, p: WaterPrograms, res: Resources, settings: Settings,
+                           i: u64) -> ReflectedView needs { sgl.gpu.Driver } {
+    ReflectedView {
+        color: target(device, settings.width, settings.height, HDR_FORMAT, 1),
+        bindings: view_bindings(device, p.mirror, res, MIRROR + i, 0, 0),
+    }
+}
+
+priv fn Reflections.new(device: u64, p: WaterPrograms, res: Resources,
+                        settings: Settings) -> Reflections needs { sgl.gpu.Driver } {
+    let views: [ReflectedView; 2] = [
+        ReflectedView.new(device, p, res, settings, 0),
+        ReflectedView.new(device, p, res, settings, 1),
+    ]
+    let depth = target(device, settings.width, settings.height, DEPTH_FORMAT, 1)
+    let opaque = target(device, settings.width, settings.height, HDR_FORMAT, 1)
+    let ocean = sgl.gpu.Driver.group(device, p.ocean.layout, [
+        0, 1, res.params[MAIN], 1, 2, res.linear_sampler, 2, 3, res.sm, 3, 2, res.cmp,
+        6, 3, views[0].color, 8, 3, opaque, 9, 3, res.coast,
+    ])
+    Reflections { views, depth, opaque, ocean }
+}
+
+priv fn post_quad(device: u64, program: Program, output: u64, add: bool,
+                  bindings: [u64]) -> Quad needs { sgl.gpu.Driver } {
+    let group = sgl.gpu.Driver.group(device, program.layout, bindings)
+    Quad { program, group, output, add }
+}
+
+priv fn new_targets(device: u64, p: Programs, res: Resources, settings: Settings) -> Targets needs { sgl.gpu.Driver } {
+    let w = settings.width
+    let h = settings.height
+    let reflections: Option<Reflections> = if p.water is .Some(water) {
+        .Some(Reflections.new(device, water, res, settings))
+    } else { .None }
+    // A dry scene reuses the probe texture for the unused reflection bindings.
+    let main = if reflections is .Some(r) {
+        view_bindings(device, p.main, res, MAIN, r.views[0].color, r.views[1].color)
+    } else {
+        view_bindings(device, p.main, res, MAIN, res.grid, res.grid)
+    }
+    let ms = target(device, w, h, HDR_FORMAT, 4)
+    let depth = target(device, w, h, DEPTH_FORMAT, 4)
+    let hdr = target(device, w, h, HDR_FORMAT, 1)
+    let ao = target(device, (w + 1) / 2, (h + 1) / 2, HDR_FORMAT, 1)
+    let composed = target(device, w, h, HDR_FORMAT, 1)
+    let frame = res.params[MAIN]
+    let post: Vec<Quad> = []
+    post.push(post_quad(device, p.ao, ao, false, [0, 1, frame, 8, 3, hdr]))
+    post.push(post_quad(device, p.compose, composed, false, [
+        0, 1, frame, 1, 2, res.linear_sampler, 8, 3, hdr, 13, 3, ao,
+    ]))
+
+    // Five bloom scales carry log luminance in alpha on both sweeps.
+    let mips: [u64; 5] = [0; 5]
+    let src = composed
+    for i in 0..mips.len() {
+        let shift = (i + 1).to_u32()
+        mips[i] = target(device, std.num.max(w >> shift, 1), std.num.max(h >> shift, 1), HDR_FORMAT, 1)
+        let program = if i == 0 { p.meter } else { p.reduce }
+        post.push(post_quad(device, program, mips[i], false, [14, 3, src, 16, 2, res.linear_sampler]))
+        src = mips[i]
+    }
+    let i = mips.len() - 1
+    while i > 0 {
+        post.push(post_quad(device, p.upsample, mips[i - 1], true, [14, 3, mips[i], 16, 2, res.linear_sampler]))
+        i -= 1
+    }
+    let display = sgl.gpu.Driver.group(device, p.display.layout, [
+        14, 3, composed, 15, 3, mips[0], 16, 2, res.linear_sampler,
+    ])
+    Targets { width: w, height: h, main, ms, depth, hdr, reflections, post, display }
+}
+
+priv fn ViewBindings.release(v: ViewBindings) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, v.sky)
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, v.geometry)
+}
+
+priv fn release_targets(move t: Targets) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, t.display)
+    for quad in t.post {
+        sgl.gpu.Driver.release(sgl.gpu.GROUP, quad.group)
+        // Additive passes borrow the output of an earlier downsample.
+        if !quad.add { sgl.gpu.Driver.release(sgl.gpu.VIEW, quad.output) }
+    }
+    t.main.release()
+    if t.reflections is .Some(r) {
+        sgl.gpu.Driver.release(sgl.gpu.GROUP, r.ocean)
+        for reflected in r.views {
+            reflected.bindings.release()
+            sgl.gpu.Driver.release(sgl.gpu.VIEW, reflected.color)
+        }
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, r.depth)
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, r.opaque)
+    }
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, t.ms)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, t.depth)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, t.hdr)
+}

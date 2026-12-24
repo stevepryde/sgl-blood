@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Explicit layouts let styles omit unused textures without changing bindings.
+namespace sgl.velox
+
+@derive(Copy)
+priv struct Program {
+    handle: u64
+    layout: u64
+}
+
+@derive(Copy)
+priv struct ViewPrograms {
+    sky: Program
+    opaque: Program
+    blended: Program
+}
+
+@derive(Copy)
+priv struct WaterPrograms {
+    mirror: ViewPrograms
+    ocean: Program
+}
+
+priv struct Programs {
+    material: u64
+    shadow: Program
+    irradiance: Program
+    main: ViewPrograms
+    water: Option<WaterPrograms>
+    sprites: Program
+    ao: Program
+    compose: Program
+    meter: Program
+    reduce: Program
+    upsample: Program
+    display: Program
+}
+
+priv const HDR_FORMAT: u32 = 5
+priv const DEPTH_FORMAT: u32 = 6
+
+// Slot, stride, step mode, location, byte offset, format. Slots 0 and 1 are
+// the packed Vertex and Instance streams. Vertex colors use unorm16x4.
+priv const MESH_ATTRIBUTES: [u32; 60] = [
+    0, 56, 0, 0,  0, 2,
+    0, 56, 0, 1, 12, 2,
+    0, 56, 0, 2, 24, 1,
+    0, 56, 0, 3, 32, 3,
+    0, 56, 0, 4, 48, 4,
+    1, 80, 1, 5,  0, 3,
+    1, 80, 1, 6, 16, 3,
+    1, 80, 1, 7, 32, 3,
+    1, 80, 1, 8, 48, 3,
+    1, 80, 1, 9, 64, 3,
+]
+
+priv fn pass_layout(device: u64, bindings: [u32]) -> u64 needs { sgl.gpu.Driver } {
+    let words: Vec<u32> = []
+    for binding in bindings {
+        let visibility: u32 = match binding {
+            0 => 3, 12 => 1, _ => 2,
+        }
+        let kind: u32 = match binding {
+            0 => 1,            // uniform
+            4 | 11 | 12 => 2, // read-only storage
+            1 | 16 => 3,      // filtering sampler
+            3 => 4,           // comparison sampler
+            2 => 7,           // shadow array
+            10 => 6,          // flux array
+            _ => 5,           // filterable 2D texture
+        }
+        words.push(binding)
+        words.push(visibility)
+        words.push(kind)
+    }
+    sgl.gpu.Driver.layout(device, words)
+}
+
+@derive(Copy)
+priv struct Compiler { device: u64, shader: u64, material: u64 }
+
+// Alpha blending preserves destination alpha (linear depth for AO and refraction).
+priv const ALPHA_BLEND: u32 = 1
+priv const ADD_BLEND: u32 = 2
+priv const DEPTH_READ: u32 = 1
+priv const DEPTH_WRITE: u32 = 2
+priv const DEPTH_BIASED: u32 = 3
+
+priv fn Compiler.pipeline(c: Compiler, vs: str, fs: str, samples: u32, format: u32,
+                          depth: u32, blend: u32, bindings: [u32]) -> Program needs { sgl.gpu.Driver } {
+    let mesh = vs == "caster" || vs == "vs"
+    let layout = pass_layout(c.device, bindings)
+    let name = if vs == "vs" && blend == ALPHA_BLEND { "alpha_blend" } else { "" }
+    let attrs = if mesh { MESH_ATTRIBUTES.len() } else { 0 }
+    let handle = sgl.gpu.Driver.pipeline(c.device, c.shader, layout, if mesh { c.material } else { 0 },
+        vs, fs, format, samples, depth, blend, name, MESH_ATTRIBUTES[..attrs])
+    Program { handle, layout }
+}
+
+priv fn Compiler.view_programs(c: Compiler, samples: u32, fs: str, bindings: [u32]) -> ViewPrograms needs { sgl.gpu.Driver } {
+    ViewPrograms {
+        sky: c.pipeline("screen", "sky", samples, HDR_FORMAT, DEPTH_READ, 0, [0]),
+        opaque: c.pipeline("vs", fs, samples, HDR_FORMAT, DEPTH_WRITE, 0, bindings),
+        blended: c.pipeline("vs", fs, samples, HDR_FORMAT, DEPTH_READ, ALPHA_BLEND, bindings),
+    }
+}
+
+priv fn Compiler.screen(c: Compiler, fs: str, bindings: [u32]) -> Program needs { sgl.gpu.Driver } {
+    c.pipeline("screen", fs, 1, HDR_FORMAT, 0, 0, bindings)
+}
+
+priv fn new_programs(device: u64, settings: Settings, scene: Scene, wgsl: str) -> Programs needs { sgl.gpu.Driver } {
+    // Group 1: material parameters, base color, sampler, normal and ORM.
+    let material = sgl.gpu.Driver.layout(device, [
+        0, 3, 1,  1, 2, 5,  2, 2, 3,  3, 2, 5,  4, 2, 5,
+    ])
+    let shader = sgl.gpu.Driver.shader(device, wgsl)
+    defer { sgl.gpu.Driver.release(sgl.gpu.SHADER, shader) }
+    let c = Compiler { device, shader, material }
+    let water: Option<WaterPrograms> = if scene.water is .Some(_) {
+        .Some(WaterPrograms {
+            mirror: c.view_programs(1, "reflected", [0, 1, 2, 3, 4, 5]),
+            ocean: c.pipeline("ocean", "water", 4, HDR_FORMAT, DEPTH_WRITE, 0, [0, 1, 2, 3, 6, 8, 9]),
+        })
+    } else { .None }
+    // validate_settings has restricted the output to these four formats.
+    let output: u32 = match settings.format {
+        .Rgba8Unorm => 1, .Rgba8UnormSrgb => 2, .Bgra8Unorm => 3, .Bgra8UnormSrgb => 4,
+        _ => 0,
+    }
+    Programs {
+        material,
+        shadow: c.pipeline("caster", "shadow", 1, 1, DEPTH_BIASED, 0, [0]),
+        irradiance: c.screen("irradiance", [0, 2, 10, 11]),
+        main: c.view_programs(4, "forward", [0, 1, 2, 3, 4, 5, 6, 7]),
+        water,
+        sprites: c.pipeline("billboard", "particle", 4, HDR_FORMAT, DEPTH_READ, ALPHA_BLEND, [0, 12]),
+        ao: c.screen("gtao", [0, 8]),
+        compose: c.screen("compose", [0, 1, 8, 13]),
+        meter: c.screen("meter", [14, 16]),
+        reduce: c.screen("reduce_meter", [14, 16]),
+        upsample: c.pipeline("screen", "upsample", 1, HDR_FORMAT, 0, ADD_BLEND, [14, 16]),
+        display: c.pipeline("screen", "display", 1, output, 0, 0, [14, 15, 16]),
+    }
+}
+
+priv fn Program.release(p: Program) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE, p.handle)
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT, p.layout)
+}
+
+priv fn ViewPrograms.release(v: ViewPrograms) needs { sgl.gpu.Driver } {
+    v.sky.release()
+    v.opaque.release()
+    v.blended.release()
+}
+
+priv fn release_programs(move p: Programs) needs { sgl.gpu.Driver } {
+    p.main.release()
+    if p.water is .Some(water) {
+        water.mirror.release()
+        water.ocean.release()
+    }
+    p.shadow.release()
+    p.irradiance.release()
+    p.sprites.release()
+    p.ao.release()
+    p.compose.release()
+    p.meter.release()
+    p.reduce.release()
+    p.upsample.release()
+    p.display.release()
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT, p.material)
+}

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.velox
+
+/// Retained renderer. The game owns the device and submits each encoded frame.
+/// Release this value before releasing the device.
+pub linear struct Renderer {
+    priv device: u64
+    priv settings: Settings
+    priv programs: Programs
+    priv res: Resources
+    priv targets: Targets
+    priv streams: Streams
+    priv rig: Rig
+    priv cached: [Option<[f32; 4]>; 5] = [.None; 5]
+    priv scratch: Vec<u8> = []
+}
+
+pub fn Renderer.new(device: u64, queue: u64, settings: Settings, scene: Scene) -> Renderer needs { sgl.gpu.Driver } fails { Error } {
+    validate_settings(settings, sgl.gpu.Driver.limit(device, 0).to_u32())?
+    validate_scene(scene)?
+    let wgsl = source(scene, settings)?
+    let programs = new_programs(device, settings, scene, wgsl)
+    let res = new_resources(device, queue, programs, scene)
+    let targets = new_targets(device, programs, res, settings)
+    let streams = new_streams(device, programs, res)
+    Renderer {
+        device, settings, programs: move programs, res: move res, targets: move targets,
+        streams: move streams, rig: new_rig(scene)
+    }
+}
+
+pub fn Renderer.release(move r: Renderer) needs { sgl.gpu.Driver } {
+    let Renderer { programs, res, targets, streams, .. } = move r
+    release_streams(move streams)
+    release_targets(move targets)
+    release_resources(move res)
+    release_programs(move programs)
+}
+
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { sgl.gpu.Driver } fails { Error } {
+    if r.settings.width == width && r.settings.height == height { return }
+    let next = Settings { width, height, format: r.settings.format }
+    validate_settings(next, sgl.gpu.Driver.limit(r.device, 0).to_u32())?
+    let targets = new_targets(r.device, r.programs, r.res, next)
+    let old = std.mem.replace(mut r.targets, move targets)
+    release_targets(move old)
+    r.settings = next
+}
+
+pub fn Renderer.invalidate_shadows(mut r: Renderer) {
+    r.cached = [.None; 5]
+}
+
+pub fn Renderer.set_instances(mut r: Renderer, batch: u64, placements: [Instance]) fails { Error } {
+    if batch >= r.res.batches.len() {
+        fail Error.InvalidInput { message: "unknown batch index" }
+    }
+    r.res.batches[batch].instances.clear()
+    for placement in placements { r.res.batches[batch].instances.push(placement.clone()) }
+    if r.res.batches[batch].cast_shadows { r.invalidate_shadows() }
+}
+
+priv fn prepare(mut scratch: Vec<u8>, queue: u64, res: Resources, rig: Rig, t: Targets,
+                frame: FrameInput, shadows: [[f32; 4]; 4], i: u64) -> Frustum needs { sgl.gpu.Driver } {
+    let data = uniform(frame, t.width, t.height, i, shadows)
+    scratch.clear()
+    for row in data { floats(mut scratch, row) }
+    sgl.gpu.Driver.write(queue, res.params[i], scratch)
+    culling(rig, i, data)
+}
+
+priv fn bind_pass(pass: u64, program: Program, group: u64) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.set_pipeline(pass, program.handle)
+    sgl.gpu.Driver.set_group(pass, 0, group)
+}
+
+priv fn screen(pass: u64, program: Program, group: u64) needs { sgl.gpu.Driver } {
+    bind_pass(pass, program, group)
+    sgl.gpu.Driver.draw(pass, 0, 3, 1, 0)
+}
+
+priv fn draw_view(mut s: Streams, pass: u64, res: Resources, frustum: Frustum,
+                  programs: ViewPrograms, bindings: ViewBindings, mirror: bool) needs { sgl.gpu.Driver } {
+    screen(pass, programs.sky, bindings.sky)
+    bind_pass(pass, programs.opaque, bindings.geometry)
+    draw_batches(mut s, pass, res, frustum, .Color { mirror, blend: false })
+    bind_pass(pass, programs.blended, bindings.geometry)
+    draw_batches(mut s, pass, res, frustum, .Color { mirror, blend: true })
+}
+
+priv const NO_STAMP: u32 = 0xffff_ffff
+
+priv fn primary(mut s: Streams, encoder: u64, res: Resources, p: Programs,
+                t: Targets, main: Frustum, sprites: u32) needs { sgl.gpu.Driver } {
+    let resolve = if t.reflections is .Some(reflected) { reflected.opaque } else { t.hdr }
+    let store: u32 = if res.coast != 0 { 1 } else { 0 }
+    let pass = sgl.gpu.Driver.begin(encoder, t.ms, t.depth, resolve, 0, store, 0, NO_STAMP, NO_STAMP)
+    draw_view(mut s, pass, res, main, p.main, t.main, false)
+    if t.reflections is .Some(reflections) && p.water is .Some(water) {
+        sgl.gpu.Driver.end(pass)
+        pass = sgl.gpu.Driver.begin(encoder, t.ms, t.depth, t.hdr, 1, 0, 0, NO_STAMP, NO_STAMP)
+        bind_pass(pass, water.ocean, reflections.ocean)
+        sgl.gpu.Driver.index(pass, res.ocean_indices)
+        sgl.gpu.Driver.draw(pass, 1, ocean_count(), 1, 0)
+    }
+    if sprites != 0 {
+        bind_pass(pass, p.sprites, s.sprite_group)
+        sgl.gpu.Driver.draw(pass, 0, 6, sprites, 0)
+    }
+    sgl.gpu.Driver.end(pass)
+}
+
+/// Record one frame. The caller may append an overlay before submitting the encoder.
+pub fn Renderer.encode(mut r: Renderer, queue: u64, encoder: u64, output: u64, frame: FrameInput) needs { sgl.gpu.Driver } fails { Error } {
+    validate_frame(frame, r.res.coast != 0)?
+    let res = r.res
+    let t = r.targets
+    let p = r.programs
+    prepare_streams(mut r.streams, r.device, p, res, queue, frame.sprites)?
+    let stamps = frame.timestamps ?? Timestamps { query_set: 0 }
+    let start = stamps.start ?? NO_STAMP
+    let end = stamps.end ?? NO_STAMP
+    let first = if start == NO_STAMP { 0u64 } else { stamps.query_set }
+    let last = if end == NO_STAMP { 0u64 } else { stamps.query_set }
+    let shadows = cascades(r.rig, frame.camera.eye)
+    for i in 0..res.shadows.len() {
+        let shadow = res.shadows[i]
+        let key: [f32; 4] = if i < SPOT { shadows[i] } else { [0.0; 4] }
+        if r.cached[i] is .Some(old) && old == key { continue }
+        r.cached[i] = .Some(key)
+        let frustum = prepare(mut r.scratch, queue, res, r.rig, t, frame, shadows, i)
+        let pass = sgl.gpu.Driver.begin(encoder, shadow.flux, shadow.depth, 0, 0, 1, first, start, NO_STAMP)
+        first = 0
+        start = NO_STAMP
+        bind_pass(pass, p.shadow, shadow.bindings)
+        draw_batches(mut r.streams, pass, res, frustum, .Shadow)
+        sgl.gpu.Driver.end(pass)
+    }
+    let main = prepare(mut r.scratch, queue, res, r.rig, t, frame, shadows, MAIN)
+    let grid = sgl.gpu.Driver.begin(encoder, res.grid, 0, 0, 0, 1, first, start, NO_STAMP)
+    screen(grid, p.irradiance, res.irradiance)
+    sgl.gpu.Driver.end(grid)
+    if t.reflections is .Some(reflections) && p.water is .Some(water) {
+        let count: u64 = if frame.reflection.separate_view { 2 } else { 1 }
+        for i in 0..count {
+            let v = reflections.views[i]
+            let frustum = prepare(mut r.scratch, queue, res, r.rig, t, frame, shadows, MIRROR + i)
+            let pass = sgl.gpu.Driver.begin(encoder, v.color, reflections.depth, 0, 0, 1, 0, NO_STAMP, NO_STAMP)
+            draw_view(mut r.streams, pass, res, frustum, water.mirror, v.bindings, true)
+            sgl.gpu.Driver.end(pass)
+        }
+    }
+    primary(mut r.streams, encoder, res, p, t, main, frame.sprites.len().to_u32())
+    if !r.streams.visible.is_empty() { sgl.gpu.Driver.write(queue, r.streams.instances, r.streams.visible) }
+    for q in t.post {
+        let load: u32 = if q.add { 1 } else { 0 }
+        let pass = sgl.gpu.Driver.begin(encoder, q.output, 0, 0, load, 1, 0, NO_STAMP, NO_STAMP)
+        screen(pass, q.program, q.group)
+        sgl.gpu.Driver.end(pass)
+    }
+    let display = sgl.gpu.Driver.begin(encoder, output, 0, 0, 0, 1, last, NO_STAMP, end)
+    screen(display, p.display, t.display)
+    sgl.gpu.Driver.end(display)
+}

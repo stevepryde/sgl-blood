@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.velox
+
+priv struct Streams {
+    visible: Vec<u8> = []
+    packed: Vec<u8> = []
+    instances: u64
+    sprites: u64
+    sprite_group: u64
+    instance_capacity: u64 = 1
+    sprite_capacity: u64 = 1
+    max_instances: u64
+    max_sprites: u64
+}
+
+priv fn sprite_group(device: u64, p: Programs, res: Resources, buffer: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.group(device, p.sprites.layout, [0, 1, res.params[MAIN], 12, 1, buffer])
+}
+
+priv fn new_streams(device: u64, p: Programs, res: Resources) -> Streams needs { sgl.gpu.Driver } {
+    let sprites = sgl.gpu.Driver.buffer(device, 48, sgl.gpu.BUF_STORAGE | sgl.gpu.BUF_COPY_DST)
+    let max_buffer = sgl.gpu.Driver.limit(device, 1)
+    let storage = std.num.min(max_buffer, sgl.gpu.Driver.limit(device, 2))
+    Streams {
+        instances: sgl.gpu.Driver.buffer(device, 80, sgl.gpu.BUF_VERTEX | sgl.gpu.BUF_COPY_DST)
+        sprites, sprite_group: sprite_group(device, p, res, sprites)
+        max_instances: std.num.min(max_buffer / 80, std.u32.MAX.to_u64())
+        max_sprites: std.num.min(storage / 48, std.u32.MAX.to_u64())
+    }
+}
+
+priv fn release_streams(move s: Streams) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, s.sprite_group)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, s.sprites)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, s.instances)
+}
+
+priv fn prepare_streams(mut s: Streams, device: u64, p: Programs, res: Resources, queue: u64, sprites: [Sprite]) needs { sgl.gpu.Driver } fails { Error } {
+    let views = res.shadows.len() + if res.coast != 0 { 3u64 } else { 1u64 }
+    let count: u64 = 0
+    for b in res.batches { count += b.instances.len() }
+    if count > s.max_instances / views || sprites.len() > s.max_sprites {
+        fail Error.InvalidInput { message: "instance or sprite stream exceeds device limit" }
+    }
+    let capacity = count * views
+    s.visible.clear()
+    if capacity > s.instance_capacity {
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER, s.instances)
+        s.instances = sgl.gpu.Driver.buffer(device, capacity * 80, sgl.gpu.BUF_VERTEX | sgl.gpu.BUF_COPY_DST)
+        s.instance_capacity = capacity
+    }
+    s.visible.reserve(capacity * 80)
+    if sprites.is_empty() { return }
+    s.packed.clear()
+    s.packed.reserve(sprites.len() * 48)
+    for sprite in sprites {
+        floats(mut s.packed, sprite.position)
+        floats(mut s.packed, [sprite.kind.to_f32(), sprite.size[0], sprite.size[1], sprite.rotation, 0.0])
+        floats(mut s.packed, sprite.color)
+    }
+    if sprites.len() > s.sprite_capacity {
+        sgl.gpu.Driver.release(sgl.gpu.GROUP, s.sprite_group)
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER, s.sprites)
+        s.sprites = sgl.gpu.Driver.buffer(device, s.packed.len(), sgl.gpu.BUF_STORAGE | sgl.gpu.BUF_COPY_DST)
+        s.sprite_capacity = sprites.len()
+        s.sprite_group = sprite_group(device, p, res, s.sprites)
+    }
+    sgl.gpu.Driver.write(queue, s.sprites, s.packed)
+}
+
+@derive(Copy)
+priv enum Layer {
+    Shadow
+    Color { mirror: bool, blend: bool }
+}
+
+priv fn draw_batches(mut s: Streams, pass: u64, res: Resources, frustum: Frustum, layer: Layer) needs { sgl.gpu.Driver } {
+    for b in res.batches {
+        let skip = match layer {
+            .Shadow => !b.cast_shadows
+            .Color { mirror, blend } => blend != b.blend || (mirror && !b.reflect)
+        }
+        if skip { continue }
+        let start = (s.visible.len() / 80).to_u32()
+        for placement in b.instances {
+            if visible(frustum, placement, b.radius, b.max_displacement, b.max_distance) {
+                for column in placement.transform { floats(mut s.visible, column) }
+                floats(mut s.visible, placement.tint)
+            }
+        }
+        let count = (s.visible.len() / 80).to_u32() - start
+        if count == 0 { continue }
+        sgl.gpu.Driver.vertex(pass, 1, s.instances)
+        for draw in b.draws {
+            sgl.gpu.Driver.set_group(pass, 1, draw.material)
+            sgl.gpu.Driver.vertex(pass, 0, draw.vertices)
+            sgl.gpu.Driver.index(pass, draw.indices)
+            sgl.gpu.Driver.draw(pass, 1, draw.count, count, start)
+        }
+    }
+}
