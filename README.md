@@ -9,6 +9,7 @@ and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/gpu](pkg/gpu/) | Blood GPU service with wgpu-native C and browser WebGPU adapters |
 | [examples/velox](examples/velox/) | A Blood consumer with native and browser hosts, including GPU readback checks |
+| [examples/thalassa](examples/thalassa/) | Blood launcher for the native macOS tour |
 | [tools/wgsl](tools/wgsl/) | Rust/Naga library for validating custom WGSL only |
 | [specs](specs/velox.md) | Renderer behavior and ownership contract |
 
@@ -71,14 +72,23 @@ and lights, generates shoreline data and animates the camera and particles.
 The AppKit host uploads textures, presents each frame through Metal and
 uses the original score as the playback clock.
 
-Use the native tools above and Python 3 with NumPy and Pillow. Supply the
-17 GLBs and `score.wav` from the [matching sgl-tech revision](pkg/velox/PROVENANCE.md).
-The [build-time converter](scripts/prepare-thalassa.py) prepares interleaved
-geometry and texture mip levels. Assets stay local to the app bundle.
+From the repository root, build and open the native Metal app with
 
 ```sh
-scripts/build thalassa ../sgl-tech/assets/thalassa
-open out/Thalassa.app
+blood run thalassa
+```
+
+For the first build, install the native tools above and Python 3 with NumPy
+and Pillow. Put the 17 GLBs and `score.wav` from the
+[matching sgl-tech revision](pkg/velox/PROVENANCE.md) in
+`.local/thalassa/`. The assets stay local to your checkout.
+
+The launcher rebuilds the code in release mode and reuses the prepared
+assets in `out/Thalassa.app`. To refresh the assets or build the app
+without launching it, pass the asset directory explicitly.
+
+```sh
+scripts/build thalassa .local/thalassa
 ```
 
 Drag to look around. Space pauses or resumes, Left and Right seek five
