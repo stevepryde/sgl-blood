@@ -11,7 +11,9 @@ The game supplies trusted, live host handles as opaque u64s. Do not construct
 handles from data, mix devices, reuse a released handle or pass a different
 object type. Native handles cross a C FFI boundary and invalid pointers can
 crash the process. Zero denotes an absent optional object. Layout and
-descriptor encodings are documented in [driver.h](driver.h).
+descriptor encodings are documented in [driver.h](driver.h). For custom
+adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
+16-byte rows, each containing four little-endian f32 values.
 
 - Native hosts link [native.c](native.c), wgpu-native and the [validator](../../tools/wgsl/).
   Cast borrowed object pointers through uintptr_t. The [example](../../examples/velox/native.c)

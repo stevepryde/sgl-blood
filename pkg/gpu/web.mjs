@@ -73,6 +73,9 @@ export function webGPU(memory) {
       // Read the current ArrayBuffer each time because memory.grow detaches it.
       get(queue).writeBuffer(get(buffer), 0, memory().buffer, ptr >>> 0, length >>> 0);
     },
+    sgl_rows(queue, buffer, ptr, rows) {
+      env.sgl_write(queue, buffer, ptr, rows * 16);
+    },
     sgl_texture(device, width, height, layers, format, sampleCount, usage) {
       return hold(get(device).createTexture({
         size: [width, height, layers], format: formats[format], sampleCount, usage,

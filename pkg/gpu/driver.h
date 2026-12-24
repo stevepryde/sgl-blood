@@ -10,6 +10,7 @@ typedef uint64_t SglHandle;
 uint64_t sgl_limit(SglHandle device, uint32_t which);
 SglHandle sgl_buffer(SglHandle device, uint64_t size, uint32_t usage); // WebGPU usage flags
 void sgl_write(SglHandle queue, SglHandle buffer, const uint8_t *bytes, size_t length);
+void sgl_rows(SglHandle queue, SglHandle buffer, const float (*data)[4], size_t rows);
 SglHandle sgl_texture(SglHandle device, uint32_t w, uint32_t h, uint32_t layers, uint32_t format, uint32_t samples, uint32_t usage);
 SglHandle sgl_view(SglHandle texture, uint32_t base, uint32_t layers); // 1 = D2, >1 = D2Array
 SglHandle sgl_sampler(SglHandle device, uint32_t compare, uint32_t repeat, uint32_t anisotropy); // linear; repeat enables mip linear

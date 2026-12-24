@@ -40,6 +40,10 @@ void sgl_write(SglHandle queue, SglHandle buffer, const uint8_t *bytes, size_t l
     wgpuQueueWriteBuffer(GPU(Queue, queue), GPU(Buffer, buffer), 0, bytes, length);
 }
 
+void sgl_rows(SglHandle queue, SglHandle buffer, const float (*data)[4], size_t rows) {
+    wgpuQueueWriteBuffer(GPU(Queue, queue), GPU(Buffer, buffer), 0, data, rows * sizeof *data);
+}
+
 SglHandle sgl_texture(SglHandle device, uint32_t w, uint32_t h, uint32_t layers,
                       uint32_t format, uint32_t samples, uint32_t usage) {
     WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;

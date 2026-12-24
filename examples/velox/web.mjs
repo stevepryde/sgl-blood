@@ -14,6 +14,8 @@ async function run(device) {
   let instance;
   const memory = () => instance.exports.memory;
   const { env, hold, release } = webGPU(memory);
+  env.sinf = Math.sin;
+  env.cosf = Math.cos;
   env.sgl_validate = await validator("/out/cargo/wasm32-unknown-unknown/release/sgl_wgsl.wasm", memory);
   const response = await fetch("/out/velox.wasm");
   if (!response.ok) throw new Error(`Velox Wasm download failed (HTTP ${response.status})`);
