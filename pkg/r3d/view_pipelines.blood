@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq, Hash)
+pub enum GeometryPass {
+    Depth, Opaque, GBuffer, Anisotropy, Lighting, Fused, Blended, Transmissive,
+    DirectionalShadow, PairedShadow, CaptureShadow, LocalShadow, ProbeCapture, PlanarReflection,
+    Outline, OutlineFused, OutlineAnisotropy, OutlineColor, Receivers, WaterReceiver,
+    TemporalComposition, PlanarCoverage, VolumeEntry, VolumeExit, VolumeSecondExit
+}
+@derive(Copy, Eq, Hash)
+pub enum Cull { None, Front, Back }
+pub fn Cull.mirrored(c: Cull) -> Cull { match c { .None => .None, .Front => .Back, .Back => .Front } }
+
+@derive(Copy, Eq, Hash)
+pub struct PipelineFeatures {
+    normal_maps: bool = true, bump_maps: bool = true, instance_emission: bool = true,
+    local_lights: bool = true, clearcoat: bool = true, anisotropy: bool = true, rect_lights: bool = true,
+    spot_lights: bool = true, decals: bool = true, films: bool = true, sheens: bool = true,
+    diffuse_transmission: bool = true, light_cookies: bool = true, soft_shadows: bool = true
+}
+// The pass fixes the depth comparison, write mask and blending. ShaderId
+// includes the slot generation, revision distinguishes edits in a live slot.
+@derive(Eq, Hash)
+pub struct PipelineKey {
+    pass: GeometryPass, tier: BindingTier, source: GeometrySource = .Instance, class: DrawClass = .Opaque,
+    cull: Cull = .Back, clockwise: bool = false, samples: u32 = 1, deformed: bool = false,
+    modifiers: Modifiers = Modifiers {}, shader: Option<ShaderId> = .None, revision: u64 = 0,
+    shader_sampled: u32 = 0, uv1: bool = false, transformed: bool = false, occlusion_specular: bool = false, toon: bool = false,
+    targets: GBufferTargets = GBufferTargets {coated:false,anisotropy:false,source_id:false},
+    compact: bool = false, shadows: CameraShadows = .Maps, deferred_gi: bool = false,
+    water_fog: bool = false, masks: bool = false, planar: bool = false, footprint: bool = false,
+    features: PipelineFeatures = PipelineFeatures {}
+}
+pub fn PipelineKey.for_draw(pass: GeometryPass, tier: BindingTier, draw: DrawKey, material: Material, shaders: Shaders) -> PipelineKey fails { SceneError } {
+    let m = material.values
+    let coverage = pass.outline() || pass.caster() || pass == .Depth
+    let sampled = if coverage && draw.class == .Opaque || pass.caster() && draw.class != .Masked { 0u32 }
+        else if coverage && m.shader.is_none() { 1u32 } else { std.u32.MAX }
+    let extra = sampled == std.u32.MAX && !(pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit) &&
+        (m.shader.is_some() || !(pass is .Receivers | .WaterReceiver | .Depth | .TemporalComposition | .PlanarCoverage | .Anisotropy))
+    if !extra { sampled &= 0xffff }
+    let cull = if pass.outline() { Cull.Front } else if pass == .ProbeCapture || m.two_sided() { Cull.None } else { Cull.Back }
+    let key = PipelineKey {pass,tier,class:draw.class,deformed:draw.deforming && !(pass is .CaptureShadow | .LocalShadow),
+        cull:if draw.mirrored { cull.mirrored() } else { cull },
+        modifiers:Modifiers.of(m),shader_sampled:material.shader_sampled & sampled,
+        uv1:(material.uv1 & sampled) != 0,transformed:(material.transformed & sampled) != 0,
+        occlusion_specular:extra && material.extra_maps,planar:pass.blend() && m.planar_reflector.is_some(),
+        toon:m.toon.is_some() && (pass.blend() || pass is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection)}
+    if m.shader is .Some(s) {
+        key.shader = .Some(s.shader)
+        key.revision = shaders.get_view(s.shader)?.input_revision
+    }
+    key
+}
+fn GeometryPass.caster(p: GeometryPass) -> bool { p is .DirectionalShadow | .PairedShadow | .CaptureShadow | .LocalShadow }
+fn GeometryPass.outline(p: GeometryPass) -> bool { p is .Outline | .OutlineFused | .OutlineColor | .OutlineAnisotropy }
+fn GeometryPass.blend(p: GeometryPass) -> bool { p is .Blended | .Transmissive }
+fn PipelineKey.pulled_depth(k: PipelineKey) -> bool { k.pass == .Depth && k.class == .Opaque }
+fn PipelineKey.form(k: PipelineKey) -> GeometryForm {
+    if k.pulled_depth() { return .Depth }
+    if k.pass.outline() { return .Outline }
+    if k.pass.blend() { return if k.water_fog { .WaterBlended } else { .Blended } }
+    if k.pass is .Lighting | .Fused { return .Camera(k.shadows) }
+    .Plain
+}
+fn PipelineKey.entries(k: PipelineKey) -> (str,str) {
+    let masked = k.class == .Masked
+    let custom = k.shader.is_some()
+    let p = k.pass
+    if p.caster() {
+        let unclipped = p != .LocalShadow
+        let fs = if masked && custom { if unclipped { SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY } else { SHADOW_SHADED_MASKED_FS_ENTRY } }
+            else if masked { if unclipped { SHADOW_MASKED_UNCLIPPED_FS_ENTRY } else { SHADOW_MASKED_FS_ENTRY } }
+            else if unclipped { SHADOW_UNCLIPPED_FS_ENTRY } else { "" }
+        let vs = match p {
+            .PairedShadow => SHADOW_PAIRED_UNCLIPPED_VS_ENTRY
+            .DirectionalShadow => if masked && custom { SHADOW_PULLED_SHADED_MASKED_UNCLIPPED_VS_ENTRY }
+                else if masked { SHADOW_PULLED_MASKED_UNCLIPPED_VS_ENTRY } else { SHADOW_PULLED_UNCLIPPED_VS_ENTRY }
+            .CaptureShadow => if masked && custom { SHADOW_SHADED_MASKED_UNCLIPPED_VS_ENTRY }
+                else if masked { SHADOW_MASKED_UNCLIPPED_VS_ENTRY } else { SHADOW_UNCLIPPED_VS_ENTRY }
+            _ => if k.source == .Scatter {
+                if masked && custom { "scatter_local_shaded_vs" } else if masked { "scatter_local_masked_vs" } else { "scatter_local_vs" }
+            } else if masked && custom { SHADOW_SHADED_MASKED_VS_ENTRY } else if masked { SHADOW_MASKED_VS_ENTRY } else { SHADOW_VS_ENTRY }
+        }
+        return (move vs,move fs)
+    }
+    if k.pulled_depth() { return (DEPTH_VS_ENTRY,"") }
+    let fs = match p {
+        .Depth => if masked { DEPTH_MASKED_FS_ENTRY } else { BLENDED_DEPTH_FS_ENTRY }
+        .GBuffer => if k.targets.anisotropy { STABLE_FS_ENTRY } else { STABLE_LEGACY_FS_ENTRY }
+        .Anisotropy => ANISOTROPY_FS_ENTRY
+        .Lighting => SOURCE_FS_ENTRY
+        .Fused => FUSED_OPAQUE_FS_ENTRY
+        .Blended | .Transmissive => if k.masks { BLENDED_MASKED_FS_ENTRY } else { BLENDED_FS_ENTRY }
+        .Outline => if k.targets.anisotropy { "ink_stable_fs" } else { "ink_legacy_fs" }
+        .OutlineFused => "ink_fused_fs"
+        .OutlineColor => "ink_color_fs"
+        .OutlineAnisotropy => "ink_anisotropy_fs"
+        .Receivers | .WaterReceiver => RECEIVER_FS_ENTRY
+        .TemporalComposition => TEMPORAL_COMPOSITION_FS_ENTRY
+        .PlanarCoverage => PLANAR_COVERAGE_FS_ENTRY
+        .VolumeEntry => VOLUME_ENTRY_FS_ENTRY
+        .VolumeExit => VOLUME_EXIT_FS_ENTRY
+        .VolumeSecondExit => VOLUME_SECOND_EXIT_FS_ENTRY
+        _ => FS_ENTRY
+    }
+    (if p.outline() { "ink_vs" } else { SOURCE_VS_ENTRY },move fs)
+}
+fn PipelineKey.state(k: PipelineKey) -> [u32;10] {
+    let c = match k.pass {
+        .VolumeExit | .VolumeSecondExit => k.cull.mirrored()
+        .DirectionalShadow | .PairedShadow | .CaptureShadow | .WaterReceiver => Cull.None
+        _ => k.cull
+    }
+    let cull = match c { .None => 0u32, .Front => 1, .Back => 2 }
+    let (write,compare) = match k.pass {
+        .Depth | .Outline | .OutlineFused | .GBuffer => (1u32,2u32)
+        .Lighting | .Fused | .OutlineColor | .Anisotropy | .OutlineAnisotropy | .PlanarCoverage => (0u32,6u32)
+        .TemporalComposition => (0u32,if k.footprint { 2u32 } else { 6u32 })
+        .Blended | .Transmissive => (0u32,2u32)
+        _ => (1u32,3u32)
+    }
+    [k.samples,0,cull,flag(k.clockwise,1),6,write,compare,0,0,0]
+}
+priv fn color_target(mut t: Vec<u32>, format: u32, blend: u32, mask: u32) {
+    t.push(format)
+    t.push(blend)
+    t.push(mask)
+}
+pub fn PipelineKey.color_targets(k: PipelineKey) -> Vec<u32> {
+    let t = Vec.new<u32>()
+    let p = k.pass
+    let fused = p is .Fused | .OutlineFused
+    if fused || p is .GBuffer | .Outline {
+        color_target(mut t,5,0,15)
+        color_target(mut t,if k.targets.coated { 1 } else { 15 },0,15)
+        color_target(mut t,5,0,15)
+        color_target(mut t,1,0,15)
+        if !fused && k.targets.anisotropy { color_target(mut t,5,0,15) }
+    }
+    if fused || p is .Lighting | .OutlineColor {
+        color_target(mut t,5,0,15)
+        color_target(mut t,if k.compact && !k.deferred_gi { 18 } else { 5 },0,15)
+        if !fused { color_target(mut t,5,0,flag(p != .Lighting,15)) }
+        if k.targets.source_id { color_target(mut t,20,0,15) }
+        if fused && k.targets.anisotropy {
+            if !k.targets.source_id { color_target(mut t,0,0,0) }
+            color_target(mut t,5,0,15)
+        }
+    }
+    if p is .Opaque | .ProbeCapture | .PlanarReflection | .Anisotropy | .OutlineAnisotropy { color_target(mut t,5,0,15) }
+    if p is .Receivers | .WaterReceiver { for _ in 0..2 { color_target(mut t,5,0,15) } }
+    if p.blend() {
+        color_target(mut t,5,3,15)
+        if k.masks { color_target(mut t,7,6,1); color_target(mut t,7,7,1) }
+    }
+    if p == .TemporalComposition { color_target(mut t,7,0,0); color_target(mut t,7,0,1) }
+    if p == .PlanarCoverage { color_target(mut t,7,11,1) }
+    move t
+}
+
+fn PipelineKey.constants(k: PipelineKey) -> str {
+    let p = k.pass
+    let values = ""
+    let custom = flag(k.shader.is_some(),1)
+    if p.caster() { values.push("caster_has_shader=$custom\n") }
+    if k.pulled_depth() { values.push("depth_has_shader=$custom\n") }
+    if !(p is .CaptureShadow | .LocalShadow) && k.deformed { values.push("deformed_vertices=1\n") }
+    if k.class == .Masked || (!p.caster() && !k.pulled_depth()) {
+        if k.class == .Masked && !(p == .TemporalComposition && k.footprint) { values.push("alpha_mask=1\n") }
+        let sampled = k.shader_sampled
+        values.push("material_shader_sampled_maps=$sampled\n")
+        if k.uv1 { values.push("material_uv1_enabled=1\n") }
+        if k.transformed { values.push("material_transforms_enabled=1\n") }
+    }
+    let f = k.features
+    if !p.caster() || (k.class == .Masked && k.shader.is_some()) {
+        if !f.normal_maps { values.push("normal_maps_enabled=0\n") }
+        if !f.bump_maps { values.push("bump_maps_enabled=0\n") }
+    }
+    if !p.caster() && !k.pulled_depth() {
+        if !f.instance_emission { values.push("instance_emission_enabled=0\n") }
+        if !f.soft_shadows { values.push("soft_shadows_enabled=0\n") }
+        if p is .Opaque | .ProbeCapture | .PlanarReflection | .Lighting | .Anisotropy | .OutlineAnisotropy |
+            .Blended | .Transmissive | .Depth | .TemporalComposition | .PlanarCoverage | .VolumeEntry | .VolumeExit | .VolumeSecondExit {
+            values.push("motion_vertices=0\n")
+        }
+        if !p.outline() && !(p is .Depth | .VolumeEntry | .VolumeExit | .VolumeSecondExit) {
+            if !f.local_lights { values.push("local_lights_enabled=0\n") }
+            if !f.clearcoat { values.push("clearcoat_enabled=0\n") }
+            if !f.anisotropy { values.push("anisotropy_enabled=0\n") }
+            if !f.rect_lights { values.push("rect_lights_enabled=0\n") }
+            if !f.spot_lights { values.push("spot_lights_enabled=0\n") }
+            if !f.decals { values.push("decals_enabled=0\n") }
+            if !f.films { values.push("films_enabled=0\n") }
+            if !f.sheens { values.push("sheens_enabled=0\n") }
+            if !f.diffuse_transmission { values.push("diffuse_transmission_enabled=0\n") }
+            if !f.light_cookies { values.push("light_cookies_enabled=0\n") }
+            if !k.occlusion_specular { values.push("occlusion_specular_maps_enabled=0\n") }
+        }
+        if k.toon && (p.blend() || p is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection) { values.push("raster_toon_enabled=1\n") }
+    }
+    if (p is .Fused | .Lighting) && k.deferred_gi { values.push("deferred_gi_enabled=1\n") }
+    if p == .WaterReceiver { values.push("water_receiver=1\n") }
+    if p.blend() {
+        if k.planar { values.push("planar_receiver=1\n") }
+        if p != .Transmissive { values.push("transmission_enabled=0\n") }
+    }
+    move values
+}
+
+pub struct GeometryPipelines {
+    priv epoch: u64 = 0
+    priv cache: Map<PipelineKey,u64> = Map.new<PipelineKey,u64>()
+    priv current: Option<PipelineFeatures> = .None, priv previous: Option<PipelineFeatures> = .None
+}
+pub fn GeometryPipelines.new() -> GeometryPipelines { GeometryPipelines {} }
+pub fn GeometryPipelines.count(g: GeometryPipelines) -> u64 { g.cache.len() }
+pub fn GeometryPipelines.release(mut g: GeometryPipelines) needs { sgl.gpu.Driver } {
+    for k in g.cache.keys_view() { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,g.cache.lookup(k).unwrap_or(0)) }
+    g = GeometryPipelines {epoch:g.epoch+1}
+}
+
+// Repeating a specialization does not age the previous one. Shader removal
+// is independent of that policy, including when a slot has been reused.
+pub fn GeometryPipelines.retain(mut g: GeometryPipelines, shaders: Shaders, features: PipelineFeatures) needs { sgl.gpu.Driver } {
+    if g.current != .Some(features) {
+        g.previous = g.current
+        g.current = .Some(features)
+    }
+    let retired = Vec.new<PipelineKey>()
+    for k in g.cache.keys_view() {
+        let keep = k.features == features || g.previous == .Some(k.features)
+        if k.shader is .Some(id) {
+            let slot = shaders.surfaces.find(id.index,id.generation)
+            keep = keep && slot is .Some(i) && shaders.surfaces.values[i].input_revision == k.revision
+        }
+        if !keep { retired.push(k.clone()) }
+    }
+    if !retired.is_empty() { g.epoch += 1 }
+    for k in retired {
+        if g.cache.remove(k) is .Some(id) { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,id) }
+    }
+}
+
+pub fn outline_layout(device: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.layout_ex(device,[20,1,2,0,21,3,1,0])
+}
+pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
+    k: PipelineKey) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if k.tier != layouts.tier { fail .InvalidFrame }
+    let scene = layouts.scene
+    if k.shader is .Some(id) {
+        let s = shaders.get_view(id)?
+        if s.input_revision != k.revision { fail .UnknownShader }
+        if s.layout != 0 { scene = s.layout }
+    }
+    if g.cache.lookup(k) is .Some(hit) { return hit }
+    let shader: ProgramShader = match k.shader {
+        .Some(id) => .Game(shaders.get_view(id)?.validated.source.clone())
+        .None => .Default
+    }
+    let p = k.pass
+    let source = if p.caster() { caster_program(k.source,k.tier,shader,k.occlusion_specular,k.modifiers) }
+        else { geometry_program(k.source,k.form(),k.tier,shader,k.occlusion_specular,k.modifiers) }
+    let temp = Handles {}
+    defer temp.release()
+    let module = temp.keep(sgl.gpu.SHADER,sgl.gpu.Driver.shader(device,source))?
+    let frame = if p.caster() { layouts.shadow } else { layouts.lit }
+    if p.blend() && k.water_fog { frame = temp.keep(sgl.gpu.LAYOUT,water_frame_layout(device,true))? }
+    let groups = Vec.new<u64>()
+    groups.push(frame)
+    groups.push(scene)
+    groups.push(layouts.for_material(k.modifiers))
+    if k.pulled_depth() || p is .DirectionalShadow | .PairedShadow { groups.push(layouts.caster_positions) }
+    else if p.blend() || p == .VolumeSecondExit { groups.push(layouts.blended) }
+    else if p.outline() { groups.push(temp.keep(sgl.gpu.LAYOUT,outline_layout(device))?) }
+    else if (p is .Lighting | .Fused) && k.shadows != .Maps {
+        groups.push(temp.keep(sgl.gpu.LAYOUT,lighting_layout(device,k.shadows))?)
+    }
+    let attributes = Vec.new<u32>()
+    if p == .LocalShadow && k.source == .Scatter { caster_layout().append_attributes(0,mut attributes) }
+    else {
+        draw_instance_layout().append_attributes(0,mut attributes)
+        if p is .LocalShadow | .CaptureShadow { caster_layout().append_attributes(1,mut attributes) }
+    }
+    let (vs,fs) = k.entries()
+    let pipeline = sgl.gpu.Driver.pipeline_3d(device,module,groups,vs,fs,k.color_targets(),k.state(),k.constants(),attributes)
+    if pipeline == 0 { fail .GpuAllocation }
+    g.cache.insert(k.clone(),pipeline)
+    pipeline
+}

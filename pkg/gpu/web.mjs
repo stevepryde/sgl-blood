@@ -58,6 +58,7 @@ const blends = [
   { color: add, alpha:{} },
   { color: {srcFactor:"constant",dstFactor:"one-minus-constant"}, alpha:{srcFactor:"zero",dstFactor:"one"} },
   { color: {srcFactor:"zero",dstFactor:"src-alpha"}, alpha:{srcFactor:"zero",dstFactor:"src-alpha"} },
+  { color: {srcFactor:"constant",dstFactor:"zero"}, alpha:{srcFactor:"constant",dstFactor:"zero"} },
 ];
 
 export function webGPU(memory, validator) {
@@ -491,19 +492,20 @@ export function webGPU(memory, validator) {
           s[5]>1 || s[6]>6 || (s[8]&0x7f800000)===0x7f800000 || s[9]>3 || (s[9] && s[4]<22) ||
           (!nt && !s[4]) || ((!s[4] || s[4]===22) && (s[5] || s[6] || s[7] || s[8]))) return 0n;
       for (let i=0;i<nt;i+=3) {
-        if (!t[i] || t[i]===6 || t[i]>21 || t[i+1]>10 || t[i+2]>15) return 0n;
+        if (!t[i] && !t[i+1] && !t[i+2]) { targets.push(null); continue; }
+        if (!t[i] || t[i]===6 || t[i]>21 || t[i+1]>11 || t[i+2]>15) return 0n;
         targets.push({format:formats[t[i]],blend:blends[t[i+1]],writeMask:t[i+2]});
       }
       return pipeline(device,shader,0n,0n,vs,nv,fs,nf,targets,s[0],0,constants,ap,na,groups,s);
     },
     sgl_begin_render_3d(encoder,vp,n,rp,nr,op,no,cp,nc,depth,zp,nz,clear,stencil,query,start,end) {
-      if ((n>>>0)>8 || (!n && !depth) || (nr && nr!==n) || no!==n*2 || nc!==n*4 ||
+      if ((n>>>0)>8 || (nr && nr!==n) || no!==n*2 || nc!==n*4 ||
           (depth ? nz!==3 && nz!==6 : nz!==0)) return 0n;
       const views = ids(vp,n), resolves = ids(rp,nr), ops = words(op,no), z = words(zp,nz);
-      if (views.includes(0n) || ops.some(x=>x>1) || z.some(x=>x>1) ||
+      if ((!depth && !views.some(Boolean)) || ops.some(x=>x>1) || z.some(x=>x>1) ||
           (depth && !z[2] && !z[0] && !(clear>=0 && clear<=1))) return 0n;
       const load = x=>x?"load":"clear", store = x=>x?"store":"discard";
-      const colorAttachments = Array.from(views,(v,i)=>({
+      const colorAttachments = Array.from(views,(v,i)=>!v?null:({
         view:get(v), resolveTarget:resolves[i]?get(resolves[i]):undefined,
         loadOp:load(ops[i*2]),storeOp:store(ops[i*2+1]),clearValue:new Float32Array(memory().buffer,(cp>>>0)+16*i,4)
       }));

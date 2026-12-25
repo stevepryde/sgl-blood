@@ -27,7 +27,7 @@ typedef struct {
     uint64_t pipeline, instances_buffer, positions, position_offset, position_bytes, indices, index_offset, index_bytes;
 } Draw;
 typedef struct {
-    uint32_t kind, refs, width, height, format, blend, mask, usage;
+    uint32_t kind, refs, width, height, format, blend, mask, usage, cull;
     uint64_t size;
     uint32_t mip, mips, layers, base, entry_count, dimension;
     uint32_t binding_nums[MAX_LAYOUT_ENTRIES];
@@ -154,6 +154,7 @@ uint64_t sgl_texture(uint64_t d, uint32_t w, uint32_t h, uint32_t layers, uint32
     return sgl_texture_ex(d, w, h, layers, 1, format, samples, usage);
 }
 uint64_t sgl_texture_ex(uint64_t d, uint32_t w, uint32_t h, uint32_t layers, uint32_t mips, uint32_t format, uint32_t samples, uint32_t usage) {
+    if (fail_creation()) return 0;
     uint64_t id = create(4);
     Resource *r = live(id, 4);
     r->mips = mips;
@@ -171,6 +172,7 @@ uint64_t sgl_view_mip(uint64_t texture, uint32_t base, uint32_t layers, uint32_t
     Resource *r = live(texture, 4);
     if (!mips || mip > r->mips || mips > r->mips-mip || base > r->layers ||
         (layers ? layers : 1) > r->layers-base) return 0;
+    if (fail_creation()) return 0;
     uint64_t id = create(3);
     logbook.objects[id].base = base;
     logbook.objects[id].layers = layers;
@@ -293,6 +295,11 @@ uint64_t record_bound(uint64_t id, uint32_t i) {
     }
     return 0;
 }
+uint32_t record_view_dimension(uint64_t id) { return live(id,3)->dimension; }
+uint32_t record_view_layers(uint64_t id) { return live(id,3)->layers; }
+uint32_t record_texture_usage(uint64_t id) { return live(id,4)->usage; }
+uint32_t record_pipeline_blend(uint64_t id) { return live(id,8)->blend; }
+uint32_t record_pipeline_cull(uint64_t id) { return live(id,8)->cull; }
 uint32_t record_mip(uint64_t id) { return live(id,3)->mip; }
 uint32_t record_mip_count(uint64_t id) { assert(id <= logbook.created); return logbook.objects[id].mips; }
 uint32_t record_format(uint64_t id) { assert(id <= logbook.created); return logbook.objects[id].format; }
@@ -551,7 +558,9 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         !strict_overrides(overrides,overrides_len,entries,&count)) return 0;
     live(shader,5);
     for (size_t i=0; i<layouts_len; ++i) live(layouts[i],6);
+    if (fail_creation()) return 0;
     uint64_t id = create(8);
+    logbook.objects[id].cull = state[2];
     if (targets_len) {
         logbook.objects[id].blend = targets[1];
         logbook.objects[id].mask = targets[2];

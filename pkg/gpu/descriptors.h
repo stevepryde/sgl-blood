@@ -63,7 +63,7 @@ static inline int valid_pipeline(size_t vs, size_t fs, const uint32_t *t, size_t
         (s[8] & 0x7f800000) == 0x7f800000 || s[9] > 3 || (s[9] && s[4] < 22) ||
         (!nt && !s[4]) || ((!s[4] || s[4] == 22) && (s[5] || s[6] || s[7] || s[8]))) return 0;
     for (size_t i = 0; i < nt; i += 3)
-        if (!t[i] || t[i] == 6 || t[i] > 21 || t[i+1] > 10 || t[i+2] > 15) return 0;
+        if ((!t[i] && (t[i+1] || t[i+2])) || t[i] == 6 || t[i] > 21 || t[i+1] > 11 || t[i+2] > 15) return 0;
     static const uint32_t sizes[] = {0,8,12,16,8,4,4};
     for (size_t i = 0; i < na; i += 6) {
         uint32_t slot = a[i], stride = a[i+1], off = a[i+4], fmt = a[i+5];
@@ -76,9 +76,14 @@ static inline int valid_pipeline(size_t vs, size_t fs, const uint32_t *t, size_t
 }
 static inline int valid_pass(const uint64_t *v, size_t n, size_t nr, const uint32_t *o, size_t no, size_t nc,
                              uint64_t depth, const uint32_t *z, size_t nz, float clear) {
-    if ((!v && n) || (!o && no) || (!z && nz) || n > 8 || (!n && !depth) || (nr && nr != n) || no != 2*n || nc != 4*n ||
+    if ((!v && n) || (!o && no) || (!z && nz) || n > 8 || (nr && nr != n) || no != 2*n || nc != 4*n ||
         (depth ? (nz != 3 && nz != 6) : nz != 0)) return 0;
-    for (size_t i = 0; i < n; ++i) if (!v[i] || o[i*2] > 1 || o[i*2+1] > 1) return 0;
+    int attached = depth != 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (o[i*2] > 1 || o[i*2+1] > 1) return 0;
+        attached |= v[i] != 0;
+    }
+    if (!attached) return 0;
     for (size_t i = 0; i < nz; ++i) if (z[i] > 1) return 0;
     return !depth || z[2] || z[0] || (clear >= 0 && clear <= 1);
 }

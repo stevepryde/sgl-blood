@@ -574,6 +574,49 @@ with the submission result, including `false` for abandoned attempts.
 Call `release` on `FrameViews` and separately owned lists, sky bindings and
 readback buffers. The scene owns the material groups and placement buffers.
 
+## View resources and pipelines (Layer 4b)
+
+Keep each resource owner on one device. Handles returned by a cache belong
+to that cache. Record their use before replacing or releasing them.
+
+- Resolve render, scene and output extents with `ViewSizes.resolve`, passing
+  whether FSR is running. Call `ViewTargets.resize` with those sizes and
+  `TargetOptions` before recording. Only changed attachments are replaced.
+  An allocation failure leaves the previous set usable. Set `masks` when
+  drawing temporal masks and `keep_masks` to hold them between uses.
+- Call `begin_depth` before writing opaque and receiver depth. Call
+  `finish_depth` only for a finished frame. A retry preserves the previous
+  depths. `CaptureTargets.resize` manages a six-face probe and a separate
+  planar picture. A zero edge or zero planar extent releases that part.
+  `CaptureRequest.prepare` applies the shutter and lens sample to a fresh
+  copy of the frame input.
+- After scene and view preparation, use `FrameBindings.for_view` with
+  the current shadow, fog and GI resources. Supply neutral views for
+  disabled stages. `ViewBindings` caches lit, unlit, water, shadow,
+  caster and blended groups. `CachedGroup` pins the layout and each
+  resource, including buffer ranges in its key.
+- Build a `PipelineKey` with `for_draw`, then select the pass's target
+  layout, shadow mode and feature switches. `GeometryPipelines.get`
+  compiles misses. Call `retain` after shader removal or specialization
+  changes to discard stale revisions and keep the two latest feature sets.
+  A `CompilePlan` warms the same cache. Each `step` spends its budget
+  on misses and leaves a failed slot pending for retry.
+- `PostFx.prepare` supplies camera jitter. Pass the resulting history to
+  `begin` with the planar coverage view when running Crystal SSR. The
+  compute pass packs receiver and opaque lobes for `sgl.post_fx`.
+  Resolve reflections and TAA, then call `settle` with the submission
+  outcome. `MotionTiles.encode` writes tile and neighbourhood maxima into
+  the open compute pass. Call `ComputeGroups.finish` before reusing the
+  encoder.
+- `TracePaths` composes a stage with the portable BVH provider and caches
+  ordinary and observed entries. For diagnostics, call `RayObservation.begin`
+  once per frame, `prepare` before tracing and `reduce` after the trace pass.
+  Use `copy_totals` to stage the counters and `RayWork.read` on the bytes
+  mapped by the host. Hardware ray queries remain optional under issue #7.
+
+Use `forget_inputs` to drop cached references when retiring view inputs.
+Call each owner's `release` when done. Compile plans own no GPU resources.
+
 ## Checks
 
 Run from the workspace root.

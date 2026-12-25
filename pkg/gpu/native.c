@@ -128,6 +128,7 @@ void sgl_retain(uint32_t kind, SglHandle handle) {
     case 1: wgpuBufferAddRef(GPU(Buffer, handle)); break;
     case 2: wgpuSamplerAddRef(GPU(Sampler, handle)); break;
     case 3: wgpuTextureViewAddRef(GPU(TextureView, handle)); break;
+    case 6: wgpuBindGroupLayoutAddRef(GPU(BindGroupLayout, handle)); break;
     }
 }
 
@@ -329,9 +330,14 @@ static SglHandle pipeline(SglHandle device, SglHandle shader, const uint64_t *la
     WGPUBlendState mix[8];
     WGPUColorTargetState colors[8];
     for (size_t i = 0; i < n; ++i, targets += 3) {
+        if (state && !targets[0]) {
+            colors[i] = WGPU_COLOR_TARGET_STATE_INIT;
+            colors[i].writeMask = 0;
+            continue;
+        }
         WGPUTextureFormat fmt = texture_format(targets[0]);
         uint32_t blend = targets[1];
-        if (fmt == WGPUTextureFormat_Undefined || blend > (state ? 10u : 3u) || targets[2] > 15) return 0;
+        if (fmt == WGPUTextureFormat_Undefined || blend > (state ? 11u : 3u) || targets[2] > 15) return 0;
         mix[i] = WGPU_BLEND_STATE_INIT;
         mix[i].color.srcFactor = blend == 1 ? WGPUBlendFactor_SrcAlpha : WGPUBlendFactor_One;
         mix[i].color.dstFactor = blend == 2 ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
@@ -346,6 +352,7 @@ static SglHandle pipeline(SglHandle device, SglHandle shader, const uint64_t *la
                 {WGPUBlendFactor_One, WGPUBlendFactor_One, WGPUBlendFactor_One, WGPUBlendFactor_Zero},
                 {WGPUBlendFactor_Constant, WGPUBlendFactor_OneMinusConstant, WGPUBlendFactor_Zero, WGPUBlendFactor_One},
                 {WGPUBlendFactor_Zero, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_Zero, WGPUBlendFactor_SrcAlpha},
+                {WGPUBlendFactor_Constant, WGPUBlendFactor_Zero, WGPUBlendFactor_Constant, WGPUBlendFactor_Zero},
             };
             const WGPUBlendFactor *f = factors[blend - 4];
             mix[i].color.srcFactor = f[0];
@@ -751,6 +758,7 @@ uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t vie
     WGPURenderPassColorAttachment colors[8];
     for (size_t i = 0; i < views_len; ++i, ops += 2, clears += 4) {
         colors[i] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        if (!views[i]) continue;
         colors[i].view = GPU(TextureView,views[i]);
         if (resolves_len) colors[i].resolveTarget = GPU(TextureView,resolves[i]);
         colors[i].loadOp = ops[0] ? WGPULoadOp_Load : WGPULoadOp_Clear;

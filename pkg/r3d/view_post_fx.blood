@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// sgl-3d/src/view/post_fx/traced_inputs.wgsl
+priv const TRACED_INPUTS: str = r#"// SGL3D's surface (the Surface contract, specs/sgl3d-architecture.md: the
+// receiver layer where a receiver is nearer than the opaque surface, else the
+// G-buffer) as the normal and material Crystal SSR traces from
+// (traced_inputs.rs). It reads the surface's depth and motion as they are.
+@group(0) @binding(0) var stable_normal:texture_2d<f32>;
+@group(0) @binding(1) var stable_material:texture_2d<f32>;
+@group(0) @binding(2) var stable_f0:texture_2d<f32>;
+@group(0) @binding(3) var surface_depth:texture_depth_2d;
+@group(0) @binding(4) var opaque_depth:texture_depth_2d;
+@group(0) @binding(5) var surface_receivers:texture_2d<f32>;
+// The planar coverage mask (planar_coverage.wgsl): where a planar
+// reflector's surface is the surface, its reflection is the reflector's
+// picture, which the planar method writes over the effect's result.
+@group(0) @binding(6) var reflector_coverage:texture_2d<f32>;
+// The world normal in [-1, 1] (pNormalBufferSRV, read as .xyz) of the lobe
+// the surface traces, the coat of a coated surface, else the base, and that
+// lobe's perceptual roughness in alpha (pMaterialBufferSRV, RoughnessChannel
+// 3, IsRoughnessPerceptual): the G-buffer's 8-bit unorm or the receiver
+// layer's binary16, kept in binary16 so DiligentFX's traced test (roughness
+// <= threshold, DFX-62) takes no second 8-bit quantization. The roughness is
+// negative where no lobe is traced (DFX-71): the sky, an unlit surface and a
+// planar reflector's. The normal stays, as a ray that hits the surface reads
+// it.
+@group(0) @binding(7) var traced_normal_roughness:texture_storage_2d<rgba16float,write>;
+@compute @workgroup_size(8,8) fn pack_traced_inputs(@builtin(global_invocation_id) id:vec3<u32>) {
+ if any(id.xy>=textureDimensions(traced_normal_roughness)) {
+  return;
+ }
+ let p=vec2<i32>(id.xy);
+ let d=textureLoad(surface_depth,p,0);
+ var packed=vec4(0.,0.,0.,-1.);
+ if d>0. {
+  let opaque=textureLoad(opaque_depth,p,0);
+  let f0=textureLoad(stable_f0,p,0);
+  let lobe=gbuffer_surface_lobe(d,opaque,textureLoad(surface_receivers,p,0),textureLoad(stable_normal,p,0),textureLoad(stable_material,p,0),f0);
+  // A receiver is always lit; only an opaque surface records f0's flag.
+  let lit=gbuffer_under_receiver(d,opaque) || gbuffer_lit(f0);
+  let traced=lit && planar_coverage_place(reflector_coverage,p)==0u;
+  packed=vec4(lobe.normal,select(-1.,lobe.roughness,traced));
+ }
+ textureStore(traced_normal_roughness,p,packed);
+}
+"#
+fn traced_inputs_program() -> str {
+    let code = compose([.Gbuffer,.PlanarCoverage])
+    code.push(TRACED_INPUTS)
+    move code
+}
+
+struct TracedInputs { kernel: ViewKernel = ViewKernel {}, packed: ViewTarget = ViewTarget {} }
+fn TracedInputs.encode(mut a: TracedInputs, device: u64, encoder: u64, t: ViewTargets, drew: bool, coverage: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if a.kernel.pipeline == 0 {
+        let shader = sgl.gpu.Driver.shader(device,traced_inputs_program())
+        if shader == 0 { fail .GpuAllocation }
+        defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+        a.kernel = ViewKernel.compile(device,shader,"pack_traced_inputs",
+            [0,4,10,0,1,4,10,0,2,4,10,0,3,4,11,0,4,4,11,0,5,4,10,0,6,4,10,0,7,4,13,5],"")?
+    }
+    let size = t.sizes.render
+    let b = TargetBatch {device}
+    errdefer b.made.release()
+    let packed = b.fit(a.packed,size,.Rgba16Float,1,sgl.gpu.TEX_STORAGE_BINDING,true)?
+    let (depth,_,receivers) = t.surface(drew)
+    let w = Vec.new<u64>()
+    let views = [t.normal.view_id,t.material.view_id,t.f0.view_id,depth,t.depth.view_id,receivers,coverage,packed.view_id]
+    for i in 0..views.len() { group_entry(mut w,i.to_u32(),3,views[i]) }
+    let groups = ComputeGroups {encoder}
+    let pass = groups.group(0,0)?
+    defer groups.finish()
+    let group = a.kernel.bind(device,w)?
+    a.kernel.dispatch(pass,group,view_grid(size,8))
+    b.finish()
+    a.packed = packed
+}
+fn TracedInputs.clear(mut a: TracedInputs) needs { sgl.gpu.Driver } {
+    a.kernel.group.release()
+    a.packed.release()
+    a.packed = ViewTarget {}
+}
+
+priv fn fx_matrix(m: math.Mat4) -> [f32;16] {
+    let columns = matrix_columns(m)
+    let result = [0.0f32;16]
+    for i in 0..16 { result[i] = columns[i/4][i%4] }
+    result
+}
+priv fn fx_camera(c: CameraFrame, size: [u32;2], index: u32) -> sgl.post_fx.CameraAttribs {
+    let mirror = math.Mat4.from_scale(math.Vec3.new(1.0,1.0,-1.0))
+    let v = mirror.mul(c.view)
+    let p = c.jittered_projection().mul(mirror)
+    let vp = p.mul(v)
+    let inverse = v.try_inverse().unwrap_or(math.Mat4.IDENTITY)
+    let w = size[0].to_f32()
+    let h = size[1].to_f32()
+    let a = sgl.post_fx.CameraAttribs {f4_position:matrix_columns(inverse)[3],f4_viewport_size:[w,h,1.0/w,1.0/h],
+        f_handness:-1.0,ui_frame_index:index,f2_jitter:c.jitter.ndc,m_view:fx_matrix(v),m_proj:fx_matrix(p),m_view_proj:fx_matrix(vp),
+        m_view_inv:fx_matrix(inverse),m_proj_inv:fx_matrix(p.try_inverse().unwrap_or(math.Mat4.IDENTITY)),
+        m_view_proj_inv:fx_matrix(vp.try_inverse().unwrap_or(math.Mat4.IDENTITY))}
+    a.set_clip_planes(10000.0,c.projection.w_axis.z)
+    move a
+}
+@derive(Copy)
+struct FxHistory { index: u32, size: [u32;2], receivers: bool = false, drawn_over: bool = false }
+pub struct PostFx {
+    priv device: u64, priv context: sgl.post_fx.PostFxContext, priv cleared: ViewTarget,
+    priv taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None, priv ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
+    priv traced: TracedInputs = TracedInputs {}, priv last: Option<FxHistory> = .None,
+    priv result_drawn_over: bool = false
+    priv pending: FxHistory = FxHistory {index:0,size:[0;2]}, priv reset: bool = true, priv far: f32 = 0.0
+}
+pub fn PostFx.new(gpu: UploadContext, taa: bool) -> PostFx needs { sgl.gpu.Driver } fails { SceneError } {
+    let b = TargetBatch {device:gpu.device}
+    errdefer b.made.release()
+    let cleared = b.fit(ViewTarget {},[1;2],.Depth32Float,1,0,true)?
+    let fx = PostFx {device:gpu.device,cleared,context:sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo {})}
+    if taa { fx.taa = .Some(sgl.post_fx.TemporalAntiAliasing.new(gpu.device)) }
+    move fx
+}
+pub fn PostFx.prepare(mut fx: PostFx, size: [u32;2], index: u32, valid: bool) -> Jitter needs { sgl.gpu.Driver } {
+    fx.pending = FxHistory {index,size}
+    fx.reset = true
+    if valid && fx.last is .Some(last) && last.size == size {
+        fx.reset = index.to_u64() != ((last.index.to_u64()+1) & 0xffffffff)
+    }
+    fx.context.prepare_resources(sgl.post_fx.FrameDesc {index,width:size[0],height:size[1],output_width:size[0],output_height:size[1]},sgl.post_fx.REVERSED_DEPTH)
+    let jitter = Jitter {}
+    if fx.taa.take() is .Some(t) {
+        t.prepare_resources(fx.context,0)
+        jitter.mip_bias = -0.5
+        if !fx.reset { jitter.ndc = t.get_jitter_offset(0) }
+        fx.taa = .Some(move t)
+    }
+    jitter
+}
+pub fn PostFx.begin(mut fx: PostFx, encoder: u64, t: ViewTargets, history: HistoryFrame, receivers: bool,
+    coverage: Option<u64>) needs { sgl.gpu.Driver } fails { SceneError } {
+    let size = fx.pending.size
+    if size != t.sizes.render { fail .InvalidFrame }
+    fx.pending.receivers = receivers
+    fx.far = history.camera.projection.w_axis.z/10000.0
+    if coverage is .Some(mask) { fx.traced.encode(fx.device,encoder,t,receivers,mask)? }
+    else { fx.traced.clear() }
+    let camera = fx_camera(history.camera,size,fx.pending.index)
+    let previous = camera.clone()
+    let depth = fx.cleared.view_id
+    if !fx.reset && fx.last is .Some(last) && history.previous_camera is .Some(old) && t.options.history {
+        depth = t.surface(last.receivers).1
+        previous = fx_camera(old,size,last.index)
+    } else { fx.reset = true }
+    fx.context.execute(depth,camera,previous)
+}
+@derive(Copy)
+pub struct ReflectionFrame { half: bool = false, seconds: f32, drawn_over: bool = false }
+@derive(Copy)
+pub struct TemporalFrame { rigid: bool = false, background_changed: bool = false }
+pub fn PostFx.screen_space_reflections(mut fx: PostFx, encoder: u64, t: ViewTargets, color: u64,
+    options: ReflectionFrame) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let packed = fx.traced.packed.view_id
+    if packed == 0 { fail .InvalidFrame }
+    if fx.ssr.is_none() { fx.ssr = .Some(sgl.post_fx.ScreenSpaceReflection.new(fx.device)) }
+    let .Some(ssr) = fx.ssr.take() else { fail .InvalidFrame }
+    ssr.prepare_resources(fx.context,encoder,flag(options.half,sgl.post_fx.HALF_RESOLUTION))
+    if fx.result_drawn_over { ssr.clear_ssr_radiance(encoder) }
+    let attribs = sgl.post_fx.ScreenSpaceReflectionAttribs {roughness_channel:3,max_traversal_intersections:64,
+        ggx_importance_sample_bias:1.0,motion_scale:[2.0,-2.0],far_plane_depth:fx.far}
+    let inputs = sgl.post_fx.SsrInputs {color,depth:t.surface(fx.pending.receivers).0,normal:packed,material:packed,
+        motion:t.motion.view_id,attribs,reset_accumulation:fx.reset,frame_time:options.seconds}
+    let status = ssr.execute(mut fx.context,encoder,inputs)
+    fx.pending.drawn_over = options.drawn_over
+    let output = ssr.get_ssr_radiance_srv()
+    fx.ssr = .Some(move ssr)
+    if status != .Ready { fail .GpuAllocation }
+    output
+}
+pub fn PostFx.temporal_anti_aliasing(mut fx: PostFx, encoder: u64, t: ViewTargets, color: u64,
+    options: TemporalFrame) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(taa) = fx.taa.take() else { fail .InvalidFrame }
+    let masks = Vec.new<u64>()
+    if t.options.masks { masks.push(t.reactive.view_id); masks.push(t.composition.view_id) }
+    taa.prepare_responsive_variant(2-masks.len())
+    let attribs = sgl.post_fx.TemporalAntiAliasingAttribs {motion_scale:[2.0,-2.0],reset_accumulation:flag(fx.reset,1),
+        rigid_object_motion:flag(options.rigid,1),background_changed:options.background_changed}
+    let inputs = sgl.post_fx.TaaInputs {color,depth:t.surface(fx.pending.receivers).0,motion:t.motion.view_id,
+        depth_motion:true,responsive_masks:move masks,attribs}
+    let status = taa.execute(fx.context,encoder,inputs)
+    let output = taa.get_accumulated_frame_srv(false,0)
+    fx.taa = .Some(move taa)
+    if status != .Ready { fail .GpuAllocation }
+    output
+}
+pub fn PostFx.settle(mut fx: PostFx, finished: bool) {
+    fx.result_drawn_over = fx.pending.drawn_over || (fx.result_drawn_over && !finished)
+    if finished { fx.last = .Some(fx.pending) }
+    if fx.taa.take() is .Some(t) { t.settle(finished); fx.taa = .Some(move t) }
+}
+pub fn PostFx.forget_inputs(mut fx: PostFx) needs { sgl.gpu.Driver } {
+    fx.context.forget_inputs()
+    fx.traced.kernel.group.release()
+    if fx.taa.take() is .Some(t) { t.forget_inputs(); fx.taa = .Some(move t) }
+    if fx.ssr.take() is .Some(s) { s.forget_inputs(); fx.ssr = .Some(move s) }
+}
+pub fn PostFx.release_screen_space_reflections(mut fx: PostFx) needs { sgl.gpu.Driver } {
+    if fx.ssr.take() is .Some(s) { sgl.post_fx.ScreenSpaceReflection.release(move s) }
+    fx.traced.clear()
+}
+pub fn PostFx.release(move fx: PostFx) needs { sgl.gpu.Driver } {
+    fx.release_screen_space_reflections()
+    fx.traced.kernel.release()
+    fx.cleared.release()
+    if fx.taa.take() is .Some(t) { sgl.post_fx.TemporalAntiAliasing.release(move t) }
+    let PostFx {context,..} = move fx
+    sgl.post_fx.PostFxContext.release(move context)
+}

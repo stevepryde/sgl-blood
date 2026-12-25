@@ -96,8 +96,10 @@ void sgl_clear_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64
 // none/le/ge/gt/lt/always/equal. Material mip 0 none 1 nearest 2 linear.
 // 3D state [samples,strip,cull(0/front/back),cw,depthFormat,write,compare,
 // bias(i32),slope(f32),stencil(off/replace/equal/not-equal)]. Target mask
-// is literal. Blends 4..10 straight alpha, src-alpha additive, reactive,
-// composition, additive replace-alpha, constant mix, multiply by src alpha.
+// is literal. An unused MRT location has target [0,0,0] and view 0.
+// Blends 4..10 straight alpha, src-alpha additive, reactive,
+// composition, additive replace-alpha, constant mix, multiply by src alpha,
+// 11 constant times source with zero destination (both color and alpha).
 // Depth ops [] absent or [load,store,readOnly] optionally followed by the
 // same stencil triple. Read-only aspects omit their load and store ops.
 uint64_t sgl_texture_3d(uint64_t device, uint32_t w, uint32_t h, uint32_t d, uint32_t mips, uint32_t format, uint32_t usage);

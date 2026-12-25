@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// SceneRayTotals is 22 atomic words, ten low/high pairs and two maxima.
+// Mapping is host-owned. Copy into the host's staging buffer after reduction.
+pub const RAY_TOTAL_BYTES: u64 = 88
+pub struct RayWork {
+    rays: u64, hardware_queries: u64, rejected_hits: u64, retries: u64, candidates: u64, confirmed: u64,
+    hardware_exhausted: u64, most_hardware_queries: u32, portable_queries: u64, visits: u64, walk_exhausted: u64, most_visits: u32
+}
+pub fn RayWork.read(bytes: [u8]) -> RayWork fails { SceneError } {
+    if bytes.len() < RAY_TOTAL_BYTES { fail .InvalidFrame }
+    let r = std.bytes.Reader.new(bytes)
+    RayWork {rays:r.u64_le() ?? 0,hardware_queries:r.u64_le() ?? 0,rejected_hits:r.u64_le() ?? 0,
+        retries:r.u64_le() ?? 0,candidates:r.u64_le() ?? 0,confirmed:r.u64_le() ?? 0,hardware_exhausted:r.u64_le() ?? 0,
+        most_hardware_queries:r.u32_le() ?? 0,portable_queries:r.u64_le() ?? 0,visits:r.u64_le() ?? 0,
+        walk_exhausted:r.u64_le() ?? 0,most_visits:r.u32_le() ?? 0}
+}
+pub struct RayObservation {
+    costs: u64 = 0, totals: u64 = 0, priv grid: [u32;2] = [0;2],
+    priv reduction: ViewKernel = ViewKernel {}, priv ran: bool = false
+}
+pub fn RayObservation.new() -> RayObservation { RayObservation {} }
+pub fn RayObservation.begin(mut o: RayObservation) { o.ran = false }
+pub fn RayObservation.prepare(mut o: RayObservation, device: u64, grid: [u32;2]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let count = grid[0].to_u64()*grid[1].to_u64()
+    let limit = sgl.gpu.Driver.limit(device,0)
+    let width = std.num.min(limit,count)
+    if width == 0 || count > limit*width { fail .DeviceLimit }
+    if o.reduction.pipeline == 0 {
+        let shader = sgl.gpu.Driver.shader(device,compose([.ScreenRayReduce]))
+        if shader == 0 { fail .GpuAllocation }
+        defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+        o.reduction = ViewKernel.compile(device,shader,"reduce_rays",[0,4,20,0,1,4,8,0],"")?
+    }
+    if o.totals == 0 {
+        o.totals = sgl.gpu.Driver.buffer(device,RAY_TOTAL_BYTES,sgl.gpu.BUF_STORAGE | sgl.gpu.BUF_COPY_SRC | sgl.gpu.BUF_COPY_DST)
+        if o.totals == 0 { fail .GpuAllocation }
+    }
+    if o.grid != grid {
+        let texture = sgl.gpu.Driver.texture(device,width.to_u32(),((count+width-1)/width).to_u32(),3,21,1,12)
+        if texture == 0 { fail .GpuAllocation }
+        defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+        let costs = sgl.gpu.Driver.view_ex(texture,2,0,3,0,1,0,0)
+        if costs == 0 { fail .GpuAllocation }
+        o.reduction.group.release()
+        if o.costs != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,o.costs) }
+        o.costs = costs
+        o.grid = grid
+    }
+    o.costs
+}
+pub fn RayObservation.reduce(mut o: RayObservation, device: u64, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if o.costs == 0 { fail .InvalidFrame }
+    let group = o.reduction.bind(device,[0,3,o.costs,0,0,1,1,o.totals,0,0])?
+    if !o.ran { sgl.gpu.Driver.clear_buffer(encoder,o.totals,0,RAY_TOTAL_BYTES) }
+    let groups = ComputeGroups {encoder}
+    o.reduction.dispatch(groups.group(0,0)?,group,o.grid)
+    groups.finish()
+    o.ran = true
+}
+pub fn RayObservation.copy_totals(o: RayObservation, encoder: u64, staging: u64, offset: u64) needs { sgl.gpu.Driver } {
+    if o.ran { sgl.gpu.Driver.copy_buffer(encoder,o.totals,0,staging,offset,RAY_TOTAL_BYTES) }
+}
+pub fn RayObservation.release(mut o: RayObservation) needs { sgl.gpu.Driver } {
+    o.reduction.release()
+    if o.totals != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,o.totals) }
+    if o.costs != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,o.costs) }
+    o = RayObservation {}
+}
