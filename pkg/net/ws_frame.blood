@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+const HTTP_LIMIT: u64 = 16384
+struct WireFrame { opcode: u8, fin: bool, data: Vec<u8>, consumed: u64 }
+fn read_frame(b: [u8], from_client: bool) -> Option<WireFrame> fails { DisconnectReason } {
+    if b.len() < 2 { return .None }
+    let opcode = b[0] & 15
+    let fin = (b[0] & 128) != 0
+    if (b[0] & 112) != 0 || (opcode != 0 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) ||
+       ((b[1] & 128) != 0) != from_client { fail .ProtocolViolation }
+    let len = (b[1] & 127).to_u64()
+    let pos = 2u64
+    if len == 127 || (opcode >= 8 && (!fin || len > 125)) || (opcode == 8 && len == 1) { fail .ProtocolViolation }
+    if len == 126 {
+        if b.len() < 4 { return .None }
+        len = std.bytes.load_u16_be(b,2).to_u64()
+        if len < 126 || len > MAX_WEBSOCKET_FRAME_BYTES { fail .ProtocolViolation }
+        pos = 4
+    }
+    let start = if from_client { pos+4 } else { pos }
+    if b.len() < start+len { return .None }
+    let data = b[start..start+len].to_vec()
+    if from_client { for i in 0..len { data[i] = data[i] ^ b[pos+i%4] } }
+    if opcode == 8 && len > 0 {
+        let code = std.bytes.load_u16_be(data,0)
+        if code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
+           (code > 1014 && code < 3000) || code >= 5000 { fail .ProtocolViolation }
+        if (try std.text.from_utf8_slice(data.view_of()[2..len])) is .Err(_) { fail .ProtocolViolation }
+    }
+    .Some(WireFrame { opcode, fin, data: move data, consumed: start+len })
+}
+fn wire_frame(opcode: u8, bytes: [u8], client: bool) -> std.bytes.Bytes needs { std.sys.Random } fails { DisconnectReason } {
+    let out = std.bytes.Bytes.new()
+    let flag = if client { 128u8 } else { 0u8 }
+    out.push_byte(128 | opcode)
+    if bytes.len() < 126 { out.push_byte(flag | bytes.len().to_u8()) }
+    else { out.push_byte(flag | 126); out.push_u16_be(bytes.len().to_u16()) }
+    if client {
+        let mask = try { std.sys.Random.bytes(4)? } catch { _ => fail .Transport }
+        out.push_bytes(mask)
+        for i in 0..bytes.len() { out.push_byte(bytes[i] ^ mask[i%4]) }
+    } else { out.push_bytes(bytes) }
+    out
+}
+fn ws_accept(key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    std.enc.base64_str(digest,.Standard)
+}
+struct Upgrade { line: str, fields: Map<str,str> }
+fn Upgrade.get(h: Upgrade, name: str) -> str { h.fields.lookup(name) ?? "" }
+fn parse_upgrade(mut buf: std.bytes.Bytes) -> Option<Upgrade> fails { WebSocketError } {
+    let end = 0u64
+    for i in 3..buf.len() {
+        if buf.byte(i-3) == 13 && buf.byte(i-2) == 10 && buf.byte(i-1) == 13 && buf.byte(i) == 10 { end = i+1; break }
+    }
+    if end == 0 {
+        if buf.len() >= HTTP_LIMIT { fail .Upgrade }
+        return .None
+    }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0,end-4))? } catch { _ => fail .Upgrade }
+    buf.consume(end)
+    let rows = text.split("\r\n")
+    if rows.is_empty() { fail .Upgrade }
+    let h = Upgrade { line: rows[0].clone(), fields: Map.new() }
+    for i in 1..rows.len() {
+        let line = rows[i]
+        let .Ok(k) = try line.find(":") else { fail .Upgrade }
+        let name = std.text.ascii_lower_str(line[0..k].clone())
+        if !http_token(name) { fail .Upgrade }
+        for b in std.bytes.of_str(line) { if (b < 32 && b != 9) || b == 127 { fail .Upgrade } }
+        let value = line[k+1..line.len()].clone().trim()
+        if h.fields.contains(name) {
+            if name != "sec-websocket-protocol" || !h.line.starts_with("GET ") { fail .Upgrade }
+            value = "${h.get(name)},$value"
+        }
+        h.fields.insert(move name,move value)
+    }
+    let connection = false
+    for token in std.text.ascii_lower_str(h.get("connection")).split(",") {
+        if token.trim() == "upgrade" { connection = true }
+    }
+    if !connection || std.text.ascii_lower_str(h.get("upgrade")) != "websocket" ||
+       h.fields.contains("transfer-encoding") || (h.fields.contains("content-length") && h.get("content-length") != "0") { fail .Upgrade }
+    .Some(move h)
+}
+fn upgrade_reply(h: Upgrade, id: WebSocketIdentity, policy: OriginPolicy) -> std.bytes.Bytes fails { WebSocketError } {
+    if h.line != "GET ${id.path} HTTP/1.1" || h.get("host").is_empty() || h.get("sec-websocket-version") != "13" ||
+       !policy.admits(h.get("origin")) { fail .Upgrade }
+    let has = false
+    for part in h.get("sec-websocket-protocol").split(",") {
+        if !http_token(part.trim()) { fail .Upgrade }
+        if part.trim() == id.subprotocol { has = true }
+    }
+    if !has { fail .Upgrade }
+    let key = h.get("sec-websocket-key")
+    let .Ok(decoded) = try std.enc.base64_decode_vec(std.bytes.of_str(key),.Standard) else { fail .Upgrade }
+    if decoded.len() != 16 || std.enc.base64_str(decoded,.Standard) != key { fail .Upgrade }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ${ws_accept(key)}\r\nSec-WebSocket-Protocol: ${id.subprotocol}\r\n\r\n")
+    out
+}

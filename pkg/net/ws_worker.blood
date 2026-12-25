@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+// Per-stream state survives short writes and partial HTTP or frame headers.
+struct WsWire {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(), tx: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0,
+    interest: std.sys.Interest = std.sys.Interest.empty(), closing: bool = false, peer_close: bool = false,
+    fragments: Option<Vec<u8>> = .None, pong: Option<Vec<u8>> = .None, again: bool = false
+}
+fn WsWire.watch(mut w: WsWire, mut poll: std.sys.Poller, fd: std.os.Fd, id: ConnectionId, read: bool) -> bool needs { std.sys.Poll } {
+    let want = std.sys.Interest.empty()
+    if read { want = want.with(.Readable) }
+    if w.sent < w.tx.len() { want = want.with(.Writable) }
+    if w.interest == want { return true }
+    let token = std.sys.Token { raw: id.raw()+1 }
+    let changed = if want.is_empty() { try std.sys.Poll.deregister_fd(mut poll,fd.borrow()) }
+        else if w.interest.is_empty() { try std.sys.Poll.register_fd(mut poll,fd.borrow(),token,want) }
+        else { try std.sys.Poll.modify_fd(mut poll,fd.borrow(),token,want) }
+    w.interest = want
+    changed.is_ok()
+}
+fn WsWire.read(mut w: WsWire, fd: std.os.Fd, limit: u64) -> bool needs { std.sys.Net } fails { DisconnectReason } {
+    let cap = limit-w.rx.len()
+    match try std.sys.Net.recv_upto(fd,mut w.rx,cap) {
+        .Ok(0) => fail .Peer, .Ok(_) => true,
+        .Err(e) => {
+            if e.kind == .WouldBlock { return false }
+            if e.is_interrupted() { w.again = true; return false }
+            fail .Transport
+        }
+    }
+}
+fn WsWire.write(mut w: WsWire, fd: std.os.Fd) -> bool needs { std.sys.Net } fails { DisconnectReason } {
+    while w.sent < w.tx.len() {
+        match try std.sys.Net.send_from(fd,w.tx,w.sent) {
+            .Ok(0) => fail .Transport, .Ok(n) => { w.sent += n },
+            .Err(e) => { if e.kind == .WouldBlock || e.is_interrupted() { return false }; fail .Transport }
+        }
+    }
+    w.tx.clear()
+    w.sent = 0
+    true
+}
+fn WsWire.accept_frame(mut w: WsWire, move f: WireFrame, mut peer: WsPeer, magic: [u8;3]) fails { DisconnectReason } {
+    match f.opcode {
+        0 | 2 => {
+            if (f.opcode == 0) != w.fragments.is_some() { fail .ProtocolViolation }
+            let prefix = std.mem.replace(mut w.fragments,.None) ?? []
+            let before = prefix.len()
+            if before+f.data.len() > MAX_WEBSOCKET_FRAME_BYTES { fail .ProtocolViolation }
+            prefix.append_move(move f.data)
+            if f.fin {
+                let .Ok(e) = try decode_envelope(magic,prefix) else { fail .ProtocolViolation }
+                if peer.state.receive(move e,true)? { return }
+                // The final frame stays in rx until space opens. Retain only its prefix.
+                peer.stalled = true
+                if f.opcode == 2 { return }
+                prefix.truncate(before)
+            }
+            w.fragments = .Some(move prefix)
+        },
+        8 => { w.peer_close = true },
+        9 => { w.pong = .Some(move f.data) },
+        10 => {
+            if peer.ping is .Some(sent) {
+                if f.data.len() == 8 && std.bytes.load_u64_be(f.data,0) == sent { peer.pong = true }
+            }
+        },
+        _ => fail .ProtocolViolation
+    }
+}
+fn WsWire.receive(mut w: WsWire, fd: std.os.Fd, mut peer: WsPeer, client: bool, magic: [u8;3]) needs { std.sys.Net } fails { DisconnectReason } {
+    peer.stalled = false
+    for _ in 0..64 {
+        let .Some(f) = read_frame(w.rx,!client)? else {
+            if !w.read(fd,MAX_WEBSOCKET_FRAME_BYTES+8)? { return }
+            continue
+        }
+        peer.activity = true
+        let consumed = f.consumed
+        w.accept_frame(move f,mut peer,magic)?
+        if peer.stalled || w.peer_close { return }
+        w.rx.consume(consumed)
+    }
+    w.again = true
+}
+fn WsWire.turn(mut w: WsWire, fd: std.os.Fd, mut peer: WsPeer, client: bool, now: u64, ping_ms: u64, magic: [u8;3]) needs { std.sys.Net, std.sys.Random } fails { DisconnectReason } {
+    w.again = false
+    if peer.state.terminal is .Some(reason) { fail reason }
+    if !w.peer_close { w.receive(fd,mut peer,client,magic)? }
+    for _ in 0..64 {
+        if !w.write(fd)? { return }
+        if w.closing {
+            if w.peer_close { fail .Peer }
+            return
+        }
+        if w.peer_close {
+            w.closing = true
+            w.tx = wire_frame(8,[],client)?
+        } else if std.mem.replace(mut w.pong,.None) is .Some(data) {
+            w.tx = wire_frame(10,data,client)?
+        } else if ping_ms != 0 && peer.state.closing.is_none() && peer.last.is_some() && now >= peer.next_ping && peer.ping.is_none() {
+            let payload: Vec<u8> = []
+            payload.push_u64_be(now)
+            w.tx = wire_frame(9,payload,client)?
+            peer.next_ping = now.saturating_add(ping_ms)
+            peer.ping = .Some(now)
+        } else if peer.state.peek(false) is .Some(next) {
+            let .Some(e) = peer.state.take(next) else { fail .ProtocolViolation }
+            let .Ok(bytes) = try encode_envelope(magic,e) else { fail .ProtocolViolation }
+            w.tx = wire_frame(2,bytes,client)?
+        } else if peer.state.closing.is_some() {
+            w.closing = true
+            w.tx = wire_frame(8,[],client)?
+        } else { return }
+    }
+    w.again = true
+}
+fn WsHub.drive(mut h: WsHub, id: ConnectionId, mut wire: WsWire, mut poll: std.sys.Poller, fd: std.os.Fd, client: bool) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let .Some(i) = h.find(id) else { return false }
+    let result = try wire.turn(fd,mut h.peers[i],client,h.now,h.ping_ms,h.magic)
+    if result is .Err(reason) {
+        h.peers[i].state.terminal = .Some(if h.peers[i].state.closing.is_some() { .Local } else { reason })
+        return false
+    }
+    if !wire.watch(mut poll,fd,id,!h.peers[i].stalled && !wire.peer_close) {
+        h.peers[i].state.terminal = .Some(.Transport)
+        return false
+    }
+    true
+}
+linear struct WsLink { id: ConnectionId, fd: std.os.Fd, wire: WsWire = WsWire {}, expires: u64, pending: bool = true }
+fn WsLink.close(move link: WsLink, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let WsLink { fd, .. } = move link
+    let _ = (try std.sys.Poll.deregister_fd(mut poll,fd.borrow())).is_ok()
+    std.sys.Net.close_quiet(move fd)
+}
+fn WsLink.upgrade(mut link: WsLink, mut h: WsHub, config: NativeWebSocketServerConfig, mut poll: std.sys.Poller, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !h.admitting || now >= link.expires { return false }
+    if link.wire.tx.is_empty() {
+        loop {
+            let .Ok(parsed) = try parse_upgrade(mut link.wire.rx) else { return false }
+            if move parsed is .Some(headers) {
+                let .Ok(reply) = try upgrade_reply(headers,config.identity,config.origin_policy) else { return false }
+                link.wire.tx = move reply
+                break
+            }
+            let .Ok(read) = try link.wire.read(link.fd,HTTP_LIMIT) else { return false }
+            if !read { return link.wire.watch(mut poll,link.fd,link.id,true) }
+        }
+    }
+    let .Ok(sent) = try link.wire.write(link.fd) else { return false }
+    if !sent { return link.wire.watch(mut poll,link.fd,link.id,false) }
+    link.pending = false
+    h.peers.push(WsPeer { id: link.id, state: PeerState { config: config.reliable.clone() } })
+    true
+}
+// Never splice a Close into a partially written frame. Finish that frame
+// if the socket allows it, but do not wait for writability on release.
+fn WsWire.final_close(mut w: WsWire, fd: std.os.Fd, client: bool) needs { std.sys.Net, std.sys.Random } {
+    if w.closing { let _ = (try w.write(fd)).is_ok(); return }
+    if w.sent > 0 && (try w.write(fd)) != .Ok(true) { return }
+    if (try wire_frame(8,[],client)) is .Ok(frame) { let _ = (try std.sys.Net.send_from(fd,frame,0)).is_ok() }
+}
+fn ws_client_worker(move r: Reactor, hub: std.sync.Shared<std.sync.Mutex<WsHub>>, buf: std.bytes.Bytes) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+    defer r.close()
+    let wire = WsWire { rx: buf.clone(), interest: std.sys.Interest.of(.Readable) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let active = hub.with_mutex { mut h =>
+            if h.stop { wire.final_close(r.fd,true); false }
+            else { h.drive(SOLO_CONNECTION,mut wire,mut r.poll,r.fd,true) }
+        }
+        if !active { break }
+        if !wire.again && (try std.sys.Poll.wait(mut r.poll,mut events,.None)) is .Err(_) {
+            hub.with_mutex { mut h => for p in mut h.peers { p.state.terminal = .Some(.Transport) } }
+            break
+        }
+    }
+}
+fn ws_server_worker(move r: Reactor, hub: std.sync.Shared<std.sync.Mutex<WsHub>>, config: NativeWebSocketServerConfig, stopped: std.sync.Shared<std.sync.Latch>) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll } {
+    let Reactor { poll, fd, done } = move r
+    let listener: Option<std.os.Fd> = .Some(move fd)
+    let links = Vec.new_linear<WsLink>()
+    let events: Vec<std.sys.PollEvent> = []
+    let accepts: std.VecDeque<u64> = std.VecDeque.new()
+    let next = SOLO_CONNECTION
+    let listening = true
+    let retry_at = 0u64
+    loop {
+        let now = monotonic_ms()
+        while accepts.front() is .Some(t) {
+            if now-t < 1000 { break }
+            let _ = accepts.pop_front()
+        }
+        let (stop,accepting,peers) = hub.with_mutex { mut h => (h.stop,h.admitting,h.peers.len()) }
+        if stop { break }
+        let pending = 0u64
+        for l in links.view_linear() { if l.pending { pending += 1 } }
+        if !accepting {
+            if std.mem.replace(mut listener,.None) is .Some(server) {
+                if listening { let _ = (try std.sys.Poll.deregister_fd(mut poll,server.borrow())).is_ok() }
+                std.sys.Net.close_quiet(move server)
+                listening = false
+                stopped.with { latch => latch.count_down() }
+            }
+        }
+        if listener is .Some(server) {
+            while now >= retry_at && pending+peers < config.max_connections && accepts.len() < config.max_accepts_per_second {
+                let fd = try { std.sys.Net.accept_nonblocking(server)? } catch { e => {
+                    if e.is_interrupted() { continue }
+                    if e.kind is .Other { code } {
+                        if code == std.os.ECONNABORTED || code == std.os.ECONNRESET { continue }
+                    }
+                    if e.kind != .WouldBlock { retry_at = now+10 }
+                    break
+                } }
+                accepts.push_back(now)
+                links.push_linear(WsLink { id: next, fd: move fd, expires: now+config.handshake_timeout_ms })
+                next = next.checked_next() ?? next
+                pending += 1
+            }
+            let watch = now >= retry_at && pending+peers < config.max_connections && accepts.len() < config.max_accepts_per_second
+            if watch != listening {
+                let change = if watch { try std.sys.Poll.register_fd(mut poll,server.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) }
+                    else { try std.sys.Poll.deregister_fd(mut poll,server.borrow()) }
+                if change.is_err() { break }
+                listening = watch
+            }
+        }
+        let deadline = if retry_at > now { retry_at } else { std.u64.MAX }
+        if accepts.len() >= config.max_accepts_per_second {
+            if accepts.front() is .Some(t) { deadline = t+1000 }
+        }
+        let keep = Vec.new_linear<WsLink>()
+        while (try links.pop_linear()) is .Ok(link) {
+            let active = hub.with_mutex { mut h =>
+                if link.pending && !link.upgrade(mut h,config,mut poll,now) { false }
+                else { link.pending || h.drive(link.id,mut link.wire,mut poll,link.fd,false) }
+            }
+            if active {
+                if link.pending { deadline = std.num.min(deadline,link.expires) }
+                if link.wire.again { deadline = now }
+                keep.push_linear(move link)
+            } else {
+                link.close(mut poll)
+                if !listening && accepting { deadline = now }
+            }
+        }
+        links.drain_with { move l => l.close(mut poll) }
+        links = move keep
+        let timeout: Option<u64> = if deadline == std.u64.MAX { .None } else { .Some(deadline.saturating_sub(monotonic_ms())*1000000) }
+        if (try std.sys.Poll.wait(mut poll,mut events,timeout)) is .Err(_) { break }
+    }
+    if move listener is .Some(server) {
+        std.sys.Net.close_quiet(move server)
+        stopped.with { latch => latch.count_down() }
+    }
+    links.drain_with { move l =>
+        if !l.pending { l.wire.final_close(l.fd,false) }
+        l.close(mut poll)
+    }
+    close_poll(mut poll)
+    done.release()
+    hub.with_mutex { mut h => for p in mut h.peers { if p.state.terminal.is_none() { p.state.terminal = .Some(.Transport) } } }
+}

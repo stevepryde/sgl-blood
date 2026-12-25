@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+fn connect_wait(mut poll: std.sys.Poller, end: u64) needs { std.sys.Clock, std.sys.Poll } fails { WebSocketError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = monotonic_ms()
+        if now >= end { fail .Timeout }
+        let n = try { std.sys.Poll.wait(mut poll,mut events,.Some((end-now)*1000000))? } catch { _ => fail .Transport }
+        if n > 0 { return }
+    }
+}
+fn upgrade_client(addr: std.sys.SocketAddr, host: str, path: str, config: NativeWebSocketClientConfig, end: u64) -> (std.os.Fd,std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { WebSocketError } {
+    let random = try { std.sys.Random.bytes(16)? } catch { _ => fail .Transport }
+    let key = std.enc.base64_str(random,.Standard)
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET $path HTTP/1.1\r\nHost: $host\r\nOrigin: ${config.origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    request.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Protocol: ${config.identity.subprotocol}\r\n\r\n")
+    if request.len() > HTTP_LIMIT { fail .InvalidConfig }
+    let poll = try { std.sys.Poll.open()? } catch { _ => fail .Transport }
+    defer close_poll(mut poll)
+    let dial = try { std.sys.Net.connect_start(addr)? } catch { _ => fail .Transport }
+    let (fd,connecting) = match move dial { .Connected { fd } => (move fd,false), .InProgress { fd } => (move fd,true) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let token = std.sys.Token { raw: 1 }
+    try { std.sys.Poll.register_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Writable))? } catch { _ => fail .Transport }
+    if connecting {
+        connect_wait(mut poll,end)?
+        try { std.sys.Net.connect_finish(fd)? } catch { _ => fail .Transport }
+    }
+    let sent = 0u64
+    while sent < request.len() {
+        if monotonic_ms() >= end { fail .Timeout }
+        match try std.sys.Net.send_from(fd,request,sent) {
+            .Ok(n) => { if n == 0 { fail .Transport }; sent += n },
+            .Err(e) => {
+                if e.kind != .WouldBlock && !e.is_interrupted() { fail .Transport }
+                connect_wait(mut poll,end)?
+            }
+        }
+    }
+    try { std.sys.Poll.modify_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Readable))? } catch { _ => fail .Transport }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        connect_wait(mut poll,end)?
+        if monotonic_ms() >= end { fail .Timeout }
+        match try std.sys.Net.recv_upto(fd,mut buf,HTTP_LIMIT-buf.len()) {
+            .Ok(0) => fail .Upgrade,
+            .Ok(_) => {
+                if parse_upgrade(mut buf)? is .Some(h) {
+                    if !h.line.starts_with("HTTP/1.1 101 ") || h.get("sec-websocket-accept") != ws_accept(key) ||
+                       h.get("sec-websocket-protocol") != config.identity.subprotocol || h.fields.contains("sec-websocket-extensions") { fail .Upgrade }
+                    return (move fd,move buf)
+                }
+            },
+            .Err(e) => { if e.kind != .WouldBlock && !e.is_interrupted() { fail .Transport } }
+        }
+    }
+}
+// Dns.Live blocks in getaddrinfo and Blood joins even cancelled tasks.
+// Check the shared deadline on both success and failure before dialing.
+fn ws_addresses(name: str, port: u16, end: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { WebSocketError } {
+    if (try std.sys.SocketAddr.parse_ip(name,port)) is .Ok(addr) { return [addr] }
+    let result = try std.sys.Dns.resolve(name)
+    if monotonic_ms() >= end { fail .Timeout }
+    let .Ok(ips) = result else { fail .Transport }
+    try { std.sys.SocketAddr.from_dns(ips,port)? } catch { _ => fail .Transport }
+}
+fn dial_ws(config: NativeWebSocketClientConfig) -> (std.os.Fd,std.bytes.Bytes) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { WebSocketError } {
+    validate_ws(config.identity,config.reliable,config.handshake_timeout_ms,config.ping_interval_ms,config.timeout_ms)?
+    if !canonical_origin(config.origin) { fail .InvalidOrigin }
+    let url = config.url
+    if !url.starts_with("ws://") || url.contains("#") { fail .InvalidUrl }
+    for b in std.bytes.of_str(url) { if b <= 32 || b >= 127 { fail .InvalidUrl } }
+    let slash = url.find_from("/",5) ?? url.len()
+    let host = url[5..slash].clone()
+    let path = if slash == url.len() { "/" } else { url[slash..url.len()].clone() }
+    let .Some((name,port)) = authority(host,80,false) else { fail .InvalidUrl }
+    if port == 0 { fail .InvalidUrl }
+    let end = monotonic_ms()+config.handshake_timeout_ms
+    let addresses = ws_addresses(name,port,end)?
+    let error = WebSocketError.Transport
+    for i in 0..addresses.len() {
+        let now = monotonic_ms()
+        if now >= end { fail .Timeout }
+        let until = now+std.num.max(1u64,(end-now)/(addresses.len()-i))
+        let result = try upgrade_client(addresses[i],host,path,config,until)
+        match move result { .Ok(pair) => return move pair, .Err(reason) => { error = reason } }
+    }
+    fail error
+}

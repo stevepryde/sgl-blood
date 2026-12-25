@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+test "WebSocket v2 frozen Rust wire vectors and malformed fields" {
+    let magic: [u8;3] = [84,83,84]
+    let reliable: Delivery = .Reliable(Lane { value: 1 })
+    let first = Envelope { delivery: reliable, fragment: .First(70000), payload: [97,98] }
+    let bytes: Vec<u8> = [84,83,84,2,12,1,0,0,0,0,0,0,0,0,0,0,0,2,0,1,17,112,97,98]
+    assert encode_envelope(magic,first)? == bytes
+    assert decode_envelope(magic,bytes)? == first
+    let state: Vec<u8> = [84,83,84,2,1,0,1,2,3,4,5,6,7,8,0,0,0,1,99]
+    let e = Envelope { delivery: .LatestState, sequence: 0x0102030405060708, payload: [99] }
+    assert encode_envelope(magic,e)? == state
+    assert decode_envelope(magic,state)? == e
+    assert (try decode_envelope(magic,bytes.view_of()[0..21])) == .Err(.Truncated)
+    assert (try decode_envelope([0,0,0],bytes)) == .Err(.BadMagic)
+    bytes[3] = 1
+    assert (try decode_envelope(magic,bytes)) == .Err(.UnsupportedVersion)
+    bytes[3] = 2
+    bytes[4] = 3
+    assert (try decode_envelope(magic,bytes)) == .Err(.UnknownDelivery)
+    bytes[4] = 6
+    assert (try decode_envelope(magic,bytes)) == .Err(.InvalidFlags)
+    bytes[4] = 16
+    assert (try decode_envelope(magic,bytes)) == .Err(.InvalidFlags)
+    bytes[4] = 12
+    bytes[5] = 4
+    assert (try decode_envelope(magic,bytes)) == .Err(.InvalidLane)
+    bytes[5] = 1
+    bytes[6] = 1
+    assert (try decode_envelope(magic,bytes)) == .Err(.InvalidSequence)
+    bytes[6] = 0
+    bytes[16] = 65
+    assert (try decode_envelope(magic,bytes)) == .Err(.TooLarge)
+    bytes[16] = 0
+    bytes[17] = 1
+    assert (try decode_envelope(magic,bytes)) == .Err(.LengthMismatch)
+    bytes[19] = 0
+    bytes[20] = 0
+    bytes[21] = 1
+    assert (try decode_envelope(magic,bytes)) == .Err(.InvalidTotal)
+}
+test "WebSocket identity, canonical origins and RFC 6455 handshake" {
+    let id = ws_id()
+    id.subprotocol = "AZaz09!#$%&'*+-.^_`|~"
+    id.validate()?
+    for invalid in ["","a,b","a b","x\t","(a)","a/","x:","a?","a@","a=","[x]","é"] {
+        id.subprotocol = invalid.clone()
+        assert (try id.validate()) is .Err(.InvalidIdentity)
+    }
+    id = ws_id()
+    id.path = ""
+    assert (try id.validate()) is .Err(.InvalidIdentity)
+    assert canonical_origin("http://[::ffff:102:304]:3000")
+    assert !canonical_origin("http://[::ffff:1.2.3.4]:3000")
+    let policy = OriginPolicy.exact(["http://[::1]:3000","https://game.example"])?
+    assert policy.admits("http://[::1]:3000") && !policy.admits("https://game.example.org")
+    for bad in ["","null","https://game.example:443","http://a:80","https://A","http://user@x","https://x/","http://a?b","http://[0:0:0:0:0:0:0:1]"] {
+        assert (try OriginPolicy.exact([bad.clone()])).is_err()
+        assert !OriginPolicy.allow_any().admits(bad)
+    }
+    assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+test "WebSocket masking, binary-only framing, ping and length rejection" {
+    let .Some(f) = read_frame([130,133,55,250,33,61,127,159,77,81,88],true)? else { assert false; return }
+    assert f.data == std.bytes.of_str("Hello")
+    assert (try read_frame([130,0],true)).is_err()
+    assert (try read_frame([130,128],false)).is_err()
+    assert (try read_frame([129,0],false)).is_err()
+    assert (try read_frame([130,126,64,23],false)).is_err()
+    assert (try read_frame([137,126],false)).is_err()
+    assert read_frame([130,126,64],false)?.is_none()
+    let .Some(ping) = read_frame([137,1,99],false)? else { assert false; return }
+    assert ping.opcode == 9 && ping.data == [99]
+}
+
+test "WebSocket combines offered protocols but rejects duplicate Origin and response protocols" {
+    let request = "GET /game/ws HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    let offers = "Sec-WebSocket-Protocol: other\r\nsec-websocket-protocol: game.v2\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("$request$offers\r\n")
+    let .Some(h) = parse_upgrade(mut buf)? else { assert false; return }
+    assert (try upgrade_reply(h,ws_id(),OriginPolicy.allow_any())).is_ok()
+    buf.push_str("${request}${offers}Origin: http://localhost\r\n\r\n")
+    assert (try parse_upgrade(mut buf)) is .Err(.Upgrade)
+    buf.clear()
+    buf.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n$offers\r\n")
+    assert (try parse_upgrade(mut buf)) is .Err(.Upgrade)
+}
+fn feed_ws(mut w: WsWire, mut peer: WsPeer, data: [u8]) fails { DisconnectReason } {
+    let .Some(frame) = read_frame(data,false)? else { fail .Transport }
+    w.accept_frame(move frame,mut peer,ws_id().magic)?
+}
+test "WebSocket continuations preserve a stalled binary message around Ping" {
+    let config = ReliableConfig {}
+    config.lanes[0].inbound_messages = 1
+    let p = WsPeer { id: SOLO_CONNECTION, state: PeerState { config: move config } }
+    let w = WsWire {}
+    let _ = p.state.receive(Envelope { delivery: RELIABLE_ORDERED, payload: [5] },true)?
+    feed_ws(mut w,mut p,[2,5,84,83,84,2,4])?
+    feed_ws(mut w,mut p,[137,1,93])?
+    assert w.pong == .Some([93])
+    feed_ws(mut w,mut p,[0,9,0,0,0,0,0,0,0,0,0])?
+    let last: Vec<u8> = [128,5,0,0,0,1,77]
+    feed_ws(mut w,mut p,last)?
+    assert p.stalled
+    let .Some(first) = p.state.pop(false) else { assert false; return }
+    assert first.payload == [5]
+    feed_ws(mut w,mut p,last)?
+    let .Some(second) = p.state.pop(false) else { assert false; return }
+    assert second.payload == [77] && p.state.pop(false).is_none()
+}
+test "WebSocket rejects stray continuations, interleaved data, fragmented controls and cumulative overflow" {
+    let p = WsPeer { id: SOLO_CONNECTION, state: PeerState { config: ReliableConfig {} } }
+    let w = WsWire {}
+    assert (try feed_ws(mut w,mut p,[128,0])) is .Err(.ProtocolViolation)
+    assert (try feed_ws(mut w,mut p,[9,0])) is .Err(.ProtocolViolation)
+    feed_ws(mut w,mut p,[2,0])?
+    assert (try feed_ws(mut w,mut p,[130,0])) is .Err(.ProtocolViolation)
+    let data: Vec<u8> = [0,126,64,22]
+    data.append_move(Vec.filled(16406,0u8))
+    feed_ws(mut w,mut p,data)?
+    assert (try feed_ws(mut w,mut p,[0,1,42])) is .Err(.ProtocolViolation)
+}

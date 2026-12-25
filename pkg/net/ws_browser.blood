@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub struct BrowserWebSocketConfig {
+    url: str, identity: WebSocketIdentity, reconnect: ReconnectPolicy = ReconnectPolicy {},
+    reliable_buffered_bytes: u64 = MAX_BROWSER_BUFFERED_BYTES, latest_buffered_bytes: u64 = 65536,
+    reliable: ReliableConfig = ReliableConfig {}
+}
+pub enum BrowserEvent { Open(str), Binary(Vec<u8>), Closed, Error, InvalidFrame, Overflow }
+pub trait BrowserSocket {
+    fn open(mut socket: Self, url: str, protocol: str) -> bool
+    fn buffered_amount(socket: Self) -> u64
+    fn send_binary(mut socket: Self, frame: [u8]) -> bool
+    fn poll_events(mut socket: Self) -> Vec<BrowserEvent>
+    fn close(mut socket: Self)
+}
+pub linear struct BrowserWebSocketClient<S> {
+    socket: S, priv config: BrowserWebSocketConfig, priv peer: PeerState, priv pacing: BufferedPacing = BufferedPacing {},
+    priv since: Option<u64> = .None, priv opened: bool = false, priv announced: bool = false, priv attempt: u16 = 0,
+    priv retry: Option<u64> = .None, priv local: bool = false
+}
+pub fn BrowserWebSocketClient.connect<S: BrowserSocket>(move socket: S, config: BrowserWebSocketConfig) -> BrowserWebSocketClient<S> fails { WebSocketError } {
+    config.identity.validate()?
+    try { config.reliable.validate()? } catch { _ => fail .InvalidConfig }
+    let r = config.reconnect
+    if r.max_attempts == 0 || r.max_attempts > MAX_BROWSER_RECONNECT_ATTEMPTS || r.initial_delay_ms == 0 ||
+       r.initial_delay_ms > r.max_delay_ms || r.max_delay_ms > MAX_BROWSER_RECONNECT_DELAY_MS ||
+       config.reliable_buffered_bytes < MAX_WEBSOCKET_FRAME_BYTES || config.reliable_buffered_bytes > MAX_BROWSER_BUFFERED_BYTES ||
+       config.latest_buffered_bytes < ENVELOPE_HEADER_LEN+MAX_LATEST_STATE_BYTES ||
+       config.latest_buffered_bytes > MAX_BROWSER_BUFFERED_BYTES { fail .InvalidConfig }
+    if !socket.open(config.url,config.identity.subprotocol) { fail .Transport }
+    BrowserWebSocketClient { socket: move socket, config: config.clone(), peer: PeerState { config: config.reliable.clone() } }
+}
+pub fn BrowserWebSocketClient.release<S: BrowserSocket>(move c: BrowserWebSocketClient<S>) {
+    let BrowserWebSocketClient { socket, .. } = move c
+    socket.close()
+}
+fn BrowserWebSocketClient.end<S: BrowserSocket>(mut c: BrowserWebSocketClient<S>, reason: DisconnectReason) {
+    if c.peer.terminal.is_some() { return }
+    c.peer.terminal = .Some(reason)
+    c.socket.close()
+}
+fn BrowserWebSocketClient.host_events<S: BrowserSocket>(mut c: BrowserWebSocketClient<S>, now_ms: u64) {
+    if c.peer.terminal.is_some() { return }
+    let events = c.socket.poll_events()
+    for event in move events {
+        if c.peer.terminal.is_some() { break }
+        match move event {
+            .Open(protocol) => {
+                if protocol != c.config.identity.subprotocol || c.since.is_some() { c.end(.ProtocolViolation); break }
+                c.since = .Some(now_ms)
+                c.opened = true
+            },
+            .Binary(bytes) => {
+                if c.since.is_none() || bytes.len() > MAX_WEBSOCKET_FRAME_BYTES { c.end(.ProtocolViolation); break }
+                let .Ok(e) = try decode_envelope(c.config.identity.magic,bytes) else { c.end(.ProtocolViolation); break }
+                if (try c.peer.receive(move e,false)) is .Err(reason) { c.end(reason) }
+            },
+            .InvalidFrame => c.end(.ProtocolViolation), .Overflow => c.end(.InboundOverflow),
+            .Closed => c.end(.Peer), .Error => c.end(.Transport)
+        }
+    }
+}
+fn BrowserWebSocketClient.finish<S: BrowserSocket>(mut c: BrowserWebSocketClient<S>, now: u64, reason: DisconnectReason) {
+    // Closing the host can discard its queue. Admit earlier events first.
+    c.host_events(now)
+    c.end(if c.local { .Local } else { reason })
+}
+fn BrowserWebSocketClient.drain<S: BrowserSocket>(mut c: BrowserWebSocketClient<S>, now: u64) {
+    if c.peer.terminal.is_some() { return }
+    if c.peer.closing is .Some(deadline) {
+        if now >= deadline || c.since.is_none() { c.finish(now,.Local); return }
+    }
+    if c.since.is_none() { return }
+    let skip = false
+    while c.peer.peek(skip) is .Some(next) {
+        match c.pacing.next(c.socket.buffered_amount(),next,c.config) {
+            .Wait => return, .SkipLatest => { skip = true; continue }, .Send => {}
+        }
+        let .Some(e) = c.peer.take(next) else { break }
+        let .Ok(frame) = try encode_envelope(c.config.identity.magic,e) else { c.finish(now,.ProtocolViolation); return }
+        if !c.socket.send_binary(frame) { c.finish(now,.Transport); return }
+    }
+    if c.local && c.peer.peek(false).is_none() { c.finish(now,.Local) }
+}
+impl<S: BrowserSocket> ClientIo for BrowserWebSocketClient<S> {
+    fn poll(mut c: BrowserWebSocketClient<S>, now_ms: u64) -> Vec<ClientEvent> {
+        let out: Vec<ClientEvent> = []
+        c.host_events(now_ms)
+        c.drain(now_ms)
+        if c.opened { out.push(.Connected); c.opened = false }
+        while c.peer.pop(false) is .Some(m) { out.push(.Message { delivery: m.delivery, payload: move m.payload }) }
+        let r = c.config.reconnect
+        if c.peer.terminal is .Some(reason) {
+            if !c.announced {
+                out.push(.Disconnected { reason })
+                c.announced = true
+                if c.since is .Some(start) { if now_ms.saturating_sub(start) >= r.max_delay_ms { c.attempt = 0 } }
+                c.since = .None
+                if !c.local && c.attempt < r.max_attempts {
+                    let delay = r.initial_delay_ms.saturating_mul(1u64 << c.attempt.to_u64())
+                    c.retry = .Some(now_ms.saturating_add(std.num.min(delay,r.max_delay_ms)))
+                }
+            }
+        }
+        if c.retry is .Some(due) {
+            if now_ms >= due {
+                c.attempt += 1
+                c.retry = .None
+                c.announced = false
+                c.peer = PeerState { config: c.config.reliable.clone() }
+                c.pacing = BufferedPacing {}
+                out.push(.Reconnecting { attempt: c.attempt })
+                if !c.socket.open(c.config.url,c.config.identity.subprotocol) { c.end(.Transport) }
+            }
+        }
+        out
+    }
+    fn send(mut c: BrowserWebSocketClient<S>, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        c.peer.send(delivery,payload)?
+    }
+    fn capacity(c: BrowserWebSocketClient<S>, lane: Lane) -> ReliableCapacity { c.peer.capacity(lane) }
+    fn flush(mut c: BrowserWebSocketClient<S>, now_ms: u64) { c.peer.flush(); c.drain(now_ms) }
+    fn disconnect(mut c: BrowserWebSocketClient<S>, now_ms: u64) {
+        c.host_events(now_ms)
+        c.local = true
+        c.retry = .None
+        c.peer.disconnect(now_ms)
+        c.drain(now_ms)
+    }
+    fn rtt(c: BrowserWebSocketClient<S>) -> RttEstimate { RttEstimate {} }
+}

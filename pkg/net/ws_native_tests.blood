@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+fn ws_id() -> WebSocketIdentity { WebSocketIdentity { magic: [84,83,84], subprotocol: "game.v2" } }
+fn ws_server() -> NativeWebSocketServerConfig {
+    NativeWebSocketServerConfig { bind_addr: std.sys.SocketAddr.localhost(0), identity: ws_id(), origin_policy: OriginPolicy.allow_any() }
+}
+fn ws_client(addr: std.sys.SocketAddr) -> NativeWebSocketClientConfig {
+    NativeWebSocketClientConfig { url: "ws://${addr.text()}/game/ws", origin: "http://localhost", identity: ws_id() }
+}
+fn ws_exchange(mut s: NativeWebSocketServer, mut c: NativeWebSocketClient) -> bool needs { std.sys.Clock } {
+    if c.poll(0)[0] != .Connected { return false }
+    let ready = s.poll(0)
+    if ready.len() != 1 { return false }
+    let .Connected { conn } = ready[0] else { return false }
+    let big = Vec.filled(40000,42u8)
+    let other = Delivery.Reliable(Lane { value: 2 })
+    let fast = Delivery.Unreliable(Lane { value: 1 })
+    if (try c.send(RELIABLE_ORDERED,big,0)).is_err() || (try c.send(other,[2],0)).is_err() ||
+       (try c.send(fast,[3],0)).is_err() || (try c.send(.LatestState,[4],0)).is_err() ||
+       (try c.send(.LatestState,[5],0)).is_err() { return false }
+    c.flush(5)
+    let start = monotonic_ms()
+    // Wait for the final state to cross the stream before the first poll.
+    let seen = false
+    while monotonic_ms()-start < 2000 {
+        let arrived = s.handle.hub.with_mutex { mut h => !h.peers.is_empty() && h.peers[0].state.latest.is_some() }
+        let pong = c.handle.hub.with_mutex { mut h => !h.peers.is_empty() && h.peers[0].pong }
+        if arrived && pong { seen = true; break }
+    }
+    if !seen { return false }
+    let _ = c.poll(7)
+    if c.rtt().srtt_ms != 2 { return false }
+    let state = s.poll(5)
+    if state.len() != 1 || (state[0] != ServerEvent.Message { conn, delivery: .LatestState, payload: [5] }) { return false }
+    let received: Vec<ServerEvent> = []
+    for _ in 0..3 { received.append_move(s.poll(5)) }
+    if received.len() != 3 || !received.contains(.Message { conn, delivery: fast, payload: [3] }) ||
+       !received.contains(.Message { conn, delivery: other, payload: [2] }) ||
+       !received.contains(.Message { conn, delivery: RELIABLE_ORDERED, payload: move big }) { return false }
+    if (try s.send(conn,other,[8],6)).is_err() || (try s.send(conn,other,[9],6)).is_err() { return false }
+    s.disconnect(conn,6)
+    let paused = false
+    while monotonic_ms()-start < 2000 {
+        paused = c.handle.hub.with_mutex { mut h => !h.peers.is_empty() && h.peers[0].stalled }
+        if paused { break }
+    }
+    if !paused { return false }
+    let out: Vec<ClientEvent> = []
+    let ended = false
+    while monotonic_ms()-start < 2000 {
+        out.append_move(c.poll(7))
+        for e in s.poll(7) { if e is .Disconnected { reason: .Local, .. } { ended = true } }
+        if ended && out.len() >= 3 { break }
+    }
+    ended && out.len() == 3 && out[0] == ClientEvent.Message { delivery: other, payload: [8] } &&
+        out[1] == ClientEvent.Message { delivery: other, payload: [9] } && out[2] is .Disconnected { reason: .Peer }
+}
+test "WebSocket upgrade, ping, latest priority, lane reassembly and close order" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let config = ws_server()
+        config.max_events_per_poll = 1
+        config.reliable.lanes[2].inbound_messages = 1
+        let result = NativeWebSocketServer.bind(config) { move s =>
+            defer s.release()
+            let client = ws_client(s.local_addr())
+            client.ping_interval_ms = 5
+            client.reliable.lanes[2].inbound_messages = 1
+            try NativeWebSocketClient.connect(client) { move c =>
+                defer c.release()
+                ws_exchange(mut s,mut c)
+            }
+        }?
+        assert result == .Ok(true)
+    }
+}
+fn rejected(config: NativeWebSocketClientConfig, reason: WebSocketError) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+    let result = try NativeWebSocketClient.connect(config) { move c => c.release() }
+    if result is .Err(e) { return e == reason }
+    false
+}
+test "WebSocket refuses TLS, bad origin, wrong path and protocol" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let config = ws_server()
+        config.origin_policy = OriginPolicy.exact(["http://localhost"])?
+        let result = NativeWebSocketServer.bind(config) { move s =>
+            defer s.release()
+            let client = ws_client(s.local_addr())
+            client.url = "wss://invalid.invalid/game/ws"
+            let tls = rejected(client,.InvalidUrl)
+            client = ws_client(s.local_addr())
+            client.origin = "https://evil.example"
+            let origin = rejected(client,.Upgrade)
+            client = ws_client(s.local_addr())
+            client.url = "ws://${s.local_addr().text()}/other"
+            let path = rejected(client,.Upgrade)
+            client = ws_client(s.local_addr())
+            client.identity.subprotocol = "other"
+            tls && origin && path && rejected(client,.Upgrade) && s.poll(0).is_empty()
+        }?
+        assert result
+    }
+}
+
+fn mixed_routes(mut mux: ServerIoMux, mut udp: UdpClient, mut ws: NativeWebSocketClient) -> bool needs { std.sys.Clock } {
+    let start = monotonic_ms()
+    let ids: Vec<ConnectionId> = []
+    let udp_reply = false
+    let ws_reply = false
+    while monotonic_ms()-start < 2000 {
+        let now = monotonic_ms()-start
+        for e in mux.poll(now) {
+            if e is .Connected { conn } { ids.push(conn) }
+            if e is .Message { conn, payload, .. } {
+                if (try mux.send(conn,RELIABLE_ORDERED,payload,now)).is_err() { return false }
+                mux.flush(now)
+            }
+        }
+        for e in udp.poll(now) {
+            if e is .Connected {
+                if (try udp.send(RELIABLE_ORDERED,[11],now)).is_err() { return false }
+                udp.flush(now)
+            }
+            if e is .Message { payload, .. } { udp_reply = payload == [11] }
+        }
+        for e in ws.poll(now) {
+            if e is .Connected {
+                if (try ws.send(RELIABLE_ORDERED,[22],now)).is_err() { return false }
+                ws.flush(now)
+            }
+            if e is .Message { payload, .. } { ws_reply = payload == [22] }
+        }
+        if udp_reply && ws_reply { return ids.len() == 2 && ids[0] != ids[1] }
+    }
+    false
+}
+test "mux routes live UDP and WebSocket replies independently" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let ok = UdpServer.bind(local,settings()) { move u =>
+            let addr = u.local_addr()
+            let mux = ServerIoMux.new()
+            mux.push(.Udp(move u))
+            defer mux.release()
+            let result = try NativeWebSocketServer.bind(ws_server()) { move s =>
+                let config = ws_client(s.local_addr())
+                mux.push(.WebSocket(move s))
+                let ran = loopback_udp(addr,settings()) { mut c =>
+                    let result = try NativeWebSocketClient.connect(config) { move w =>
+                        defer w.release()
+                        mixed_routes(mut mux,mut c,mut w)
+                    }
+                    result == .Ok(true)
+                }
+                let sources = std.mem.replace(mut mux,ServerIoMux.new())
+                sources.release()
+                ran
+            }
+            result == .Ok(true)
+        }?
+        assert ok
+    }
+}
+
+test "WebSocket server rotates the one-event budget between backlogged peers" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let config = ws_server()
+        config.max_events_per_poll = 1
+        let result = NativeWebSocketServer.bind(config) { move s =>
+            defer s.release()
+            let client = ws_client(s.local_addr())
+            try NativeWebSocketClient.connect(client) { move a =>
+                defer a.release()
+                let both = try NativeWebSocketClient.connect(client) { move b =>
+                    defer b.release()
+                    let sent = try {
+                        a.send(RELIABLE_ORDERED,[1],0)?
+                        a.send(RELIABLE_ORDERED,[2],0)?
+                        b.send(RELIABLE_ORDERED,[3],0)?
+                        b.send(RELIABLE_ORDERED,[4],0)?
+                    }
+                    a.flush(0)
+                    b.flush(0)
+                    let start = monotonic_ms()
+                    let ready = false
+                    while monotonic_ms()-start < 2000 {
+                        ready = s.handle.hub.with_mutex { mut h =>
+                            h.peers.len() == 2 && h.peers[0].state.rx[0].usage.messages == 2 &&
+                                h.peers[1].state.rx[0].usage.messages == 2
+                        }
+                        if ready { break }
+                    }
+                    let events: Vec<ServerEvent> = []
+                    for _ in 0..6 { events.append_move(s.poll(1)) }
+                    let bytes: Vec<u8> = []
+                    for e in events { if e is .Message { payload, .. } { bytes.push(payload[0]) } }
+                    sent.is_ok() && ready && events.len() == 6 && events[0] is .Connected { .. } &&
+                        events[1] is .Connected { .. } && bytes == [1,3,2,4]
+                }
+                both == .Ok(true)
+            }
+        }?
+        assert result == .Ok(true)
+    }
+}
+
+test "WebSocket server rotates first peer after a full round" {
+    let h = WsHub { ping_ms: 0, timeout_ms: 0, limit: 2, magic: ws_id().magic }
+    let id = SOLO_CONNECTION
+    for _ in 0..2 {
+        let p = WsPeer { id, state: PeerState { config: ReliableConfig {} } }
+        let _ = p.state.receive(Envelope { delivery: RELIABLE_ORDERED, payload: [1] },true)?
+        h.peers.push(move p)
+        id = id.checked_next() ?? id
+    }
+    let .Connected { conn: first } = h.poll(true)[0] else { assert false; return }
+    let .Message { conn: next, .. } = h.poll(true)[0] else { assert false; return }
+    assert first != next
+}
+
+layer DelayedDns: std.sys.Dns needs { std.sys.Clock.TestControl } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3000000 })
+        if host == "game.example" { return ["127.0.0.1"] }
+        fail .NotFound { host: host.clone() }
+    }
+}
+test "WebSocket literal addresses bypass DNS and late lookup failures consume the handshake deadline" {
+    provide { std.sys.Clock.Test, DelayedDns } {
+        assert ws_addresses("127.0.0.1",80,2)? == [std.sys.SocketAddr.localhost(80)]
+        assert ws_addresses("::1",81,2)? == [std.sys.SocketAddr.localhost_v6(81)]
+        assert (try ws_addresses("game.example",80,2)) is .Err(.Timeout)
+        assert (try ws_addresses("missing.example",80,5)) is .Err(.Timeout)
+        assert ws_addresses("game.example",80,10)? == [std.sys.SocketAddr.localhost(80)]
+    }
+}
+fn tcp_refused(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.connect(addr,.None) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); false },
+        .Err(e) => e.kind == std.sys.IoKind.Other { code: std.os.ECONNREFUSED }
+    }
+}
+test "WebSocket stop admission refuses TCP while an established stream stays bidirectional" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let result = NativeWebSocketServer.bind(ws_server()) { move s =>
+            defer s.release()
+            let addr = s.local_addr()
+            try NativeWebSocketClient.connect(ws_client(addr)) { move c =>
+                defer c.release()
+                s.stop_admission()
+                let refused = tcp_refused(addr)
+                let sent = try c.send(RELIABLE_ORDERED,[17],0)
+                c.flush(0)
+                let start = monotonic_ms()
+                let echoed = false
+                while monotonic_ms()-start < 2000 {
+                    for e in s.poll(0) {
+                        if e is .Message { conn, delivery, payload } {
+                            if (try s.send(conn,delivery,payload,0)).is_ok() { s.flush(0) }
+                        }
+                    }
+                    for e in c.poll(0) {
+                        if (e == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [17] }) { echoed = true }
+                    }
+                    if echoed { break }
+                }
+                refused && sent.is_ok() && echoed
+            }
+        }?
+        assert result == .Ok(true)
+    }
+}
+fn saw_close(fd: std.os.Fd, client: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let start = monotonic_ms()
+    while monotonic_ms()-start < 2000 {
+        match try std.sys.Net.recv_upto(fd,mut buf,128) {
+            .Ok(0) => return false,
+            .Ok(_) => {
+                if buf.len() >= 2 {
+                    if buf.byte(0) != 136 || buf.byte(1) != (if client { 128u8 } else { 0u8 }) { return false }
+                    if !client || buf.len() >= 6 { return true }
+                }
+            },
+            .Err(e) => { if e.kind != .WouldBlock { return false } }
+        }
+    }
+    false
+}
+test "WebSocket server release sends unmasked Close before EOF" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let result = NativeWebSocketServer.bind(ws_server()) { move s =>
+            let raw = try dial_ws(ws_client(s.local_addr()))
+            s.release()
+            match move raw {
+                .Err(_) => false,
+                .Ok(pair) => {
+                    let (fd,_) = move pair
+                    defer std.sys.Net.close_quiet(move fd)
+                    saw_close(fd,false)
+                }
+            }
+        }?
+        assert result
+    }
+}
+fn raw_upgrade(listener: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let start = monotonic_ms()
+    while monotonic_ms()-start < 2000 {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let w = WsWire {}
+        while monotonic_ms()-start < 2000 {
+            if (try w.read(fd,HTTP_LIMIT)).is_err() { return false }
+            if (try parse_upgrade(mut w.rx)) is .Ok(.Some(h)) {
+                let .Ok(reply) = try upgrade_reply(h,ws_id(),OriginPolicy.allow_any()) else { return false }
+                if (try std.sys.Net.send(fd,reply)).is_err() { return false }
+                return saw_close(fd,true)
+            }
+        }
+    }
+    false
+}
+test "WebSocket client release sends masked Close before EOF" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (listener,addr) = ws_listener(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let ok = scope {
+            let job = fork { raw_upgrade(listener) }
+            let dial = try NativeWebSocketClient.connect(ws_client(addr)) { move c => c.release() }
+            let closed = job.join_ok()
+            dial.is_ok() && closed
+        }
+        assert ok
+    }
+}

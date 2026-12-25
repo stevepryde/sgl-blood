@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+struct WsLane {
+    reliable: MessageQueue = MessageQueue {}, unreliable: MessageQueue = MessageQueue {},
+    prefer_unreliable: bool = false, offset: u64 = 0,
+    assembly: Reassembly = Reassembly {}, usage: InboundUsage = InboundUsage {}
+}
+struct PeerState {
+    config: ReliableConfig,
+    tx: Vec<WsLane> = [WsLane {},WsLane {},WsLane {},WsLane {}],
+    rx: Vec<WsLane> = [WsLane {},WsLane {},WsLane {},WsLane {}],
+    tx_order: LaneScheduler = LaneScheduler {}, rx_order: LaneScheduler = LaneScheduler {},
+    staged: Option<Vec<u8>> = .None, states: std.VecDeque<Message> = std.VecDeque.new(),
+    generation: u64 = 1, sequence: u64 = 0, newest: u64 = 0, latest: Option<Message> = .None,
+    terminal: Option<DisconnectReason> = .None, closing: Option<u64> = .None
+}
+fn PeerState.capacity(p: PeerState, l: Lane) -> ReliableCapacity {
+    if p.terminal.is_some() || p.closing.is_some() { return ReliableCapacity {} }
+    let q = p.tx[l.index()].reliable
+    p.config.lanes[l.index()].remaining(q.items.len(),q.bytes,p.config.max_message_bytes)
+}
+fn PeerState.send(mut p: PeerState, delivery: Delivery, payload: [u8]) fails { SendError } {
+    if p.terminal.is_some() || p.closing.is_some() { fail .Disconnected }
+    delivery.check_size(payload.len(),p.config.max_message_bytes)?
+    match delivery {
+        .LatestState => { p.staged = .Some(payload.to_vec()) },
+        .Reliable(l) => {
+            let room = p.capacity(l)
+            if room.messages == 0 || room.bytes < payload.len() { fail .WouldBlock }
+            p.tx[l.index()].reliable.push(Message { delivery, payload: payload.to_vec(), sent: p.generation })
+        },
+        .Unreliable(l) => {
+            let i = l.index()
+            if p.tx[i].unreliable.full(p.config.lanes[i],payload.len()) { fail .WouldBlock }
+            p.tx[i].unreliable.push(Message { delivery, payload: payload.to_vec(), sent: p.generation })
+        }
+    }
+}
+fn MessageQueue.oldest(q: MessageQueue) -> u64 {
+    if q.items.front() is .Some(m) { return m.sent }
+    std.u64.MAX
+}
+fn MessageQueue.newest(q: MessageQueue) -> u64 {
+    if q.items.back() is .Some(m) { return m.sent }
+    0
+}
+fn PeerState.flush(mut p: PeerState) {
+    if p.terminal.is_some() { return }
+    if std.mem.replace(mut p.staged,.None) is .Some(payload) {
+        let last = 0u64
+        for l in p.tx { last = std.num.max(last,std.num.max(l.reliable.newest(),l.unreliable.newest())) }
+        while p.states.back() is .Some(m) {
+            if m.sent < last { break }
+            let _ = p.states.pop_back()
+        }
+        p.states.push_back(Message { delivery: .LatestState, payload: move payload, sent: p.generation })
+    }
+    if p.generation == std.u64.MAX { p.terminal = .Some(.ProtocolViolation); return }
+    p.generation += 1
+}
+fn PeerState.disconnect(mut p: PeerState, now: u64) {
+    if p.terminal.is_none() && p.closing.is_none() { p.flush(); p.closing = .Some(now.saturating_add(1000)) }
+}
+@derive(Copy)
+struct WsNext { delivery: Delivery, size: u64, order: LaneScheduler = LaneScheduler {} }
+fn PeerState.peek(mut p: PeerState, skip_latest: bool) -> Option<WsNext> {
+    let ready = [false;4]
+    let oldest = std.u64.MAX
+    for i in 0..4 {
+        let age = std.num.min(p.tx[i].reliable.oldest(),p.tx[i].unreliable.oldest())
+        oldest = std.num.min(oldest,age)
+        ready[i] = age < p.generation
+    }
+    if !skip_latest {
+        while p.states.get(1) is .Some(m) {
+            if m.sent >= oldest { break }
+            let _ = p.states.pop_front()
+        }
+        if p.states.front() is .Some(m) {
+            if m.sent < oldest { return .Some(WsNext { delivery: .LatestState, size: ENVELOPE_HEADER_LEN+m.payload.len() }) }
+        }
+    }
+    let order = p.tx_order
+    let i = order.next(p.config,ready)?
+    let l = p.tx[i]
+    if l.unreliable.oldest() < p.generation && (l.prefer_unreliable || l.reliable.oldest() >= p.generation) {
+        let .Some(m) = l.unreliable.items.front() else { return .None }
+        return .Some(WsNext { delivery: m.delivery, size: ENVELOPE_HEADER_LEN+m.payload.len(), order })
+    }
+    let .Some(m) = l.reliable.items.front() else { return .None }
+    let (f,end) = Fragment.at(m.payload.len(),l.offset,WEBSOCKET_FRAGMENT_BYTES,0)
+    let extra = if f is .First(_) { ENVELOPE_TOTAL_LEN } else { 0u64 }
+    .Some(WsNext { delivery: m.delivery, size: ENVELOPE_HEADER_LEN+extra+end-l.offset, order })
+}
+fn PeerState.take(mut p: PeerState, next: WsNext) -> Option<Envelope> {
+    let delivery = next.delivery
+    match delivery {
+        .LatestState => {
+            let m = p.states.pop_front()?
+            p.sequence += 1
+            .Some(Envelope { delivery, sequence: p.sequence, payload: move m.payload })
+        },
+        .Unreliable(l) => {
+            p.tx_order = next.order
+            p.tx[l.index()].prefer_unreliable = false
+            let m = p.tx[l.index()].unreliable.pop()?
+            .Some(Envelope { delivery, payload: move m.payload })
+        },
+        .Reliable(l) => {
+            p.tx_order = next.order
+            let i = l.index()
+            let start = p.tx[i].offset
+            let .Some(m) = p.tx[i].reliable.items.front() else { return .None }
+            let n = m.payload.len()
+            let (fragment,end) = Fragment.at(n,start,WEBSOCKET_FRAGMENT_BYTES,0)
+            let payload = m.payload.slice(start,end)
+            p.tx[i].prefer_unreliable = p.tx[i].unreliable.oldest() < p.generation
+            p.tx[i].offset = if end == n { 0 } else { end }
+            if end == n { let _ = p.tx[i].reliable.pop() }
+            .Some(Envelope { delivery, fragment, payload: move payload })
+        }
+    }
+}
+// False leaves the completing frame untouched in the native stream buffer.
+fn PeerState.receive(mut p: PeerState, move e: Envelope, hold: bool) -> bool fails { DisconnectReason } {
+    let delivery = e.delivery
+    match delivery {
+        .LatestState => {
+            if e.sequence <= p.newest { fail .ProtocolViolation }
+            p.newest = e.sequence
+            p.latest = .Some(Message { delivery, payload: move e.payload })
+        },
+        .Unreliable(l) => p.rx[l.index()].unreliable.keep(Message { delivery, payload: move e.payload },p.config.lanes[l.index()]),
+        .Reliable(l) => {
+            let i = l.index()
+            let usage = p.rx[i].usage
+            if e.fragment == .Whole || e.fragment == .Last {
+                let n = p.rx[i].assembly.data.len()+e.payload.len()
+                let total = p.rx[i].assembly.total
+                if n > p.config.max_message_bytes || (e.fragment == .Whole && total != 0) ||
+                   (e.fragment == .Last && (total == 0 || n != total)) { fail .ProtocolViolation }
+                if !usage.admit(n,p.config.lanes[i]) {
+                    if hold { return false }
+                    fail .InboundOverflow
+                }
+            }
+            let result = try { p.rx[i].assembly.push(e.fragment,e.payload,p.config.max_message_bytes)? }
+                catch { _ => fail .ProtocolViolation }
+            if move result is .Some(payload) {
+                p.rx[i].usage = usage
+                p.rx[i].reliable.push(Message { delivery, payload: move payload })
+            }
+        }
+    }
+    true
+}
+fn PeerState.pop(mut p: PeerState, latest_first: bool) -> Option<Message> {
+    if latest_first && p.latest.is_some() { return std.mem.replace(mut p.latest,.None) }
+    let ready = [false;4]
+    for i in 0..4 { ready[i] = !p.rx[i].reliable.items.is_empty() || !p.rx[i].unreliable.items.is_empty() }
+    let .Some(i) = p.rx_order.next(p.config,ready) else { return std.mem.replace(mut p.latest,.None) }
+    if !p.rx[i].unreliable.items.is_empty() && (p.rx[i].prefer_unreliable || p.rx[i].reliable.items.is_empty()) {
+        p.rx[i].prefer_unreliable = false
+        return p.rx[i].unreliable.pop()
+    }
+    let m = p.rx[i].reliable.pop()?
+    p.rx[i].prefer_unreliable = !p.rx[i].unreliable.items.is_empty()
+    p.rx[i].usage.messages -= 1
+    if m.payload.len() > p.config.lanes[i].inbound_bytes { p.rx[i].usage.oversized = false }
+    else { p.rx[i].usage.bytes -= m.payload.len() }
+    .Some(move m)
+}

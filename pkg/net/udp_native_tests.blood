@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+fn loopback_udp(addr: std.sys.SocketAddr, config: EndpointConfig, body: |mut UdpClient| -> bool from { body }) -> bool needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    try {
+        UdpClient.connect(std.sys.SocketAddr.localhost(0),addr,config,0) { move c =>
+            defer c.release()
+            body(mut c)
+        }?
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } | EndpointError.InvalidConfig | EndpointError.WrongRole |
+        EndpointError.NonceZero | EndpointError.ZeroCookieKey | EndpointError.PeerIdExhausted => false
+    }
+}
+fn udp_exchange(mut s: UdpServer, mut c: UdpClient) -> bool {
+    let _ = s.poll(0)
+    let _ = c.poll(0)
+    let events = s.poll(1)
+    if events.len() != 1 || c.poll(1)[0] != .Connected { return false }
+    let .Connected { conn } = events[0] else { return false }
+    let long = Vec.filled(7000,35u8)
+    let fast = Delivery.Unreliable(Lane { value: 3 })
+    if (try c.send(RELIABLE_ORDERED,long,1)).is_err() || (try c.send(fast,[8],1)).is_err() ||
+       (try c.send(.LatestState,[9],1)).is_err() { return false }
+    c.flush(1)
+    let received = s.poll(2)
+    if received.len() != 3 || !received.contains(.Message { conn, delivery: fast, payload: [8] }) ||
+       !received.contains(.Message { conn, delivery: RELIABLE_ORDERED, payload: move long }) ||
+       !received.contains(.Message { conn, delivery: .LatestState, payload: [9] }) { return false }
+    s.disconnect(conn,3)
+    let local = s.poll(3)
+    let remote = c.poll(4)
+    local.len() == 1 && local[0] is .Disconnected { reason: .Local, .. } &&
+        remote.len() == 1 && remote[0] is .Disconnected { reason: .Peer }
+}
+test "native UDP handshake, fragments, unreliable, latest and close" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let result = UdpServer.bind(std.sys.SocketAddr.localhost(0),settings()) { move s =>
+            defer s.release()
+            loopback_udp(s.local_addr(),settings()) { mut c => udp_exchange(mut s,mut c) }
+        }?
+        assert result
+    }
+}
+fn threaded_exchange(mut s: ThreadedUdpServer, mut c: UdpClient) -> bool needs { std.sys.Clock } {
+    let start = monotonic_ms()
+    let connected = false
+    let held = false
+    let replies = 0u64
+    let other = Delivery.Reliable(Lane { value: 2 })
+    // Observe the HELD report on the sending endpoint before polling the receiver.
+    while monotonic_ms()-start < 2000 {
+        let now = monotonic_ms()-start
+        for event in c.poll(now) {
+            if event is .Connected {
+                connected = true
+                if (try c.send(RELIABLE_ORDERED,[11],now)).is_err() || (try c.send(RELIABLE_ORDERED,[12],now)).is_err() ||
+                   (try c.send(other,[23],now)).is_err() { return false }
+                c.flush(now)
+            }
+            if event is .Disconnected { .. } { return false }
+        }
+        if connected {
+            for f in c.io.endpoint.peers[0].lanes[0].tx.flights { if f.held { held = true } }
+            if held { break }
+        }
+    }
+    if !held { return false }
+    let first = s.poll(0)
+    if first.len() != 3 { return false }
+    let .Connected { conn } = first[0] else { return false }
+    if !first.contains(.Message { conn, delivery: RELIABLE_ORDERED, payload: [11] }) ||
+       !first.contains(.Message { conn, delivery: other, payload: [23] }) { return false }
+    if (try s.send(conn,other,[33],0)).is_err() || (try s.send(conn,.LatestState,[44],0)).is_err() { return false }
+    let resumed = false
+    while monotonic_ms()-start < 2000 {
+        let now = monotonic_ms()-start
+        for e in s.poll(now) {
+            if (e != ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [12] }) { return false }
+            resumed = true
+        }
+        for e in c.poll(now) {
+            if (e == ClientEvent.Message { delivery: other, payload: [33] }) { replies |= 1 }
+            if (e == ClientEvent.Message { delivery: .LatestState, payload: [44] }) { replies |= 2 }
+        }
+        c.flush(now)
+        if resumed && replies == 3 { s.disconnect(conn,now); return true }
+    }
+    false
+}
+test "threaded UDP holds slow ingress, resumes across lanes and drains local shutdown" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let config = settings()
+        config.reliable.lanes[0].inbound_messages = 1
+        let result = ThreadedUdpServer.bind(std.sys.SocketAddr.localhost(0),config,ThreadedUdpConfig {}) { move s =>
+            let ok = loopback_udp(s.local_addr(),config) { mut c => threaded_exchange(mut s,mut c) }
+            let events = s.shutdown()
+            ok && events.len() == 1 && events[0] is .Disconnected { reason: .Local, .. }
+        }?
+        assert result
+    }
+}
+
+test "native IPv6 UDP drops only the oversized datagram" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let ok = UdpSocketTransport.bind(std.sys.SocketAddr.localhost_v6(0)) { move socket =>
+            defer socket.release()
+            let addr = socket.local_addr()
+            let buf: [u8;4] = [0;4]
+            let a = try socket.send(addr,[1,2,3,4,5],0)
+            let b = try socket.send(addr,[6,7],0)
+            let first = try socket.receive(mut buf,0)
+            let second = try socket.receive(mut buf,0)
+            a.is_ok() && b.is_ok() && first is .Err(.TooLarge) && second == .Ok(.Some((2,addr))) && buf[0] == 6 && buf[1] == 7
+        }?
+        assert ok
+    }
+}
+
+// Drive the same synchronous socket request/reply boundary as the worker.
+// Refuse the first send and the first retry, with another peer ready.
+fn refuse_udp_sends(requests: std.sync.Channel<SocketOp>, replies: std.sync.Sink<SocketReply>) -> Vec<Vec<u8>> {
+    let accepted: Vec<Vec<u8>> = []
+    let attempt = 0u64
+    while (try requests.recv()) is .Ok(op) {
+        let response: SocketReply = .Empty
+        if move op is .Send(dst,bytes) {
+            if dst == client_addr() { attempt += 1 }
+            if dst == client_addr() && (attempt == 1 || attempt == 3) { response = .Error(.WouldBlock) }
+            else { accepted.push(move bytes); response = .Sent }
+        }
+        if replies.send(move response).is_err() { break }
+    }
+    accepted
+}
+fn threaded_fixture(move socket: UdpSocketTransport, config: EndpointConfig) -> ThreadState {
+    let st = ThreadState.new(move socket,config,[7;32])
+    let id = SOLO_CONNECTION
+    for addr in [client_addr(),std.sys.SocketAddr.localhost(4567)] {
+        let n = Nonces { client: id.raw(), server: 10 }
+        st.io.endpoint.peers.push(Peer { id, addr, nonces: n, phase: PAYLOAD, last_receive: 0, last_send: 0 })
+        st.ingest([.Connected { peer: id }])
+        id = id.checked_next() ?? id
+    }
+    st
+}
+test "threaded UDP retries refused sends without charging close budget or blocking another peer" {
+    provide { std.tasks.PoolTasks } {
+        let config = settings()
+        config.close_retransmits = 1
+        config.keepalive_ms = 1000
+        let (socket,requests,replies) = socket_channels(server_addr())
+        let st = threaded_fixture(move socket,config)
+        defer st.release()
+        defer requests.release()
+        defer replies.release()
+        st.boxes[0].queue.send(RELIABLE_ORDERED,[42])?
+        st.boxes[1].queue.send(.LatestState,[73])?
+        let sent = scope {
+            let job = fork { refuse_udp_sends(requests,replies) }
+            let _ = st.turn(0)
+            let _ = st.turn(1)
+            st.io.disconnect(SOLO_CONNECTION,2)
+            let _ = st.turn(201)
+            let _ = st.turn(202)
+            requests.close()
+            job.join_ok()
+        }
+        assert sent.len() == 3
+        assert sent[0][sent[0].len()-1] == 73
+        assert sent[1][sent[1].len()-1] == 42 && sent[1] == sent[2]
+    }
+}
+test "threaded UDP rotates reliable lanes when the shared allowance is one" {
+    let config = settings()
+    config.global_reliable_outbound_messages = 1
+    let (socket,requests,replies) = socket_channels(server_addr())
+    let st = threaded_fixture(move socket,config)
+    defer st.release()
+    defer requests.release()
+    defer replies.release()
+    for _ in 0..8 { st.boxes[0].queue.send(RELIABLE_ORDERED,[1])? }
+    st.boxes[0].queue.send(.Reliable(Lane { value: 1 }),[2])?
+    let _ = st.commands(0)
+    // Extra turns without new credit cannot reset the next lane.
+    for _ in 0..3 { let _ = st.commands(1) }
+    assert st.io.endpoint.peers[0].lanes[0].tx.queue.len() == 1
+    provide { std.tasks.PoolTasks } {
+        let sent = scope {
+            let job = fork { refuse_udp_sends(requests,replies) }
+            st.io.flush(1)
+            st.io.flush(2)
+            let ack = begin_payload(config.magic,st.io.endpoint.peers[0].nonces,[.Some(Ack { next: 1 }),.None,.None,.None])
+            st.io.endpoint.handle(client_addr(),ack)
+            let _ = st.commands(3)
+            st.io.flush(3)
+            st.io.flush(4)
+            requests.close()
+            job.join_ok()
+        }
+        assert sent.len() == 2 && sent[0][sent[0].len()-1] == 1 && sent[1][sent[1].len()-1] == 2
+    }
+}

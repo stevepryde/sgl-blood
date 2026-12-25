@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+// Blood traits are pure. A scoped socket owner executes exactly the syscall
+// requested by the caller, without driving endpoint timers or reading ahead.
+enum SocketOp { Send(std.sys.SocketAddr,Vec<u8>), Receive(u64) }
+enum SocketReply { Sent, Packet(std.sys.SocketAddr,Vec<u8>), Error(DatagramError), Empty }
+pub linear struct UdpSocketTransport {
+    priv requests: std.sync.Sink<SocketOp>, priv replies: std.sync.Channel<SocketReply>,
+    priv addr: std.sys.SocketAddr
+}
+linear struct UdpSocketWorker {
+    priv requests: std.sync.Channel<SocketOp>, priv replies: std.sync.Sink<SocketReply>, priv fd: std.os.Fd
+}
+fn bind_udp(addr: std.sys.SocketAddr) -> (std.os.Fd,std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(addr.family(),.Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd,addr)?
+    std.sys.Net.set_nonblocking(fd,true)?
+    let port = std.sys.Net.local_port(fd)?
+    (move fd,addr.with_port(port))
+}
+fn UdpSocketTransport.pair(addr: std.sys.SocketAddr) -> (UdpSocketTransport,UdpSocketWorker) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (fd,local) = bind_udp(addr)?
+    let (socket,requests,replies) = socket_channels(local)
+    (move socket,UdpSocketWorker { requests: move requests, replies: move replies, fd: move fd })
+}
+fn socket_channels(local: std.sys.SocketAddr) -> (UdpSocketTransport,std.sync.Channel<SocketOp>,std.sync.Sink<SocketReply>) {
+    let requests = std.sync.Channel.new<SocketOp>(1)
+    let replies = std.sync.Channel.new<SocketReply>(1)
+    let tx = requests.sink()
+    let rx = replies.sink()
+    (UdpSocketTransport { requests: move tx, replies: move replies, addr: local },
+     move requests,move rx)
+}
+pub fn UdpSocketTransport.local_addr(t: UdpSocketTransport) -> std.sys.SocketAddr { t.addr }
+pub fn UdpSocketTransport.local_port(t: UdpSocketTransport) -> u16 { t.addr.port() }
+fn datagram_error(kind: std.sys.IoKind) -> DatagramError {
+    if kind == .WouldBlock { return .WouldBlock }
+    if kind is .Other { code } {
+        if code == std.os.EINTR || code == std.os.ENOBUFS { return .WouldBlock }
+        if code == std.os.EMSGSIZE { return .TooLarge }
+    }
+    .Transport
+}
+fn socket_op(fd: std.os.Fd, op: SocketOp, mut buf: std.bytes.Bytes) -> SocketReply needs { std.sys.Net } {
+    match op {
+        .Send(dst,payload) => {
+            try { let _ = std.sys.Net.send_to(fd,dst,payload)?; .Sent } catch { e => .Error(datagram_error(e.kind)) }
+        },
+        .Receive(n) => {
+            buf.clear()
+            let info = try { std.sys.Net.recv_from(fd,mut buf,n)? } catch { e => {
+                if e.kind == .WouldBlock { return .Empty }
+                return .Error(datagram_error(e.kind))
+            } }
+            .Packet(info.addr,buf.view_of().to_vec())
+        }
+    }
+}
+fn UdpSocketWorker.run(move w: UdpSocketWorker) needs { std.sys.Net } {
+    let UdpSocketWorker { fd, requests, replies } = move w
+    serve_socket(fd,requests,replies)
+    std.sys.Net.close_quiet(move fd)
+    replies.release()
+    requests.release()
+}
+fn serve_socket(fd: std.os.Fd, requests: std.sync.Channel<SocketOp>, replies: std.sync.Sink<SocketReply>) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    while (try requests.recv()) is .Ok(op) {
+        let reply = socket_op(fd,op,mut buf)
+        if replies.send(move reply) is .Err(_) { break }
+    }
+}
+fn UdpSocketTransport.execute(t: UdpSocketTransport, move op: SocketOp) -> SocketReply fails { DatagramError } {
+    if t.requests.send(move op) is .Err(_) { fail .Transport }
+    try { t.replies.recv()? } catch { _ => fail .Transport }
+}
+impl DatagramTransport for UdpSocketTransport {
+    fn send(mut t: UdpSocketTransport, dst: std.sys.SocketAddr, payload: [u8], now_ms: u64) fails { DatagramError } {
+        if t.execute(.Send(dst,payload.to_vec()))? is .Error(e) { fail e }
+    }
+    fn receive(mut t: UdpSocketTransport, mut out: [u8], now_ms: u64) -> Option<(u64,std.sys.SocketAddr)> fails { DatagramError } {
+        match t.execute(.Receive(out.len()))? {
+            .Packet(addr,bytes) => {
+                for i in 0..bytes.len() { out[i] = bytes[i] }
+                .Some((bytes.len(),addr))
+            },
+            .Error(e) => fail e,
+            _ => .None
+        }
+    }
+    fn release(move t: UdpSocketTransport) {
+        let UdpSocketTransport { requests, replies, .. } = move t
+        requests.release()
+        let _ = (try replies.recv()).is_err()
+        replies.release()
+    }
+}
+
+pub fn UdpSocketTransport.bind<R>(addr: std.sys.SocketAddr, body: |move UdpSocketTransport| -> R from { body }) -> R needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (socket,worker) = UdpSocketTransport.pair(addr)?
+    scope {
+        let handoff = std.sync.Channel.new<UdpSocketWorker>(1)
+        if handoff.try_send(move worker) is .Err(e) {
+            match move e { .Closed { item } | .Full { item } => item.close() }
+        }
+        let job = fork { if (try handoff.recv()) is .Ok(w) { w.run() } }
+        let result = body(move socket)
+        job.join_ok()
+        handoff.close_drain { move w => w.close() }
+        result
+    }
+}
+fn UdpSocketWorker.close(move w: UdpSocketWorker) needs { std.sys.Net } {
+    let UdpSocketWorker { fd, requests, replies } = move w
+    std.sys.Net.close_quiet(move fd)
+    replies.release()
+    requests.release()
+}
+
+pub linear struct UdpServer { priv io: ServerEndpoint<UdpSocketTransport> }
+pub linear struct UdpClient { priv io: ClientEndpoint<UdpSocketTransport> }
+
+fn udp_secret() -> [u8;32] needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(32)?
+    let key: [u8;32] = [0;32]
+    for i in 0..32 { key[i] = random[i] }
+    key
+}
+pub fn UdpServer.bind<R>(addr: std.sys.SocketAddr, config: EndpointConfig, body: |move UdpServer| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, EndpointError } {
+    config.validate()?
+    let key = udp_secret()?
+    if key == [0;32] { fail .ZeroCookieKey }
+    let result = UdpSocketTransport.bind(addr) { move socket =>
+        try {
+            let io = ServerEndpoint.new(move socket,config,key)?
+            body(UdpServer { io: move io })
+        }
+    }?
+    match move result { .Ok(v) => v, .Err(e) => fail e }
+}
+pub fn UdpClient.connect<R>(local: std.sys.SocketAddr, remote: std.sys.SocketAddr, config: EndpointConfig, now_ms: u64, body: |move UdpClient| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, EndpointError } {
+    config.validate()?
+    let nonce = std.bytes.load_u64_le(std.sys.Random.bytes(8)?,0)
+    if nonce == 0 { fail .NonceZero }
+    let result = UdpSocketTransport.bind(local) { move socket =>
+        try {
+            let io = ClientEndpoint.connect(move socket,remote,config,now_ms,nonce)?
+            body(UdpClient { io: move io })
+        }
+    }?
+    match move result { .Ok(v) => v, .Err(e) => fail e }
+}
+pub fn UdpServer.local_addr(s: UdpServer) -> std.sys.SocketAddr { s.io.endpoint.transport.local_addr() }
+pub fn UdpServer.local_port(s: UdpServer) -> u16 { s.local_addr().port() }
+pub fn UdpServer.release(move s: UdpServer) { let UdpServer { io } = move s; io.release() }
+impl ServerIo for UdpServer {
+    fn poll(mut s: UdpServer, now_ms: u64) -> Vec<ServerEvent> { s.io.poll(now_ms) }
+    fn send(mut s: UdpServer, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } { s.io.send(conn,delivery,payload,now_ms)? }
+    fn capacity(s: UdpServer, conn: ConnectionId, lane: Lane) -> ReliableCapacity { s.io.capacity(conn,lane) }
+    fn flush(mut s: UdpServer, now_ms: u64) { s.io.flush(now_ms) }
+    fn disconnect(mut s: UdpServer, conn: ConnectionId, now_ms: u64) { s.io.disconnect(conn,now_ms) }
+    fn stop_admission(mut s: UdpServer) { s.io.stop_admission() }
+}
+pub fn UdpClient.local_addr(c: UdpClient) -> std.sys.SocketAddr { c.io.endpoint.transport.local_addr() }
+pub fn UdpClient.local_port(c: UdpClient) -> u16 { c.local_addr().port() }
+pub fn UdpClient.release(move c: UdpClient) { let UdpClient { io } = move c; io.release() }
+impl ClientIo for UdpClient {
+    fn poll(mut c: UdpClient, now_ms: u64) -> Vec<ClientEvent> { c.io.poll(now_ms) }
+    fn send(mut c: UdpClient, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } { c.io.send(delivery,payload,now_ms)? }
+    fn capacity(c: UdpClient, lane: Lane) -> ReliableCapacity { c.io.capacity(lane) }
+    fn flush(mut c: UdpClient, now_ms: u64) { c.io.flush(now_ms) }
+    fn disconnect(mut c: UdpClient, now_ms: u64) { c.io.disconnect(now_ms) }
+    fn rtt(c: UdpClient) -> RttEstimate { c.io.rtt() }
+}

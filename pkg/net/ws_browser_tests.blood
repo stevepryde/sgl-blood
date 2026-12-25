@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+struct MockSocket {
+    events: Vec<BrowserEvent> = [], sent: Vec<Vec<u8>> = [], buffered: u64 = 0, closed: bool = false, refuse: bool = false
+}
+impl BrowserSocket for MockSocket {
+    fn open(mut socket: MockSocket, url: str, protocol: str) -> bool {
+        socket.events.push(.Open(protocol.clone()))
+        socket.closed = false
+        true
+    }
+    fn close(mut socket: MockSocket) { socket.closed = true }
+    fn buffered_amount(socket: MockSocket) -> u64 { socket.buffered }
+    fn send_binary(mut socket: MockSocket, frame: [u8]) -> bool {
+        if socket.refuse { return false }
+        socket.sent.push(frame.to_vec())
+        socket.buffered += frame.len()
+        true
+    }
+    fn poll_events(mut socket: MockSocket) -> Vec<BrowserEvent> { std.mem.replace(mut socket.events,[]) }
+}
+fn browser_settings() -> BrowserWebSocketConfig { BrowserWebSocketConfig { url: "wss://game.example/game/ws", identity: ws_id() } }
+test "browser pacing, fragment interleave and graceful local close" {
+    let c = BrowserWebSocketClient.connect(MockSocket { buffered: 262144 },browser_settings())?
+    defer c.release()
+    assert c.poll(0)[0] is .Connected
+    c.send(RELIABLE_ORDERED,Vec.filled(20000,1u8),0)?
+    c.send(.Reliable(Lane { value: 2 }),[7],0)?
+    c.send(.LatestState,[1],0)?
+    c.send(.LatestState,[2],0)?
+    c.flush(0)
+    assert c.socket.sent.is_empty()
+    c.socket.buffered = 0
+    let _ = c.poll(1)
+    let frames = c.socket.sent
+    assert frames.len() == 4
+    assert frames[0].len() == 16406 && frames[0][4] == 12
+    assert frames[1][5] == 2 && frames[1][4] == 4
+    assert frames[2][4] == 0 && frames[2].len() == 3634
+    assert frames[3][4] == 1 && frames[3][18] == 2
+    c.disconnect(2)
+    assert c.poll(2)[0] is .Disconnected { reason: .Local } && c.socket.closed
+    assert c.poll(60000).is_empty()
+}
+test "browser unpolled lanes preserve earlier messages before overflow" {
+    let config = browser_settings()
+    config.reliable.lanes[0].inbound_messages = 1
+    config.reliable.lanes[0].unreliable_messages = 1
+    let c = BrowserWebSocketClient.connect(MockSocket {},config)?
+    defer c.release()
+    let _ = c.poll(0)
+    for i in 1..5 {
+        let d = if i < 3 { Delivery.Unreliable(Lane { value: 0 }) } else { RELIABLE_ORDERED }
+        let e = Envelope { delivery: d, payload: [i.to_u8()] }
+        c.socket.events.push(.Binary(encode_envelope(config.identity.magic,e)?))
+    }
+    let events = c.poll(1)
+    assert events.len() == 3
+    assert events[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [3] }
+    assert events[1] == ClientEvent.Message { delivery: .Unreliable(Lane { value: 0 }), payload: [2] }
+    assert events[2] is .Disconnected { reason: .InboundOverflow }
+}
+test "browser oversized frame terminates, lost connections back off" {
+    let c = BrowserWebSocketClient.connect(MockSocket {},browser_settings())?
+    defer c.release()
+    let _ = c.poll(0)
+    c.socket.events.push(.Error)
+    assert c.poll(1)[0] is .Disconnected { reason: .Transport }
+    assert c.poll(250).is_empty()
+    assert c.poll(251)[0] is .Reconnecting { attempt: 1 }
+    assert c.poll(252)[0] is .Connected
+    c.socket.events.push(.Binary(Vec.filled(16407,0u8)))
+    assert c.poll(253)[0] is .Disconnected { reason: .ProtocolViolation }
+    assert c.poll(752).is_empty()
+    assert c.poll(753)[0] is .Reconnecting { attempt: 2 }
+}
+test "browser latest waits for earlier bytes while later lanes progress" {
+    let config = browser_settings()
+    config.latest_buffered_bytes = 2000
+    let c = BrowserWebSocketClient.connect(MockSocket { buffered: 9000 },config)?
+    defer c.release()
+    let _ = c.poll(0)
+    c.send(.LatestState,[7],0)?
+    c.flush(0)
+    c.send(RELIABLE_ORDERED,Vec.filled(3000,1u8),1)?
+    c.flush(1)
+    assert c.socket.sent.len() == 1 && c.socket.sent[0][4] == 4
+    c.socket.buffered = 3018
+    let _ = c.poll(2)
+    assert c.socket.sent.len() == 2 && c.socket.sent[1][4] == 1 && c.socket.sent[1][18] == 7
+}
+
+test "browser preserves host messages and first terminal event across failed flush and local close" {
+    for local in [false,true] {
+        let config = browser_settings()
+        let c = BrowserWebSocketClient.connect(MockSocket { refuse: true },config)?
+        defer c.release()
+        let _ = c.poll(0)
+        let incoming = Envelope { delivery: RELIABLE_ORDERED, payload: [37] }
+        c.socket.events.push(.Binary(encode_envelope(config.identity.magic,incoming)?))
+        c.socket.events.push(.Overflow)
+        c.send(RELIABLE_ORDERED,[9],1)?
+        if local { c.disconnect(1) } else { c.flush(1) }
+        let events = c.poll(2)
+        assert events.len() == 2
+        assert events[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [37] }
+        assert events[1] is .Disconnected { reason: .InboundOverflow }
+    }
+}

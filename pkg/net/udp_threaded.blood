@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+@derive(Copy)
+pub struct ThreadedUdpConfig { poll_interval_ms: u64 = 2 }
+
+pub const LANE_MESSAGES_PER_PEER_PER_POLL: u64 = 32
+struct Mailbox {
+    conn: ConnectionId, queue: PeerState, announce: bool = true, reported: bool = false,
+    close_due: Option<u64> = .None, draining: bool = false
+}
+linear struct ThreadState {
+    io: ServerEndpoint<UdpSocketTransport>, boxes: Vec<Mailbox> = [], stop: bool = false,
+    accepting: bool = true, rotation: u64 = 0
+}
+fn ThreadState.new(move socket: UdpSocketTransport, config: EndpointConfig, key: [u8;32]) -> ThreadState {
+    let io = ServerEndpoint { endpoint: Endpoint { transport: move socket, config: config.clone(), key: .Some(key) } }
+    ThreadState { io: move io }
+}
+fn ThreadState.release(move st: ThreadState) { let ThreadState { io, .. } = move st; io.release() }
+fn ThreadState.find(st: ThreadState, id: ConnectionId) -> Option<u64> {
+    for i in 0..st.boxes.len() { if st.boxes[i].conn == id { return .Some(i) } }
+    .None
+}
+fn ThreadState.ingest(mut st: ThreadState, move events: Vec<EndpointEvent>) {
+    for event in move events {
+        match move event {
+            .Connected { peer } => st.boxes.push(Mailbox { conn: peer, queue: PeerState { config: st.io.endpoint.config.reliable.clone() } }),
+            .Disconnected { peer, reason } => {
+                if st.find(peer) is .Some(i) {
+                    if st.boxes[i].queue.terminal.is_none() { st.boxes[i].queue.terminal = .Some(reason) }
+                    st.boxes[i].draining = false
+                }
+            },
+            .Message { peer, delivery, payload } => {
+                let .Some(i) = st.find(peer) else { continue }
+                if st.boxes[i].queue.terminal.is_some() { continue }
+                let sequence = st.boxes[i].queue.newest+1
+                let e = Envelope { delivery, sequence, payload: move payload }
+                if (try st.boxes[i].queue.receive(move e,false)) is .Err(reason) {
+                    st.boxes[i].queue.terminal = .Some(reason)
+                    st.io.disconnect(peer,st.io.endpoint.now)
+                }
+            },
+            .Denied { .. } => {}
+        }
+    }
+}
+fn ThreadState.drain(mut st: ThreadState, limit: u64) -> Vec<ServerEvent> {
+    let out: Vec<ServerEvent> = []
+    for b in mut st.boxes {
+        let conn = b.conn
+        if b.announce { out.push(.Connected { conn }); b.announce = false }
+        if std.mem.replace(mut b.queue.latest,.None) is .Some(m) {
+            out.push(.Message { conn, delivery: .LatestState, payload: move m.payload })
+        }
+        for _ in 0..limit {
+            let .Some(m) = b.queue.pop(false) else { break }
+            out.push(.Message { conn, delivery: m.delivery, payload: move m.payload })
+        }
+        if b.queue.terminal is .Some(reason) {
+            let empty = true
+            for k in 0..4 {
+                if !b.queue.rx[k].reliable.items.is_empty() || !b.queue.rx[k].unreliable.items.is_empty() { empty = false }
+            }
+            if empty && !b.reported { out.push(.Disconnected { conn, reason }); b.reported = true }
+        }
+    }
+    st.boxes.retain { b => !b.reported || b.draining }
+    out
+}
+fn transfer_one(mut q: MessageQueue, mut io: ServerEndpoint<UdpSocketTransport>, id: ConnectionId, now: u64) -> bool {
+    let .Some(m) = q.items.front() else { return false }
+    if (try io.send(id,m.delivery,m.payload,now)).is_err() { return false }
+    let _ = q.pop()
+    true
+}
+// Resume after the last reliable admission. When a lane's own budget admits
+// its head message but the shared global ceiling refuses it, hold remaining
+// reliable lanes this turn so smaller messages cannot starve a waiting larger one.
+fn ThreadState.commands(mut st: ThreadState, now: u64) -> bool {
+    let pending = false
+    let count = st.boxes.len()*RELIABLE_LANES
+    let first = st.rotation
+    let global_blocked = false
+    for step in 0..count {
+        let at = (first+step)%count
+        let i = at/RELIABLE_LANES
+        let lane = at%RELIABLE_LANES
+        if st.boxes[i].queue.terminal.is_some() && !st.boxes[i].draining { continue }
+        let id = st.boxes[i].conn
+        if !global_blocked {
+            if transfer_one(mut st.boxes[i].queue.tx[lane].reliable,mut st.io,id,now) {
+                st.rotation = at+1
+            } else if st.boxes[i].queue.tx[lane].reliable.items.front() is .Some(m) {
+                if st.io.endpoint.lane_admits_reliable(id,lane,m.payload.len()) {
+                    st.rotation = at
+                    global_blocked = true
+                }
+            }
+        }
+        let _ = transfer_one(mut st.boxes[i].queue.tx[lane].unreliable,mut st.io,id,now)
+    }
+    for i in 0..st.boxes.len() {
+        let id = st.boxes[i].conn
+        if st.boxes[i].queue.terminal.is_some() && !st.boxes[i].draining { continue }
+        if std.mem.replace(mut st.boxes[i].queue.staged,.None) is .Some(payload) {
+            if (try st.io.send(id,.LatestState,payload,now)).is_err() { continue }
+        }
+        let left = for lane in st.boxes[i].queue.tx {
+            if !lane.reliable.items.is_empty() || !lane.unreliable.items.is_empty() { break true }
+        } else { false }
+        if st.boxes[i].draining {
+            let due = st.boxes[i].close_due ?? now.saturating_add(st.io.endpoint.config.close_grace_ms)
+            st.boxes[i].close_due = .Some(due)
+            if !left || now >= due {
+                st.io.endpoint.disconnect_by(id,now,due)
+                st.boxes[i].draining = false
+                left = false
+            }
+        }
+        if left { pending = true }
+    }
+    pending
+}
+fn ThreadState.turn(mut st: ThreadState, now: u64) -> Option<u64> {
+    if st.stop {
+        while st.io.endpoint.peer_count() > 0 { st.io.endpoint.end(0,.Local,true) }
+        let pending = std.mem.replace(mut st.io.endpoint.pending,[])
+        st.ingest(move pending)
+        return .None
+    }
+    st.io.endpoint.accepting = st.accepting && st.boxes.len() < st.io.endpoint.config.max_peers
+    let held: Map<(ConnectionId,Lane),InboundUsage> = Map.new()
+    for b in st.boxes {
+        if b.queue.terminal.is_some() { continue }
+        for i in 0..4 { held.insert((b.conn,Lane { value: i }),b.queue.rx[i].usage) }
+    }
+    let events = st.io.endpoint.poll_within(now) { id,l => held.lookup((id,l)) ?? InboundUsage {} }
+    st.ingest(move events)
+    let pending = st.commands(now)
+    st.io.flush(now)
+    if pending { return .Some(now) }
+    st.io.endpoint.next_deadline_ms()
+}
+pub linear struct ThreadedUdpServer {
+    priv state: std.sync.Shared<std.sync.Mutex<ThreadState>>, priv driver: Driver, priv addr: std.sys.SocketAddr
+}
+fn udp_worker(mut poll: std.sys.Poller, fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<ThreadState>>, interval: u64) needs { std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let next_ns = 0u64
+    let registered = true
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let due_ns: Option<u64> = .Some(next_ns)
+        let run = now_ns >= next_ns || state.with_mutex { mut st => st.stop }
+        if run {
+            let (stop,deadline) = state.with_mutex { mut st => (st.stop,st.turn(now_ns/1000000)) }
+            if stop { return }
+            next_ns = now_ns.saturating_add(interval.saturating_mul(1000000))
+            due_ns = .None
+            if deadline is .Some(ms) { due_ns = .Some(std.num.max(next_ns,ms.saturating_mul(1000000))) }
+        }
+        // Level readiness must not spin the worker during the minimum gap.
+        if run != registered {
+            if run {
+                if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))).is_err() { break }
+            } else if (try std.sys.Poll.deregister_fd(mut poll,fd.borrow())).is_err() { break }
+            registered = run
+        }
+        let timeout: Option<u64> = .None
+        if due_ns is .Some(at) { timeout = .Some(at.saturating_sub(std.sys.Clock.now())) }
+        if (try std.sys.Poll.wait(mut poll,mut events,timeout)).is_err() { break }
+    }
+    state.with_mutex { mut st => st.stop = true; let _ = st.turn(monotonic_ms()) }
+}
+fn run_udp(move r: Reactor, state: std.sync.Shared<std.sync.Mutex<ThreadState>>, interval: u64,
+           requests: std.sync.Channel<SocketOp>, replies: std.sync.Sink<SocketReply>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let Reactor { poll, fd, done } = move r
+    scope {
+        let socket_job = fork { serve_socket(fd,requests,replies) }
+        udp_worker(mut poll,fd,state,interval)
+        requests.close()
+        socket_job.join_ok()
+    }
+    close_poll(mut poll)
+    std.sys.Net.close_quiet(move fd)
+    done.release()
+}
+pub fn ThreadedUdpServer.bind<R>(addr: std.sys.SocketAddr, config: EndpointConfig, options: ThreadedUdpConfig, body: |move ThreadedUdpServer| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, EndpointError } {
+    config.validate()?
+    let key = udp_secret()?
+    if key == [0;32] { fail .ZeroCookieKey }
+    let (fd,local) = bind_udp(addr)?
+    let (driver,handoff) = Reactor.open(move fd)?
+    let (socket,requests,replies) = socket_channels(local)
+    let state = std.sync.Shared.new_mutex(ThreadState.new(move socket,config,key))
+    let handle = ThreadedUdpServer { state: state.share(), driver: move driver, addr: local }
+    let interval = options.poll_interval_ms
+    let result = scope {
+        let job = fork {
+            if (try handoff.recv()) is .Ok(r) {
+                run_udp(move r,state,interval,requests,replies)
+            }
+        }
+        let v = body(move handle)
+        job.join_ok()
+        v
+    }
+    replies.release()
+    requests.release()
+    handoff.close_drain { move r => r.close() }
+    state.release_mutex_with { move st => st.release() }
+    result
+}
+pub fn ThreadedUdpServer.local_addr(s: ThreadedUdpServer) -> std.sys.SocketAddr { s.addr }
+pub fn ThreadedUdpServer.local_port(s: ThreadedUdpServer) -> u16 { s.addr.port() }
+pub fn ThreadedUdpServer.shutdown(move s: ThreadedUdpServer) -> Vec<ServerEvent> {
+    let ThreadedUdpServer { state, driver, .. } = move s
+    state.with_mutex { mut st => st.stop = true }
+    driver.join()
+    let out = state.with_mutex { mut st => st.drain(std.u64.MAX) }
+    state.release_mutex_with { move st => st.release() }
+    out
+}
+pub fn ThreadedUdpServer.release(move s: ThreadedUdpServer) { let _ = s.shutdown() }
+impl ServerIo for ThreadedUdpServer {
+    fn poll(mut s: ThreadedUdpServer, now_ms: u64) -> Vec<ServerEvent> {
+        let events = s.state.with_mutex { mut st =>
+            st.drain(LANE_MESSAGES_PER_PEER_PER_POLL)
+        }
+        if !events.is_empty() { s.driver.wake.wake() }
+        events
+    }
+    fn send(mut s: ThreadedUdpServer, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        let sent: Result<(),SendError> = s.state.with_mutex { mut st =>
+            if st.find(conn) is .Some(i) {
+                if st.boxes[i].queue.terminal.is_some() { .Err(.UnknownConnection) }
+                else { try st.boxes[i].queue.send(delivery,payload) }
+            } else { .Err(.UnknownConnection) }
+        }
+        if sent is .Err(e) { fail e }
+        s.driver.wake.wake()
+    }
+    fn capacity(s: ThreadedUdpServer, conn: ConnectionId, lane: Lane) -> ReliableCapacity {
+        s.state.with_mutex { mut st => if st.find(conn) is .Some(i) { st.boxes[i].queue.capacity(lane) } else { ReliableCapacity {} } }
+    }
+    fn flush(mut s: ThreadedUdpServer, now_ms: u64) { s.driver.wake.wake() }
+    fn disconnect(mut s: ThreadedUdpServer, conn: ConnectionId, now_ms: u64) {
+        s.state.with_mutex { mut st =>
+            if st.find(conn) is .Some(i) {
+                if st.boxes[i].queue.terminal.is_none() {
+                    st.boxes[i].queue.terminal = .Some(.Local)
+                    st.boxes[i].queue.staged = .None
+                    st.boxes[i].draining = true
+                }
+            }
+        }
+        s.driver.wake.wake()
+    }
+    fn stop_admission(mut s: ThreadedUdpServer) {
+        s.state.with_mutex { mut st => st.accepting = false }
+        s.driver.wake.wake()
+    }
+}

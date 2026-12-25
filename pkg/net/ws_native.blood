@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub const MAX_NATIVE_WEBSOCKET_CONNECTIONS: u64 = 1024
+pub const MAX_NATIVE_WEBSOCKET_ACCEPTS_PER_SECOND: u64 = 4096
+pub const MAX_NATIVE_WEBSOCKET_EVENTS_PER_POLL: u64 = 4096
+pub const MAX_WEBSOCKET_HANDSHAKE_TIMEOUT: u64 = 10000
+pub const MAX_WEBSOCKET_LIVENESS_MS: u64 = 300000
+pub struct NativeWebSocketServerConfig {
+    bind_addr: std.sys.SocketAddr, identity: WebSocketIdentity, origin_policy: OriginPolicy,
+    max_connections: u64 = 32, max_accepts_per_second: u64 = 32, max_events_per_poll: u64 = 256,
+    handshake_timeout_ms: u64 = 2000, ping_interval_ms: u64 = 5000, timeout_ms: u64 = 15000,
+    reliable: ReliableConfig = ReliableConfig {}
+}
+pub struct NativeWebSocketClientConfig {
+    url: str, origin: str, identity: WebSocketIdentity,
+    handshake_timeout_ms: u64 = 2000, ping_interval_ms: u64 = 5000, timeout_ms: u64 = 15000,
+    reliable: ReliableConfig = ReliableConfig {}
+}
+fn validate_ws(id: WebSocketIdentity, reliable: ReliableConfig, handshake: u64, ping: u64, timeout: u64) fails { WebSocketError } {
+    id.validate()?
+    try { reliable.validate()? } catch { _ => fail .InvalidConfig }
+    if handshake == 0 || handshake > MAX_WEBSOCKET_HANDSHAKE_TIMEOUT || ping > MAX_WEBSOCKET_LIVENESS_MS ||
+       (timeout != 0 && ping >= timeout) || timeout > MAX_WEBSOCKET_LIVENESS_MS { fail .InvalidConfig }
+}
+struct WsPeer {
+    id: ConnectionId, state: PeerState, announce: bool = true, stalled: bool = false,
+    last: Option<u64> = .None, next_ping: u64 = 0, ping: Option<u64> = .None,
+    activity: bool = false, pong: bool = false, reported: bool = false, samples: RttEstimator = RttEstimator {}
+}
+struct WsHub {
+    peers: Vec<WsPeer> = [], cursor: u64 = 0, now: u64 = 0, admitting: bool = true, stop: bool = false,
+    ping_ms: u64, timeout_ms: u64, limit: u64, magic: [u8;3]
+}
+fn WsHub.find(h: WsHub, id: ConnectionId) -> Option<u64> {
+    for i in 0..h.peers.len() { if h.peers[i].id == id { return .Some(i) } }
+    .None
+}
+fn WsHub.advance(mut h: WsHub, now: u64) -> bool {
+    h.now = std.num.max(h.now,now)
+    let wake = false
+    for p in mut h.peers {
+        if p.last.is_none() {
+            p.last = .Some(h.now)
+            p.next_ping = h.now.saturating_add(h.ping_ms)
+        }
+        if p.activity || p.stalled { p.last = .Some(h.now); p.activity = false }
+        if p.pong {
+            if p.ping is .Some(sent) { p.samples.sample(h.now.saturating_sub(sent)) }
+            p.ping = .None
+            p.pong = false
+        }
+        if p.state.terminal.is_some() { continue }
+        if p.state.closing is .Some(until) {
+            if h.now >= until { p.state.terminal = .Some(.Local); wake = true }
+        } else if h.timeout_ms != 0 && h.now-(p.last ?? h.now) >= h.timeout_ms {
+            p.state.terminal = .Some(.TimedOut)
+            wake = true
+        } else if h.ping_ms != 0 && h.now >= p.next_ping && p.ping.is_none() { wake = true }
+    }
+    wake
+}
+fn WsHub.poll(mut h: WsHub, latest: bool) -> Vec<ServerEvent> {
+    let out: Vec<ServerEvent> = []
+    let n = h.peers.len()
+    if n == 0 { return out }
+    let active = std.VecDeque.new<u64>()
+    for step in 0..n { active.push_back((h.cursor+step)%n) }
+    let next = (h.cursor+1)%n
+    while out.len() < h.limit {
+        let .Some(i) = active.pop_front() else { break }
+        let conn = h.peers[i].id
+        // Start after the first peer served, even if this poll fills a whole round.
+        if out.is_empty() { next = (i+1)%n }
+        if h.peers[i].announce {
+            h.peers[i].announce = false
+            out.push(.Connected { conn })
+        } else if h.peers[i].state.pop(latest) is .Some(m) {
+            out.push(.Message { conn, delivery: m.delivery, payload: move m.payload })
+        } else if h.peers[i].state.terminal is .Some(reason) {
+            out.push(.Disconnected { conn, reason })
+            h.peers[i].reported = true
+            continue
+        } else { continue }
+        active.push_back(i)
+    }
+    h.cursor = 0
+    for i in 0..next { if !h.peers[i].reported { h.cursor += 1 } }
+    h.peers.retain { peer => !peer.reported }
+    out
+}
+linear struct WsHandle { hub: std.sync.Shared<std.sync.Mutex<WsHub>>, driver: Driver }
+fn WsHandle.release(move h: WsHandle) {
+    let WsHandle { hub, driver } = move h
+    hub.with_mutex { mut state => state.stop = true }
+    driver.join()
+    hub.release_mutex()
+}
+fn WsHandle.poll(handle: WsHandle, now: u64, server: bool) -> Vec<ServerEvent> {
+    let (events,wake) = handle.hub.with_mutex { mut h =>
+        let wake = h.advance(now)
+        let events = h.poll(server)
+        (move events,wake)
+    }
+    if wake || !events.is_empty() { handle.driver.wake.wake() }
+    events
+}
+fn WsHandle.capacity(handle: WsHandle, id: ConnectionId, l: Lane) -> ReliableCapacity {
+    handle.hub.with_mutex { mut h =>
+        if h.find(id) is .Some(i) { h.peers[i].state.capacity(l) } else { ReliableCapacity {} }
+    }
+}
+fn WsHandle.send(handle: WsHandle, id: ConnectionId, d: Delivery, payload: [u8]) fails { SendError } {
+    let sent: Result<(),SendError> = handle.hub.with_mutex { mut h =>
+        if h.find(id) is .Some(i) { try h.peers[i].state.send(d,payload) } else { .Err(.UnknownConnection) }
+    }
+    if sent is .Err(e) { fail e }
+}
+fn WsHandle.flush(handle: WsHandle, now: u64) {
+    handle.hub.with_mutex { mut h =>
+        let _ = h.advance(now)
+        for peer in mut h.peers { peer.state.flush() }
+    }
+    handle.driver.wake.wake()
+}
+fn WsHandle.disconnect(handle: WsHandle, id: ConnectionId, now: u64) {
+    handle.hub.with_mutex { mut h =>
+        if h.find(id) is .Some(i) { h.peers[i].state.disconnect(now) }
+    }
+    handle.driver.wake.wake()
+}
+pub linear struct NativeWebSocketServer { priv handle: WsHandle, priv addr: std.sys.SocketAddr, priv stopped: std.sync.Shared<std.sync.Latch> }
+pub linear struct NativeWebSocketClient { priv handle: WsHandle }
+pub fn NativeWebSocketServer.local_addr(s: NativeWebSocketServer) -> std.sys.SocketAddr { s.addr }
+pub fn NativeWebSocketServer.local_port(s: NativeWebSocketServer) -> u16 { s.addr.port() }
+pub fn NativeWebSocketServer.release(move s: NativeWebSocketServer) {
+    let NativeWebSocketServer { handle, stopped, .. } = move s
+    handle.release()
+    stopped.release()
+}
+pub fn NativeWebSocketClient.release(move c: NativeWebSocketClient) {
+    let NativeWebSocketClient { handle } = move c
+    handle.release()
+}
+impl ServerIo for NativeWebSocketServer {
+    fn poll(mut s: NativeWebSocketServer, now_ms: u64) -> Vec<ServerEvent> { s.handle.poll(now_ms,true) }
+    fn send(mut s: NativeWebSocketServer, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        s.handle.send(conn,delivery,payload)?
+    }
+    fn capacity(s: NativeWebSocketServer, conn: ConnectionId, lane: Lane) -> ReliableCapacity { s.handle.capacity(conn,lane) }
+    fn flush(mut s: NativeWebSocketServer, now_ms: u64) { s.handle.flush(now_ms) }
+    fn disconnect(mut s: NativeWebSocketServer, conn: ConnectionId, now_ms: u64) { s.handle.disconnect(conn,now_ms) }
+    fn stop_admission(mut s: NativeWebSocketServer) {
+        s.handle.hub.with_mutex { mut h => h.admitting = false }
+        s.handle.driver.wake.wake()
+        s.stopped.with { latch => latch.wait() }
+    }
+}
+impl ClientIo for NativeWebSocketClient {
+    fn poll(mut c: NativeWebSocketClient, now_ms: u64) -> Vec<ClientEvent> {
+        let out: Vec<ClientEvent> = []
+        let events = c.handle.poll(now_ms,false)
+        for event in move events {
+            match move event {
+                .Connected { .. } => out.push(.Connected),
+                .Message { delivery, payload, .. } => out.push(.Message { delivery, payload: move payload }),
+                .Disconnected { reason, .. } => out.push(.Disconnected { reason })
+            }
+        }
+        out
+    }
+    fn send(mut c: NativeWebSocketClient, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        try { c.handle.send(SOLO_CONNECTION,delivery,payload)? } catch { SendError.UnknownConnection => fail .Disconnected, _ => ? }
+    }
+    fn capacity(c: NativeWebSocketClient, lane: Lane) -> ReliableCapacity { c.handle.capacity(SOLO_CONNECTION,lane) }
+    fn flush(mut c: NativeWebSocketClient, now_ms: u64) { c.handle.flush(now_ms) }
+    fn disconnect(mut c: NativeWebSocketClient, now_ms: u64) { c.handle.disconnect(SOLO_CONNECTION,now_ms) }
+    fn rtt(c: NativeWebSocketClient) -> RttEstimate {
+        c.handle.hub.with_mutex { mut h =>
+            if h.peers.is_empty() { RttEstimate {} } else { h.peers[0].samples.estimate() }
+        }
+    }
+}
+
+fn ws_listener(addr: std.sys.SocketAddr) -> (std.os.Fd,std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(addr,std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    let port = std.sys.Net.local_port(fd)?
+    (move fd,addr.with_port(port))
+}
+pub fn NativeWebSocketServer.bind<R>(config: NativeWebSocketServerConfig, body: |move NativeWebSocketServer| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { WebSocketError } {
+    validate_ws(config.identity,config.reliable,config.handshake_timeout_ms,config.ping_interval_ms,config.timeout_ms)?
+    if config.max_connections == 0 || config.max_connections > MAX_NATIVE_WEBSOCKET_CONNECTIONS ||
+       config.max_accepts_per_second == 0 || config.max_accepts_per_second > MAX_NATIVE_WEBSOCKET_ACCEPTS_PER_SECOND ||
+       config.max_events_per_poll == 0 || config.max_events_per_poll > MAX_NATIVE_WEBSOCKET_EVENTS_PER_POLL { fail .InvalidConfig }
+    let (fd,addr) = try { ws_listener(config.bind_addr)? } catch { _ => fail .Transport }
+    let (driver,handoff) = try { Reactor.open(move fd)? } catch { _ => fail .Transport }
+    let hub = std.sync.Shared.new_mutex(WsHub { ping_ms: config.ping_interval_ms, timeout_ms: config.timeout_ms,
+        limit: config.max_events_per_poll, magic: config.identity.magic })
+    let handle = WsHandle { hub: hub.share(), driver: move driver }
+    let stopped = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer stopped.release()
+    let result = scope {
+        let job = fork {
+            if (try handoff.recv()) is .Ok(r) { ws_server_worker(move r,hub,config,stopped) }
+            else { stopped.with { latch => latch.count_down() } }
+        }
+        let v = body(NativeWebSocketServer { handle: move handle, addr, stopped: stopped.share() })
+        job.join_ok()
+        v
+    }
+    handoff.close_drain { move r => r.close() }
+    hub.release_mutex()
+    result
+}
+pub fn NativeWebSocketClient.connect<R>(config: NativeWebSocketClientConfig, body: |move NativeWebSocketClient| -> R from { body }) -> R needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { WebSocketError } {
+    let (fd,buf) = dial_ws(config)?
+    let (driver,handoff) = try { Reactor.open(move fd)? } catch { _ => fail .Transport }
+    let peer = WsPeer { id: SOLO_CONNECTION, state: PeerState { config: config.reliable.clone() } }
+    let hub = std.sync.Shared.new_mutex(WsHub { peers: [move peer], ping_ms: config.ping_interval_ms, timeout_ms: config.timeout_ms,
+        limit: std.u64.MAX, magic: config.identity.magic })
+    let handle = WsHandle { hub: hub.share(), driver: move driver }
+    let result = scope {
+        let job = fork { if (try handoff.recv()) is .Ok(r) { ws_client_worker(move r,hub,buf) } }
+        let v = body(NativeWebSocketClient { handle: move handle })
+        job.join_ok()
+        v
+    }
+    handoff.close_drain { move r => r.close() }
+    hub.release_mutex()
+    result
+}
