@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace ktx2
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidIdentifier, Truncated, InvalidHeader, UnsupportedSupercompression,
+    InvalidLevelIndex, InvalidDfd, InvalidKeyValue, DecompressFailed, BoundsExceeded
+}
+
+@derive(Copy, Eq)
+pub enum SupercompressionScheme { None, BasisLz, Zstandard, Zlib, Unknown(u32) }
+
+@derive(Copy, Eq)
+pub struct Header {
+    format: Format, type_size: u32, pixel_width: u32, pixel_height: u32, pixel_depth: u32
+    layer_count: u32, face_count: u32, level_count: u32
+    supercompression_scheme: SupercompressionScheme
+}
+
+@derive(Copy, Eq)
+pub struct LevelIndex {
+    byte_offset: u64, byte_length: u64, uncompressed_byte_length: u64
+}
+
+pub struct Reader {
+    priv info: Header
+    priv bytes: Vec<u8>
+    priv levels: Vec<LevelIndex>
+    priv basic: Option<DfdBasic>
+    priv pairs: Vec<(str, Vec<u8>)>
+}
+
+fn read_header(b: [u8]) -> Header fails { Error } {
+    if b.len < 12 { fail .Truncated }
+    let magic: [u8; 12] = [171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10]
+    for i in 0..12 { if b[i] != magic[i] { fail .InvalidIdentifier } }
+    if b.len < 80 { fail .Truncated }
+    let scheme: SupercompressionScheme = match std.bytes.load_u32_le(b, 44) {
+        0 => .None, 1 => .BasisLz, 2 => .Zstandard, 3 => .Zlib, n => .Unknown(n)
+    }
+    let h = Header {
+        format: Format.from_vk(std.bytes.load_u32_le(b, 12)),
+        type_size: std.bytes.load_u32_le(b, 16),
+        pixel_width: std.bytes.load_u32_le(b, 20),
+        pixel_height: std.bytes.load_u32_le(b, 24),
+        pixel_depth: std.bytes.load_u32_le(b, 28),
+        layer_count: std.bytes.load_u32_le(b, 32),
+        face_count: std.bytes.load_u32_le(b, 36),
+        level_count: std.bytes.load_u32_le(b, 40),
+        supercompression_scheme: scheme
+    }
+    if h.pixel_width == 0 || h.type_size == 0 || (h.face_count != 1 && h.face_count != 6) ||
+        (h.pixel_depth != 0 && h.pixel_height == 0) ||
+        (h.face_count == 6 && (h.pixel_width != h.pixel_height || h.pixel_depth != 0)) ||
+        (h.format.is_block_compressed() && (h.pixel_height == 0 || h.type_size != 1 || h.level_count == 0)) {
+        fail .InvalidHeader
+    }
+    h
+}
+
+fn max_mip_levels(h: Header) -> u64 {
+    let dim = std.num.max(h.pixel_width, std.num.max(h.pixel_height, h.pixel_depth))
+    let levels = 1u64
+    while dim > 1 { dim >>= 1; levels += 1 }
+    levels
+}
+
+// Test before adding, including for untrusted 64-bit SGD and level spans.
+fn fits(start: u64, size: u64, limit: u64) -> bool {
+    start <= limit && size <= limit - start
+}
+
+pub fn Reader.new(bytes: [u8]) -> Reader fails { Error } {
+    let info = read_header(bytes)?
+    let max_levels = max_mip_levels(info)
+    if info.level_count.to_u64() > max_levels { fail .InvalidLevelIndex }
+    let count = std.num.max(info.level_count.to_u64(), 1)
+    let index_end = 80 + count * 24
+    if index_end > bytes.len { fail .InvalidLevelIndex }
+    let dfd = std.bytes.load_u32_le(bytes, 48).to_u64()
+    let dlen = std.bytes.load_u32_le(bytes, 52).to_u64()
+    let kvd = std.bytes.load_u32_le(bytes, 56).to_u64()
+    let klen = std.bytes.load_u32_le(bytes, 60).to_u64()
+    let sgd = std.bytes.load_u64_le(bytes, 64)
+    let slen = std.bytes.load_u64_le(bytes, 72)
+    if dfd < index_end || dfd % 4 != 0 || !fits(dfd, dlen, bytes.len) { fail .InvalidDfd }
+    let basic = descriptor(bytes[dfd..dfd+dlen])?
+    let end = dfd + dlen
+    if klen == 0 && kvd != 0 { fail .InvalidKeyValue }
+    if klen > 0 {
+        if kvd < end || kvd % 4 != 0 || !fits(kvd, klen, bytes.len) { fail .InvalidKeyValue }
+        end = kvd + klen
+    }
+    let pairs = metadata(bytes[kvd..kvd+klen])?
+    if slen == 0 && sgd != 0 { fail .InvalidHeader }
+    if slen > 0 {
+        if info.supercompression_scheme == .None || info.supercompression_scheme == .Zstandard ||
+            info.supercompression_scheme == .Zlib { fail .InvalidHeader }
+        if sgd < end || sgd % 8 != 0 || !fits(sgd, slen, bytes.len) { fail .InvalidHeader }
+        end = sgd + slen
+    }
+
+    // Index order runs from largest to smallest mip. Disk order is reversed.
+    let align = info.format.level_alignment(info.type_size)
+    let limit = bytes.len
+    let levels: Vec<LevelIndex> = []
+    for i in 0..count {
+        let at = 80 + i * 24
+        let offset = std.bytes.load_u64_le(bytes, at)
+        let size = std.bytes.load_u64_le(bytes, at + 8)
+        let decoded = std.bytes.load_u64_le(bytes, at + 16)
+        if offset < end || size == 0 || !fits(offset, size, limit) ||
+            (info.supercompression_scheme == .None && (decoded != size || offset % align != 0)) ||
+            (info.supercompression_scheme == .BasisLz && decoded != 0) { fail .InvalidLevelIndex }
+        levels.push(LevelIndex { byte_offset: offset, byte_length: size, uncompressed_byte_length: decoded })
+        limit = offset
+    }
+    let owned: Vec<u8> = []
+    owned.push_bytes(bytes)
+    Reader { info, bytes: move owned, levels: move levels, basic, pairs: move pairs }
+}
+
+pub fn Reader.header(r: Reader) -> Header { r.info }
+pub fn Reader.level_count(r: Reader) -> u64 { r.levels.len() }
+pub fn Reader.level_index(r: Reader, i: u64) -> Option<LevelIndex> { r.levels.get_cloned(i) }
+pub fn Reader.dfd_basic(r: Reader) -> Option<DfdBasic> { r.basic }
+pub fn Reader.key_values(r: Reader) -> Vec<(str, Vec<u8>)> { r.pairs.clone() }
+
+pub fn Reader.level_raw(r: Reader, i: u64) -> Option<[u8]> {
+    let .Some(l) = r.level_index(i) else { return .None }
+    .Some(r.bytes.view_of()[l.byte_offset..l.byte_offset+l.byte_length])
+}
+
+pub fn Reader.level_data(r: Reader, i: u64, max_uncompressed_bytes: u64) -> Vec<u8> fails { Error } {
+    let .Some(l) = r.level_index(i) else { fail .InvalidLevelIndex }
+    let size = l.uncompressed_byte_length
+    if size > max_uncompressed_bytes { fail .BoundsExceeded }
+    let start = l.byte_offset
+    match r.info.supercompression_scheme {
+        .None => r.bytes.slice(start, start + size),
+        .Zstandard => {
+            let raw = r.bytes.view_of()[start..start+l.byte_length]
+            let data = try { std.compress.zstd.decompress(raw, size)? } catch { _ => fail .DecompressFailed }
+            if data.len() != size { fail .DecompressFailed }
+            move data
+        },
+        _ => fail .UnsupportedSupercompression
+    }
+}

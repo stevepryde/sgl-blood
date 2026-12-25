@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: Zlib AND (MIT OR Apache-2.0)
+// Altered Blood implementation of MikkTSpace. See THIRD_PARTY_NOTICES.txt.
+namespace mikktspace
+
+@derive(Copy, Eq)
+pub struct TangentSpace { tangent: [f32; 3], sign: f32 }
+
+pub fn TangentSpace.encoded(ts: TangentSpace) -> [f32; 4] {
+    [ts.tangent[0], ts.tangent[1], ts.tangent[2], ts.sign]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0]-b[0], a[1]-b[1], a[2]-b[2]]
+}
+
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] { [a[0]*k, a[1]*k, a[2]*k] }
+
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let d = dot(v, v)
+    if d > 0.0 && d.is_finite() { scale(v, 1.0 / std.f32.sqrt(d)) } else { [0.0; 3] }
+}
+
+fn projected(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    unit(sub(v, scale(n, dot(n, v))))
+}
+
+@derive(Copy)
+struct Basis { s: [f32; 3], t: [f32; 3], positive: bool }
+
+// Only directions are needed. Dividing the two Jacobian numerators by
+// the absolute determinant would cancel during normalization.
+fn basis(p: [[f32; 3]], uv: [[f32; 2]], a: u64, b: u64, c: u64) -> Option<Basis> {
+    let e1 = sub(p[b], p[a])
+    let e2 = sub(p[c], p[a])
+    let area = cross(e1, e2)
+    if area == [0.0,0.0,0.0] { return .None }
+    let u1 = uv[b][0] - uv[a][0]
+    let v1 = uv[b][1] - uv[a][1]
+    let u2 = uv[c][0] - uv[a][0]
+    let v2 = uv[c][1] - uv[a][1]
+    let det = u1*v2 - v1*u2
+    if !det.is_finite() || det == 0.0 { return .None }
+    let sign = if det < 0.0 { -1.0f32 } else { 1.0f32 }
+    let s = scale(unit(sub(scale(e1, v2), scale(e2, v1))), sign)
+    let t = scale(unit(sub(scale(e2, u1), scale(e1, u2))), sign)
+    if dot(s,s) == 0.0 || dot(t,t) == 0.0 { return .None }
+    .Some(Basis { s, t, positive: det > 0.0 })
+}
+
+@derive(Copy)
+struct Corner {
+    s: [f32; 3] = [0.0; 3], t: [f32; 3] = [0.0; 3], angle: f32 = 0.0
+    positive: bool = false, visited: bool = false
+}
+
+fn corner(frame: Basis, n: [f32; 3], e1: [f32; 3], e2: [f32; 3]) -> Corner {
+    if dot(n,n) == 0.0 { return Corner {} }
+    let s = projected(frame.s, n)
+    let t = projected(frame.t, n)
+    let st = cross(s, t)
+    if dot(s,s) == 0.0 || dot(t,t) == 0.0 || dot(st,st) == 0.0 { return Corner {} }
+    let pe1 = projected(e1, n)
+    let pe2 = projected(e2, n)
+    if dot(pe1,pe1) == 0.0 || dot(pe2,pe2) == 0.0 { return Corner {} }
+    let cosine = dot(pe1, pe2)
+    let angle = std.f32.acos(std.num.clamp(cosine, -1.0, 1.0))
+    Corner { s, t, angle, positive: frame.positive }
+}
+
+// When both axes stay within 60 degrees of the first corner, no pair
+// can be antiparallel. At 180 degrees this whole fan needs just one sum.
+fn smooth_fan(corners: [Corner], fan: [u64]) -> bool {
+    let a = corners[fan[0]]
+    for j in fan {
+        let b = corners[j]
+        if dot(a.s, b.s) < 0.5 || dot(a.t, b.t) < 0.5 { return false }
+    }
+    true
+}
+
+// Each corner selects its own neighbors. Threshold membership is non-transitive.
+// Sum in face order so that equivalent subgroups get identical bits.
+fn average(corners: [Corner], fan: [u64], i: u64, n: [f32; 3], threshold: f32) -> Option<TangentSpace> {
+    let a = corners[i]
+    let s: [f32; 3] = [0.0; 3]
+    let t: [f32; 3] = [0.0; 3]
+    for j in fan {
+        let b = corners[j]
+        if i != j && (dot(a.s, b.s) <= threshold || dot(a.t, b.t) <= threshold) { continue }
+        for k in 0..3 {
+            s[k] += b.angle * b.s[k]
+            t[k] += b.angle * b.t[k]
+        }
+    }
+    let tangent = projected(s, n)
+    if dot(tangent, tangent) == 0.0 { return .None }
+    let sign = if a.positive { 1.0f32 } else { -1.0f32 }
+    .Some(TangentSpace { tangent, sign })
+}
+
+@derive(Copy, Eq, Hash)
+struct VertexKey { x: u32, y: u32, z: u32, nx: u32, ny: u32, nz: u32, u: u32, v: u32 }
+
+fn weld_vertex(mut weld: Map<VertexKey, u64>, i: u64, p: [f32; 3], n: [f32; 3], uv: [f32; 2]) -> u64 {
+    let key = VertexKey {
+        x: p[0].to_bits(), y: p[1].to_bits(), z: p[2].to_bits(),
+        nx: n[0].to_bits(), ny: n[1].to_bits(), nz: n[2].to_bits(),
+        u: uv[0].to_bits(), v: uv[1].to_bits()
+    }
+    if weld.lookup(key) is .Some(id) { return id }
+    weld.insert(key, i)
+    i
+}
+
+pub fn generate_triangles(positions: [[f32; 3]], normals: [[f32; 3]], uvs: [[f32; 2]],
+    indices: [u32], angular_threshold_deg: f32) -> Vec<Option<TangentSpace>> {
+    let out = Vec.with_capacity<Option<TangentSpace>>(indices.len)
+    for _ in 0..indices.len { out.push(.None) }
+    if !angular_threshold_deg.is_finite() || angular_threshold_deg < 0.0 || angular_threshold_deg > 180.0 {
+        return move out
+    }
+    let threshold = std.f32.cos(angular_threshold_deg * 0.01745329252)
+    let count = std.num.min(positions.len, std.num.min(normals.len, uvs.len))
+    let corners = Vec.with_capacity<Corner>(indices.len)
+    let edges = Vec.with_capacity<Edge>(indices.len)
+    let weld = Map.new<VertexKey, u64>()
+    for face in 0..indices.len/3 {
+        let base = face * 3
+        for _ in 0..3 { corners.push(Corner {}) }
+        let a = indices[base].to_u64()
+        let b = indices[base+1].to_u64()
+        let c = indices[base+2].to_u64()
+        if a >= count || b >= count || c >= count { continue }
+        let .Some(frame) = basis(positions, uvs, a, b, c) else { continue }
+        let ids: [u64; 3] = [0; 3]
+        for k in 0..3 {
+            let i = base + k
+            let v = indices[i].to_u64()
+            let p = positions[v]
+            let n = normals[v]
+            let uv = uvs[v]
+            ids[k] = weld_vertex(mut weld, i, p, n, uv)
+            let e1 = sub(positions[indices[base+(k+1)%3].to_u64()], p)
+            let e2 = sub(positions[indices[base+(k+2)%3].to_u64()], p)
+            corners[i] = corner(frame, unit(n), e1, e2)
+        }
+        for k in 0..3 {
+            let from = ids[k]
+            let to = ids[(k+1)%3]
+            edges.push(Edge { lo: std.num.min(from,to), hi: std.num.max(from,to),
+                forward: from < to, index: base+k })
+        }
+    }
+    let opposite = neighbors(move edges, corners.len())
+    let fan: Vec<u64> = []
+    for i in 0..corners.len() {
+        if corners[i].visited || corners[i].angle == 0.0 { continue }
+        fan.clear()
+        collect_fan(mut corners, opposite, i, mut fan)
+        fan.sort()
+        let n = unit(normals[indices[i].to_u64()])
+        if angular_threshold_deg == 180.0 && smooth_fan(corners, fan) {
+            let frame = average(corners, fan, i, n, threshold)
+            for j in fan { out[j] = frame }
+        } else {
+            for j in fan { out[j] = average(corners, fan, j, n, threshold) }
+        }
+    }
+    move out
+}
+
+pub fn generate_default(positions: [[f32; 3]], normals: [[f32; 3]], uvs: [[f32; 2]],
+    indices: [u32]) -> Vec<Option<TangentSpace>> {
+    generate_triangles(positions, normals, uvs, indices, 180.0)
+}
