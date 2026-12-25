@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+@derive(Copy)
+pub struct Reverb { wet: f32 = 0.0, decay: f32 = 0.5, damping: f32 = 0.5, predelay: f32 = 0.0 }
+pub const Reverb.OFF: Reverb = Reverb {}
+pub const Reverb.SMALL_ROOM: Reverb = Reverb { wet: 0.25, decay: 0.45, damping: 0.65, predelay: 0.008 }
+pub const Reverb.HALL: Reverb = Reverb { wet: 0.4, decay: 1.6, damping: 0.4, predelay: 0.025 }
+pub const Reverb.CAVERN: Reverb = Reverb { wet: 0.55, decay: 3.4, damping: 0.25, predelay: 0.06 }
+
+pub fn Reverb.sanitized(r: Reverb) -> Reverb {
+    Reverb {
+        wet: unit(r.wet), decay: std.num.clamp(positive(r.decay), 0.1, 10.0),
+        damping: if r.damping.is_finite() { unit(r.damping) } else { 0.5 },
+        predelay: std.num.min(positive(r.predelay), 0.25)
+    }
+}
+
+@derive(Copy)
+struct Ramp { value: f32 = 0.0, target: f32 = 0.0, step: f32 = 0.0, left: u64 = 0 }
+fn Ramp.set(mut r: Ramp, x: f32, frames: u64) {
+    if frames == 0 { r.value = x } else if r.target == x { return }
+    r.target = x
+    r.left = frames
+    if frames > 0 { r.step = (x - r.value) / frames.to_f32() }
+}
+fn Ramp.next(mut r: Ramp) -> f32 {
+    if r.left > 0 {
+        r.left -= 1
+        r.value = if r.left == 0 { r.target } else { r.value + r.step }
+    }
+    r.value
+}
+
+priv const LENGTHS: [u64; 12] = [1116,1188,1277,1356,1422,1491,1557,1617,556,441,341,225]
+@derive(Copy)
+struct Line {
+    start: u64 = 0, end: u64 = 0, cursor: u64 = 0
+    store: f32 = 0.0, feedback: Ramp = Ramp {}
+}
+pub struct StereoReverb {
+    priv rate: u32 = 0
+    priv lines: [Line; 24] = [Line {}; 24]
+    priv buffer: Vec<f32> = []
+    priv delay: Vec<f32> = []
+    priv write: u64 = 0
+    priv tap: u64 = 0
+    priv old: u64 = 0
+    priv fade: Ramp = Ramp {}
+    priv damp: Ramp = Ramp {}
+    priv wet: Ramp = Ramp {}
+    priv active: bool = false
+    priv quiet: u64 = 0
+}
+
+pub fn StereoReverb.new(sample_rate: u32, room: Reverb) -> StereoReverb {
+    let rate = std.num.max(sample_rate, 1)
+    let r = StereoReverb { rate, delay: Vec.filled((rate.to_u64()+2)/4+1, 0.0f32) }
+    let start = 0u64
+    for i in 0..24u64 {
+        let length = LENGTHS[i%12] + i/12 * 23
+        let end = start + std.num.max(1u64, (length * rate.to_u64() + 22050) / 44100)
+        r.lines[i] = Line { start, end, cursor: start }
+        start = end
+    }
+    r.buffer = Vec.filled(start, 0.0f32)
+    r.set(room)
+    move r
+}
+
+pub fn StereoReverb.set(mut r: StereoReverb, room: Reverb) {
+    let p = room.sanitized()
+    let frames = if r.active { ramp_frames(r.rate) } else { 0u64 }
+    let tap = std.f32.round(p.predelay * r.rate.to_f32()).to_u64()
+    if tap != r.tap {
+        r.old = r.tap
+        r.tap = tap
+        r.fade.set(0.0, 0)
+        r.fade.set(1.0, frames)
+    }
+    r.wet.set(p.wet, frames)
+    r.damp.set(p.damping * 0.4, frames)
+    for i in 0..24u64 {
+        if i%12 >= 8 { continue }
+        let len = r.lines[i].end - r.lines[i].start
+        let feedback = std.f32.pow(10.0, -3.0 * len.to_f32() / r.rate.to_f32() / p.decay)
+        r.lines[i].feedback.set(std.num.min(feedback, 0.995), frames)
+    }
+}
+
+priv fn StereoReverb.clear(mut r: StereoReverb) {
+    for x in mut r.buffer { x = 0.0 }
+    for x in mut r.delay { x = 0.0 }
+    for i in 0..24 { r.lines[i].store = 0.0 }
+    r.active = false
+    r.quiet = 0
+}
+
+/// Jezar's Freeverb network. The input is the mean of the stereo sends.
+pub fn StereoReverb.process(mut r: StereoReverb, send_mono: f32) -> (f32, f32) {
+    // Leave headroom for feedback, allpass sums and squared tail energy.
+    let input = if send_mono.is_finite() && send_mono.abs() <= 1e12 { send_mono } else { 0.0 }
+    let wet = r.wet.next()
+    if wet == 0.0 && r.wet.target == 0.0 {
+        if r.active { r.clear() }
+        return (0.0, 0.0)
+    }
+    if !r.active && input == 0.0 { return (0.0, 0.0) }
+    r.active = true
+    let len = r.delay.len()
+    r.delay[r.write] = input * 0.03
+    let x = r.delay[(r.write + len - r.tap) % len]
+    if r.fade.left > 0 {
+        let old = r.delay[(r.write + len - r.old) % len]
+        x = old + (x - old) * r.fade.next()
+    }
+    r.write = (r.write + 1) % len
+    let damp = r.damp.next()
+    let tail: [f32; 2] = [0.0; 2]
+    let energy = x*x
+    for ch in 0..2u64 {
+        let sum = 0.0f32
+        for j in 0..12u64 {
+            let i = ch*12+j
+            let at = r.lines[i].cursor
+            let y = r.buffer[at]
+            if j < 8 {
+                let store = y + damp * (r.lines[i].store - y)
+                r.lines[i].store = if store.abs() < 1e-20 { 0.0 } else { store }
+                r.buffer[at] = x + r.lines[i].store * r.lines[i].feedback.next()
+                energy += y*y
+                sum += y
+            } else {
+                r.buffer[at] = sum + y * 0.5
+                sum = y - sum
+            }
+            r.lines[i].cursor = if at+1 == r.lines[i].end { r.lines[i].start } else { at+1 }
+        }
+        energy += sum*sum
+        tail[ch] = sum * wet * 3.0
+    }
+    if input == 0.0 && energy < 1e-10 {
+        r.quiet += 1
+        if r.quiet > r.rate.to_u64()/2 { r.clear() }
+    } else { r.quiet = 0 }
+    (tail[0], tail[1])
+}
+
+pub fn impulse_response(reverb: Reverb, sample_rate: u32) -> (Vec<f32>, Vec<f32>) {
+    let room = reverb.sanitized()
+    room.wet = 1.0
+    let r = StereoReverb.new(sample_rate, room)
+    let n = std.f32.ceil(std.num.min(room.predelay + 1.1 * room.decay, 6.0) * sample_rate.to_f32()).to_u64()
+    let left = Vec.with_capacity<f32>(n)
+    let right = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let (a,b) = r.process(if i == 0 { 1.0 } else { 0.0 })
+        left.push(a)
+        right.push(b)
+    }
+    (move left, move right)
+}

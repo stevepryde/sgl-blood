@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+test "WAV playback keeps stereo and limiter recovers after a linked peak" {
+    let e = AudioEngine.offline(48000)
+    let clip = e.load_clip("chord", wave(1,2,16,[0,64,0,224]))
+    let state = EmitterState { clip, playing: true, looping: true }
+    e.sync_emitter(0, state)
+    let out: [f32; 512] = [0.0; 512]
+    e.render_frames(mut out)
+    assert out[510] == 0.5 && out[511] == -0.25
+    for i in 1..10 { e.sync_emitter(i, state) }
+    e.render_frames(mut out)
+    for x in out { assert x.abs() <= 1.0 }
+    assert out[510] == 1.0 && out[511] == -0.5
+    e.retain_emitters_by { id => id == 0 }
+    e.render_frames(mut out)
+    assert out[0] > 0.99 && out[478] < 0.15 && out[510] > out[478]
+    for i in 0..50 { e.render_frames(mut out) }
+    assert out[510] > 0.49
+}
+
+priv fn filtered_energy(hz: f32) -> f32 fails { PcmError } {
+    let e = AudioEngine.offline(48000)
+    let input: [f32; 480] = [0.0; 480]
+    for i in 0..480 { input[i] = std.f32.sin(6.2831853*hz*i.to_f32()/48000.0) }
+    let clip = e.load_pcm("sine",input,.Mono,48000)?
+    e.sync_emitter(1,EmitterState { clip, playing: true, looping: true, occlusion: 1.0 })
+    let out: [f32; 960] = [0.0; 960]
+    e.render_frames(mut out)
+    e.render_frames(mut out)
+    energy(out)
+}
+test "Butterworth passes 100 Hz and rejects 4 kHz at full occlusion" {
+    let low = filtered_energy(100.0)?
+    assert low > 450.0 && low < 490.0
+    assert filtered_energy(4000.0)? < low*0.0002
+}
+
+test "region selection isolates loop interpolation and pitch scales the source rate" {
+    let e = AudioEngine.offline(48000)
+    let clip = e.load_pcm("loop",[-1.0,0.0,0.5,1.0],.Mono,12000)?
+    let state = EmitterState { clip, playing: true, looping: true, pitch: 2.0, start_phase: -0.5, r#region: .Some(ClipRegion.from_frames(1,3,12000)) }
+    e.sync_emitter(1,state)
+    let out: [f32; 480] = [0.0; 480]
+    e.render_frames(mut out)
+    e.render_frames(mut out)
+    assert out[0] == 0.5 && out[2] == 0.25 && out[4] == 0.0 && out[6] == 0.25
+    state.region = .Some(ClipRegion.from_frames(0,1,12000))
+    e.sync_emitter(1,state)
+    e.render_frames(mut out)
+    assert out[478] == -1.0
+    state.pitch = std.f32.NAN
+    e.sync_emitter(1,state)
+    e.render_frames(mut out)
+    e.render_frames(mut out)
+    assert energy(out) == 0.0
+}
+
+test "wet tail survives the last dry frame" {
+    let e = AudioEngine.offline(48000)
+    e.set_reverb(Reverb.SMALL_ROOM)
+    let clip = e.load_pcm("pulse",[1.0],.Mono,48000)?
+    assert e.play_oneshot_with(clip, Oneshot { reverb: 1.0 })
+    let out: [f32; 1024] = [0.0; 1024]
+    e.render_frames(mut out)
+    e.update(0.01)
+    e.render_frames(mut out)
+    assert energy(out) == 0.0
+    e.render_frames(mut out)
+    e.render_frames(mut out)
+    assert energy(out) > 0.0
+}
+
+test "binaural impulse reaches the near ear first and render allocates nothing" {
+    let e = AudioEngine.offline(48000)
+    let samples = Vec.filled(512,0.0f32)
+    samples[300] = 1.0
+    let clip = e.load_pcm("pulse",samples,.Mono,48000)?
+    e.set_spatialization(.Binaural)
+    e.set_reverb(Reverb.HALL)
+    e.sync_emitter(1, EmitterState { clip, playing: true, looping: true, reverb: 0.5, position: .Some(math.Vec3.X), range: 100.0 })
+    let out: [f32; 1024] = [0.0; 1024]
+    let before = std.perf.heap_allocs()
+    e.render_frames(mut out)
+    assert std.perf.heap_allocs() == before
+    let left = 512u64
+    let right = 512u64
+    for i in 0..512u64 {
+        if out[2*i].abs() > 0.01 { left = std.num.min(left,i) }
+        if out[2*i+1].abs() > 0.01 { right = std.num.min(right,i) }
+    }
+    assert right >= 300 && right < 330 && left > right+25 && left < right+40
+    e.set_spatialization(.Stereo)
+    e.render_frames(mut out)
+    assert out[601] > 0.95 && out[600].abs() < 0.001
+}
+
+test "pitch limits bound the duration of finite one-shots" {
+    let e = AudioEngine.offline(48000)
+    let clip = e.load_pcm("pulse", Vec.filled(32, 1.0f32), .Mono, 48000)?
+    let out: [f32; 1028] = [0.0; 1028]
+    assert e.play_oneshot_with(clip, Oneshot { pitch: 64.0 })
+    e.render_frames(mut out)
+    assert out[2] > 0.0 && out[4] == 0.0
+    assert e.play_oneshot_with(clip, Oneshot { pitch: 0.001 })
+    e.render_frames(mut out)
+    assert out[1022] == 1.0 && out[1024] == 0.0
+}
+
+test "one-frame binaural impulse drains the delayed far ear across buffers" {
+    let e = AudioEngine.offline(48000)
+    e.set_spatialization(.Binaural)
+    let clip = e.load_pcm("pulse",[1.0],.Mono,48000)?
+    assert e.play_oneshot_with(clip,Oneshot { spatial: .Some((math.Vec3.X,100.0)) })
+    let first: [f32; 2] = [0.0; 2]
+    e.render_frames(mut first)
+    e.update(0.0)
+    let out: [f32; 256] = [0.0; 256]
+    let before = std.perf.heap_allocs()
+    e.render_frames(mut out)
+    assert std.perf.heap_allocs() == before
+    let far = 0.0f32
+    for i in 30..110 { far += out[2*i].abs() }
+    assert far > 0.0001
+    e.render_frames(mut out)
+    assert energy(out) == 0.0
+}
+
+test "first zero direction prepares a front response without reset" {
+    let set = HrtfSet.new(48000)
+    let ears = BinauralFilter.new(set)
+    ears.aim(set,math.Vec3.ZERO,false)
+    let total = 0.0f32
+    for i in 0..128 {
+        let (l,r) = ears.process(if i == 0 { 1.0 } else { 0.0 })
+        total += l.abs()+r.abs()
+    }
+    assert total > 0.0
+}
+
+test "extreme sends cannot silence later dry playback or poison feedback" {
+    let e = AudioEngine.offline(48000)
+    e.set_reverb(Reverb.SMALL_ROOM)
+    let clip = e.load_pcm("loud",Vec.filled(480,1.0f32),.Mono,48000)?
+    assert e.play_oneshot_with(clip,Oneshot { volume: 2e38, reverb: 1.0 })
+    let out: [f32; 960] = [0.0; 960]
+    e.render_frames(mut out)
+    let _ = e.mixer.room.process(std.f32.NAN)
+    let tone = e.load_pcm("normal",[0.5],.Mono,48000)?
+    e.sync_emitter(1,EmitterState { clip: tone, playing: true, looping: true })
+    for i in 0..30 {
+        e.render_frames(mut out)
+        for x in out { assert x.is_finite() }
+        if i >= 4 { for x in out { assert x > 0.25 && x <= 0.5 } }
+    }
+}
+
+test "opening the lowpass blends to dry even at Nyquist" {
+    let e = AudioEngine.offline(48000)
+    let clip = e.load_pcm("high",[0.5,-0.5],.Mono,48000)?
+    let state = EmitterState { clip, playing: true, looping: true, occlusion: 1.0 }
+    e.sync_emitter(1,state)
+    let out: [f32; 480] = [0.0; 480]
+    for i in 0..3 { e.render_frames(mut out) }
+    state.occlusion = 0.0
+    e.sync_emitter(1,state)
+    e.render_frames(mut out)
+    assert out[478] == -0.5
+    for i in 1..240 { assert (out[2*i]+out[2*i-2]).abs() < 0.01 }
+}

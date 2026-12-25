@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+@derive(Show)
+pub enum Error { DeviceOpen(str) }
+
+@derive(Copy, Eq, Hash)
+pub struct ClipId { priv raw: u64 = 0 }
+pub const ClipId.NONE: ClipId = ClipId {}
+pub fn ClipId.is_none(id: ClipId) -> bool { id.raw == 0 }
+
+@derive(Copy, Eq)
+pub enum Bus { Sfx, Ambience, Music, Ui }
+fn Bus.index(b: Bus) -> u64 { match b { .Sfx => 0, .Ambience => 1, .Music => 2, .Ui => 3 } }
+
+pub struct EmitterState {
+    clip: ClipId = ClipId.NONE
+    position: Option<math.Vec3> = .None
+    range: f32 = 0.0
+    volume: f32 = 1.0
+    bus: Bus = .Sfx
+    pitch: f32 = 1.0
+    start_phase: f32 = 0.0
+    r#region: Option<ClipRegion> = .None
+    occlusion: f32 = 0.0
+    air_absorption: f32 = 0.0
+    reverb: f32 = 0.0
+    playing: bool = false
+    looping: bool = false
+}
+pub struct Oneshot {
+    volume: f32 = 1.0
+    spatial: Option<(math.Vec3, f32)> = .None
+    bus: Bus = .Sfx
+    pitch: f32 = 1.0
+    start_phase: f32 = 0.0
+    r#region: Option<ClipRegion> = .None
+    occlusion: f32 = 0.0
+    air_absorption: f32 = 0.0
+    reverb: f32 = 0.0
+}
+
+@derive(Copy)
+struct Level { volume: f32 = 1.0, muted: bool = false, paused: bool = false }
+struct Controls {
+    listener: Listener3d = Listener3d {}
+    master: Level = Level {}
+    buses: [Level; 4] = [Level {}; 4]
+    mode: Spatialization = .Stereo
+    room: Reverb = Reverb.OFF
+}
+pub struct AudioEngine {
+    priv ids: Map<str, ClipId> = Map.new()
+    priv slots: Vec<Option<u64>> = []
+    priv controls: Controls = Controls {}
+    priv mixer: AudioMixer = AudioMixer {}
+}
+pub fn AudioEngine.headless() -> AudioEngine { AudioEngine {} }
+pub fn AudioEngine.offline(sample_rate: u32) -> AudioEngine {
+    assert sample_rate > 0
+    AudioEngine { mixer: AudioMixer {
+        rate: sample_rate, room: StereoReverb.new(sample_rate, Reverb.OFF),
+        release: std.f64.exp(-20.0/sample_rate.to_f64())
+    } }
+}
+pub fn AudioEngine.is_headless(e: AudioEngine) -> bool { e.mixer.rate == 0 }
+pub fn AudioEngine.sample_rate(e: AudioEngine) -> u32 { e.mixer.rate }
+pub fn AudioEngine.render_frames(mut e: AudioEngine, mut out: [f32]) { e.mixer.render_frames(mut out) }
+
+priv fn AudioEngine.slot(e: AudioEngine, id: ClipId) -> Option<u64> {
+    if id.raw == 0 || id.raw > e.slots.len() { return .None }
+    e.slots[id.raw-1]
+}
+pub fn AudioEngine.clip_id(e: AudioEngine, name: str) -> Option<ClipId> {
+    let .Some(id) = e.ids.lookup(name) else { return .None }
+    if e.slot(id).is_some() { .Some(id) } else { .None }
+}
+pub fn AudioEngine.has_clip(e: AudioEngine, name: str) -> bool { e.clip_id(name).is_some() }
+
+priv fn AudioMixer.reap(mut m: AudioMixer) {
+    m.voices.retain { v => v.emitter.is_some() || !v.done }
+    for i in 0..m.banks.len() {
+        if m.banks[i].current || m.banks[i].frames == 0 { continue }
+        let live = for v in m.voices { if !v.done && v.bank == i { break true } } else { false }
+        if !live { m.banks[i] = Bank {} }
+    }
+}
+
+fn AudioEngine.register(mut e: AudioEngine, name: str, move pcm: DecodedPcm, frames: u64) -> ClipId {
+    let id = e.ids.lookup(name) ?? ClipId.NONE
+    if id.is_none() {
+        id = ClipId { raw: e.slots.len()+1 }
+        e.ids.insert(name.clone(), id)
+        e.slots.push(.None)
+    }
+    if e.slot(id) is .Some(old) { e.mixer.banks[old].current = false }
+    e.mixer.reap()
+    let index = e.mixer.banks.len()
+    for i in 0..index {
+        if !e.mixer.banks[i].current && e.mixer.banks[i].frames == 0 { index = i; break }
+    }
+    let bank = Bank { current: true, frames, pcm: move pcm }
+    if e.is_headless() { bank.pcm.samples = [] }
+    if index == e.mixer.banks.len() { e.mixer.banks.push(move bank) }
+    else { e.mixer.banks[index] = move bank }
+    e.slots[id.raw-1] = .Some(index)
+    let count = e.mixer.voices.len()
+    for i in 0..count {
+        if e.mixer.voices[i].emitter.is_some() && e.mixer.voices[i].state.clip == id {
+            let next = e.mixer.restart(i)
+            e.mixer.voices[next].start(index, e.mixer.banks)
+            e.mixer.voices[next].refresh(e.controls, e.mixer.rate, e.mixer.hrtf, true)
+        }
+    }
+    id
+}
+pub fn AudioEngine.load_pcm(mut e: AudioEngine, name: str, samples: [f32], channels: PcmChannels, rate: u32) -> ClipId fails { PcmError } {
+    let frames = validate_pcm(samples, channels, rate)?
+    let pcm = DecodedPcm { channels, rate }
+    if !e.is_headless() { pcm.samples = samples.to_vec() }
+    e.register(name, move pcm, frames)
+}
+pub fn AudioEngine.load_clip(mut e: AudioEngine, name: str, bytes: [u8]) -> ClipId {
+    let pcm = decode_wav(bytes) ?? DecodedPcm {}
+    let frames = pcm.samples.len()/pcm.channels.count()
+    e.register(name, move pcm, frames)
+}
+pub fn AudioEngine.remove_clip(mut e: AudioEngine, name: str) {
+    let .Some(id) = e.clip_id(name) else { return }
+    let .Some(index) = e.slot(id) else { return }
+    e.slots[id.raw-1] = .None
+    e.mixer.banks[index].current = false
+    for v in mut e.mixer.voices { if v.state.clip == id { v.done = true } }
+    e.mixer.reap()
+}
+
+priv fn AudioEngine.refresh(mut e: AudioEngine) {
+    for v in mut e.mixer.voices { v.refresh(e.controls, e.mixer.rate, e.mixer.hrtf, false) }
+}
+pub fn AudioEngine.set_listener(mut e: AudioEngine, listener: Listener3d) { e.controls.listener = listener }
+pub fn AudioEngine.listener(e: AudioEngine) -> Listener3d { e.controls.listener }
+pub fn AudioEngine.set_master_volume(mut e: AudioEngine, volume: f32) { e.controls.master.volume = positive(volume); e.refresh() }
+pub fn AudioEngine.set_muted(mut e: AudioEngine, muted: bool) { e.controls.master.muted = muted; e.refresh() }
+pub fn AudioEngine.set_paused(mut e: AudioEngine, paused: bool) { e.controls.master.paused = paused; e.refresh() }
+pub fn AudioEngine.set_bus_volume(mut e: AudioEngine, bus: Bus, volume: f32) { e.controls.buses[bus.index()].volume = positive(volume); e.refresh() }
+pub fn AudioEngine.set_bus_muted(mut e: AudioEngine, bus: Bus, muted: bool) { e.controls.buses[bus.index()].muted = muted; e.refresh() }
+pub fn AudioEngine.set_bus_paused(mut e: AudioEngine, bus: Bus, paused: bool) { e.controls.buses[bus.index()].paused = paused; e.refresh() }
+pub fn AudioEngine.bus_volume(e: AudioEngine, bus: Bus) -> f32 { e.controls.buses[bus.index()].volume }
+pub fn AudioEngine.is_bus_muted(e: AudioEngine, bus: Bus) -> bool { e.controls.buses[bus.index()].muted }
+pub fn AudioEngine.is_bus_paused(e: AudioEngine, bus: Bus) -> bool { e.controls.buses[bus.index()].paused }
+pub fn AudioEngine.set_reverb(mut e: AudioEngine, room: Reverb) {
+    e.controls.room = room.sanitized()
+    if !e.is_headless() { e.mixer.room.set(e.controls.room) }
+}
+pub fn AudioEngine.reverb(e: AudioEngine) -> Reverb { e.controls.room }
+pub fn AudioEngine.set_spatialization(mut e: AudioEngine, mode: Spatialization) {
+    e.controls.mode = mode
+    if mode == .Binaural && !e.is_headless() && e.mixer.hrtf.taps == 0 { e.mixer.hrtf = HrtfSet.new(e.mixer.rate) }
+    e.refresh()
+}
+pub fn AudioEngine.spatialization(e: AudioEngine) -> Spatialization { e.controls.mode }
+
+priv fn AudioEngine.find(e: AudioEngine, id: u64) -> Option<u64> {
+    for i in 0..e.mixer.voices.len() {
+        if e.mixer.voices[i].emitter == .Some(id) { return .Some(i) }
+    }
+    .None
+}
+priv fn AudioMixer.restart(mut m: AudioMixer, i: u64) -> u64 {
+    if m.rate == 0 || m.voices[i].done || !m.voices[i].rendered { return i }
+    let replacement = Voice { emitter: m.voices[i].emitter, state: m.voices[i].state.clone() }
+    m.voices[i].stop(m.rate)
+    m.voices.push(move replacement)
+    m.voices.len()-1
+}
+pub fn AudioEngine.sync_emitter(mut e: AudioEngine, id: u64, state: EmitterState) {
+    let index = e.find(id) ?? e.mixer.voices.len()
+    let restart = true
+    if index == e.mixer.voices.len() { e.mixer.voices.push(Voice { emitter: .Some(id) }) }
+    else {
+        let prev = e.mixer.voices[index].state
+        restart = prev.playing != state.playing || prev.clip != state.clip || prev.looping != state.looping || prev.region != state.region
+        if restart { index = e.mixer.restart(index) }
+    }
+    let bank = e.slot(state.clip) ?? e.mixer.banks.len()
+    e.mixer.voices[index].state = state.clone()
+    if restart { e.mixer.voices[index].start(bank, e.mixer.banks) }
+    e.mixer.voices[index].refresh(e.controls, e.mixer.rate, e.mixer.hrtf, restart)
+}
+pub fn AudioEngine.remove_emitter(mut e: AudioEngine, id: u64) {
+    if e.find(id) is .Some(i) { e.mixer.voices[i].stop(e.mixer.rate) }
+    e.mixer.reap()
+}
+pub fn AudioEngine.retain_emitters_by(mut e: AudioEngine, keep: u64 -> bool) {
+    for v in mut e.mixer.voices {
+        if v.emitter is .Some(id) { if !keep(id) { v.stop(e.mixer.rate) } }
+    }
+    e.mixer.reap()
+}
+pub fn AudioEngine.emitter_mix(e: AudioEngine, id: u64) -> Option<SpatialMix> {
+    let .Some(i) = e.find(id) else { return .None }
+    .Some(e.mixer.voices[i].mix)
+}
+pub fn AudioEngine.emitter_cutoff_hz(e: AudioEngine, id: u64) -> Option<f32> {
+    let .Some(i) = e.find(id) else { return .None }
+    .Some(e.mixer.voices[i].cutoff)
+}
+pub fn AudioEngine.emitter_reverb(e: AudioEngine, id: u64) -> Option<f32> {
+    let .Some(i) = e.find(id) else { return .None }
+    let bus = e.controls.buses[e.mixer.voices[i].state.bus.index()]
+    if bus.paused || bus.muted || e.controls.master.paused || e.controls.master.muted { return .Some(0.0) }
+    .Some(unit(e.mixer.voices[i].state.reverb) * e.controls.room.wet)
+}
+
+pub fn AudioEngine.play_oneshot(mut e: AudioEngine, clip: ClipId, volume: f32) -> bool {
+    e.play_oneshot_with(clip, Oneshot { volume })
+}
+pub fn AudioEngine.play_oneshot_with(mut e: AudioEngine, clip: ClipId, options: Oneshot) -> bool {
+    let .Some(bank) = e.slot(clip) else { return false }
+    let state = EmitterState {
+        clip, playing: true, volume: options.volume, bus: options.bus, pitch: options.pitch,
+        start_phase: options.start_phase, r#region: options.region, occlusion: options.occlusion,
+        air_absorption: options.air_absorption, reverb: options.reverb
+    }
+    if options.spatial is .Some((pos,range)) { state.position = .Some(pos); state.range = range }
+    let v = Voice { state: move state }
+    v.start(bank, e.mixer.banks)
+    if v.done { return false }
+    v.refresh(e.controls, e.mixer.rate, e.mixer.hrtf, true)
+    e.mixer.reap()
+    let count = 0u64
+    let quiet = 0u64
+    for i in 0..e.mixer.voices.len() {
+        if e.mixer.voices[i].emitter.is_some() || e.mixer.voices[i].stopping { continue }
+        if count == 0 || e.mixer.voices[i].mix.gain < e.mixer.voices[quiet].mix.gain { quiet = i }
+        count += 1
+    }
+    if count == 64 {
+        if v.mix.gain <= e.mixer.voices[quiet].mix.gain { return false }
+        e.mixer.voices[quiet].stop(e.mixer.rate)
+        if e.mixer.voices[quiet].done { e.mixer.voices[quiet] = move v; return true }
+    }
+    e.mixer.voices.push(move v)
+    true
+}
+
+pub fn AudioEngine.update(mut e: AudioEngine, dt_secs: f32) {
+    e.refresh()
+    if e.is_headless() {
+        for v in mut e.mixer.voices {
+            if !v.done && !v.held { v.advance(positive(dt_secs).to_f64()*e.mixer.banks[v.bank].pcm.rate.to_f64()) }
+        }
+    }
+    e.mixer.reap()
+}

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+// KEMAR diffuse-field, minimum-phase responses. The right hemisphere is
+// stored at 10-degree elevation intervals from -40 through +90 degrees.
+priv const ROWS: [u64; 14] = [56,60,72,72,72,72,72,60,56,45,36,24,12,1]
+priv const HEAD_RADIUS_M: f64 = 0.0875
+priv const SPEED_OF_SOUND_M_S: f64 = 343.0
+priv const PI: f64 = 3.141592653589793
+pub struct HrtfSet {
+    taps: u64 = 0
+    priv rate: u32 = 0
+    priv starts: [u64; 14] = [0; 14]
+    priv data: Vec<f32> = []
+}
+
+priv fn kernel(x: f64, width: f64, cutoff: f64, ratio: f64) -> f64 {
+    if x.abs() >= width { return 0.0 }
+    let phase = PI * x / width
+    let window = 0.42 + 0.5 * std.f64.cos(phase) + 0.08 * std.f64.cos(2.0 * phase)
+    let a = PI * cutoff * x
+    let sinc = if a.abs() < 1e-9 { 1.0 } else { std.f64.sin(a) / a }
+    ratio * cutoff * window * sinc
+}
+
+pub fn HrtfSet.new(sample_rate: u32) -> HrtfSet {
+    assert sample_rate > 0
+    let raw = std.enc.base64_decode_vec(KEMAR, .Standard) ?? Vec.new<u8>()
+    let set = HrtfSet { rate: sample_rate }
+    let positions = 0u64
+    for i in 0..14 {
+        set.starts[i] = positions
+        positions += ROWS[i]/2 + 1
+    }
+    assert raw.len() == positions * 2 * 64 * 4
+    let ratio = 44100.0 / sample_rate.to_f64()
+    let cutoff = std.num.min(1.0f64, 1.0 / ratio)
+    let width = 16.0 / cutoff
+    let lead = if sample_rate == 44100 { 0.0 } else { width }
+    set.taps = std.f64.ceil((64.0 + lead) / ratio).to_u64()
+    set.data = Vec.with_capacity<f32>(positions * 2 * set.taps)
+    // Share the Blackman-windowed sinc weights across all 736 responses.
+    let weights = Vec.with_capacity<f64>(set.taps * 64)
+    for n in 0..set.taps {
+        for k in 0..64u64 { weights.push(kernel(n.to_f64()*ratio - lead - k.to_f64(), width, cutoff, ratio)) }
+    }
+    let input: [f64; 64] = [0.0; 64]
+    for i in 0..positions*2 {
+        for k in 0..64u64 { input[k] = std.f32.from_bits(std.bytes.load_u32_le(raw, (i*64+k)*4)).to_f64() }
+        for n in 0..set.taps {
+            let sum = 0.0f64
+            for k in 0..64u64 { sum += input[k] * weights[n*64+k] }
+            set.data.push(sum.to_f32())
+        }
+    }
+    move set
+}
+
+/// Bilinear interpolation in degrees. Delay values are in output frames.
+pub fn HrtfSet.response(s: HrtfSet, azimuth: f32, elevation: f32, mut left: [f32], mut right: [f32]) -> [f32; 2] {
+    assert left.len == s.taps && right.len == s.taps
+    for i in 0..s.taps { left[i] = 0.0; right[i] = 0.0 }
+    let el = std.num.clamp(elevation, -40.0, 90.0)
+    let height = (el + 40.0) / 10.0
+    let lower = height.to_u64()
+    let turn = azimuth / 360.0
+    let fraction = turn - std.f32.floor(turn)
+    for row in lower..std.num.min(lower+2, 14) {
+        let vertical = 1.0 - (height - row.to_f32()).abs()
+        let count = ROWS[row]
+        let at = fraction * count.to_f32()
+        let first = at.to_u64()
+        for j in first..first+2 {
+            let weight = vertical * (1.0 - (at - j.to_f32()).abs())
+            if weight <= 0.0 { continue }
+            let index = j % count
+            let pos = std.num.min(index, count-index)
+            let base = (s.starts[row] + pos) * 2 * s.taps
+            let a = if pos == index { base } else { base + s.taps }
+            let b = if pos == index { base + s.taps } else { base }
+            for k in 0..s.taps {
+                left[k] += weight * s.data[a+k]
+                right[k] += weight * s.data[b+k]
+            }
+        }
+    }
+    let lateral = std.f64.sin(azimuth.to_f64()*PI/180.0) * std.f64.cos(el.to_f64()*PI/180.0)
+    let x = std.num.min(lateral.abs(), 1.0)
+    let delay = (HEAD_RADIUS_M / SPEED_OF_SOUND_M_S * (std.f64.asin(x) + x) * s.rate.to_f64()).to_f32()
+    if lateral > 0.0 { [delay, 0.0] } else { [0.0, delay] }
+}
+
+struct Ear {
+    response: Vec<f32> = []
+    target: Vec<f32> = []
+    history: Vec<f32> = []
+    delay: Ramp = Ramp {}
+}
+priv fn Ear.new(n: u64) -> Ear {
+    Ear { response: Vec.filled(n, 0.0f32), target: Vec.filled(n, 0.0f32), history: Vec.filled(2*n, 0.0f32) }
+}
+priv fn Ear.filter(mut e: Ear, input: [f32], at: u64, cursor: u64, left: u64) -> f32 {
+    let delay = e.delay.next()
+    let whole = delay.to_u64()
+    let i = (at + input.len - whole) % input.len
+    let older = input[(i+input.len-1)%input.len]
+    let sample = input[i] + (older - input[i]) * (delay - whole.to_f32())
+    let n = e.response.len()
+    e.history[cursor] = sample
+    e.history[cursor+n] = sample
+    let sum = 0.0f32
+    for k in 0..n {
+        if left > 0 { e.response[k] += (e.target[k] - e.response[k]) / left.to_f32() }
+        sum += e.response[k] * e.history[cursor+k]
+    }
+    sum
+}
+
+pub struct BinauralFilter {
+    priv input: Vec<f32> = []
+    priv left: Ear = Ear {}
+    priv right: Ear = Ear {}
+    priv at: u64 = 0
+    priv cursor: u64 = 0
+    priv remaining: u64 = 0
+    priv initialized: bool = false
+    priv direction: math.Vec3 = math.Vec3.ZERO
+}
+pub fn BinauralFilter.new(s: HrtfSet) -> BinauralFilter {
+    BinauralFilter { input: Vec.filled(s.rate.to_u64()/1000 + 3, 0.0f32), left: Ear.new(s.taps), right: Ear.new(s.taps) }
+}
+pub fn BinauralFilter.aim(mut f: BinauralFilter, s: HrtfSet, direction: math.Vec3, reset: bool) {
+    if f.initialized && !reset && f.direction.sub(direction).length_sq() == 0.0 { return }
+    f.initialized = true
+    f.direction = direction
+    let dir = direction.try_normalize() ?? math.Vec3.NEG_Z
+    let az = std.f32.atan2(dir.x, -dir.z) * 57.2957795
+    let el = std.f32.asin(std.num.clamp(dir.y, -1.0, 1.0)) * 57.2957795
+    let delays = s.response(az, el, mut f.left.target, mut f.right.target)
+    if reset {
+        for x in mut f.input { x = 0.0 }
+        for x in mut f.left.history { x = 0.0 }
+        for x in mut f.right.history { x = 0.0 }
+        for k in 0..s.taps {
+            f.left.response[k] = f.left.target[k]
+            f.right.response[k] = f.right.target[k]
+        }
+        f.remaining = 0
+        f.left.delay.set(delays[0], 0)
+        f.right.delay.set(delays[1], 0)
+    } else {
+        f.remaining = ramp_frames(s.rate)
+        f.left.delay.set(delays[0], f.remaining)
+        f.right.delay.set(delays[1], f.remaining)
+    }
+}
+pub fn BinauralFilter.process(mut f: BinauralFilter, sample: f32) -> (f32, f32) {
+    f.input[f.at] = sample
+    let l = f.left.filter(f.input, f.at, f.cursor, f.remaining)
+    let r = f.right.filter(f.input, f.at, f.cursor, f.remaining)
+    if f.remaining > 0 { f.remaining -= 1 }
+    f.at = (f.at+1) % f.input.len()
+    f.cursor = if f.cursor == 0 { f.left.response.len()-1 } else { f.cursor-1 }
+    (l,r)
+}

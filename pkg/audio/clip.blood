@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+@derive(Copy, Eq)
+pub enum PcmChannels { Mono, Stereo }
+pub fn PcmChannels.count(c: PcmChannels) -> u64 { if c == .Mono { 1 } else { 2 } }
+
+@derive(Show)
+pub enum PcmError { Empty, PartialFrame, InvalidSample, InvalidRate, Buffer(str) }
+pub fn validate_pcm(samples: [f32], channels: PcmChannels, rate: u32) -> u64 fails { PcmError } {
+    if rate == 0 { fail .InvalidRate }
+    if samples.len == 0 { fail .Empty }
+    if samples.len % channels.count() != 0 { fail .PartialFrame }
+    for sample in samples {
+        if !sample.is_finite() || sample.abs() > 1.0 { fail .InvalidSample }
+    }
+    samples.len / channels.count()
+}
+
+@derive(Copy, Eq)
+pub struct ClipRegion { start: std.time.Duration, end: std.time.Duration }
+
+// Split at whole seconds to avoid overflowing intermediate products.
+priv fn frame_time(frame: u64, hz: u64) -> std.time.Duration {
+    let sec = frame / hz
+    let frac = (frame % hz * 1000000000 + hz - 1) / hz
+    let ns = std.num.min(sec, 9223372037) * 1000000000 + frac
+    std.time.Duration { ns: std.num.min(ns, 9223372036854775807).to_i64() }
+}
+pub fn ClipRegion.from_frames(start: u64, end: u64, sample_rate_hz: u32) -> ClipRegion {
+    assert sample_rate_hz > 0
+    ClipRegion { start: frame_time(start, sample_rate_hz.to_u64()), end: frame_time(end, sample_rate_hz.to_u64()) }
+}
+priv fn nearest(t: std.time.Duration, rate: u64, frames: u64) -> u64 {
+    if t.ns <= 0 || rate == 0 { return 0 }
+    let ns = t.ns.to_u64()
+    let sec = ns / 1000000000
+    if sec > frames / rate { return frames }
+    let base = sec * rate
+    base + std.num.min(frames - base, (ns % 1000000000 * rate + 500000000) / 1000000000)
+}
+pub fn ClipRegion.resolve(r: ClipRegion, frames: u64, rate: u32) -> Option<(u64, u64)> {
+    let start = nearest(r.start, rate.to_u64(), frames)
+    let end = nearest(r.end, rate.to_u64(), frames)
+    if start < end { .Some((start, end)) } else { .None }
+}
+
+pub struct DecodedPcm {
+    samples: Vec<f32> = []
+    channels: PcmChannels = .Mono
+    rate: u32 = 0
+}
+
+priv fn wav_sample(b: [u8], i: u64, width: u64, floating: bool) -> f32 {
+    if floating { return std.f32.from_bits(std.bytes.load_u32_le(b, i)) }
+    if width == 1 { return (b[i].to_f32() - 128.0) / 128.0 }
+    // Left-align the signed integer so every depth uses the same scale.
+    let word = 0u32
+    for j in 0..width { word = (word >> 8) | (b[i+j].to_u32() << 24) }
+    word.to_i32().to_f32() / 2147483648.0
+}
+
+/// Decode RIFF PCM and IEEE float. Preserve stereo and fold surround to mono.
+pub fn decode_wav(bytes: [u8]) -> Option<DecodedPcm> {
+    if bytes.len < 12 || std.bytes.load_u32_le(bytes, 0) != 0x46464952 || std.bytes.load_u32_le(bytes, 8) != 0x45564157 { return .None }
+    let end = std.bytes.load_u32_le(bytes, 4).to_u64() + 8
+    if end > bytes.len { return .None }
+    let at = 12u64
+    let fmt = 0u64
+    let data = 0u64
+    let size = 0u64
+    while at + 8 <= end {
+        let tag = std.bytes.load_u32_le(bytes, at)
+        let len = std.bytes.load_u32_le(bytes, at+4).to_u64()
+        at += 8
+        if len > end - at { return .None }
+        if tag == 0x20746d66 && len >= 16 { fmt = at }
+        if tag == 0x61746164 { data = at; size = len }
+        at += len + len % 2
+    }
+    if fmt == 0 || size == 0 { return .None }
+    let kind = std.bytes.load_u16_le(bytes, fmt)
+    let n = std.bytes.load_u16_le(bytes, fmt+2).to_u64()
+    let rate = std.bytes.load_u32_le(bytes, fmt+4)
+    let stride = std.bytes.load_u16_le(bytes, fmt+12).to_u64()
+    let bits = std.bytes.load_u16_le(bytes, fmt+14).to_u64()
+    let width = bits / 8
+    if kind != 1 && !(kind == 3 && bits == 32) { return .None }
+    if bits % 8 != 0 || width == 0 || width > 4 || rate == 0 || n == 0 || stride != n * width || size % stride != 0 { return .None }
+    let channels: PcmChannels = if n == 2 { .Stereo } else { .Mono }
+    let samples = Vec.with_capacity<f32>(size / stride * channels.count())
+    for frame in 0..size / stride {
+        let sum = 0.0f32
+        for ch in 0..n {
+            let x = wav_sample(bytes, data + frame * stride + ch * width, width, kind == 3)
+            if !x.is_finite() { return .None }
+            if n <= 2 { samples.push(x) } else { sum += x }
+        }
+        if n > 2 { samples.push(sum / n.to_f32()) }
+    }
+    .Some(DecodedPcm { samples: move samples, channels, rate })
+}

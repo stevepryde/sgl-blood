@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+pub const GAIN_RAMP_MICROS: u64 = 5000
+fn ramp_frames(rate: u32) -> u64 { std.num.max(1u64, rate.to_u64() * GAIN_RAMP_MICROS / 1000000) }
+
+// RBJ Butterworth low-pass. Interpolate cutoff geometrically and only
+// recompute the coefficients while moving between cutoff frequencies.
+struct Lowpass {
+    hz: f32 = 20000.0, target: f32 = 20000.0, ratio: f32 = 1.0, left: u64 = 0
+    b: f64 = 0.0, a1: f64 = 0.0, a2: f64 = 0.0
+    dry: Ramp = Ramp { value: 1.0, target: 1.0 }
+    history: [[f64; 4]; 2] = [[0.0; 4]; 2]
+}
+priv fn Lowpass.set(mut p: Lowpass, hz: f32, frames: u64) {
+    if p.target == hz { return }
+    p.dry.set(if hz >= LOWPASS_MAX_HZ { 1.0 } else { 0.0 }, frames)
+    p.target = hz
+    p.left = std.num.max(frames, 1)
+    p.ratio = std.f32.pow(hz/p.hz, 1.0 / p.left.to_f32())
+}
+priv fn Lowpass.process(mut p: Lowpass, pair: [f32; 2], rate: u32) -> [f32; 2] {
+    if p.left > 0 {
+        if p.hz >= LOWPASS_MAX_HZ {
+            for i in 0..2 { p.history[i] = [pair[i].to_f64(); 4] }
+        }
+        p.left -= 1
+        p.hz = if p.left == 0 { p.target } else { p.hz * p.ratio }
+        let angle = 6.283185307179586 * std.num.min(p.hz.to_f64()/rate.to_f64(), 0.49)
+        let (sin, cos) = std.f64.sin_cos(angle)
+        let alpha = sin / 1.4142135623730951
+        p.b = (1.0-cos) * 0.5 / (1.0+alpha)
+        p.a1 = -2.0*cos / (1.0+alpha)
+        p.a2 = (1.0-alpha) / (1.0+alpha)
+    }
+    let dry = p.dry.next().to_f64()
+    if dry == 1.0 { return pair }
+    let output: [f32; 2] = [0.0; 2]
+    for i in 0..2 {
+        let x = pair[i].to_f64()
+        let h = p.history[i]
+        let y = p.b * (x + 2.0*h[0] + h[1]) - p.a1*h[2] - p.a2*h[3]
+        p.history[i] = [x, h[0], y, h[2]]
+        output[i] = (y + (x-y)*dry).to_f32()
+    }
+    output
+}
+
+// Revisions are shared by index. A replaced sample bank stays alive until
+// the last one-shot using it has ended.
+struct Bank {
+    pcm: DecodedPcm = DecodedPcm {}
+    frames: u64 = 0
+    current: bool = false
+}
+struct Voice {
+    emitter: Option<u64> = .None
+    state: EmitterState = EmitterState {}
+    bank: u64 = 0
+    first: u64 = 0, end: u64 = 0, cursor: f64 = 0.0
+    done: bool = true, held: bool = false, pitch: f32 = 1.0
+    rendered: bool = false
+    stopping: bool = false, fade: Ramp = Ramp { value: 1.0, target: 1.0 }
+    tail_remaining: u64 = 0
+    mix: SpatialMix = SpatialMix {}
+    cutoff: f32 = 20000.0
+    gains: [Ramp; 4] = [Ramp {}; 4]
+    send: Ramp = Ramp {}, blend: Ramp = Ramp {}
+    filter: Lowpass = Lowpass {}
+    ears: BinauralFilter = BinauralFilter {}
+}
+
+fn Voice.stop(mut v: Voice, rate: u32) {
+    v.emitter = .None
+    v.stopping = true
+    let silent = v.gains[0].value == 0.0 && v.gains[1].value == 0.0 && v.gains[2].value == 0.0 && v.gains[3].value == 0.0
+    if rate == 0 || v.done || !v.rendered || (silent && (v.held || v.blend.value == 0.0)) {
+        v.done = true
+        return
+    }
+    // Freeze any incoming gain ramp at its current level.
+    for gain in mut v.gains { gain.left = 0 }
+    // Fade after convolution so delayed samples also reach zero.
+    v.fade.set(0.0, ramp_frames(rate))
+}
+
+fn Voice.start(mut v: Voice, bank: u64, banks: Vec<Bank>) {
+    v.tail_remaining = 0
+    v.rendered = false
+    v.bank = bank
+    v.done = true
+    v.filter = Lowpass {}
+    v.gains = [Ramp {}; 4]
+    if !v.state.playing || bank >= banks.len() || banks[bank].frames == 0 { return }
+    v.first = 0
+    v.end = banks[bank].frames
+    if v.state.region is .Some(selection) {
+        let .Some((first,end)) = selection.resolve(v.end, banks[bank].pcm.rate) else { return }
+        v.first = first
+        v.end = end
+    }
+    let phase = v.state.start_phase.to_f64()
+    let fraction = if phase.is_finite() { phase - std.f64.floor(phase) } else { 0.0 }
+    v.cursor = v.first.to_f64() + (v.end-v.first).to_f64() * fraction
+    if v.cursor >= v.end.to_f64() { v.cursor = v.first.to_f64() }
+    v.done = false
+}
+
+fn Voice.refresh(mut v: Voice, controls: Controls, rate: u32, hrtf: HrtfSet, starting: bool) {
+    if v.stopping { return }
+    let bus = controls.buses[v.state.bus.index()]
+    v.held = controls.master.paused || bus.paused
+    v.pitch = if positive(v.state.pitch) > 0.0 { std.num.clamp(v.state.pitch, MIN_PITCH, MAX_PITCH) } else { 0.0 }
+    let volume = positive(v.state.volume) * bus.volume * controls.master.volume
+    if !v.state.playing || v.held || v.pitch == 0.0 || bus.muted || controls.master.muted { volume = 0.0 }
+    let range = if v.state.position.is_some() { v.state.range } else { 0.0 }
+    let pos = v.state.position ?? math.Vec3.ZERO
+    v.mix = spatialize(controls.listener, pos, range, volume, controls.mode)
+    v.cutoff = lowpass_cutoff_hz(v.state.occlusion, v.state.air_absorption, pos.distance(controls.listener.position), range)
+    if rate == 0 || v.done { return }
+    let n = ramp_frames(rate)
+    let smooth = if starting { 0u64 } else { n }
+    v.filter.set(v.cutoff, smooth)
+    v.send.set(unit(v.state.reverb), smooth)
+    let l = v.mix.left_gain
+    let r = v.mix.right_gain
+    let matrix = if placed(range) { [0.5*l,0.5*l,0.5*r,0.5*r] } else { [l,0.0,0.0,r] }
+    for i in 0..4 { v.gains[i].set(matrix[i], n) }
+    let binaural = placed(range) && controls.mode == .Binaural
+    if binaural {
+        if v.ears.input.is_empty() { v.ears = BinauralFilter.new(hrtf) }
+        if starting || v.mix.gain > 0.0 || v.blend.value == 0.0 {
+            v.ears.aim(hrtf, v.mix.direction, starting || v.blend.value == 0.0)
+        }
+    }
+    v.blend.set(if binaural { 1.0 } else { 0.0 }, smooth)
+}
+
+fn Voice.advance(mut v: Voice, frames: f64) {
+    v.cursor += frames * v.pitch.to_f64()
+    if v.cursor < v.end.to_f64() { return }
+    if !v.state.looping { v.done = true; return }
+    let length = (v.end-v.first).to_f64()
+    v.cursor -= length * std.f64.floor((v.cursor-v.first.to_f64())/length)
+}
+
+priv fn Voice.frame(mut v: Voice, pcm: DecodedPcm, rate: u32) -> (f32, f32, f32) {
+    if !v.stopping && v.held && v.gains[0].left == 0 && v.gains[1].left == 0 && v.gains[2].left == 0 && v.gains[3].left == 0 {
+        return (0.0,0.0,0.0)
+    }
+    v.rendered = true
+    let x: [f32; 2] = [0.0; 2]
+    if v.tail_remaining > 0 {
+        v.tail_remaining -= 1
+        v.done = v.tail_remaining == 0
+    } else {
+        let i = v.cursor.to_u64()
+        let j = if i+1 < v.end { i+1 } else if v.state.looping { v.first } else { i }
+        let t = (v.cursor-i.to_f64()).to_f32()
+        let stride = pcm.channels.count()
+        let pair: [f32; 2] = [0.0; 2]
+        for ch in 0..2u64 {
+            let k = ch % stride
+            let a = pcm.samples[i*stride+k]
+            pair[ch] = a + (pcm.samples[j*stride+k]-a)*t
+        }
+        v.advance(pcm.rate.to_f64()/rate.to_f64())
+        x = v.filter.process(pair, rate)
+        if v.done && (v.blend.value > 0.0 || v.blend.target > 0.0) {
+            v.done = false
+            v.tail_remaining = v.ears.left.response.len() + v.ears.input.len()
+        }
+    }
+    let left = x[0] * v.gains[0].next() + x[1] * v.gains[1].next()
+    let right = x[0] * v.gains[2].next() + x[1] * v.gains[3].next()
+    let blend = v.blend.next()
+    if blend > 0.0 {
+        let (l,r) = v.ears.process(0.5*left + 0.5*right)
+        left += (l-left)*blend
+        right += (r-right)*blend
+    }
+    if v.stopping {
+        let scale = v.fade.next()
+        left *= scale
+        right *= scale
+        if v.fade.left == 0 { v.done = true }
+    }
+    let send = v.send.next()
+    if !left.is_finite() || !right.is_finite() { return (0.0,0.0,0.0) }
+    (left, right, (0.5*left + 0.5*right)*send)
+}
+
+pub struct AudioMixer {
+    priv rate: u32 = 0
+    priv banks: Vec<Bank> = []
+    priv voices: Vec<Voice> = []
+    priv hrtf: HrtfSet = HrtfSet {}
+    priv room: StereoReverb = StereoReverb {}
+    priv gain: f64 = 1.0
+    priv release: f64 = 1.0
+}
+
+pub fn AudioMixer.render_frames(mut m: AudioMixer, mut out: [f32]) {
+    assert out.len % 2 == 0
+    if m.rate == 0 { for x in mut out { x = 0.0 }; return }
+    for i in 0..out.len/2 {
+        let l = 0.0f32
+        let r = 0.0f32
+        let send = 0.0f32
+        for v in mut m.voices {
+            if v.done { continue }
+            let (a,b,s) = v.frame(m.banks[v.bank].pcm, m.rate)
+            l += a
+            r += b
+            if s.is_finite() { send += s }
+        }
+        let (wet_l,wet_r) = m.room.process(send)
+        l += wet_l
+        r += wet_r
+        if !l.is_finite() || !r.is_finite() { l = 0.0; r = 0.0 }
+        let peak = std.num.max(l.abs(), r.abs()).to_f64()
+        m.gain = 1.0 - (1.0-m.gain)*m.release
+        if m.gain > 0.999999 { m.gain = 1.0 }
+        if peak*m.gain > 1.0 { m.gain = 1.0/peak }
+        out[2*i] = (l.to_f64()*m.gain).to_f32()
+        out[2*i+1] = (r.to_f64()*m.gain).to_f32()
+    }
+}
