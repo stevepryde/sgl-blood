@@ -1,6 +1,6 @@
 # sgl.r3d
 
-Milestone 10A implements the CPU content layer in pure Blood. The package has
+The CPU content and animation layers use pure Blood. The package has
 no FFI or GPU dependency. File entry points use `std.sys.Fs`. Applications
 that already have bytes can import assets without providing a filesystem.
 
@@ -65,10 +65,72 @@ ETC2 RGBA8 and ASTC 4×4 chains, including Zstandard storage.
 Meshopt vertex, triangle and sequence streams and attribute filters support
 both EXT and KHR compressed views. See [the meshoptimizer notice](LICENSE-meshoptimizer.txt).
 
-`Asset.rig` retains rest transforms, inverse binds, morph weights and raw
-animation channels. Milestone 10B adds playback, IK, spring bones and motion
-matching. Milestones 10C–10G add shading, scene management, views, stages
-and rendering.
+## Animation and IK
+
+`Rig.node_index(name)` and `Rig.morph_index(node,name)` return a unique
+match or `.None`. Use `Pose.rest(rig)` for initial values and reuse the pose,
+`IkWorkspace.default()` and `JointMatrices.new()` across frames. For example,
+given an imported clip and a compiled spring solver, update in this order.
+
+```blood
+pose.sample(rig,clip,time,.Loop)
+let _ = pose.solve_look_at(rig,aim,target,1.0,mut workspace)
+springs.step(rig,mut pose,world,wind,dt)
+pose.joint_matrices(rig,mut palette)?
+```
+
+- `sample` resets to rest before applying step, linear or cubic spline
+  channels. `.Clamp` holds endpoints and `.Loop` wraps at `clip.duration()`.
+  Use `set_rest` on frames without a clip.
+- `blend` and `blend_masked` crossfade local transforms and morph weights.
+  `BoneMask.all`, `none` and `subtree` create masks. Setters and `invert`
+  mutate in place. Morph weight is independent of the node subtree.
+- `add` and `add_masked` take a source and reference pose and allow signed
+  weights. To reuse deltas, call `source.convert_to_additive(reference)`
+  once, then `pose.add_additive(source,weight)` or
+  `pose.add_additive_masked(source,mask,weight)`. Blood 0.0.22 flags
+  `make_additive` as a constructor name, so the in-place conversion uses
+  `convert_to_additive`.
+- `node_global` queries asset space. `solve_two_bone_ik` takes a
+  `TwoBoneIk`, asset-space target and pole, weight and mutable workspace.
+  It preserves intervening nodes and rejects singular or nonuniform scale.
+  `solve_look_at` takes parent-first `LookAtBone` entries with local axes
+  and yaw and pitch limits in radians. Both return whether they solved.
+- Read `palette.matrices()` in joint order. Call `pose.local_matrices(mut locals)`
+  and `rig.joint_matrices(locals,mut palette)` for a separate local matrix
+  buffer. A count mismatch or missing node clears the output and fails
+  with `RigError`.
+
+## Spring bones and cloth
+
+`VRMC_springBone` 1.0 imports into `asset.rig.springs`, including unskinned
+joints, centers, collider groups, spheres and capsules. The extended collider
+extension supports shape overrides and planes. Optional unsupported versions
+are reported once in `Asset.ignored`. Optional inside colliders retain their
+base shape. Required unsupported versions or inside colliders fail to load.
+
+Use `SpringBones.from_rig(rig,sheets)?` for authored springs or
+`SpringBones.new(rig,chains,sheets,colliders)?` for manual chains.
+`Chain.from_root` follows single children to a fork or leaf. A positive
+`tip` adds a terminal segment. A `Sheet` links adjacent chains by index,
+optionally closing the loop or adding shear diagonals. Lengths and radii
+are local, forces are in world space and `max_angle` is in radians.
+
+Supply a fresh animated pose each frame. The solver runs at 60 Hz, caps
+each call at eight ticks and interpolates the pose between ticks. Use
+`reset()` after a teleport. Invalid simulation inputs reset motion without
+writing partial rotations. Blood callbacks are inline at the call site.
+
+```blood
+springs.step_with(rig,mut pose,world,{ chain,root => wind_at(chain,root) },dt)
+springs.step_with_bones(rig,mut pose,world,dt,{ sample => wind_at(sample.chain,sample.tail_world) })
+```
+
+Use one stepping method per frame. The first callback runs once per active
+chain per tick in authored order. The second receives a `SpringBoneSample`
+per simulated bone with its index, chain fraction, world tail and velocity.
+The solver adapts [Godot Engine code](LICENSE-godot.txt). Motion matching
+belongs to Milestone 10B-2.
 
 Run from the workspace root.
 

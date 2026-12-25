@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct IkWorkspace {
+    priv locals: Vec<math.Mat4> = []
+    priv globals: Vec<Option<math.Mat4>> = []
+    priv walk: Vec<u64> = []
+}
+pub fn IkWorkspace.default() -> IkWorkspace { IkWorkspace {} }
+priv fn IkWorkspace.prepare(mut w: IkWorkspace, p: Pose, r: Rig) -> bool {
+    if p.nodes.len() != r.nodes.len() { return false }
+    p.local_matrices(mut w.locals)
+    clear_globals(mut w.globals,r.nodes.len())
+    w.walk.clear()
+    w.walk.reserve(r.nodes.len())
+    true
+}
+priv fn IkWorkspace.global(mut w: IkWorkspace, r: Rig, node: u64) -> Option<math.Mat4> {
+    let .Ok(m) = try r.global(node,w.locals,mut w.globals,mut w.walk) else { return .None }
+    let n = w.walk.len()
+    if n == r.nodes.len() && r.nodes[w.walk[n-1]].parent.is_some() {
+        clear_globals(mut w.globals,n)
+        return .None
+    }
+    if m.is_finite() { .Some(m) } else { .None }
+}
+priv fn IkWorkspace.parent_inverse(mut w: IkWorkspace, r: Rig, node: u64) -> Option<math.Mat3> {
+    let .Some(parent) = r.nodes[node].parent else { return .Some(math.Mat3.IDENTITY) }
+    let linear = math.Mat3.from_mat4(w.global(r,parent)?)
+    if linear.determinant() == 0.0 { return .None }
+    linear.try_inverse()
+}
+@derive(Copy)
+pub struct TwoBoneIk { root: u64, mid: u64, tip: u64, max_reach: f32 = 0.996 }
+pub fn TwoBoneIk.new(root: u64, mid: u64, tip: u64) -> TwoBoneIk { TwoBoneIk { root, mid, tip } }
+@derive(Copy)
+pub struct LookAtBone {
+    node: u64, weight: f32, forward_local: math.Vec3, up_local: math.Vec3, max_yaw: f32, max_pitch: f32,
+}
+pub fn Pose.node_global(p: Pose, r: Rig, node: u64, mut w: IkWorkspace) -> Option<math.Mat4> {
+    if !w.prepare(p,r) { return .None }
+    w.global(r,node)
+}
+pub fn Pose.solve_two_bone_ik(mut p: Pose, r: Rig, c: TwoBoneIk, target: math.Vec3,
+    pole: math.Vec3, weight: f32, mut w: IkWorkspace) -> bool {
+    if !weight.is_finite() || weight <= 0.0 || !target.is_finite() || !pole.is_finite() ||
+        !(c.max_reach > 0.0 && c.max_reach <= 1.0) || c.root == c.mid || c.mid == c.tip ||
+        !within(r,c.mid,c.root) || !within(r,c.tip,c.mid) || !w.prepare(p,r) { return false }
+    let .Some(pair) = p.limb_rotations(r,c,target,pole,mut w) else { return false }
+    let t = std.num.min(weight,1.0)
+    p.nodes[c.root].rotation = slerp(p.nodes[c.root].rotation,pair.0,t)
+    p.nodes[c.mid].rotation = slerp(p.nodes[c.mid].rotation,pair.1,t)
+    true
+}
+priv fn bend_side(axis: math.Vec3, v: math.Vec3) -> Option<math.Vec3> {
+    let normal = axis.cross(v.try_normalize()?)
+    if normal.length_sq() <= std.f32.EPSILON*std.f32.EPSILON { return .None }
+    normal.cross(axis).try_normalize()
+}
+priv fn Pose.limb_rotations(p: Pose, r: Rig, c: TwoBoneIk, target: math.Vec3, pole: math.Vec3,
+    mut w: IkWorkspace) -> Option<(math.Quat,math.Quat)> {
+    // The first walk contains the complete path. Its lengths must stay
+    // fixed as the two joints turn for the cosine law to apply.
+    let end = w.global(r,c.tip)?.w_axis.truncate()
+    for i in w.walk {
+        let s = p.nodes[i].scale.abs()
+        let largest = std.num.max(s.x,std.num.max(s.y,s.z))
+        if largest == 0.0 || largest-std.num.min(s.x,std.num.min(s.y,s.z)) > largest*0.00001 { return .None }
+    }
+    let start = w.global(r,c.root)?.w_axis.truncate()
+    let elbow = w.global(r,c.mid)?.w_axis.truncate()
+    let axis = target.sub(start).try_normalize()?
+    let a = elbow.distance(start)
+    let b = end.distance(elbow)
+    let low = std.f32.abs(a-b)
+    let high = (a+b)*c.max_reach
+    if !high.is_finite() || high < low || a <= 0.0 || b <= 0.0 { return .None }
+    let d = std.num.clamp(target.distance(start),low,high)
+    let along = ((a-b)*(a+b)+d*d)/(2.0*d)
+    let height = std.f32.sqrt(std.num.max(a*a-along*along,0.0))
+    let bend = bend_side(axis,pole.sub(start)) ?? bend_side(axis,elbow.sub(start)) ?? perpendicular(axis)
+    let upper = axis.scale(along).add(bend.scale(height))
+    let lower = axis.scale(d).sub(upper)
+    let parent = w.parent_inverse(r,c.root)?
+    let root = p.nodes[c.root]
+    root.rotation = turn(parent.mul_vec3(elbow.sub(start)),parent.mul_vec3(upper),root.rotation)?
+    w.locals[c.root] = root.matrix()
+    clear_globals(mut w.globals,r.nodes.len())
+    let mid = w.global(r,c.mid)?.w_axis.truncate()
+    let tip = w.global(r,c.tip)?.w_axis.truncate()
+    let basis = w.parent_inverse(r,c.mid)?
+    let q = turn(basis.mul_vec3(tip.sub(mid)),basis.mul_vec3(lower),p.nodes[c.mid].rotation)?
+    .Some((root.rotation,q))
+}
+pub fn Pose.solve_look_at(mut p: Pose, r: Rig, chain: [LookAtBone], target: math.Vec3,
+    weight: f32, mut w: IkWorkspace) -> bool {
+    if !target.is_finite() || !weight.is_finite() || weight <= 0.0 || !w.prepare(p,r) { return false }
+    let solved = false
+    for b in chain {
+        let .Some(q) = p.aim(r,b,target,weight,mut w) else { continue }
+        p.nodes[b.node].rotation = q
+        w.locals[b.node] = p.nodes[b.node].matrix()
+        clear_globals(mut w.globals,r.nodes.len())
+        solved = true
+    }
+    solved
+}
+priv fn Pose.aim(p: Pose, r: Rig, b: LookAtBone, target: math.Vec3, weight: f32, mut w: IkWorkspace) -> Option<math.Quat> {
+    if !b.weight.is_finite() || b.weight <= 0.0 || !b.max_yaw.is_finite() || !b.max_pitch.is_finite() ||
+        b.max_yaw < 0.0 || b.max_pitch < 0.0 { return .None }
+    let origin = w.global(r,b.node)?.w_axis.truncate()
+    let rotation = p.nodes[b.node].rotation
+    let local = w.parent_inverse(r,b.node)?.mul_vec3(target.sub(origin)).try_normalize()?
+    let dir = rotation.conjugate().mul_vec3(local)
+    // Normalizing one axis first can manufacture a cross product for parallel inputs.
+    let f = wide(b.forward_local)
+    let u = wide(b.up_local)
+    let cross = u.cross(f)
+    if cross.length() <= std.f32.EPSILON.to_f64()*u.length()*f.length() { return .None }
+    let forward = b.forward_local.try_normalize()?
+    let right = cross.unit()?.narrow()
+    let up = forward.cross(right)
+    let x = dir.dot(right)
+    let z = dir.dot(forward)
+    let horizontal = std.f32.sqrt(x*x+z*z)
+    let yaw = if horizontal <= std.f32.EPSILON { 0.0f32 }
+        else if z < 0.0 && std.f32.abs(x) <= std.f32.EPSILON*horizontal { std.f32.PI }
+        else { std.f32.atan2(x,z) }
+    let pitch = std.num.clamp(std.f32.atan2(dir.dot(up),horizontal),-b.max_pitch,b.max_pitch)
+    let t = std.num.min(b.weight*weight,1.0)
+    rotation.mul(math.Quat.from_axis_angle(up,std.num.clamp(yaw,-b.max_yaw,b.max_yaw)*t))
+        .mul(math.Quat.from_axis_angle(right,-pitch*t)).try_normalize()
+}
+
+// Preserve the axis of nearly opposite directions through normalization of
+// the entire arc quaternion. Narrowing the cross product first loses it.
+priv fn turn(a: math.Vec3, b: math.Vec3, rotation: math.Quat) -> Option<math.Quat> {
+    let x = wide(a).unit()?
+    let y = wide(b).unit()?
+    let cross = x.cross(y)
+    let dot = x.dot(y)
+    let arc = if dot < 0.0 && cross.length() <= std.f32.EPSILON.to_f64() {
+        let n = x.perpendicular()
+        math.Quat.from_xyzw(n.x.to_f32(),n.y.to_f32(),n.z.to_f32(),0.0)
+    } else {
+        let w = 1.0+dot
+        let k = 1.0/std.f64.sqrt(cross.dot(cross)+w*w)
+        let n = cross.scale(k).narrow()
+        math.Quat.from_xyzw(n.x,n.y,n.z,(w*k).to_f32())
+    }
+    arc.mul(rotation).try_normalize()
+}

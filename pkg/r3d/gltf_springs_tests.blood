@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv const SPRING_SCENE: str = r#"{
+    "asset":{"version":"2.0"},"buffers":[{"byteLength":80}],
+    "bufferViews":[{"buffer":0,"byteLength":36}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+    "scenes":[{"nodes":[0,1]}],
+    "nodes":[{"name":"body","mesh":0},{"name":"base","children":[2]},
+        {"name":"skipped","children":[3]},{"name":"end","translation":[1,0,0]}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+    "extensionsUsed":["VRMC_springBone"],
+    "extensions":{"VRMC_springBone":PAYLOAD}
+}"#
+priv const SPRING_PAYLOAD: str = r#"{"specVersion":"1.0",
+    "colliders":[{"node":0,"shape":{"capsule":{"radius":0.1}}}],
+    "colliderGroups":[{"name":"body","colliders":[0]}],
+    "springs":[{"name":"hair","joints":[{"node":1,"gravityPower":2},{"node":3}],"center":1,"colliderGroups":[0]}]}"#
+priv fn spring_bytes(payload: str) -> Vec<u8> { binary_scene(std.text.replace(SPRING_SCENE,"PAYLOAD",payload),quad_data()) }
+test "VRMC spring-only GLB keeps unskinned endpoints and skipped transforms through selection and solving" {
+    let bytes = spring_bytes(SPRING_PAYLOAD)
+    let a = load_slice_with_options(bytes,LoadOptions { nodes: .Some(["body"]) })?
+    let r = a.rig
+    assert a.ignored.is_empty() && r.nodes.len() == 4 && r.joints.is_empty()
+    assert r.springs.colliders[0].shape is .Capsule { .. } && r.springs.collider_groups[0].name is .Some("body")
+    let s = r.springs.springs[0]
+    assert s.center is .Some(1) && s.name is .Some("hair") && s.collider_groups == [0]
+    assert s.joints[0].gravity == math.Vec3.new(0.0,-2.0,0.0) && s.joints[0].drag == 0.5
+    assert s.joints[1].node == 3 && s.joints[1].stiffness == 1.0
+    let sim = SpringBones.from_rig(r,[])?
+    let p = Pose.rest(r)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.1)
+    let w = IkWorkspace.default()
+    assert posed_position(p,r,3,mut w).y < -0.1
+    assert p.nodes[2] == r.nodes[2].rest
+    let empty = load_slice(spring_bytes(r#"{"specVersion":"1.0"}"#))?
+    assert empty.rig.nodes.is_empty()
+    let only = load_slice(spring_bytes(r#"{"specVersion":"1.0","colliders":[{"node":0,"shape":{"sphere":{}}}]}"#))?
+    assert only.rig.nodes.len() == 4
+}
+test "VRMC extension declarations and version policy are enforced at load" {
+    let doc = std.text.replace(SPRING_SCENE,"PAYLOAD",SPRING_PAYLOAD)
+    let required = std.text.replace(doc,r#""extensionsUsed":"#,r#""extensionsRequired":["VRMC_springBone"],"extensionsUsed":"#)
+    assert load_slice(binary_scene(required,quad_data()))?.rig.springs.springs.len() == 1
+    let unknown = std.text.replace(doc,"1.0","2.1")
+    let a = load_slice(binary_scene(unknown,quad_data()))?
+    assert a.rig.nodes.is_empty() && a.ignored.len() == 1 && a.ignored[0] is .Extension("VRMC_springBone")
+    let unsupported = std.text.replace(required,"1.0","2.1")
+    assert (try load_slice(binary_scene(unsupported,quad_data()))) is .Err(.UnsupportedExtension)
+    for bad in [
+        std.text.replace(doc,r#""extensionsUsed":["VRMC_springBone"],"#,""),
+        std.text.replace(required,r#""extensionsUsed":["VRMC_springBone"],"#,""),
+        std.text.replace(doc,r#""extensions":"#,r#""extras":"#),
+        std.text.replace(doc,r#"["VRMC_springBone"]"#,r#"["VRMC_springBone","VRMC_springBone_extended_collider"]"#),
+        std.text.replace(doc,r#""extensionsUsed":"#,r#""extensionsRequired":["VRMC_springBone_extended_collider"],"extensionsUsed":"#)
+    ] { assert (try load_slice(binary_scene(bad,quad_data()))).is_err() }
+    for payload in ["null","{}",r#"{"specVersion":1}"#,r#"{"specVersion":"1.0","springs":[]}"#] {
+        assert (try load_slice(spring_bytes(payload))).is_err()
+    }
+}
+priv fn extended_scene(shape: str, strict: bool) -> str {
+    let ext = r#""extensions":{"VRMC_springBone_extended_collider":{"specVersion":"1.0","shape":SHAPE}},"node":0"#
+    let payload = std.text.replace(SPRING_PAYLOAD,r#""node":0"#,std.text.replace(ext,"SHAPE",shape))
+    let doc = std.text.replace(SPRING_SCENE,"PAYLOAD",payload)
+    let names = r#"["VRMC_springBone","VRMC_springBone_extended_collider"]"#
+    let used = std.text.replace(doc,r#"["VRMC_springBone"]"#,names)
+    if strict { return std.text.replace(used,r#""extensionsUsed":"#,r#""extensionsRequired":["VRMC_springBone_extended_collider"],"extensionsUsed":"#) }
+    move used
+}
+test "VRMC extended planes override base shapes and optional inside shapes retain the base" {
+    let doc = extended_scene(r#"{"plane":{"offset":[0,0,1],"normal":[0,1,0]}}"#,true)
+    let a = load_slice(binary_scene(doc,quad_data()))?
+    let .Plane { offset, normal } = a.rig.springs.colliders[0].shape else { assert false; return }
+    assert normal == math.Vec3.Y && offset == math.Vec3.Z && a.ignored.is_empty()
+    let bad = extended_scene(r#"{"plane":{"normal":[0,2,0]}}"#,false)
+    assert (try load_slice(binary_scene(bad,quad_data()))).is_err()
+    let inside = r#"{"sphere":{"inside":true}}"#
+    let fallback = load_slice(binary_scene(extended_scene(inside,false),quad_data()))?
+    assert fallback.rig.springs.colliders[0].shape is .Capsule { .. }
+    assert fallback.ignored.len() == 1 && fallback.ignored[0] is .Extension("VRMC_springBone_extended_collider")
+    assert (try load_slice(binary_scene(extended_scene(inside,true),quad_data()))) is .Err(.UnsupportedExtension)
+    let missing = std.text.replace(extended_scene(inside,false),r#","VRMC_springBone_extended_collider"]"#,"]")
+    assert (try load_slice(binary_scene(missing,quad_data()))).is_err()
+}
+test "VRMC rejects malformed settings, references, hierarchy and shear on skipped paths" {
+    for pair in [
+        (r#""node":0"#,r#""node":4"#), (r#""colliders":[0]"#,r#""colliders":[1]"#),
+        (r#""colliderGroups":[0]"#,r#""colliderGroups":[2]"#), (r#""node":3"#,r#""node":5"#),
+        (r#""node":3"#,r#""node":0"#), (r#""node":3"#,r#""node":1"#),
+        (r#""center":1"#,r#""center":2"#), (r#""center":1"#,r#""center":99"#),
+        (r#""radius":0.1"#,r#""radius":-0.1"#), (r#""capsule":"#,r#""sphere":{},"capsule":"#),
+        (r#""gravityPower":2"#,r#""dragForce":1.000000001"#),
+        (r#""gravityPower":2"#,r#""gravityPower":2,"gravityDir":[3e38,0,0]"#),
+        (r#""gravityPower":2"#,r#""gravityDir":[1,2]"#),
+        (r#""gravityPower":2"#,r#""stiffness":-1"#),
+        (r#""name":"hair""#,r#""name":25"#)
+    ] {
+        let payload = std.text.replace(SPRING_PAYLOAD,pair.0,pair.1)
+        assert (try load_slice(spring_bytes(payload))) is .Err(.InvalidRig)
+    }
+    let doc = std.text.replace(SPRING_SCENE,"PAYLOAD",SPRING_PAYLOAD)
+    let shear = std.text.replace(doc,r#""children":[3]"#,r#""children":[3],"matrix":[1,0,0,0,1,1,0,0,0,0,1,0,0,0,0,1]"#)
+    assert (try load_slice(binary_scene(shear,quad_data()))) is .Err(.InvalidRig)
+}
+test "VRMC retained names consume decoded budget beyond the same rig with short names" {
+    let short = spring_bytes(SPRING_PAYLOAD)
+    let long = spring_bytes(std.text.replace(SPRING_PAYLOAD,"hair",std.text.repeat("x",8192)))
+    let options = LoadOptions { budget: LoadBudget.new(65536,4096)? }
+    assert load_slice_with_options(short,options)?.rig.nodes.len() == 4
+    assert (try load_slice_with_options(long,options)) is .Err(.DecodedBudget)
+}
+
+test "VRMC classification and decoding reach late colliders after many extra fields" {
+    let payload: Vec<u8> = []
+    payload.push_str(r#"{"specVersion":"1.0","#)
+    for i in 0..4096 { payload.push_str("\"extra$i\":0,") }
+    payload.push_str(r#""colliders":["#)
+    for _ in 0..4096 { payload.push_str(r#"{"node":0,"shape":{"sphere":{}}},"#) }
+    payload.push_str(r#"{"node":3,"shape":{"sphere":{}}}]}"#)
+    let a = load_slice(spring_bytes(std.text.from_utf8_slice(payload)?))?
+    assert a.rig.springs.colliders.len() == 4097
+    assert a.rig.springs.colliders[4096].node == 3
+}

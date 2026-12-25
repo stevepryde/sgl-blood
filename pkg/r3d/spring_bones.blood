@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Adapted from Godot SpringBoneSimulator3D and SkeletonModifier3D.
+// See LICENSE-godot.txt.
+priv const STEP_SECONDS: f32 = 1.0/60.0
+priv const MAX_STEPS_PER_CALL: u64 = 8
+
+priv fn spring_inverse(m: math.Mat4) -> Option<math.Mat4> {
+    let a = math.Mat3.from_mat4(m)
+    let volume = a.x_axis.length()*a.y_axis.length()*a.z_axis.length()
+    if !m.is_finite() || !volume.is_finite() || volume == 0.0 ||
+        std.f32.abs(a.determinant()) <= 0.000001*volume { return .None }
+    m.try_inverse()
+}
+priv fn placement(m: math.Mat4) -> Option<Transform> {
+    let _ = spring_inverse(m)?
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let sign = if math.Mat3.from_mat4(m).determinant() < 0.0 { -1.0f32 } else { 1.0f32 }
+    let scale = math.Vec3.new(sign*a.length(),b.length(),c.length())
+    let rotation = axes_rotation(a.scale(1.0/scale.x),b.scale(1.0/scale.y),c.scale(1.0/scale.z))
+    .Some(Transform { scale, rotation, translation: m.w_axis.truncate() })
+}
+priv fn Transform.inverse_direction(t: Transform, v: math.Vec3) -> math.Vec3 { t.rotation.conjugate().mul_vec3(v).div(t.scale) }
+priv fn from_to_rotation(a: math.Vec3, b: math.Vec3, previous: math.Quat) -> math.Quat {
+    if a == math.Vec3.ZERO || b == math.Vec3.ZERO { return previous }
+    let dot = a.dot(b)
+    let axis = if dot < -1.0+CMP_EPSILON { wide(a).cross(wide(b)).narrow() } else { a.cross(b) }
+    if dot >= 0.0 && axis_small(axis) { return math.Quat.IDENTITY }
+    let .Some(unit) = axis.try_normalize() else {
+        if previous.mul_vec3(a) == b { return previous }
+        let p = perpendicular(a)
+        return math.Quat.from_xyzw(p.x,p.y,p.z,0.0)
+    }
+    math.Quat.from_axis_angle(unit,std.f32.atan2(axis.length(),dot))
+}
+
+pub fn SpringBones.reset(mut sim: SpringBones) {
+    sim.started = false
+    sim.elapsed = 0.0
+}
+pub fn SpringBones.step(mut sim: SpringBones, r: Rig, mut p: Pose, world: math.Mat4, force: math.Vec3, dt: f32) {
+    if !force.is_finite() {
+        if r.nodes.len() == sim.globals.len() && p.nodes.len() == sim.globals.len() { sim.reset() }
+        return
+    }
+    sim.step_with(r,mut p,world,{ _,_ => force },dt)
+}
+pub fn SpringBones.step_with(mut sim: SpringBones, r: Rig, mut p: Pose, world: math.Mat4,
+    force: (u64,math.Vec3) -> math.Vec3 from {}, dt: f32) {
+    sim.step_forces(r,mut p,world,dt,false,force,{ _ => math.Vec3.ZERO })
+}
+pub fn SpringBones.step_with_bones(mut sim: SpringBones, r: Rig, mut p: Pose, world: math.Mat4, dt: f32,
+    force: SpringBoneSample -> math.Vec3 from {}) {
+    sim.step_forces(r,mut p,world,dt,true,{ _,_ => math.Vec3.ZERO },force)
+}
+priv fn SpringBones.step_forces(mut sim: SpringBones, r: Rig, mut p: Pose, world: math.Mat4, dt: f32, per_bone: bool,
+    chain_force: (u64,math.Vec3) -> math.Vec3 from {}, bone_force: SpringBoneSample -> math.Vec3 from {}) {
+    if r.nodes.len() != sim.globals.len() || p.nodes.len() != sim.globals.len() { return }
+    if sim.advance(r,mut p,world,dt,per_bone,chain_force,bone_force).is_none() { sim.reset() }
+}
+priv fn SpringBones.global(mut sim: SpringBones, r: Rig, node: u64) -> Option<math.Mat4> {
+    let .Ok(m) = try r.global(node,sim.locals,mut sim.globals,mut sim.walk) else { return .None }
+    .Some(m)
+}
+priv fn SpringBones.tail_at(mut sim: SpringBones, r: Rig, i: u64) -> Option<math.Vec3> {
+    let m = sim.global(r,sim.bones[i].joint.node)?
+    .Some(m.transform_point3(sim.bones[i].forward.scale(sim.bones[i].length)))
+}
+priv fn SpringBones.prepare(mut sim: SpringBones, r: Rig, p: Pose) -> Option<()> {
+    p.local_matrices(mut sim.locals)
+    for b in mut sim.bones {
+        let node = b.joint.node
+        b.animated = p.nodes[node]
+        let axis = bone_axis(b.path,r.nodes[node].rest,b.animated,sim.locals)
+        let length = if b.path.is_empty() { b.tip } else { axis.length() }
+        if !axis.length_sq().is_finite() || !length.is_finite() { return .None }
+        if !axis_small(axis) { b.forward = axis.normalize_or_zero(); b.length = length }
+    }
+    clear_globals(mut sim.globals,r.nodes.len())
+    for i in 0..sim.colliders.len() {
+        let global = sim.global(r,sim.colliders[i].node)?
+        let _ = spring_inverse(global)?
+        sim.collider_nodes[i] = global
+    }
+    for k in 0..sim.active.len() {
+        let i = sim.active[k]
+        if sim.chains[i].center is .Some(center) {
+            let global = sim.global(r,center)?
+            let _ = spring_inverse(global)?
+            sim.chains[i].center_asset = global
+        }
+        let m = sim.global(r,sim.chains[i].root)?
+        let _ = spring_inverse(m)?
+        sim.chains[i].root_asset = m.w_axis.truncate()
+    }
+    for i in 0..sim.links.len() {
+        let a = sim.tail_at(r,sim.links[i].a)?
+        let b = sim.tail_at(r,sim.links[i].b)?
+        sim.links[i].offset = b.sub(a)
+        if !sim.links[i].offset.is_finite() { return .None }
+    }
+    .Some(())
+}
+priv fn SpringBones.centers(mut sim: SpringBones, world: math.Mat4) -> Option<()> {
+    for c in mut sim.chains {
+        if c.center.is_none() { continue }
+        c.center_world = world.mul(c.center_asset)
+        c.center_inverse = spring_inverse(c.center_world)?
+    }
+    .Some(())
+}
+priv fn SpringBones.start(mut sim: SpringBones, r: Rig, world: Transform) -> Option<()> {
+    let m = world.matrix()
+    sim.centers(m)?
+    for i in 0..sim.bones.len() {
+        sim.bones[i].turn = math.Quat.IDENTITY
+        sim.bones[i].previous_turn = math.Quat.IDENTITY
+        if !sim.bones[i].simulated { continue }
+        let tail = m.transform_point3(sim.tail_at(r,i)?)
+        let c = sim.chains[sim.bones[i].chain]
+        if c.center.is_some() { tail = c.center_inverse.transform_point3(tail) }
+        if !tail.is_finite() { return .None }
+        sim.bones[i].tail = tail
+        sim.bones[i].previous_tail = tail
+    }
+    sim.world = world
+    sim.elapsed = 0.0
+    sim.started = true
+    .Some(())
+}
+priv fn SpringBones.advance(mut sim: SpringBones, r: Rig, mut p: Pose, world: math.Mat4, dt: f32, per_bone: bool,
+    chain_force: (u64,math.Vec3) -> math.Vec3 from {}, bone_force: SpringBoneSample -> math.Vec3 from {}) -> Option<()> {
+    let current = placement(world)?
+    if sim.bones.is_empty() { sim.world = current; sim.started = true; return .Some(()) }
+    sim.prepare(r,p)?
+    if !sim.started { sim.start(r,current)? }
+    if dt.is_finite() && dt > 0.0 {
+        let total = sim.elapsed+dt
+        let due = std.f32.floor(total/STEP_SECONDS)
+        let capped = due > MAX_STEPS_PER_CALL.to_f32()
+        let steps = if capped { MAX_STEPS_PER_CALL } else { due.to_u64() }
+        for i in 0..steps {
+            // Spread the full displacement over capped ticks after a hitch.
+            let t = if capped { (i+1).to_f32()/steps.to_f32() }
+                else { (STEP_SECONDS-sim.elapsed+i.to_f32()*STEP_SECONDS)/dt }
+            let step = interpolate(sim.world,current,std.num.clamp(t,0.0,1.0))
+            let m = step.matrix()
+            let _ = spring_inverse(m)?
+            sim.centers(m)?
+            for k in sim.active {
+                let c = sim.chains[k]
+                let force = math.Vec3.ZERO
+                if !per_bone {
+                    let root = m.transform_point3(c.root_asset)
+                    if !root.is_finite() { return .None }
+                    force = chain_force(k,root)
+                    if !force.is_finite() { return .None }
+                }
+                let index = 0u64
+                for j in c.bones.first..c.bones.end {
+                    if !sim.bones[j].simulated { continue }
+                    if c.center.is_some() {
+                        sim.bones[j].tail = c.center_world.transform_point3(sim.bones[j].tail)
+                        sim.bones[j].previous_tail = c.center_world.transform_point3(sim.bones[j].previous_tail)
+                    }
+                    if per_bone {
+                        let tail = sim.bones[j].tail
+                        let velocity = tail.sub(sim.bones[j].previous_tail).scale(1.0/STEP_SECONDS)
+                        if !tail.is_finite() || !velocity.is_finite() { return .None }
+                        let fraction = if c.simulated == 1 { 1.0f32 } else { index.to_f32()/(c.simulated-1).to_f32() }
+                        force = bone_force(SpringBoneSample { chain: k, bone: index, fraction, tail_world: tail, velocity_world: velocity })
+                        if !force.is_finite() { return .None }
+                        index += 1
+                    }
+                    sim.bones[j].force = force
+                }
+            }
+            sim.simulate(r,step)?
+        }
+        sim.elapsed = if capped { 0.0f32 } else { std.num.clamp(total-steps.to_f32()*STEP_SECONDS,0.0,STEP_SECONDS) }
+    }
+    sim.world = current
+    sim.write_pose(r,mut p,current)
+}
+
+priv struct BoneFrame {
+    rotation: math.Quat
+    parent: math.Quat
+    from: math.Vec3
+    reach: Reach
+}
+priv fn SpringBones.frame(mut sim: SpringBones, r: Rig, i: u64, world: math.Mat4) -> Option<BoneFrame> {
+    let node = sim.bones[i].joint.node
+    let global = sim.global(r,node)?
+    let parent = if r.nodes[node].parent is .Some(id) { placement(sim.global(r,id)?)?.rotation }
+        else { math.Quat.IDENTITY }
+    let b = sim.bones[i]
+    let m = world.mul(global)
+    let axis = m.transform_vector3(b.forward.scale(b.length))
+    let length = axis.length()
+    let radius = b.joint.radius*uniform_scale(m)
+    if !m.is_finite() || !length.is_finite() || length < std.f32.MIN_POSITIVE || !radius.is_finite() { return .None }
+    let reach = Reach { origin: m.w_axis.truncate(), axis: axis.scale(1.0/length), length, radius }
+    .Some(BoneFrame { rotation: placement(global)?.rotation, parent, reach,
+        from: direction(global.transform_vector3(b.forward))? })
+}
+priv fn SpringBones.compose(mut sim: SpringBones, i: u64, frame: BoneFrame, q: math.Quat) -> Option<()> {
+    let local = sim.bones[i].animated
+    local.rotation = frame.parent.conjugate().mul(q.mul(frame.rotation)).try_normalize()?
+    let node = sim.bones[i].joint.node
+    sim.locals[node] = local.matrix()
+    sim.globals[node] = .None
+    sim.bones[i].written = local.rotation
+    .Some(())
+}
+priv fn SpringBones.settle(mut sim: SpringBones, i: u64, frame: BoneFrame, world: Transform, next: math.Vec3) -> Option<()> {
+    let tail = sim.constrain(sim.bones[i].chain,frame.reach,next,sim.bones[i].previous_tail,true)?
+    let to = direction(world.inverse_direction(tail.sub(frame.reach.origin)))?
+    let q = from_to_rotation(frame.from,to,sim.bones[i].turn)
+    sim.bones[i].tail = tail
+    sim.bones[i].turn = q
+    sim.compose(i,frame,q)
+}
+priv fn SpringBones.begin_pass(mut sim: SpringBones, m: math.Mat4) -> Option<()> {
+    for i in 0..sim.colliders.len() {
+        let shape = sim.colliders[i].shape.placed(m.mul(sim.collider_nodes[i]))
+        if !shape.valid() { return .None }
+        sim.placed[i] = shape
+    }
+    for b in sim.bones { sim.locals[b.joint.node] = b.animated.matrix() }
+    clear_globals(mut sim.globals,sim.locals.len())
+    .Some(())
+}
+priv fn SpringBones.simulate(mut sim: SpringBones, r: Rig, world: Transform) -> Option<()> {
+    let m = world.matrix()
+    sim.begin_pass(m)?
+    for i in 0..sim.bones.len() {
+        if !sim.bones[i].simulated { continue }
+        let frame = sim.frame(r,i,m)?
+        let b = sim.bones[i]
+        let combined = b.force.add(b.joint.gravity)
+        let next = b.tail.add(b.tail.sub(b.previous_tail).scale(1.0-b.joint.drag))
+            .add(frame.reach.axis.scale(b.joint.stiffness*STEP_SECONDS)).add(combined.scale(STEP_SECONDS))
+        if !combined.is_finite() || !next.is_finite() { return .None }
+        sim.bones[i].previous_tail = sim.bones[i].tail
+        sim.bones[i].previous_turn = sim.bones[i].turn
+        sim.bones[i].reach = frame.reach
+        sim.settle(i,frame,world,next)?
+    }
+    if !sim.links.is_empty() { sim.solve_sheet(r,world)? }
+    for b in mut sim.bones {
+        let c = sim.chains[b.chain]
+        if !b.simulated || c.center.is_none() { continue }
+        b.tail = c.center_inverse.transform_point3(b.tail)
+        b.previous_tail = c.center_inverse.transform_point3(b.previous_tail)
+        if !b.tail.is_finite() || !b.previous_tail.is_finite() { return .None }
+    }
+    .Some(())
+}
+priv fn SpringBones.solve_sheet(mut sim: SpringBones, r: Rig, world: Transform) -> Option<()> {
+    let m = world.matrix()
+    for link in mut sim.links {
+        link.rest = m.transform_vector3(link.offset).length()
+        if !link.rest.is_finite() { return .None }
+        link.radius = std.num.max(sim.bones[link.a].reach.radius,sim.bones[link.b].reach.radius)
+    }
+    for round in 0..SHEET_ITERATIONS {
+        sim.pull()?
+        let last = round+1 == SHEET_ITERATIONS
+        // Directly linked heads follow the preceding tail between rounds.
+        // Hanging or angle-limited chains require actual parent composition.
+        for b in sim.bones {
+            if b.restored && (last || b.head == .Composed) { sim.locals[b.joint.node] = b.animated.matrix() }
+        }
+        clear_globals(mut sim.globals,r.nodes.len())
+        for i in 0..sim.bones.len() {
+            if !sim.bones[i].simulated || !sim.bones[i].restored { continue }
+            let tail = sim.bones[i].tail
+            if last || sim.bones[i].head == .Composed {
+                let frame = sim.frame(r,i,m)?
+                sim.settle(i,frame,world,tail)?
+            } else {
+                let reach = sim.bones[i].reach
+                if sim.bones[i].head == .Above { reach.origin = sim.bones[i-1].tail }
+                let kept = sim.constrain(sim.bones[i].chain,reach,tail,sim.bones[i].previous_tail,true)?
+                sim.bones[i].tail = kept
+            }
+        }
+    }
+    .Some(())
+}
+priv fn SpringBones.draw_turn(sim: SpringBones, b: Bone, frame: BoneFrame, world: Transform) -> Option<math.Quat> {
+    let c = sim.chains[b.chain]
+    let alpha = sim.elapsed/STEP_SECONDS
+    let reach = frame.reach
+    if c.center.is_some() {
+        let sample = lerp_exact(b.previous_tail,b.tail,alpha)
+        let tail = c.center_world.transform_point3(sample)
+        let previous = c.center_world.transform_point3(b.previous_tail)
+        let kept = sim.constrain(b.chain,reach,tail,previous,true)?
+        let to = direction(world.inverse_direction(kept.sub(reach.origin)))?
+        return .Some(from_to_rotation(frame.from,to,math.Quat.IDENTITY))
+    }
+    let q = slerp(b.previous_turn,b.turn,alpha)
+    let axis = direction(world.matrix().transform_vector3(q.mul_vec3(frame.from)))?
+    let tail = reach.origin.add(axis.scale(reach.length))
+    let kept = sim.constrain(b.chain,reach,tail,b.tail,false)?
+    if kept == tail { return .Some(q) }
+    let to = direction(world.inverse_direction(kept.sub(reach.origin)))?
+    .Some(from_to_rotation(frame.from,to,q))
+}
+priv fn SpringBones.write_pose(mut sim: SpringBones, r: Rig, mut p: Pose, world: Transform) -> Option<()> {
+    let m = world.matrix()
+    sim.centers(m)?
+    sim.begin_pass(m)?
+    for i in 0..sim.bones.len() {
+        if !sim.bones[i].simulated { continue }
+        let frame = sim.frame(r,i,m)?
+        let q = sim.draw_turn(sim.bones[i],frame,world)?
+        sim.compose(i,frame,q)?
+    }
+    // Commit only after the whole interpolated pose has succeeded.
+    for b in sim.bones { if b.simulated { p.nodes[b.joint.node].rotation = b.written } }
+    .Some(())
+}
+
+test "spring placement matches glam for a rotated child under nonuniform scale" {
+    let parent = math.Mat4.from_scale(math.Vec3.new(4.0,1.0,1.0))
+    let child = math.Mat4.from_rotation_translation(math.Quat.from_rotation_z(110.0*std.f32.PI/180.0),math.Vec3.ZERO)
+    let .Some(t) = placement(parent.mul(child)) else { assert false; return }
+    let axis = t.rotation.mul_vec3(math.Vec3.X)
+    let degrees = std.f32.atan2(axis.y,axis.x)*180.0/std.f32.PI
+    assert std.f32.abs(degrees-123.62735) < 0.001
+}
