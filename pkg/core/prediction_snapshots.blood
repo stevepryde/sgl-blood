@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.core
+
+@derive(Copy)
+pub struct Playback { delay_ticks: u64, max_extrapolation_ticks: u64 }
+@derive(Copy, Eq)
+pub enum Inserted { Added, Replaced, TooOld }
+@derive(Copy)
+pub enum SnapshotRejected { NotNewer { tick: u64, newest: u64 }, Full(u64) }
+@derive(Copy, Eq)
+pub enum Sampled<S> { Early(S), Interpolated(S), Extrapolated(S), Held(S) }
+pub struct SnapshotBuffer<S> {
+    priv entries: Vec<(u64,S)>, priv limit: u64, priv policy: Playback, priv past: u64 = 0
+}
+pub fn SnapshotBuffer.new<S>(capacity: u64, policy: Playback) -> SnapshotBuffer<S> requires capacity >= 3 {
+    SnapshotBuffer { entries: Vec.with_capacity(capacity), limit: capacity, policy: policy }
+}
+pub fn SnapshotBuffer.len<S>(b: SnapshotBuffer<S>) -> u64 { b.entries.len() }
+pub fn SnapshotBuffer.is_empty<S>(b: SnapshotBuffer<S>) -> bool { b.entries.is_empty() }
+pub fn SnapshotBuffer.capacity<S>(b: SnapshotBuffer<S>) -> u64 { b.limit }
+pub fn SnapshotBuffer.playback<S>(b: SnapshotBuffer<S>) -> Playback { b.policy }
+pub fn SnapshotBuffer.extrapolations<S>(b: SnapshotBuffer<S>) -> u64 { b.past }
+pub fn SnapshotBuffer.clear<S>(mut b: SnapshotBuffer<S>) { b.entries.clear() }
+pub fn SnapshotBuffer.newest<S>(b: SnapshotBuffer<S>) -> Option<view (u64,S)> {
+    if b.is_empty() { return .None }
+    b.entries.get_view(b.len() - 1)
+}
+pub fn SnapshotBuffer.newest_tick<S>(b: SnapshotBuffer<S>) -> Option<u64> {
+    if b.is_empty() { return .None }
+    return .Some(b.entries[b.len() - 1].0)
+}
+pub fn SnapshotBuffer.push<S>(mut b: SnapshotBuffer<S>, tick: u64, move state: S) fails { SnapshotRejected } {
+    if b.newest_tick() is .Some(t) {
+        if tick <= t { fail .NotNewer { tick: tick, newest: t } }
+    }
+    if b.len() == b.limit { fail .Full(b.limit) }
+    b.entries.push((tick,move state))
+}
+pub fn SnapshotBuffer.insert_recent<S>(mut b: SnapshotBuffer<S>, tick: u64, move state: S) -> Inserted {
+    let i = 0u64
+    while i < b.len() && b.entries[i].0 < tick { i += 1 }
+    if i < b.len() && b.entries[i].0 == tick {
+        b.entries[i] = (tick,move state)
+        return .Replaced
+    }
+    if b.len() == b.limit {
+        if i == 0 { return .TooOld }
+        discard_prefix(mut b.entries,1)
+        i -= 1
+    }
+    b.entries.push((tick,move state))
+    let j = b.len() - 1
+    while j > i { b.entries.swap(j,j-1); j -= 1 }
+    .Added
+}
+
+@derive(Copy)
+priv enum Place { Early, Between { at: u64, t: f32 }, Past(f64) }
+priv fn SnapshotBuffer.place<S>(b: SnapshotBuffer<S>, now: u64, alpha: f32) -> Place {
+    if now < b.policy.delay_ticks { return .Early }
+    let base = now - b.policy.delay_ticks
+    if base < b.entries[0].0 { return .Early }
+    let at = 0u64
+    while at + 1 < b.len() && b.entries[at+1].0 <= base { at += 1 }
+    let a = b.entries[at].0
+    let fraction = if alpha > 0.0 { std.f32.min(ALPHA_MAX,alpha) } else { 0.0 }
+    let ticks = (base - a).to_f64() + fraction.to_f64()
+    if at + 1 == b.len() { return .Past(ticks) }
+    let span = b.entries[at+1].0 - a
+    return .Between { at: at, t: std.f32.min(ALPHA_MAX,(ticks / span.to_f64()).to_f32()) }
+}
+pub fn SnapshotBuffer.sample_with<S: std.Clone>(b: SnapshotBuffer<S>, now: u64, alpha: f32,
+    blend: (S,S,f32) -> S, extrapolate: (S,f32) -> S) -> Option<Sampled<S>> {
+    if b.is_empty() { return .None }
+    match b.place(now,alpha) {
+        .Early => .Some(.Early(b.entries[0].1.clone())),
+        .Between { at, t } => .Some(.Interpolated(blend(b.entries[at].1,b.entries[at+1].1,t))),
+        .Past(dt) => {
+            let i = b.len() - 1
+            let bound = b.policy.max_extrapolation_ticks.to_f64()
+            if dt == 0.0 { return .Some(.Interpolated(b.entries[i].1.clone())) }
+            if dt <= bound { return .Some(.Extrapolated(extrapolate(b.entries[i].1,dt.to_f32()))) }
+            return .Some(.Held(extrapolate(b.entries[i].1,bound.to_f32())))
+        }
+    }
+}
+pub fn SnapshotBuffer.sample<S: std.Clone>(mut b: SnapshotBuffer<S>, now: u64, alpha: f32,
+    blend: (S,S,f32) -> S) -> Option<Sampled<S>> {
+    if b.is_empty() { return .None }
+    match b.place(now,alpha) {
+        .Early => .Some(.Early(b.entries[0].1.clone())),
+        .Between { at, t } => {
+            discard_prefix(mut b.entries,at)
+            return .Some(.Interpolated(blend(b.entries[0].1,b.entries[1].1,t)))
+        },
+        .Past(dt) => {
+            let drop = b.len().saturating_sub(2)
+            discard_prefix(mut b.entries,drop)
+            let i = b.len() - 1
+            if dt == 0.0 { return .Some(.Interpolated(b.entries[i].1.clone())) }
+            b.past = b.past.saturating_add(1)
+            let bound = b.policy.max_extrapolation_ticks.to_f64()
+            if i == 0 || bound == 0.0 { return .Some(.Held(b.entries[i].1.clone())) }
+            let span = (b.entries[1].0 - b.entries[0].0).to_f64()
+            let t = (1.0 + std.f64.min(dt,bound) / span).to_f32()
+            let value = blend(b.entries[0].1,b.entries[1].1,t)
+            if dt <= bound { return .Some(.Extrapolated(move value)) }
+            return .Some(.Held(move value))
+        }
+    }
+}

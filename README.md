@@ -1,17 +1,20 @@
 # SGL for Blood
 
 A game imports the packages it needs and owns its window or canvas, frame
-loop and submission. This workspace contains the [Velox renderer](pkg/velox/README.md)
+loop and submission. This workspace contains [deterministic simulation utilities](pkg/core/README.md),
+the [Velox renderer](pkg/velox/README.md)
 and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 
 | Directory | Responsibility |
 | --- | --- |
+| [pkg/core](pkg/core/) | Fixed steps, hashing, seeded randomness, grids, animation, prediction and replay |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/gpu](pkg/gpu/) | Blood GPU service with wgpu-native C and browser WebGPU adapters |
 | [examples/velox](examples/velox/) | A Blood consumer with native and browser hosts, including GPU readback checks |
 | [examples/thalassa](examples/thalassa/) | Blood launcher for the native macOS tour |
 | [tools/wgsl](tools/wgsl/) | Rust/Naga library for validating custom WGSL only |
-| [specs](specs/velox.md) | Renderer behavior and ownership contract |
+| [specs/core.md](specs/core.md) | Determinism and SGLR replay contract |
+| [specs/velox.md](specs/velox.md) | Renderer behavior and ownership contract |
 
 ## Run from a checkout
 

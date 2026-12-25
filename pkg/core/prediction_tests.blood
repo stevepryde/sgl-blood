@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.core
+
+test "predict reconciliation and rejected ticks" {
+    let p = Predictor.new<i32,i32>(10,5,3)
+    for i in 0..3 { assert p.predict(i.to_i32(),{ s,t,x => s + t.to_i32() + x })? == i + 5 }
+    let full = try { p.predict(4,{ s,_,x => s+x })?; false }
+        catch { PredictError.HistoryFull(_) => true, _ => ? }
+    assert full
+    let same = p.reconcile(5,15,{ s,t,x => s + t.to_i32() + x })?
+    assert same.replayed == 2 && !same.corrected && p.state() == 31
+    let behind = try { p.reconcile(4,0,{ s,_,x => s+x })?; false }
+        catch { ReconcileError.Behind { .. } => true, _ => ? }
+    let ahead = try { p.reconcile(std.u64.MAX,0,{ s,_,x => s+x })?; false }
+        catch { ReconcileError.Ahead { .. } => true, _ => ? }
+    assert behind && ahead && p.next_tick() == 8 && p.state() == 31
+    assert p.pending().len() == 2 && p.corrections() == 0 && p.sample().previous == 22
+    let fix = p.reconcile(6,100,{ s,t,x => s + t.to_i32() + x })?
+    assert fix.corrected && fix.replayed == 1 && p.state() == 109 && p.sample().previous == 100
+    p.reconcile(7,109,{ s,_,x => s+x })?
+    assert p.sample().previous == 100
+    p.reconcile(7,4,{ s,_,x => s+x })?
+    assert p.sample().previous == 4 && p.corrections() == 2
+    p.reset(1,std.u64.MAX - 1)
+    p.predict(2,{ s,_,x => s+x })?
+    let exhausted = try { p.predict(2,{ s,_,x => s+x })?; false }
+        catch { PredictError.TicksExhausted => true, _ => ? }
+    assert exhausted && p.state() == 3 && p.pending().len() == 1
+}
+test "queue gaps and skipping" {
+    let q = InputQueue.new<u32>(0,4)
+    assert q.take() == (0,.Missing)
+    assert q.push(2,20)? == .Queued && q.push(2,99)? == .Duplicate
+    assert q.push(1,10)? == .Queued && q.push(4,40)? == .Queued
+    assert q.first_queued_tick() == .Some(1) && q.last_queued_tick() == .Some(4)
+    let full = try { q.push(5,50)?; false } catch { QueueFull { .. } => true }
+    assert full && q.take() == (1,.Received(10))
+    assert q.skip_to(3) == 1 && q.skip_to(2) == 0
+    assert q.take() == (3,.Repeated(10)) && q.take() == (4,.Received(40))
+    assert q.push(1,10)? == .Late && q.gaps() == 2 && q.late() == 1
+    q.skip_to(std.u64.MAX)
+    q.push(std.u64.MAX,9)?
+    assert q.take() == (std.u64.MAX,.Received(9))
+    assert q.take() == (std.u64.MAX,.Repeated(9))
+}
+test "correction fades from the current offset for scalars and vectors" {
+    let c = Correction.new<f32>(std.time.Duration { ns: 100 })
+    c.add(-8.0)
+    c.advance(std.time.Duration { ns: 25 })
+    assert c.offset() == -6.0
+    c.add(10.0)
+    c.advance(std.time.Duration { ns: 50 })
+    assert c.offset() == 2.0
+    c.advance(std.time.Duration { ns: std.i64.MAX })
+    assert c.offset().to_bits() == 0
+    let zero = Correction.new<f32>(std.time.Duration { ns: 0 })
+    zero.add(8.0)
+    assert zero.offset().to_bits() == 0
+    let v2 = Correction.new<math.Vec2>(std.time.Duration { ns: 100 })
+    v2.add(math.Vec2.new(8.0, -4.0))
+    v2.advance(std.time.Duration { ns: 50 })
+    assert v2.offset() == math.Vec2.new(4.0, -2.0)
+    let v3 = Correction.new<math.Vec3>(std.time.Duration { ns: 100 })
+    v3.add(math.Vec3.new(4.0, 8.0, -12.0))
+    v3.advance(std.time.Duration { ns: 25 })
+    assert v3.offset() == math.Vec3.new(3.0, 6.0, -9.0)
+}
+test "snapshot history and independent views" {
+    let b = SnapshotBuffer.new<f32>(3,Playback { delay_ticks: 1, max_extrapolation_ticks: 2 })
+    b.push(2,2.0)?
+    b.push(6,6.0)?
+    assert b.insert_recent(4,7.0) == .Added
+    assert b.insert_recent(4,4.0) == .Replaced
+    assert b.insert_recent(1,1.0) == .TooOld
+    assert b.insert_recent(8,8.0) == .Added
+    assert b.sample_with(10,0.5,{ a,z,t => a+(z-a)*t },{ v,t => v+2.0*t }) == .Some(.Extrapolated(11.0))
+    assert b.sample_with(14,0.0,{ a,z,t => a+(z-a)*t },{ v,t => v+2.0*t }) == .Some(.Held(12.0))
+    assert b.sample_with(6,0.0,{ a,z,t => a+(z-a)*t },{ v,t => v+t }) == .Some(.Interpolated(5.0))
+    assert b.sample_with(0,0.0,{ a,z,t => a+(z-a)*t },{ v,t => v+t }) == .Some(.Early(4.0))
+    assert b.len() == 3 && b.extrapolations() == 0
+    assert b.sample(12,0.0,{ a,z,t => a+(z-a)*t }) == .Some(.Held(10.0))
+    assert b.len() == 2 && b.extrapolations() == 1
+}
+test "snapshot alpha never crosses a tick" {
+    let b = SnapshotBuffer.new<f32>(3,Playback { delay_ticks: 0, max_extrapolation_ticks: 0 })
+    b.push(0,0.0)?
+    b.push(std.u64.MAX,1.0)?
+    let result = b.sample(std.u64.MAX-1,1.0,{ _,_,t => t })
+    if result is .Some(.Interpolated(v)) { assert v < 1.0 && v > 0.99 } else { assert false }
+    assert b.sample(std.u64.MAX,0.5,{ _,_,_ => 99.0 }) == .Some(.Held(1.0))
+}

@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.core
+
+pub const MAX_VERSION_TAG_BYTES: u64 = 256
+pub const MAX_INPUT_BYTES: u64 = 65536
+pub const MAX_RECORDING_STEPS: u64 = 10000000
+pub const MAX_DECODED_INPUT_BYTES: u64 = 67108864
+
+pub struct ReplayHeader { version_tag: str, hz: u32, seed: u64 }
+@derive(Copy)
+pub struct Checkpoint { step: u64, digest: Digest }
+pub struct ReplayDrift { step: u64, expected: Digest, actual: Digest }
+pub enum ReplayError {
+    InvalidHz, VersionTagTooLong, InvalidVersionTag, BadMagic, UnsupportedFormatVersion(u8),
+    UnexpectedEof, TrailingBytes(u64), InvalidRunLength, TooManySteps, InputTooLarge,
+    DecodedBytesLimitExceeded, UnsortedCheckpoints, InvalidInput(u64),
+    StepOutOfRange { step: u64, step_count: u64 },
+    StepCountMismatch { expected: u64, actual: u64 },
+    VersionMismatch { expected: str, found: str }
+}
+pub fn ReplayHeader.new(move tag: str, hz: u32, seed: u64) -> ReplayHeader fails { ReplayError } {
+    if hz == 0 { fail .InvalidHz }
+    if tag.len() > MAX_VERSION_TAG_BYTES { fail .VersionTagTooLong }
+    ReplayHeader { version_tag: move tag, hz: hz, seed: seed }
+}
+
+pub trait ReplayInput {
+    fn encode_input(input: Self, mut out: Vec<u8>)
+    fn decode_input(data: [u8]) -> Option<Self> from {}
+}
+impl ReplayInput for u8 {
+    fn encode_input(input: u8, mut out: Vec<u8>) { out.push(input) }
+    fn decode_input(data: [u8]) -> Option<u8> {
+        if data.len() != 1 { return .None }
+        return .Some(data[0])
+    }
+}
+impl ReplayInput for u16 {
+    fn encode_input(input: u16, mut out: Vec<u8>) { out.push_u16_le(input) }
+    fn decode_input(data: [u8]) -> Option<u16> {
+        if data.len() != 2 { return .None }
+        return .Some(std.bytes.load_u16_le(data,0))
+    }
+}
+impl ReplayInput for u32 {
+    fn encode_input(input: u32, mut out: Vec<u8>) { out.push_u32_le(input) }
+    fn decode_input(data: [u8]) -> Option<u32> {
+        if data.len() != 4 { return .None }
+        return .Some(std.bytes.load_u32_le(data,0))
+    }
+}
+impl ReplayInput for u64 {
+    fn encode_input(input: u64, mut out: Vec<u8>) { out.push_u64_le(input) }
+    fn decode_input(data: [u8]) -> Option<u64> {
+        if data.len() != 8 { return .None }
+        return .Some(std.bytes.load_u64_le(data,0))
+    }
+}
+impl ReplayInput for i8 {
+    fn encode_input(input: i8, mut out: Vec<u8>) { out.push(input.to_u8()) }
+    fn decode_input(data: [u8]) -> Option<i8> {
+        if data.len() != 1 { return .None }
+        return .Some(data[0].to_i8())
+    }
+}
+impl ReplayInput for i16 {
+    fn encode_input(input: i16, mut out: Vec<u8>) { out.push_u16_le(input.to_u16()) }
+    fn decode_input(data: [u8]) -> Option<i16> {
+        if data.len() != 2 { return .None }
+        return .Some(std.bytes.load_u16_le(data,0).to_i16())
+    }
+}
+impl ReplayInput for i32 {
+    fn encode_input(input: i32, mut out: Vec<u8>) { out.push_u32_le(input.to_u32()) }
+    fn decode_input(data: [u8]) -> Option<i32> {
+        if data.len() != 4 { return .None }
+        return .Some(std.bytes.load_u32_le(data,0).to_i32())
+    }
+}
+impl ReplayInput for i64 {
+    fn encode_input(input: i64, mut out: Vec<u8>) { out.push_u64_le(input.to_u64()) }
+    fn decode_input(data: [u8]) -> Option<i64> {
+        if data.len() != 8 { return .None }
+        return .Some(std.bytes.load_u64_le(data,0).to_i64())
+    }
+}
+impl ReplayInput for Vec<u8> {
+    fn encode_input(input: Vec<u8>, mut out: Vec<u8>) { out.append_copy(input) }
+    fn decode_input(data: [u8]) -> Option<Vec<u8>> {
+        let v: Vec<u8> = []
+        v.push_bytes(data)
+        return .Some(move v)
+    }
+}
+
+pub struct Recorder<I> { priv data: Recording<I> }
+pub struct Recording<I> { priv meta: ReplayHeader, priv inputs: Vec<I>, priv marks: Vec<Checkpoint> }
+pub fn Recorder.new<I>(move tag: str, hz: u32, seed: u64) -> Recorder<I> fails { ReplayError } {
+    Recorder { data: Recording { meta: ReplayHeader.new(move tag,hz,seed)?, inputs: [], marks: [] } }
+}
+pub fn Recorder.header<I>(r: Recorder<I>) -> view ReplayHeader { r.data.meta }
+pub fn Recorder.step_count<I>(r: Recorder<I>) -> u64 { r.data.inputs.len() }
+pub fn Recorder.push_step<I>(mut r: Recorder<I>, move value: I) -> u64 {
+    let i = r.step_count()
+    r.data.inputs.push(move value)
+    i
+}
+priv fn Recording.locate<I>(r: Recording<I>, step: u64) -> u64 {
+    let lo = 0u64
+    let hi = r.marks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.marks[mid].step < step { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+pub fn Recorder.record_digest<I>(mut r: Recorder<I>, step: u64, digest: Digest) fails { ReplayError } {
+    if step >= r.step_count() { fail .StepOutOfRange { step: step, step_count: r.step_count() } }
+    let i = r.data.locate(step)
+    let m = Checkpoint { step: step, digest: digest }
+    if i < r.data.marks.len() && r.data.marks[i].step == step { r.data.marks[i] = m }
+    else {
+        let j = r.data.marks.len()
+        r.data.marks.push(m)
+        while j > i { r.data.marks.swap(j,j-1); j -= 1 }
+    }
+}
+pub fn Recorder.finish<I>(move r: Recorder<I>) -> Recording<I> { move r.data }
+pub fn Recording.header<I>(r: Recording<I>) -> view ReplayHeader { r.meta }
+pub fn Recording.steps<I>(r: Recording<I>) -> [I] { r.inputs.view_of() }
+pub fn Recording.checkpoints<I>(r: Recording<I>) -> [Checkpoint] { r.marks.view_of() }
+
+priv fn charge(mut remaining: u64, count: u64, width: u64, size: u64) fails { ReplayError } {
+    if width > MAX_INPUT_BYTES { fail .InputTooLarge }
+    let unit = std.num.max(width,size)
+    if unit > 0 && count > remaining / unit { fail .DecodedBytesLimitExceeded }
+    remaining -= count * unit
+}
+pub fn Recording.to_bytes<I: ReplayInput>(r: Recording<I>) -> Vec<u8> fails { ReplayError } {
+    if r.inputs.len() > MAX_RECORDING_STEPS { fail .TooManySteps }
+    let out: Vec<u8> = [83,71,76,82,1]
+    out.push_u32_le(r.meta.version_tag.len().to_u32())
+    out.push_str(r.meta.version_tag)
+    out.push_u32_le(r.meta.hz)
+    out.push_u64_le(r.meta.seed)
+    out.push_u64_le(r.inputs.len())
+    let count_at = out.len()
+    out.push_u32_le(0)
+    let runs = 0u32
+    let run_at = 0u64
+    let length = 0u32
+    let payload: Vec<u8> = []
+    let remaining = MAX_DECODED_INPUT_BYTES
+    for input in r.inputs {
+        payload.clear()
+        input.encode_input(mut payload)
+        charge(mut remaining,1,payload.len(),std.mem.size_of<I>())?
+        if length > 0 && std.slice.eq(out.view_of()[run_at+8..out.len()],payload) {
+            length += 1
+            out.put_u32_le(run_at,length)
+        } else {
+            runs += 1
+            run_at = out.len()
+            length = 1
+            out.push_u32_le(length)
+            out.push_u32_le(payload.len().to_u32())
+            out.append_copy(payload)
+        }
+    }
+    out.put_u32_le(count_at,runs)
+    out.push_u32_le(r.marks.len().to_u32())
+    for m in r.marks { out.push_u64_le(m.step); out.push_bytes(m.digest.bytes) }
+    out
+}
+
+priv fn read32(mut reader: std.bytes.Reader) -> u64 fails { ReplayError } {
+    if reader.u32_le() is .Some(x) { return x.to_u64() }
+    fail .UnexpectedEof
+}
+priv fn read64(mut reader: std.bytes.Reader) -> u64 fails { ReplayError } {
+    if reader.u64_le() is .Some(x) { return x }
+    fail .UnexpectedEof
+}
+pub fn Recording.from_bytes<I: ReplayInput>(data: [u8]) -> Recording<I> fails { ReplayError } {
+    let reader = std.bytes.Reader.new(data)
+    if read32(mut reader)? != 0x524c4753 { fail .BadMagic }
+    let .Some(version) = reader.u8() else { fail .UnexpectedEof }
+    if version != 1 { fail .UnsupportedFormatVersion(version) }
+    let len = read32(mut reader)?
+    if len > MAX_VERSION_TAG_BYTES { fail .VersionTagTooLong }
+    let .Some(tag_bytes) = reader.take(len) else { fail .UnexpectedEof }
+    let tag = try { std.text.from_utf8_slice(tag_bytes)? } catch { std.Malformed { .. } => fail .InvalidVersionTag }
+    let hz = read32(mut reader)?.to_u32()
+    let seed = read64(mut reader)?
+    let meta = ReplayHeader.new(move tag,hz,seed)?
+    let total = read64(mut reader)?
+    if total > MAX_RECORDING_STEPS { fail .TooManySteps }
+    let runs = read32(mut reader)?
+    let start = reader.pos()
+    let remaining = MAX_DECODED_INPUT_BYTES
+    let sum = 0u64
+    for _ in 0..runs {
+        let count = read32(mut reader)?
+        if count == 0 { fail .InvalidRunLength }
+        let width = read32(mut reader)?
+        if width > MAX_INPUT_BYTES { fail .InputTooLarge }
+        if reader.skip(width) is .None { fail .UnexpectedEof }
+        sum += count
+        if sum > total { fail .StepCountMismatch { expected: total, actual: sum } }
+        charge(mut remaining,count,width,std.mem.size_of<I>())?
+    }
+    if sum != total { fail .StepCountMismatch { expected: total, actual: sum } }
+    let marks = read32(mut reader)?
+    let bytes = marks * 40
+    if reader.remaining() < bytes { fail .UnexpectedEof }
+    if reader.remaining() > bytes { fail .TrailingBytes(reader.remaining() - bytes) }
+    let prev = 0u64
+    for i in 0..marks {
+        let step = read64(mut reader)?
+        if step >= total { fail .StepOutOfRange { step: step, step_count: total } }
+        if i > 0 && step <= prev { fail .UnsortedCheckpoints }
+        prev = step
+        reader.skip(32)
+    }
+
+    // Only the fully checked stream may drive allocations and caller codecs.
+    reader.seek(start)
+    let inputs = Vec.with_capacity<I>(total)
+    for _ in 0..runs {
+        let count = read32(mut reader)?
+        let width = read32(mut reader)?
+        let .Some(payload) = reader.take(width) else { fail .UnexpectedEof }
+        for _ in 0..count {
+            let .Some(value) = I.decode_input(payload) else { fail .InvalidInput(inputs.len()) }
+            inputs.push(move value)
+        }
+    }
+    reader.skip(4)
+    let checkpoints = Vec.with_capacity<Checkpoint>(marks)
+    for _ in 0..marks {
+        let step = read64(mut reader)?
+        let .Some(raw) = reader.take(32) else { fail .UnexpectedEof }
+        let digest: [u8;32] = [0;32]
+        for i in 0..32 { digest[i] = raw[i] }
+        checkpoints.push(Checkpoint { step: step, digest: Digest { bytes: digest } })
+    }
+    Recording { meta: move meta, inputs: move inputs, marks: move checkpoints }
+}
+
+pub struct Replayer<I> { priv data: Recording<I>, priv index: u64 = 0 }
+pub fn Replayer.new<I>(move data: Recording<I>, expected: str) -> Replayer<I> fails { ReplayError } {
+    if data.meta.version_tag != expected {
+        fail .VersionMismatch { expected: expected.clone(), found: move data.meta.version_tag }
+    }
+    Replayer { data: move data }
+}
+pub fn Replayer.header<I>(r: Replayer<I>) -> view ReplayHeader { r.data.meta }
+pub fn Replayer.step<I>(r: Replayer<I>) -> u64 { r.index }
+pub fn Replayer.total_steps<I>(r: Replayer<I>) -> u64 { r.data.inputs.len() }
+pub fn Replayer.is_finished<I>(r: Replayer<I>) -> bool { r.index == r.total_steps() }
+pub fn Replayer.next_step<I>(mut r: Replayer<I>) -> Option<(u64,view I)> {
+    if r.is_finished() { return .None }
+    let i = r.index
+    r.index += 1
+    return .Some((i,r.data.inputs[i]))
+}
+pub fn Replayer.verify_digest<I>(r: Replayer<I>, step: u64, actual: Digest) -> bool fails { ReplayDrift } {
+    let i = r.data.locate(step)
+    if i == r.data.marks.len() || r.data.marks[i].step != step { return false }
+    let expected = r.data.marks[i].digest
+    if expected != actual { fail ReplayDrift { step: step, expected: expected, actual: actual } }
+    true
+}
+
+impl ReplayInput for bool {
+    fn encode_input(input: bool, mut out: Vec<u8>) { out.push(if input { 1 } else { 0 }) }
+    fn decode_input(data: [u8]) -> Option<bool> {
+        if data.len() != 1 || data[0] > 1 { return .None }
+        return .Some(data[0] == 1)
+    }
+}
+impl ReplayInput for () {
+    fn encode_input(input: (), mut out: Vec<u8>) {}
+    fn decode_input(data: [u8]) -> Option<()> {
+        if data.len() != 0 { return .None }
+        return .Some(())
+    }
+}
+
+priv fn encode_field<T: ReplayInput>(v: T, mut out: Vec<u8>) {
+    let start = out.len()
+    out.push_u32_le(0)
+    v.encode_input(mut out)
+    let size = out.len() - start - 4
+    if size <= MAX_INPUT_BYTES { out.put_u32_le(start,size.to_u32()) }
+}
+priv fn decode_field<T: ReplayInput>(mut r: std.bytes.Reader) -> Option<T> from {} {
+    let .Some(n) = r.u32_le() else { return .None }
+    let .Some(field) = r.take(n.to_u64()) else { return .None }
+    T.decode_input(field)
+}
+impl<A: ReplayInput, B: ReplayInput> ReplayInput for (A, B) {
+    fn encode_input(input: (A, B), mut out: Vec<u8>) {
+        encode_field(input.0,mut out)
+        encode_field(input.1,mut out)
+    }
+    fn decode_input(data: [u8]) -> Option<(A, B)> {
+        let r = std.bytes.Reader.new(data)
+        let .Some(v0) = decode_field<A>(mut r) else { return .None }
+        let .Some(v1) = decode_field<B>(mut r) else { return .None }
+        if !r.is_empty() { return .None }
+        return .Some((move v0, move v1))
+    }
+}
+impl<A: ReplayInput, B: ReplayInput, C: ReplayInput> ReplayInput for (A, B, C) {
+    fn encode_input(input: (A, B, C), mut out: Vec<u8>) {
+        encode_field(input.0,mut out)
+        encode_field(input.1,mut out)
+        encode_field(input.2,mut out)
+    }
+    fn decode_input(data: [u8]) -> Option<(A, B, C)> {
+        let r = std.bytes.Reader.new(data)
+        let .Some(v0) = decode_field<A>(mut r) else { return .None }
+        let .Some(v1) = decode_field<B>(mut r) else { return .None }
+        let .Some(v2) = decode_field<C>(mut r) else { return .None }
+        if !r.is_empty() { return .None }
+        return .Some((move v0, move v1, move v2))
+    }
+}
+impl<A: ReplayInput, B: ReplayInput, C: ReplayInput, D: ReplayInput> ReplayInput for (A, B, C, D) {
+    fn encode_input(input: (A, B, C, D), mut out: Vec<u8>) {
+        encode_field(input.0,mut out)
+        encode_field(input.1,mut out)
+        encode_field(input.2,mut out)
+        encode_field(input.3,mut out)
+    }
+    fn decode_input(data: [u8]) -> Option<(A, B, C, D)> {
+        let r = std.bytes.Reader.new(data)
+        let .Some(v0) = decode_field<A>(mut r) else { return .None }
+        let .Some(v1) = decode_field<B>(mut r) else { return .None }
+        let .Some(v2) = decode_field<C>(mut r) else { return .None }
+        let .Some(v3) = decode_field<D>(mut r) else { return .None }
+        if !r.is_empty() { return .None }
+        return .Some((move v0, move v1, move v2, move v3))
+    }
+}

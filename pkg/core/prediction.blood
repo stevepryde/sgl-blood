@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.core
+
+@derive(Copy)
+pub struct Sample<S> { previous: S, current: S }
+pub fn Sample.new<S: std.Clone>(move state: S) -> Sample<S> {
+    Sample { previous: state.clone(), current: move state }
+}
+pub fn Sample.push<S: std.Storable>(mut s: Sample<S>, move next: S) {
+    s.previous = std.mem.replace(mut s.current, move next)
+}
+pub fn Sample.reset<S: std.Clone>(mut s: Sample<S>, move state: S) { s = Sample.new(move state) }
+pub fn Sample.blend<S,T>(s: Sample<S>, alpha: f32, interpolate: (S,S,f32) -> T) -> T {
+    interpolate(s.previous,s.current,alpha)
+}
+
+pub trait CorrectionOffset {
+    fn zero() -> Self
+    fn add_offset(a: Self, b: Self) -> Self
+    fn scale_offset(v: Self, factor: f32) -> Self
+}
+impl CorrectionOffset for f32 {
+    fn zero() -> f32 { 0.0 }
+    fn add_offset(a: f32, b: f32) -> f32 { a + b }
+    fn scale_offset(v: f32, factor: f32) -> f32 { v * factor }
+}
+impl CorrectionOffset for math.Vec2 {
+    fn zero() -> math.Vec2 { math.Vec2.ZERO }
+    fn add_offset(a: math.Vec2, b: math.Vec2) -> math.Vec2 { a.add(b) }
+    fn scale_offset(v: math.Vec2, factor: f32) -> math.Vec2 { v.scale(factor) }
+}
+impl CorrectionOffset for math.Vec3 {
+    fn zero() -> math.Vec3 { math.Vec3.ZERO }
+    fn add_offset(a: math.Vec3, b: math.Vec3) -> math.Vec3 { a.add(b) }
+    fn scale_offset(v: math.Vec3, factor: f32) -> math.Vec3 { v.scale(factor) }
+}
+
+@derive(Copy)
+pub struct Correction<V> { priv start: V, priv duration: i64, priv left: i64 = 0 }
+pub fn Correction.new<V: CorrectionOffset>(fade: std.time.Duration) -> Correction<V> {
+    Correction { start: CorrectionOffset.zero<V>(), duration: std.num.max(0,fade.ns) }
+}
+pub fn Correction.fade<V>(c: Correction<V>) -> std.time.Duration { std.time.Duration { ns: c.duration } }
+pub fn Correction.offset<V: CorrectionOffset>(c: Correction<V>) -> V {
+    if c.left == 0 { return CorrectionOffset.zero<V>() }
+    CorrectionOffset.scale_offset(c.start, (c.left.to_f64() / c.duration.to_f64()).to_f32())
+}
+pub fn Correction.add<V: CorrectionOffset>(mut c: Correction<V>, value: V) {
+    c.start = CorrectionOffset.add_offset(c.offset(), value)
+    c.left = c.duration
+}
+pub fn Correction.advance<V>(mut c: Correction<V>, elapsed: std.time.Duration) {
+    c.left = std.num.max(0, c.left - std.num.max(elapsed.ns,0))
+}
+
+@derive(Copy)
+pub enum PredictError { HistoryFull(u64), TicksExhausted }
+@derive(Copy)
+pub enum ReconcileError {
+    Behind { acked_tick: u64, oldest_pending: u64 },
+    Ahead { acked_tick: u64, next_tick: u64 }
+}
+@derive(Copy)
+pub struct Reconciled { replayed: u64, corrected: bool }
+pub struct Predictor<S,I> {
+    priv pair: Sample<S>, priv inputs: Vec<I>, priv limit: u64, priv tick: u64, priv fixes: u64 = 0
+}
+pub fn Predictor.new<S: std.Clone,I>(move state: S, tick: u64, capacity: u64) -> Predictor<S,I> requires capacity > 0 {
+    Predictor { pair: Sample.new(move state), inputs: Vec.with_capacity(capacity), limit: capacity, tick: tick }
+}
+pub fn Predictor.state<S,I>(p: Predictor<S,I>) -> view S { p.pair.current }
+pub fn Predictor.sample<S,I>(p: Predictor<S,I>) -> view Sample<S> { p.pair }
+pub fn Predictor.capacity<S,I>(p: Predictor<S,I>) -> u64 { p.limit }
+pub fn Predictor.next_tick<S,I>(p: Predictor<S,I>) -> u64 { p.tick }
+pub fn Predictor.corrections<S,I>(p: Predictor<S,I>) -> u64 { p.fixes }
+pub fn Predictor.pending<S,I>(p: Predictor<S,I>) -> [I] { p.inputs.view_of() }
+pub fn Predictor.oldest_pending<S,I>(p: Predictor<S,I>) -> u64 { p.tick - p.inputs.len() }
+pub fn Predictor.reset<S: std.Clone,I>(mut p: Predictor<S,I>, move state: S, tick: u64) {
+    p.pair.reset(move state)
+    p.inputs.clear()
+    p.tick = tick
+}
+pub fn Predictor.predict<S: std.Storable,I>(mut p: Predictor<S,I>, move input: I, step: (S,u64,I) -> S) -> u64 fails { PredictError } {
+    if p.inputs.len() == p.limit { fail .HistoryFull(p.limit) }
+    if p.tick == std.u64.MAX { fail .TicksExhausted }
+    let tick = p.tick
+    let next = step(p.pair.current,tick,input)
+    p.pair.push(move next)
+    p.inputs.push(move input)
+    p.tick += 1
+    tick
+}
+
+fn discard_prefix<T>(mut items: Vec<T>, count: u64) {
+    if count == 0 { return }
+    let n = items.len() - count
+    for i in 0..n { items.swap(i, i + count) }
+    items.truncate(n)
+}
+
+pub fn Predictor.reconcile<S: Eq + std.Clone,I>(mut p: Predictor<S,I>, ack: u64, move state: S, step: (S,u64,I) -> S) -> Reconciled fails { ReconcileError } {
+    if ack >= p.tick { fail .Ahead { acked_tick: ack, next_tick: p.tick } }
+    let oldest = p.oldest_pending()
+    let first = ack + 1
+    if first < oldest { fail .Behind { acked_tick: ack, oldest_pending: oldest } }
+    discard_prefix(mut p.inputs,first - oldest)
+    let n = p.inputs.len()
+    let current = move state
+    for i in 0..n {
+        let next = step(current,first + i,p.inputs[i])
+        if i + 1 == n { p.pair.previous = move current }
+        current = move next
+    }
+    let changed = current != p.pair.current
+    if changed { p.fixes = p.fixes.saturating_add(1) }
+    if n > 0 { p.pair.current = move current }
+    else if changed { p.pair.reset(move current) }
+    Reconciled { replayed: n, corrected: changed }
+}
