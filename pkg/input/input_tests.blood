@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.input
+
+const FIRST: GamepadId = GamepadId { raw: 7 }
+const SECOND: GamepadId = GamepadId { raw: 8 }
+struct Script {
+    pending: Vec<GamepadUpdate> = [], calls: u64 = 0, last: Option<Drive> = .None
+}
+fn Script.send(mut b: Script, event: EventType) {
+    b.pending.push(.Input(Event { id: FIRST, event }))
+}
+impl GamepadBackend for Script {
+    fn poll(mut b: Script, mut updates: Vec<GamepadUpdate>) {
+        for item in b.pending { updates.push(item.clone()) }
+        b.pending.clear()
+    }
+    fn set_rumble(mut b: Script, id: GamepadId, drive: Option<Drive>) -> bool {
+        b.calls += 1
+        b.last = drive
+        id == FIRST
+    }
+    fn release(move b: Script) {}
+}
+fn connected() -> Gamepads<Script> {
+    let g = Gamepads.with_backend(Script {})
+    g.backend.pending.push(.Connected { id: FIRST, name: "Pad" })
+    let events = g.poll()
+    assert events.len() == 1 && events[0].event is .Connected
+    move g
+}
+
+test "quick taps survive, repeated connections and duplicate transitions do not" {
+    let g = connected()
+    g.backend.send(.ButtonReleased(.South))
+    g.backend.send(.ButtonPressed(.South))
+    g.backend.pending.push(.Connected { id: FIRST, name: "Duplicate" })
+    g.backend.send(.ButtonPressed(.South))
+    g.backend.send(.ButtonReleased(.South))
+    let events = g.poll()
+    assert events.len() == 2
+    assert events[0].event is .ButtonPressed(.South)
+    assert events[1].event is .ButtonReleased(.South)
+    let .Some(p) = g.gamepad(FIRST) else { assert false; g.release(); return }
+    assert p.name() == "Pad" && !p.is_pressed(.South)
+    g.release()
+}
+
+test "unplug follows queued input and stale callbacks cannot reach a replacement" {
+    let g = connected()
+    g.backend.send(.ButtonPressed(.North))
+    g.backend.send(.AxisChanged { axis: .LeftTrigger, value: 0.7 })
+    g.backend.send(.Disconnected)
+    g.backend.pending.push(.Connected { id: SECOND, name: "Pad" })
+    g.backend.send(.ButtonPressed(.South))
+    g.backend.send(.AxisChanged { axis: .LeftTrigger, value: 1.0 })
+    g.backend.send(.Disconnected)
+    let events = g.poll()
+    assert events.len() == 4 && events[0].event is .ButtonPressed(.North)
+    assert events[1].event is .AxisChanged { axis: .LeftTrigger, .. }
+    assert events[2].event is .Disconnected && events[3].event is .Connected
+    assert g.gamepad(FIRST) is .None && g.gamepads().len() == 1
+    let p = g.gamepads()[0]
+    assert p.id == SECOND && p.value(.LeftTrigger) == 0.0 && !p.is_pressed(.North) && !p.is_pressed(.South)
+    g.release()
+}
+
+test "each control has independent held state and trigger travel" {
+    let g = connected()
+    for button in BUTTONS {
+        g.backend.send(.ButtonPressed(button))
+        let _ = g.poll()
+        for other in BUTTONS { assert g.gamepads()[0].is_pressed(other) == (other == button) }
+        g.backend.send(.ButtonReleased(button))
+    }
+    for axis in AXES {
+        g.backend.send(.AxisChanged { axis, value: 0.625 })
+        let _ = g.poll()
+        for other in AXES {
+            let v = g.gamepads()[0].value(other)
+            if other == axis { assert v == 0.625 } else { assert v == 0.0 }
+        }
+        g.backend.send(.AxisChanged { axis, value: 0.0 })
+    }
+    g.release()
+}
+
+test "non-finite and signed zero centre, stick and trigger ranges differ" {
+    for bits in [0x7fc00000u32, 0x7f800000, 0xff800000, 0x80000000] {
+        let v = std.f32.from_bits(bits)
+        assert sanitize_stick(v).to_bits() == 0 && sanitize_trigger(v).to_bits() == 0
+    }
+    assert sanitize_stick(-2.0) == -1.0 && sanitize_stick(2.0) == 1.0
+    assert sanitize_stick(-0.002) == -0.002 && sanitize_trigger(-0.002) == 0.0
+    assert sanitize_trigger(1.1) == 1.0 && sanitize_trigger(0.125) == 0.125
+}
+
+test "rumble bounds and stop reach only connected devices" {
+    let g = connected()
+    let long = std.time.Duration { ns: 9000000000 }
+    assert !g.set_rumble(SECOND, Rumble.new(1.0, 0.0, long)) && g.backend.calls == 0
+    assert g.set_rumble(FIRST, Rumble.new(2.0, -1.0, long))
+    let .Some(d) = g.backend.last else { assert false; g.release(); return }
+    assert d.strong == 1.0 && d.weak == 0.0 && d.duration.ns == 5000000000
+    assert g.set_rumble(FIRST, Rumble.new(std.f32.from_bits(0x7fc00000), 0.5, long))
+    let .Some(weak) = g.backend.last else { assert false; g.release(); return }
+    assert weak.strong == 0.0 && weak.weak == 0.5
+    for r in [Rumble.STOP, Rumble.new(1.0, 1.0, std.time.Duration { ns: -1 }),
+        Rumble.new(1.0, 1.0, std.time.Duration { ns: 0 }), Rumble.new(0.0, -1.0, long)] {
+        assert g.set_rumble(FIRST, r) && g.backend.last is .None
+    }
+    assert g.backend.calls == 6
+    g.release()
+}
+
+test "empty frames retain warmed update and event storage for the next burst" {
+    let g = connected()
+    let updates: u64 = 0
+    let events: u64 = 0
+    for frame in 0..3 {
+        for _ in 0..32 {
+            g.backend.send(.ButtonPressed(.South))
+            g.backend.send(.ButtonReleased(.South))
+        }
+        assert g.poll().len() == 64
+        if frame == 0 { updates = g.state.updates.cap(); events = g.state.events.cap() }
+        assert g.poll().is_empty()
+        assert g.state.updates.cap() == updates && g.state.events.cap() == events
+    }
+    g.release()
+}
