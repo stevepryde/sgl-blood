@@ -34,12 +34,14 @@ static WGPUTextureFormat texture_format(uint32_t code) {
 
 uint64_t sgl_limit(SglHandle device, uint32_t which) {
     if (which == 3) return wgpuDeviceHasFeature(GPU(Device, device), (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures);
+    if (which == 5) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_Float32Filterable);
     WGPULimits limits = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(GPU(Device, device), &limits) != WGPUStatus_Success) return 0;
     switch (which) {
     case 0: return limits.maxTextureDimension2D;
     case 1: return limits.maxBufferSize;
     case 2: return limits.maxStorageBufferBindingSize;
+    case 4: return limits.maxStorageTexturesPerShaderStage;
     default: return 0;
     }
 }
@@ -168,7 +170,7 @@ static SglHandle layout_entries(SglHandle device, const uint32_t *words, size_t 
         e.binding = words[0];
         e.visibility = words[1];
         if (stride == 4) {
-            if (!words[1] || words[1] > 7 || (words[2] != 13 && words[3])) return 0;
+            if (!words[1] || words[1] > 7 || (words[2] < 13 && words[3])) return 0;
             for (size_t j = 0; j < i; ++j) if (entries[j].binding == e.binding) return 0;
         } else if (words[2] > 7) return 0;
         switch (words[2]) {
@@ -187,9 +189,10 @@ static SglHandle layout_entries(SglHandle device, const uint32_t *words, size_t 
                                    words[2] == 11 ? WGPUTextureSampleType_Depth : WGPUTextureSampleType_Uint;
             e.texture.viewDimension = WGPUTextureViewDimension_2D;
             break;
-        case 13:
+        case 13: case 14: case 15:
             if (!words[3] || words[3] == 2 || words[3] == 4 || words[3] == 6 || !texture_format(words[3])) return 0;
-            e.storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
+            e.storageTexture.access = words[2] == 13 ? WGPUStorageTextureAccess_WriteOnly :
+                                      words[2] == 14 ? WGPUStorageTextureAccess_ReadOnly : WGPUStorageTextureAccess_ReadWrite;
             e.storageTexture.format = texture_format(words[3]);
             e.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
             break;

@@ -90,7 +90,11 @@ void sgl_retain(uint32_t kind, uint64_t id) {
     if (id) ++live(id, kind)->refs;
 }
 void sgl_retain_view(uint64_t id) { ++live(id, 3)->refs; }
-uint64_t sgl_limit(uint64_t device, uint32_t which) { return which == 3 ? logbook.compact : which ? logbook.max_buffer : 2048; }
+uint64_t sgl_limit(uint64_t device, uint32_t which) {
+    if (which == 4) return 8;
+    if (which == 5) return 1;
+    return which == 3 ? logbook.compact : which ? logbook.max_buffer : 2048;
+}
 uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
     assert(size <= logbook.max_buffer);
     uint64_t id = create(1);
@@ -172,7 +176,7 @@ uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t n)
                 }
             }
             assert(kind);
-            if (kind == 13) assert(fmt == bound->format);
+            if (kind >= 13) assert(fmt == bound->format);
             if (kind == 11) assert(bound->format == 6);
             if (kind == 1) assert(bound->usage & 64);
             if (kind == 2 || kind == 8) assert(bound->usage & 128);
@@ -250,8 +254,8 @@ uint64_t sgl_layout_ex(uint64_t d, const uint32_t *words, size_t n) {
     if (n % 4 || n > 128) return 0;
     for (size_t i = 0; i < n; i += 4) {
         uint32_t k = words[i+2], f = words[i+3];
-        if (!words[i+1] || words[i+1] > 7 || !k || k > 13) return 0;
-        if (k == 13 ? (!f || f > 17 || f == 2 || f == 4 || f == 6) : f != 0) return 0;
+        if (!words[i+1] || words[i+1] > 7 || !k || k > 15) return 0;
+        if (k >= 13 ? (!f || f > 17 || f == 2 || f == 4 || f == 6) : f != 0) return 0;
         for (size_t j = 0; j < i; j += 4) if (words[i] == words[j]) return 0;
     }
     uint64_t id = create(6);

@@ -61,11 +61,13 @@ allow their matching linear or sRGB view. Use one mip per storage binding.
 
 `layout_ex` takes up to 32 groups of four u32 words. Each gives a binding
 number, stage mask (vertex 1, fragment 2, compute 4), kind and format.
-[driver.h](driver.h) lists the kinds. Write-only storage textures require
+[driver.h](driver.h) lists the kinds. Write-only, read-only and read-write storage textures require
 a format and all other kinds require zero. Malformed descriptors return
 zero. Device-specific support and pipeline compatibility are checked by
 WebGPU. Limit selector 3 reports the native adapter-specific texture format
-feature and returns zero in the browser.
+feature and returns zero in the browser. Selector 4 reports the device limit
+for storage textures per shader stage. Selector 5 reports whether the device
+enabled float32 filtering.
 
 Create a `compute_pipeline` with one or two layouts, an entry point and the
 same override encoding as `pipeline_ex`. Between `begin_compute` and

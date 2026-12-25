@@ -9,7 +9,8 @@ typedef uint64_t SglHandle;
 // 7 R8Unorm, 8 RG8Uint, 9 R16Float, 10 R32Float, 11 RG16Float, 12 RG32Float,
 // 13 RGBA32Float, 14 R32Uint, 15 RG8Unorm, 16 R16Uint, 17 R8Uint.
 // limit 0 maxTextureDimension2D, 1 maxBufferSize, 2 maxStorageBufferBindingSize
-// 3 adapter-specific texture format features enabled (native only).
+// 3 adapter-specific texture format features enabled (native only),
+// 4 maxStorageTexturesPerShaderStage, 5 float32-filterable enabled.
 uint64_t sgl_limit(SglHandle device, uint32_t which);
 SglHandle sgl_buffer(SglHandle device, uint64_t size, uint32_t usage); // WebGPU usage flags
 void sgl_write(SglHandle queue, SglHandle buffer, const uint8_t *bytes, size_t length);
@@ -63,8 +64,9 @@ void sgl_retain_view(SglHandle view);
 
 // Extended layouts use [binding, visibility (add 4 compute), type, format].
 // Types 1..7 as above, 8 read/write storage, 9 non-filtering sampler,
-// 10 unfilterable float2d, 11 depth2d, 12 uint2d, 13 write-only storage2d.
-// Only 13 takes a format. View format 0 inherits the texture format.
+// 10 unfilterable float2d, 11 depth2d, 12 uint2d, 13 write-only storage2d,
+// 14 read-only storage2d, 15 read-write storage2d.
+// Only 13..15 take a format. View format 0 inherits the texture format.
 // Compute overrides and timestamps follow pipeline_ex and begin respectively.
 SglHandle sgl_texture_ex(uint64_t device, uint32_t w, uint32_t h, uint32_t layers, uint32_t mips, uint32_t format, uint32_t samples, uint32_t usage);
 SglHandle sgl_view_mip(uint64_t texture, uint32_t base_layer, uint32_t layers, uint32_t base_mip, uint32_t mips, uint32_t format);

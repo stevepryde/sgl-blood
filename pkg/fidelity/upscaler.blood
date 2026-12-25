@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+namespace fidelity
+
+pub linear struct Upscaler {
+    priv desc: ContextDesc
+    priv queue: u64
+    priv res: Resources
+    priv passes: Kernels
+    priv constants: Fsr3UpscalerConstants = Fsr3UpscalerConstants {}
+    priv resource_frame_index: u64 = 0
+    priv pre_exposure: f32 = 0.0
+    priv first: bool = true
+}
+
+pub fn Upscaler.new(device: u64, queue: u64, desc: ContextDesc) -> Upscaler needs { sgl.gpu.Driver } fails { Error } {
+    if device == 0 || queue == 0 { fail .InvalidArgument }
+    let size = desc.max_render_size
+    let limit = sgl.gpu.Driver.limit(device,0)
+    for i in 0..2 {
+        if size[i] < 2 || desc.max_upscale_size[i] == 0 || size[i].to_u64() > limit ||
+            desc.max_upscale_size[i].to_u64() > limit { fail .OutOfRange }
+    }
+    if sgl.gpu.Driver.limit(device,4) < 6 || sgl.gpu.Driver.limit(device,5) == 0 ||
+        size[0].to_u64()*size[1].to_u64()*4 > sgl.gpu.Driver.limit(device,2) { fail .UnsupportedDevice }
+    let passes = kernels(device,desc.flags.bits)
+    if !passes.all_ready() { passes.release(); fail .UnsupportedDevice }
+    Upscaler { desc,queue,res:resources(device,desc),passes:move passes }
+}
+
+pub fn Upscaler.release(move u: Upscaler) needs { sgl.gpu.Driver } {
+    let Upscaler { res,passes,.. } = move u
+    passes.release()
+    res.release()
+}
+
+pub fn Upscaler.configure(mut u: Upscaler, key: ConfigureKey, value: Option<f32>) {
+    set_constant(mut u.constants,key,value)
+}
+
+priv fn grid(size: [u32;2]) -> [u32;2] { [(size[0]+7)/8,(size[1]+7)/8] }
+
+priv fn check_size(size: [u32;2], min: u32, limit: [u32;2]) fails { Error } {
+    if size[0] < min || size[1] < min || size[0] > limit[0] || size[1] > limit[1] { fail .OutOfRange }
+}
+
+pub fn Upscaler.generate_reactive_mask(mut u: Upscaler, encoder: u64, d: GenerateReactiveDesc)
+        needs { sgl.gpu.Driver } fails { Error } {
+    if encoder == 0 || d.color_opaque_only == 0 || d.color_pre_upscale == 0 || d.out_reactive == 0 { fail .InvalidArgument }
+    check_size(d.render_size,1,u.desc.max_render_size)?
+    write_words(u.queue,u.res.generate,[d.scale.to_bits(),d.cutoff_threshold.to_bits(),d.binary_value.to_bits(),d.flags.bits])
+    u.passes.generate.run(encoder,[d.color_opaque_only,d.color_pre_upscale,d.out_reactive,u.res.generate],grid(d.render_size))
+}
+
+pub fn Upscaler.dispatch(mut u: Upscaler, encoder: u64, shared: SharedResources, d: DispatchDesc)
+        needs { sgl.gpu.Driver } fails { Error } {
+    if encoder == 0 || d.color == 0 || d.depth == 0 || d.motion_vectors == 0 || d.output == 0 ||
+        shared.reconstructed_prev_nearest_depth == 0 || shared.dilated_depth == 0 ||
+        shared.dilated_motion_vectors == 0 || shared.size != u.desc.max_render_size { fail .InvalidArgument }
+    let flags = u.desc.flags.bits
+    let output = if d.upscale_size == [0u32;2] { u.desc.max_upscale_size } else { d.upscale_size }
+    check_size(d.render_size,2,u.desc.max_render_size)?
+    check_size(output,1,u.desc.max_upscale_size)?
+    if flags & ENABLE_DEBUG_CHECKING != 0 && (
+        !(d.sharpness >= 0.0 && d.sharpness <= 1.0) ||
+        !(d.camera_fov_angle_vertical > 0.0 && d.camera_fov_angle_vertical <= std.f32.PI) ||
+        !(std.f32.abs(d.jitter_offset[0]) <= 1.0 && std.f32.abs(d.jitter_offset[1]) <= 1.0) ||
+        !(d.motion_vector_scale[0].is_finite() && d.motion_vector_scale[0] != 0.0 &&
+          d.motion_vector_scale[1].is_finite() && d.motion_vector_scale[1] != 0.0) ||
+        !(d.pre_exposure.is_finite() && d.pre_exposure != 0.0)) {
+        fail .InvalidArgument
+    }
+    let reset = u.first || d.reset
+    let pre = if d.pre_exposure == 0.0 { 1.0f32 } else { d.pre_exposure }
+    update_constants(mut u.constants,u.desc,d,output,reset,u.pre_exposure,pre)
+    u.pre_exposure = pre
+    u.first = false
+    let r = u.res
+    let w = d.render_size[0]
+    let h = d.render_size[1]
+    let spd = spd_setup([0,0,w,h])
+    write_words(u.queue,r.constants,u.constants.words())
+    write_words(u.queue,r.spd,[spd.mips,spd.num_work_groups,0,0,w,h])
+    if d.enable_sharpening { write_words(u.queue,r.rcas,rcas_con(2.0-2.0*d.sharpness)) }
+    let current = u.resource_frame_index
+    let next = 1-current
+    if reset {
+        clear_zero(encoder,r.accumulation[current])
+        // The SDK's (-1,1,0,0) frame info occupies four R32Float columns.
+        let data = Vec.new<u8>()
+        for value in [-1.0f32,1.0,0.0,0.0] { data.push_u32_le(value.to_bits()) }
+        sgl.gpu.Driver.write_texture(u.queue,r.frame_texture,0,0,0,4,1,16,data)
+    }
+    clear_zero(encoder,r.mips[0])
+    sgl.gpu.Driver.clear_buffer(encoder,r.counter,0,4)
+    let depth_handles = [r.depth,shared.reconstructed_prev_nearest_depth]
+    let depth_grid = grid(shared.size)
+    if std.mem.replace(mut u.passes.clear_depth,.None) is .Some(owned) {
+        let clear = move owned
+        clear.run(encoder,depth_handles,depth_grid)
+        u.passes.clear_depth = .Some(move clear)
+    } else {
+        sgl.gpu.Driver.clear_buffer(encoder,r.depth,0,std.u64.MAX)
+    }
+    let exposure = if flags & ENABLE_AUTO_EXPOSURE != 0 { r.frame_info }
+        else if d.exposure != 0 { d.exposure } else { r.fallback }
+    let reactive = if d.reactive != 0 { d.reactive } else { r.fallback }
+    let composition = if d.transparency_and_composition != 0 { d.transparency_and_composition } else { r.fallback }
+    let low = grid(d.render_size)
+    let high = grid(output)
+    let motion = shared.dilated_motion_vectors
+    let cb = r.constants
+    let luma = r.luma[current]
+    // Farthest depth and luma instability share a surface. Their live ranges
+    // end at the luma pyramid and start at LumaInstability respectively.
+    u.passes.prepare.run(encoder,[d.motion_vectors,d.depth,d.color,motion,shared.dilated_depth,
+        r.depth,r.scratch,luma,cb],low)
+    u.passes.transfer.run(encoder,depth_handles,depth_grid)
+    let pyramid_inputs = [luma,r.scratch,r.counter,r.frame_info,r.mips[5],r.far_mip,cb,r.spd]
+    u.passes.luma.run(encoder,pyramid_inputs,spd.dispatch)
+    if spd.mips > 6 { u.passes.tail.run(encoder,pyramid_inputs,[1,1]) }
+    u.passes.pyramid.run(encoder,[luma,r.luma[next],motion,exposure,r.counter,r.mips[0],r.mips[1],
+        r.mips[2],r.mips[3],r.mips[4],r.mips[5],cb,r.spd],spd.dispatch)
+    u.passes.shading.run(encoder,[r.pyramid,r.shading,cb,r.linear],grid([w/2,h/2]))
+    u.passes.reactivity.run(encoder,[shared.reconstructed_prev_nearest_depth,motion,shared.dilated_depth,
+        reactive,composition,r.accumulation[current],r.shading,luma,exposure,r.masks,r.locks,r.accumulation[next],cb,r.linear],low)
+    u.passes.instability.run(encoder,[exposure,r.masks,motion,r.history[current],luma,r.history[next],r.scratch,cb,r.linear],low)
+    let mv = if flags & ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 { d.motion_vectors } else { motion }
+    if d.enable_sharpening {
+        u.passes.sharpen.run(encoder,[exposure,r.masks,mv,r.color[current],r.far_mip,r.scratch,d.color,
+            r.color[next],r.locks,cb,r.linear],high)
+        u.passes.rcas.run(encoder,[exposure,r.color[next],d.output,r.rcas],[(output[0]+15)/16,(output[1]+15)/16])
+    } else {
+        u.passes.accumulate.run(encoder,[exposure,r.masks,mv,r.color[current],r.far_mip,r.scratch,d.color,
+            r.color[next],d.output,r.locks,cb,r.linear],high)
+    }
+    if d.flags.bits & DRAW_DEBUG_VIEW != 0 {
+        u.passes.debug.run(encoder,[r.masks,motion,shared.dilated_depth,r.color[current],d.output,cb,r.linear],high)
+    }
+    u.resource_frame_index = next
+}

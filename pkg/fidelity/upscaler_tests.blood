@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT
+namespace fidelity
+
+priv fn recorded(i: u32) -> sgl.gpu_mock.Dispatch needs { sgl.gpu_mock.Record } {
+    let d = sgl.gpu_mock.Dispatch {}
+    sgl.gpu_mock.Record.dispatch(i,mut d)
+    d
+}
+
+priv fn expect_pass(i: u32, kernel: Kernel, x: u32, y: u32) -> u64 needs { sgl.gpu_mock.Record } {
+    let d = recorded(i)
+    assert d.pipeline == kernel.pipeline && d.x == x && d.y == y && d.z == 1
+    d.group
+}
+
+priv fn bound(group: u64, slot: u32) -> u64 needs { sgl.gpu_mock.Record } {
+    sgl.gpu_mock.Record.bound(group,slot)
+}
+
+priv fn number(buffer: u64, i: u32) -> f32 needs { sgl.gpu_mock.Record } {
+    std.f32.from_bits(sgl.gpu_mock.Record.word(buffer,i))
+}
+
+// Kernel creation assembles every pass from the embedded modules. Check the
+// resulting schedule, binding edges and bytes at the actual driver boundary.
+test "HDR reversed infinite depth, history parity, resizing, masks and optional passes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let desc = ContextDesc { max_render_size:[161,95], max_upscale_size:[322,190],
+            flags:Flags { bits:ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE |
+                ENABLE_DYNAMIC_RESOLUTION | ENABLE_MOTION_VECTORS_JITTER_CANCELLATION } }
+        let u = Upscaler.new(1,2,desc)?
+        let shared = SharedResources.new(1,desc)
+        let color = surface(1,[161,95],RGBA16,0)
+        let motion = surface(1,[161,95],RGBA16,0)
+        let depth = surface(1,[161,95],R32,0)
+        let exposure = surface(1,[1,1],R32,0)
+        let output = surface(1,[322,190],RGBA16,0)
+        let mask = surface(1,[161,95],RGBA8,0)
+        let composition = surface(1,[161,95],RGBA8,0)
+        let d = DispatchDesc { color,motion_vectors:motion,depth,exposure,output,render_size:[161,95],
+            camera_near:std.f32.MAX,camera_far:0.125,camera_fov_angle_vertical:1.0,
+            jitter_offset:[0.25,-0.5],motion_vector_scale:[-161.0,-95.0],frame_time_delta:16.0,pre_exposure:2.0 }
+        u.configure(.VelocityFactor,.Some(-0.5))
+        u.configure(.MinDisocclusionAccumulation,.Some(-2.0))
+        u.configure(.ReactivenessScale,.Some(1.25))
+        u.configure(.ShadingChangeScale,.Some(-1.0))
+        u.configure(.AccumulationAddedPerFrame,.Some(4.0))
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        assert sgl.gpu_mock.Record.dispatches() == 9
+        let prep = expect_pass(0,u.passes.prepare,21,12)
+        let transfer = expect_pass(1,u.passes.transfer,21,12)
+        let tiles = expect_pass(2,u.passes.luma,3,2)
+        let tail = expect_pass(3,u.passes.tail,1,1)
+        let pyramid = expect_pass(4,u.passes.pyramid,3,2)
+        let shading = expect_pass(5,u.passes.shading,10,6)
+        let masks = expect_pass(6,u.passes.reactivity,21,12)
+        let instability = expect_pass(7,u.passes.instability,21,12)
+        let accumulate = expect_pass(8,u.passes.accumulate,41,24)
+        assert bound(prep,0) == motion && bound(prep,1) == depth && bound(prep,2) == color
+        assert bound(prep,64) == shared.dilated_motion_vectors && bound(prep,65) == shared.dilated_depth
+        assert bound(transfer,0) == bound(prep,66) && bound(transfer,1) == shared.reconstructed_prev_nearest_depth
+        let clear = sgl.gpu_mock.Clear {}
+        sgl.gpu_mock.Record.clear(1,mut clear)
+        assert clear.buffer == bound(prep,66) && clear.size == 61180
+        assert bound(tiles,0) == bound(prep,68) && bound(tiles,1) == bound(prep,67)
+        assert bound(tail,71) == bound(tiles,71) && bound(tail,71) == bound(pyramid,70)
+        assert sgl.gpu_mock.Record.word(bound(tiles,129),0) == 7
+        assert sgl.gpu_mock.Record.word(bound(tiles,129),1) == 6
+        for i in 0..6 { assert sgl.gpu_mock.Record.mip(bound(pyramid,i.to_u32()+65)) == i.to_u32() }
+        assert bound(masks,0) == shared.reconstructed_prev_nearest_depth
+        assert bound(masks,6) == bound(shading,64) && bound(masks,8) == exposure
+        assert bound(masks,3) != 0 && bound(masks,4) == bound(masks,3)
+        assert bound(instability,1) == bound(masks,64) && bound(instability,65) == bound(accumulate,7)
+        assert bound(accumulate,0) == exposure && bound(accumulate,2) == shared.dilated_motion_vectors
+        assert bound(accumulate,65) == output && bound(accumulate,66) == bound(masks,65)
+        let cb = bound(prep,128)
+        assert number(cb,12) == -1.1920928955078125e-7 && number(cb,13) == 0.125
+        assert number(cb,20) == -1.0 && number(cb,21) == -1.0
+        assert number(cb,27) == 32.0 && number(cb,31) == 0.0
+        assert number(cb,32) == 0.0 && number(cb,33) == 1.25 && number(cb,34) == 0.0
+        assert number(cb,35) == 1.0 && number(cb,36) == -1.0
+        u.configure(.VelocityFactor,.None)
+        d.jitter_offset = [-0.25,0.0]
+        d.pre_exposure = 3.0
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        assert number(cb,31) == 1.0 && number(cb,29) == 1.5 && number(cb,32) == 1.0
+        assert number(cb,24) == 0.5f32/161.0 && number(cb,25) == -0.5f32/95.0
+        assert bound(recorded(13).group,1) == bound(prep,68)
+        assert bound(recorded(15).group,5) == bound(masks,66)
+        assert bound(recorded(16).group,4) == bound(instability,64)
+        assert bound(recorded(17).group,3) == bound(accumulate,64)
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        assert recorded(18).group == prep && recorded(26).group == accumulate
+        let g = GenerateReactiveDesc { color_opaque_only:color,color_pre_upscale:output,out_reactive:mask,
+            render_size:[95,63],scale:0.75,cutoff_threshold:0.2,binary_value:0.6,
+            flags:AutoReactiveFlags { bits:APPLY_TONEMAP | APPLY_THRESHOLD } }
+        assert (try u.generate_reactive_mask(3,g)).is_ok()
+        let generated = expect_pass(27,u.passes.generate,12,8)
+        assert bound(generated,64) == mask && number(bound(generated,129),0) == 0.75
+        assert sgl.gpu_mock.Record.word(bound(generated,129),3) == 5
+        d.render_size = [95,63]
+        d.reactive = mask
+        d.transparency_and_composition = composition
+        d.enable_sharpening = true
+        d.sharpness = 0.25
+        d.flags.bits = DRAW_DEBUG_VIEW
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        assert sgl.gpu_mock.Record.dispatches() == 38
+        assert sgl.gpu_mock.Record.word(cb,0) == 95 && sgl.gpu_mock.Record.word(cb,2) == 161
+        assert number(cb,27) == 33.0 && number(cb,31) == 3.0
+        let small = expect_pass(30,u.passes.luma,2,1)
+        assert sgl.gpu_mock.Record.word(bound(small,129),0) == 6
+        let changed = expect_pass(33,u.passes.reactivity,12,8)
+        assert bound(changed,3) == mask && bound(changed,4) == composition
+        let sharp = expect_pass(35,u.passes.sharpen,41,24)
+        let rcas = expect_pass(36,u.passes.rcas,21,12)
+        let debug = expect_pass(37,u.passes.debug,41,24)
+        assert bound(sharp,65) == 0 && bound(sharp,64) == bound(rcas,1)
+        assert bound(rcas,64) == output && bound(debug,64) == output
+        assert sgl.gpu_mock.Record.word(bound(rcas,129),1) == 0x35a835a8
+        d.render_size = [162,90]
+        assert (try u.dispatch(3,shared,d)) is .Err(.OutOfRange)
+        assert sgl.gpu_mock.Record.dispatches() == 38
+        d.render_size = [95,63]
+        d.reset = true
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        assert number(cb,31) == 0.0 && number(cb,27) == 91.0
+        assert sgl.gpu_mock.Record.uploads() == 2
+        for id in [color,motion,depth,exposure,output,mask,composition] { sgl.gpu.Driver.release(sgl.gpu.VIEW,id) }
+        shared.release()
+        u.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "small pyramid, standard depth, auto exposure and display motion vectors" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let desc = ContextDesc { max_render_size:[53,32],max_upscale_size:[100,64],
+            flags:Flags { bits:ENABLE_AUTO_EXPOSURE | ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS } }
+        let u = Upscaler.new(1,2,desc)?
+        let shared = SharedResources.new(1,desc)
+        let color = surface(1,[53,32],RGBA16,0)
+        let output = surface(1,[100,64],RGBA16,0)
+        let motion = surface(1,[100,64],RGBA16,0)
+        let depth = surface(1,[53,32],R32,0)
+        let d = DispatchDesc { color,depth,output,motion_vectors:motion,render_size:[53,32],
+            camera_near:0.5,camera_far:1.0,camera_fov_angle_vertical:1.0,motion_vector_scale:[-100.0,-64.0] }
+        assert (try u.dispatch(3,shared,d)).is_ok()
+        let prep = expect_pass(1,u.passes.prepare,7,4)
+        assert bound(recorded(0).group,0) == bound(prep,66)
+        let cb = bound(prep,128)
+        assert number(cb,12) == 2.0 && number(cb,13) == -1.0
+        let accumulate = expect_pass(8,u.passes.accumulate,13,8)
+        assert bound(accumulate,0) == bound(recorded(3).group,65)
+        assert bound(accumulate,2) == motion && number(cb,20) == -1.0
+        for id in [color,motion,depth,output] { sgl.gpu.Driver.release(sgl.gpu.VIEW,id) }
+        u.release()
+        shared.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

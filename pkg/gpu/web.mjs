@@ -131,6 +131,8 @@ export function webGPU(memory) {
   const env = {
     sgl_limit(device, which) {
       if (which === 3) return 0n;
+      if (which === 4) return BigInt(get(device).limits.maxStorageTexturesPerShaderStage);
+      if (which === 5) return BigInt(get(device).features.has("float32-filterable"));
       return BigInt(get(device).limits[limits[which]]);
     },
     sgl_buffer(device, size, usage) {
@@ -204,15 +206,16 @@ export function webGPU(memory) {
       return hold(get(device).createBindGroupLayout({ entries }));
     },
     sgl_layout_ex(device, ptr, count) {
-      if (count % 4 || count > 128) return 0n;
-      const data = words(ptr, count);
+      const n = count >>> 0;
+      if (n % 4 || n > 128) return 0n;
+      const data = words(ptr, n);
       const entries = [];
-      for (let i = 0; i < count; i += 4) {
+      for (let i = 0; i < n; i += 4) {
         const [binding, visibility, kind, format] = data.subarray(i, i + 4);
         if (!visibility || visibility > 7 || entries.some(e => e.binding === binding)) return 0n;
-        if (kind === 13) {
+        if (kind >= 13 && kind <= 15) {
           if (!formats[format] || [2, 4, 6].includes(format)) return 0n;
-          entries.push({ binding, visibility, storageTexture: { access: "write-only", format: formats[format] } });
+          entries.push({ binding, visibility, storageTexture: { access: ["write-only", "read-only", "read-write"][kind - 13], format: formats[format] } });
         } else {
           if (!bindings[kind] || format) return 0n;
           entries.push({ binding, visibility, ...bindings[kind] });
@@ -342,6 +345,7 @@ export function webGPU(memory) {
     },
     sgl_clear_buffer(encoder, buffer, offset, size) {
       const len = BigInt.asUintN(64, size);
+      offset = BigInt.asUintN(64, offset);
       if (len === 0n) return;
       if (len === 0xffffffffffffffffn) get(encoder).clearBuffer(get(buffer), Number(offset));
       else get(encoder).clearBuffer(get(buffer), Number(offset), Number(len));

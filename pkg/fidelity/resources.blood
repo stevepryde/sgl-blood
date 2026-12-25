@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+namespace fidelity
+
+// sgl.gpu format codes for the Core resource set.
+const RGBA8: u32 = 1
+const RGBA16: u32 = 5
+const R32: u32 = 10
+const R32_UINT: u32 = 14
+
+pub linear struct SharedResources {
+    pub reconstructed_prev_nearest_depth: u64
+    pub dilated_depth: u64
+    pub dilated_motion_vectors: u64
+    priv size: [u32;2]
+}
+
+priv fn surface(device: u64, size: [u32;2], format: u32, usage: u32) -> u64 needs { sgl.gpu.Driver } {
+    let texture = sgl.gpu.Driver.texture(device,size[0],size[1],1,format,1,
+        sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING | usage)
+    let view_id = sgl.gpu.Driver.view(texture,0,1)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+    view_id
+}
+
+pub fn SharedResources.new(device: u64, desc: ContextDesc) -> SharedResources needs { sgl.gpu.Driver } {
+    let size = desc.max_render_size
+    SharedResources {
+        size,
+        reconstructed_prev_nearest_depth:surface(device,size,R32_UINT,0),
+        dilated_depth:surface(device,size,R32,0),
+        dilated_motion_vectors:surface(device,size,RGBA16,0)
+    }
+}
+
+pub fn SharedResources.release(move s: SharedResources) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,s.reconstructed_prev_nearest_depth)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,s.dilated_depth)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,s.dilated_motion_vectors)
+    let SharedResources { .. } = move s
+}
+
+struct Resources {
+    luma: [u64;2], accumulation: [u64;2], history: [u64;2], color: [u64;2]
+    scratch: u64, shading: u64, locks: u64, far_mip: u64, masks: u64
+    pyramid: u64, mips: [u64;6]
+    frame_texture: u64, frame_info: u64, fallback: u64, linear: u64
+    constants: u64, spd: u64, rcas: u64, generate: u64, counter: u64, depth: u64
+}
+
+priv fn pair(device: u64, size: [u32;2], format: u32, usage: u32) -> [u64;2] needs { sgl.gpu.Driver } {
+    [surface(device,size,format,usage),surface(device,size,format,usage)]
+}
+
+priv fn uniform(device: u64, bytes: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.buffer(device,bytes,sgl.gpu.BUF_UNIFORM | sgl.gpu.BUF_COPY_DST)
+}
+
+fn resources(device: u64, desc: ContextDesc) -> Resources needs { sgl.gpu.Driver } {
+    let size = desc.max_render_size
+    let half = [size[0]/2,size[1]/2]
+    let levels = spd_setup([0,0,size[0],size[1]]).mips
+    let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING
+    let tex = sgl.gpu.Driver.texture_ex(device,half[0],half[1],1,levels,RGBA16,1,usage | sgl.gpu.TEX_RENDER_ATTACHMENT)
+    let pyramid = sgl.gpu.Driver.view(tex,0,1)
+    let mips: [u64;6] = [0;6]
+    for i in 0..6 {
+        // Unused slots need distinct views. Even unused writable aliases
+        // of the last real mip would conflict in the same WebGPU pass.
+        mips[i] = if i.to_u32() < levels { sgl.gpu.Driver.view_mip(tex,0,1,i.to_u32(),1,0) }
+            else { surface(device,[1,1],RGBA16,0) }
+    }
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE,tex)
+    let frame_texture = sgl.gpu.Driver.texture(device,4,1,1,R32,1,usage | sgl.gpu.TEX_COPY_DST)
+    let storage = sgl.gpu.BUF_STORAGE | sgl.gpu.BUF_COPY_DST
+    Resources {
+        luma:pair(device,size,RGBA16,0),
+        accumulation:pair(device,size,RGBA8,sgl.gpu.TEX_RENDER_ATTACHMENT),
+        history:pair(device,size,RGBA16,0),
+        color:pair(device,desc.max_upscale_size,RGBA16,0),
+        scratch:surface(device,size,RGBA16,0),
+        shading:surface(device,half,RGBA8,0),
+        locks:surface(device,desc.max_upscale_size,R32,0),
+        far_mip:surface(device,half,RGBA16,0),
+        masks:surface(device,size,RGBA8,0),
+        pyramid,mips,frame_texture,
+        frame_info:sgl.gpu.Driver.view(frame_texture,0,1),
+        // WebGPU zero-initializes allocations. Exposure() maps zero to one.
+        fallback:surface(device,[1,1],RGBA8,0),
+        linear:sgl.gpu.Driver.sampler_filter(device,1,0,0,1),
+        constants:uniform(device,160), spd:uniform(device,24),
+        rcas:uniform(device,16), generate:uniform(device,16),
+        counter:sgl.gpu.Driver.buffer(device,4,storage),
+        depth:sgl.gpu.Driver.buffer(device,size[0].to_u64()*size[1].to_u64()*4,storage)
+    }
+}
+
+fn Resources.release(r: Resources) needs { sgl.gpu.Driver } {
+    for pair_views in [r.luma,r.accumulation,r.history,r.color] {
+        for id in pair_views { sgl.gpu.Driver.release(sgl.gpu.VIEW,id) }
+    }
+    for id in r.mips { sgl.gpu.Driver.release(sgl.gpu.VIEW,id) }
+    for id in [r.scratch,r.shading,r.locks,r.far_mip,r.masks,r.pyramid,r.frame_info,r.fallback] {
+        sgl.gpu.Driver.release(sgl.gpu.VIEW,id)
+    }
+    for id in [r.constants,r.spd,r.rcas,r.generate,r.counter,r.depth] {
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER,id)
+    }
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE,r.frame_texture)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,r.linear)
+}
+
+fn write_words(queue: u64, buffer: u64, words: [u32]) needs { sgl.gpu.Driver } {
+    let bytes = Vec.with_capacity<u8>(words.len()*4)
+    for v in words { bytes.push_u32_le(v) }
+    sgl.gpu.Driver.write(queue,buffer,bytes)
+}
+
+fn clear_zero(encoder: u64, target: u64) needs { sgl.gpu.Driver } {
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[target],[0,1],[0.0f32;4],0,0,0)
+    sgl.gpu.Driver.end(pass)
+}

@@ -4,7 +4,8 @@ A game imports the packages it needs and owns its window or canvas, frame
 loop and submission. This workspace contains [deterministic simulation utilities](pkg/core/README.md),
 [2D and 3D physics](pkg/physics/README.md),
 the [2D canvas](pkg/r2d/README.md), the [Velox renderer](pkg/velox/README.md),
-[screen-space reflections and temporal antialiasing](pkg/post_fx/README.md)
+[screen-space reflections and temporal antialiasing](pkg/post_fx/README.md),
+[FSR 3.1.4 upscaling](pkg/fidelity/README.md)
 and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 
 | Directory | Responsibility |
@@ -23,6 +24,7 @@ and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkou
 | [pkg/r2d](pkg/r2d/README.md) | 2D assets, sprites, text, UI, lights, shadows and GPU rendering |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/post_fx](pkg/post_fx/README.md) | Shared frame context, blue noise, screen-space reflections and temporal antialiasing |
+| [pkg/fidelity](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 upscaling on Core WebGPU |
 | [pkg/gpu](pkg/gpu/) | Blood GPU service with wgpu-native C and browser WebGPU adapters |
 | [examples/velox](examples/velox/) | A Blood consumer with native and browser hosts, including GPU readback checks |
 | [examples/thalassa](examples/thalassa/) | Blood launcher for the native macOS tour |
@@ -35,6 +37,7 @@ and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkou
 | [specs/capture.md](specs/capture.md) | Frame layout, audio muxing and encoder lifetime |
 | [specs/r2d.md](specs/r2d.md) | Canvas rendering, texture updates, lighting and capture |
 | [specs/post_fx.md](specs/post_fx.md) | Camera layout, frame continuity, reflection and history inputs |
+| [specs/fidelity.md](specs/fidelity.md) | Upscaler inputs, temporal history, shared views and recording |
 | [specs/velox.md](specs/velox.md) | Renderer behavior and ownership contract |
 
 ## Run from a checkout
