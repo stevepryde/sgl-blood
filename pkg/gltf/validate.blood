@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gltf
+
+fn reference(id: Option<u64>, count: u64) -> () fails { Error } {
+    if id is .Some(i) && i >= count { fail .InvalidReference }
+}
+
+fn check_nodes(d: Document) -> () fails { Error } {
+    reference(d.default_scene, d.scenes.len())?
+    // glTF nodes form disjoint trees. Walk roots iteratively to bound stack use.
+    let children: Vec<bool> = []
+    for _ in d.nodes { children.push(false) }
+    for node in d.nodes {
+        reference(node.mesh, d.meshes.len())?
+        reference(node.skin, d.skins.len())?
+        reference(node.camera, d.cameras.len())?
+        reference(node.light, d.lights.len())?
+        for child in node.children {
+            if child >= d.nodes.len() || children[child] { fail .InvalidReference }
+            children[child] = true
+        }
+    }
+    for scene in d.scenes {
+        for id in scene.nodes {
+            if id >= d.nodes.len() || children[id] { fail .InvalidReference }
+            children[id] = true
+        }
+        // A root may be shared across scenes, but never repeated within one.
+        for id in scene.nodes { children[id] = false }
+    }
+    let pending: Vec<u64> = []
+    for i in 0..children.len() { if !children[i] { pending.push(i) } }
+    let seen = 0u64
+    while seen < pending.len() {
+        let id = pending[seen]
+        for child in d.nodes[id].children { pending.push(child) }
+        seen += 1
+    }
+    if seen != d.nodes.len() { fail .InvalidReference }
+}
+
+fn check_attribute(d: Document, name: str, a: Accessor, morph: bool) -> () fails { Error } {
+    if a.buffer_view is .Some(id) {
+        let v = d.buffer_views[id]
+        if a.byte_offset % 4 != 0 || v.byte_offset % 4 != 0 { fail .InvalidLayout }
+        if a.count > 1 && v.byte_stride.is_none() {
+            let (rows, columns) = dimensions(a.accessor_type)
+            if columns == 1 && rows * width(a.component_type) % 4 != 0 { fail .InvalidLayout }
+        }
+    }
+    let t = a.accessor_type
+    let c = a.component_type
+    if c == .U32 { fail .InvalidAccessor }
+    if name == "POSITION" {
+        if t != .Vec3 { fail .InvalidAccessor }
+    } else if name == "NORMAL" || name == "TANGENT" {
+        let shape: AccessorType = if name == "NORMAL" || morph { .Vec3 } else { .Vec4 }
+        if t != shape || (c != .F32 && !(a.normalized && c is .I8 | .I16)) { fail .InvalidAccessor }
+    } else if std.text.starts_with(name, "TEXCOORD_") {
+        if t != .Vec2 { fail .InvalidAccessor }
+    } else if std.text.starts_with(name, "COLOR_") {
+        let integer = (c is .U8 | .U16) || (morph && c is .I8 | .I16)
+        if !(t is .Vec3 | .Vec4) || (c != .F32 && !(a.normalized && integer)) {
+            fail .InvalidAccessor
+        }
+    } else if std.text.starts_with(name, "JOINTS_") {
+        if !is_joints(a) { fail .InvalidAccessor }
+    } else if std.text.starts_with(name, "WEIGHTS_") && !is_weights(a) { fail .InvalidAccessor }
+}
+
+fn check_primitive(d: Document, p: Primitive) -> () fails { Error } {
+    reference(p.material, d.materials.len())?
+    if p.indices is .Some(id) {
+        let a = get_accessor(d, id)?
+        if !is_indices(a) { fail .InvalidAccessor }
+        if a.buffer_view is .Some(view_id) && d.buffer_views[view_id].byte_stride.is_some() { fail .InvalidLayout }
+    }
+    let count = 0u64
+    for pair in p.attributes {
+        let a = get_accessor(d, pair.1)?
+        check_attribute(d, pair.0, a, false)?
+        if count != 0 && count != a.count { fail .InvalidAccessor }
+        count = a.count
+    }
+    for target in p.targets {
+        for pair in target {
+            let a = get_accessor(d, pair.1)?
+            check_attribute(d, pair.0, a, true)?
+            if a.count != count { fail .InvalidAccessor }
+        }
+    }
+}
+
+fn check_animation(d: Document, anim: Animation, counts: [u64]) -> () fails { Error } {
+    for s in anim.samplers {
+        let times = get_accessor(d, s.input)?
+        if times.accessor_type != .Scalar || times.component_type != .F32 { fail .InvalidAccessor }
+        if s.interpolation == .CubicSpline && times.count < 2 { fail .InvalidAccessor }
+        reference(.Some(s.output), d.accessors.len())?
+    }
+    for ch in anim.channels {
+        reference(ch.node, d.nodes.len())?
+        if ch.node is .Some(n) && d.nodes[n].transform is .Matrix(_) { fail .InvalidField }
+        if ch.sampler >= anim.samplers.len() { fail .InvalidReference }
+        let s = anim.samplers[ch.sampler]
+        let a = d.accessors[s.output]
+        let keys = d.accessors[s.input].count * (if s.interpolation == .CubicSpline { 3 } else { 1 })
+        if ch.path == .Weights {
+            if a.accessor_type != .Scalar || a.count % keys != 0 { fail .InvalidAccessor }
+            if ch.node is .Some(n) {
+                let .Some(id) = d.nodes[n].mesh else { fail .InvalidReference }
+                if a.count / keys != counts[id] { fail .InvalidAccessor }
+            }
+        } else if a.count != keys { fail .InvalidAccessor }
+        if ch.path is .Translation | .Scale {
+            if a.accessor_type != .Vec3 || a.component_type != .F32 { fail .InvalidAccessor }
+        } else {
+            if ch.path == .Rotation && a.accessor_type != .Vec4 { fail .InvalidAccessor }
+            if a.component_type != .F32 && !a.normalized { fail .InvalidAccessor }
+        }
+    }
+}
+
+fn check_texture(info: Option<TextureInfo>, count: u64) -> () fails { Error } {
+    if info is .Some(t) && t.index >= count { fail .InvalidReference }
+}
+
+fn validate(d: Document) -> () fails { Error } {
+    for v in d.buffer_views { check_view(d, v)? }
+    for a in d.accessors { let _ = layout(d, a)? }
+    check_nodes(d)?
+    let counts: Vec<u64> = []
+    for mesh in d.meshes {
+        let count = 0u64
+        for p in mesh.primitives {
+            check_primitive(d, p)?
+            if p.targets.is_empty() { continue }
+            if count != 0 && count != p.targets.len() { fail .InvalidField }
+            count = p.targets.len()
+        }
+        if !mesh.weights.is_empty() && mesh.weights.len() != count { fail .InvalidField }
+        counts.push(count)
+    }
+    for node in d.nodes {
+        if node.weights.is_empty() { continue }
+        let .Some(id) = node.mesh else { fail .InvalidField }
+        if node.weights.len() != counts[id] { fail .InvalidField }
+    }
+    for skin in d.skins {
+        reference(skin.skeleton, d.nodes.len())?
+        for joint in skin.joints { if joint >= d.nodes.len() { fail .InvalidReference } }
+        if skin.inverse_bind_matrices is .Some(id) {
+            let a = get_accessor(d, id)?
+            if a.accessor_type != .Mat4 || a.component_type != .F32 || a.count < skin.joints.len() {
+                fail .InvalidAccessor
+            }
+        }
+    }
+    for anim in d.animations { check_animation(d, anim, counts)? }
+    for image in d.images { reference(image.buffer_view, d.buffer_views.len())? }
+    for texture in d.textures {
+        reference(texture.sampler, d.samplers.len())?
+        reference(texture.source, d.images.len())?
+    }
+    let count = d.textures.len()
+    for m in d.materials {
+        check_texture(m.base_color_texture, count)?
+        check_texture(m.metallic_roughness_texture, count)?
+        check_texture(m.emissive_texture, count)?
+        if m.normal_texture is .Some(n) && n.info.index >= count { fail .InvalidReference }
+        if m.occlusion_texture is .Some(o) && o.info.index >= count { fail .InvalidReference }
+    }
+}

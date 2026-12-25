@@ -15,6 +15,7 @@ and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkou
 | [pkg/input](pkg/input/README.md) | Controller discovery, input events, held state and rumble |
 | [pkg/font](pkg/font/README.md) | TrueType outlines, Unicode lookup, kerning and antialiased glyph masks |
 | [pkg/mikktspace](pkg/mikktspace/README.md) | Per-corner MikkTSpace tangents for indexed triangles |
+| [pkg/gltf](pkg/gltf/README.md) | glTF 2.0 and GLB v2 parsing, scene data and typed accessor reads |
 | [pkg/ktx2](pkg/ktx2/README.md) | KTX2 texture metadata, mip levels and bounded Zstandard decoding |
 | [pkg/bcdec](pkg/bcdec/README.md) | BC1–BC7 texture block decoding and cropped image output |
 | [pkg/audio](pkg/audio/README.md) | Spatial playback, offline stereo rendering, macOS output and Web Audio |
