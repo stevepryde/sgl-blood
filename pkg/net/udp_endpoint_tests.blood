@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+fn direct() -> SimulatedConfig {
+    SimulatedConfig { one_way_latency_ms: 0, jitter_ms: 0, loss_per_10k: 0, duplicate_per_10k: 0, reorder_per_10k: 0 }
+}
+fn settings() -> EndpointConfig { EndpointConfig { magic: [83,71,76] } }
+fn server_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(7777) }
+fn client_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(8888) }
+fn establish(mut c: ClientEndpoint<SimulatedTransport>, mut s: ServerEndpoint<SimulatedTransport>) -> ConnectionId {
+    assert s.poll(0).is_empty()
+    assert c.poll(0).is_empty()
+    let events = s.poll(0)
+    assert events.len() == 1
+    let .Connected { conn } = events[0] else { assert false; return SOLO_CONNECTION }
+    let accepted = c.poll(0)
+    assert accepted.len() == 1 && accepted[0] is .Connected
+    conn
+}
+test "UDP handshake, request and reply, graceful close" {
+    let n = SimulatedNetwork.new(direct(),42)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,73)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    c.send(RELIABLE_ORDERED,[7,8],1)?
+    c.flush(1)
+    let m = s.poll(2)
+    assert m.len() == 1 && m[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [7,8] }
+    s.send(conn,RELIABLE_ORDERED,[9],3)?
+    s.disconnect(conn,3)
+    assert s.poll(4)[0] is .Disconnected { reason: .Local, .. }
+    assert c.poll(5)[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [9] }
+    c.flush(5)
+    assert s.poll(6).is_empty()
+    assert c.poll(6)[0] is .Disconnected { reason: .Peer }
+}
+
+test "a lost challenge and a lost confirm both retry at the handshake interval" {
+    let n = SimulatedNetwork.new(direct(),41)?
+    defer n.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,99)?
+    defer c.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[1;32])?
+    defer s.release()
+    let down = n.transport(client_addr())
+    defer down.release()
+    let up = n.transport(server_addr())
+    defer up.release()
+    let buf: [u8;1200] = [0;1200]
+    assert s.poll(0).is_empty()
+    assert down.receive(mut buf,0)? is .Some(_) && buf[4] == 2
+    c.flush(199)
+    assert up.receive(mut buf,199)? is .None
+    c.flush(200)
+    assert s.poll(200).is_empty() && c.poll(200).is_empty()
+    assert up.receive(mut buf,200)? is .Some(_) && buf[4] == 3
+    c.flush(400)
+    assert s.poll(400)[0] is .Connected { .. }
+    assert c.poll(400)[0] is .Connected
+}
+
+test "full server denies, stopped admission stays silent and preserves established connections" {
+    let n = SimulatedNetwork.new(direct(),55)?
+    defer n.release()
+    let config = settings()
+    config.max_peers = 1
+    let s = ServerEndpoint.new(n.transport(server_addr()),config,[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),config,0,99)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    let other = ClientEndpoint.connect(n.transport(client_addr().with_port(9001)),server_addr(),config,0,100)?
+    defer other.release()
+    assert s.poll(0).is_empty() && other.poll(0).is_empty()
+    assert s.poll(0).is_empty() && other.poll(0)[0] is .Denied { reason: .ServerFull }
+    s.stop_admission()
+    let late = ClientEndpoint.connect(n.transport(client_addr().with_port(9002)),server_addr(),config,0,101)?
+    defer late.release()
+    assert s.poll(0).is_empty() && late.poll(0).is_empty()
+    c.send(RELIABLE_ORDERED,[22],1)?
+    c.flush(1)
+    assert s.poll(1)[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [22] }
+    assert late.poll(10000)[0] is .Disconnected { reason: .TimedOut }
+}
+
+test "handshake cancellation cannot be reopened by a reordered confirm" {
+    let n = SimulatedNetwork.new(direct(),52)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[2;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,12)?
+    defer c.release()
+    let tap = n.transport(server_addr())
+    defer tap.release()
+    let src = n.transport(client_addr())
+    defer src.release()
+    assert s.poll(0).is_empty() && c.poll(0).is_empty()
+    let buf: [u8;21] = [0;21]
+    assert tap.receive(mut buf,0)? is .Some(_) && buf[4] == 3
+    c.disconnect(1)
+    let end = c.poll(2)
+    assert end.len() == 1 && end[0] is .Disconnected { reason: .Local }
+    assert s.poll(2).is_empty()
+    src.send(server_addr(),buf,5001)?
+    assert s.poll(5001).is_empty() && s.endpoint.peer_count() == 0
+    assert c.poll(5001).is_empty()
+}
+
+test "held acknowledgment stops retransmission until later polls free capacity" {
+    let n = SimulatedNetwork.new(direct(),2)?
+    defer n.release()
+    let config = settings()
+    config.reliable.lanes[0].inbound_messages = 1
+    config.reliable.lanes[0].outbound_messages = 2
+    let s = ServerEndpoint.new(n.transport(server_addr()),config,[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),config,0,9)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    c.send(RELIABLE_ORDERED,[10],0)?
+    c.send(RELIABLE_ORDERED,[11],0)?
+    c.flush(0)
+    let first = s.poll(1)
+    assert first.len() == 1 && first[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [10] }
+    s.flush(1)
+    let tap = n.transport(client_addr())
+    defer tap.release()
+    let src = n.transport(server_addr())
+    defer src.release()
+    let buf: [u8;1200] = [0;1200]
+    assert tap.receive(mut buf,1)? is .Some((27,_))
+    assert buf[4] == 0x17 && buf[21] == 1 && buf[26] == 128
+    src.send(client_addr(),buf[0..27],1)?
+    assert c.poll(2).is_empty()
+    c.flush(300)
+    assert src.receive(mut buf,300)? is .Some((21,_))
+    assert src.receive(mut buf,300)? is .None
+    c.send(RELIABLE_ORDERED,[12],301)?
+    assert (try c.send(RELIABLE_ORDERED,[13],301)) is .Err(.WouldBlock)
+    c.flush(301)
+    let second = s.poll(302)
+    assert second.len() == 1 && second[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [11] }
+    s.flush(302)
+    assert c.poll(303).is_empty()
+    c.send(RELIABLE_ORDERED,[13],303)?
+    c.flush(303)
+    for i in 0..2u64 {
+        let got = s.poll(304+i)
+        assert got.len() == 1 && got[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [(12+i).to_u8()] }
+    }
+}
+
+test "overflow discards the offending packet while preserving earlier messages" {
+    let n = SimulatedNetwork.new(direct(),2)?
+    defer n.release()
+    let config = settings()
+    config.reliable.max_message_bytes = 4
+    config.global_reliable_inbound_bytes = 4
+    let s = ServerEndpoint.new(n.transport(server_addr()),config,[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),config,0,9)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    c.send(RELIABLE_ORDERED,[1,2],0)?
+    c.flush(0)
+    c.send(RELIABLE_ORDERED,[3],1)?
+    c.send(RELIABLE_ORDERED,[4,5],1)?
+    c.flush(1)
+    let got = s.poll(2)
+    assert got.len() == 2
+    assert got[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [1,2] }
+    assert got[1] == ServerEvent.Disconnected { conn, reason: .InboundOverflow }
+    s.disconnect(conn,3)
+    assert s.poll(4).is_empty()
+}
+
+test "replayed accepted confirm and stale payload cannot enter a new connection" {
+    let n = SimulatedNetwork.new(direct(),11)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,77)?
+    defer c.release()
+    let first = establish(mut c,mut s)
+    let src = n.transport(client_addr())
+    defer src.release()
+    let n1 = c.endpoint.peers[0].nonces
+    let confirm = header(settings().magic,CONFIRM,n1)
+    let data = header(settings().magic,PAYLOAD,n1)
+    push_item(mut data,RELIABLE_ORDERED,0,.Whole,[123])
+    c.disconnect(1)
+    assert s.poll(1)[0] is .Disconnected { reason: .Peer, .. }
+    src.send(server_addr(),confirm,5010)?
+    assert s.poll(5010).is_empty() && s.endpoint.peer_count() == 0
+    let next = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),5011,78)?
+    defer next.release()
+    assert s.poll(5011).is_empty() && next.poll(5011).is_empty()
+    let events = s.poll(5011)
+    let .Connected { conn } = events[0] else { assert false; return }
+    assert conn != first && next.poll(5011)[0] is .Connected
+    src.send(server_addr(),data,5012)?
+    assert s.poll(5012).is_empty()
+}
+
+test "endpoint deadlines account for worker-held messages and redundant acknowledgments" {
+    let n = SimulatedNetwork.new(direct(),6)?
+    defer n.release()
+    let config = settings()
+    config.reliable.lanes[0].inbound_messages = 1
+    let s = ServerEndpoint.new(n.transport(server_addr()),config,[4;32])?
+    defer s.release()
+    assert s.endpoint.next_deadline_ms() is .None
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),config,0,8)?
+    defer c.release()
+    assert c.endpoint.next_deadline_ms() == .Some(200)
+    let conn = establish(mut c,mut s)
+    c.send(RELIABLE_ORDERED,[8],100)?
+    assert c.endpoint.next_deadline_ms() == .Some(100)
+    c.flush(100)
+    let waiting = s.endpoint.poll_within(101) { _, _ => InboundUsage { messages: 1 } }
+    assert waiting.is_empty()
+    s.flush(101)
+    s.flush(102)
+    assert s.endpoint.next_deadline_ms() == .Some(102)
+    assert s.poll(103)[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [8] }
+    s.flush(103)
+    assert s.endpoint.next_deadline_ms() == .Some(103)
+    s.flush(104)
+    assert s.endpoint.next_deadline_ms() == .Some(304)
+}
+
+test "out of order reliable data waits for sequence gaps and malformed datagrams roll back" {
+    let n = SimulatedNetwork.new(direct(),41)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[4;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,8)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    let src = n.transport(client_addr())
+    defer src.release()
+    let nonces = c.endpoint.peers[0].nonces
+    let tail = header(settings().magic,PAYLOAD,nonces)
+    push_item(mut tail,RELIABLE_ORDERED,1,.Last,[3,4])
+    src.send(server_addr(),tail,1)?
+    src.send(server_addr(),tail,1)?
+    assert s.poll(1).is_empty()
+    let start = header(settings().magic,PAYLOAD,nonces)
+    push_item(mut start,RELIABLE_ORDERED,0,.First(4),[1,2])
+    src.send(server_addr(),start,2)?
+    let bad = header(settings().magic,PAYLOAD,nonces)
+    push_item(mut bad,RELIABLE_ORDERED,2,.Whole,[5])
+    push_item(mut bad,RELIABLE_ORDERED,3,.First(0xffffffff),[6])
+    src.send(server_addr(),bad,2)?
+    let got = s.poll(2)
+    assert got.len() == 2
+    assert got[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [1,2,3,4] }
+    assert got[1] == ServerEvent.Disconnected { conn, reason: .ProtocolViolation }
+    assert c.poll(3)[0] is .Disconnected { reason: .Peer }
+}
+
+test "a four MiB message crosses a smaller byte allowance with a realtime lane" {
+    let n = SimulatedNetwork.new(direct(),101)?
+    defer n.release()
+    let config = settings()
+    config.reliable.max_message_bytes = 4194304
+    config.reliable.lanes[1].outbound_bytes = 4096
+    let s = ServerEndpoint.new(n.transport(server_addr()),config,[5;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),config,0,8)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    let body = Vec.filled(4194304,0x5au8)
+    for j in 0..1024u64 { body[j*4096] = (j%251).to_u8() }
+    let bulk = Delivery.Reliable(Lane { value: 1 })
+    c.send(bulk,body,0)?
+    assert (try c.send(bulk,[2],0)) is .Err(.WouldBlock)
+    let finished = false
+    for tick in 1..130u64 {
+        c.send(RELIABLE_ORDERED,[tick.to_u8()],tick)?
+        c.flush(tick)
+        let events = s.poll(tick)
+        let live = false
+        for event in events {
+            let .Message { delivery, payload, .. } = event else { assert false; return }
+            if delivery == bulk { assert !finished && payload == body; finished = true }
+            else {
+                assert event == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [tick.to_u8()] }
+                live = true
+            }
+        }
+        assert live
+        s.flush(tick)
+        assert c.poll(tick).is_empty()
+    }
+    assert finished
+}

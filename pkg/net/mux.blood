@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub const MAX_MUX_ORPHAN_MESSAGES: u64 = 64
+pub const MAX_MUX_ORPHAN_BYTES: u64 = 131072
+pub linear enum ServerSource { Memory(MemoryServerIo), SimulatedUdp(ServerEndpoint<SimulatedTransport>) }
+fn ServerSource.release(move source: ServerSource) {
+    match move source { .Memory(io) => io.release(), .SimulatedUdp(io) => io.release() }
+}
+impl ServerIo for ServerSource {
+    fn poll(mut s: ServerSource, now_ms: u64) -> Vec<ServerEvent> {
+        match move s {
+            .Memory(io) => { let result = io.poll(now_ms); s = .Memory(move io); result },
+            .SimulatedUdp(io) => { let result = io.poll(now_ms); s = .SimulatedUdp(move io); result }
+        }
+    }
+    fn send(mut s: ServerSource, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        let sent = match move s {
+            .Memory(io) => { let result = try io.send(conn,delivery,payload,now_ms); s = .Memory(move io); result },
+            .SimulatedUdp(io) => { let result = try io.send(conn,delivery,payload,now_ms); s = .SimulatedUdp(move io); result }
+        }
+        if sent is .Err(error) { fail error }
+    }
+    fn capacity(s: ServerSource, conn: ConnectionId, lane: Lane) -> ReliableCapacity {
+        match s { .Memory(io) => io.capacity(conn,lane), .SimulatedUdp(io) => io.capacity(conn,lane) }
+    }
+    fn flush(mut s: ServerSource, now_ms: u64) {
+        match move s {
+            .Memory(io) => { let result = io.flush(now_ms); s = .Memory(move io); result },
+            .SimulatedUdp(io) => { let result = io.flush(now_ms); s = .SimulatedUdp(move io); result }
+        }
+    }
+    fn disconnect(mut s: ServerSource, conn: ConnectionId, now_ms: u64) {
+        match move s {
+            .Memory(io) => { let result = io.disconnect(conn,now_ms); s = .Memory(move io); result },
+            .SimulatedUdp(io) => { let result = io.disconnect(conn,now_ms); s = .SimulatedUdp(move io); result }
+        }
+    }
+    fn stop_admission(mut s: ServerSource) {
+        match move s {
+            .Memory(io) => { let result = io.stop_admission(); s = .Memory(move io); result },
+            .SimulatedUdp(io) => { let result = io.stop_admission(); s = .SimulatedUdp(move io); result }
+        }
+    }
+}
+@derive(Copy, Eq, Hash)
+struct Child { source: u64, conn: ConnectionId }
+@derive(Copy)
+struct Route { child: Child, closing: bool = false }
+struct Orphan { child: Child, first: u64, message: Message }
+pub linear struct ServerIoMux {
+    priv sources: Vec<ServerSource>,
+    priv routes: Map<ConnectionId,Route> = Map.new(), priv reverse: Map<Child,ConnectionId> = Map.new(),
+    priv retired: Map<Child,u64> = Map.new(), priv orphans: Vec<Orphan> = [],
+    priv bytes: u64 = 0, priv generation: u64 = 0, priv admitting: bool = true
+}
+pub fn ServerIoMux.new() -> ServerIoMux { ServerIoMux { sources: Vec.new_linear() } }
+pub fn ServerIoMux.push(mut m: ServerIoMux, move source: ServerSource) {
+    if !m.admitting { source.stop_admission() }
+    m.sources.push_linear(move source)
+}
+pub fn ServerIoMux.source_count(m: ServerIoMux) -> u64 { m.sources.len_linear() }
+pub fn ServerIoMux.release(move m: ServerIoMux) {
+    let ServerIoMux { sources, .. } = move m
+    sources.drain_with { move s => s.release() }
+}
+fn ServerIoMux.take_orphans(mut m: ServerIoMux, child: Child) -> Vec<Message> {
+    let items: Vec<Message> = []
+    let i = 0u64
+    while i < m.orphans.len() {
+        if m.orphans[i].child != child { i += 1; continue }
+        if m.orphans.try_remove(i) is .Some(o) {
+            m.bytes -= o.message.payload.len()
+            items.push(move o.message)
+        }
+    }
+    items
+}
+fn ServerIoMux.retire(mut m: ServerIoMux, child: Child, close: bool, now: u64) {
+    let _ = m.take_orphans(child)
+    m.retired.insert(child,m.generation.saturating_add(1))
+    if close { m.sources[child.source].disconnect(child.conn,now) }
+}
+fn ServerIoMux.translate(mut m: ServerIoMux, source: u64, move event: ServerEvent, now: u64, mut out: Vec<ServerEvent>) {
+    match move event {
+        .Connected { conn } => {
+            let child = Child { source, conn }
+            if m.reverse.contains(child) { return }
+            if !m.admitting || m.retired.contains(child) { m.retire(child,true,now); return }
+            let .Some(id) = ConnectionId.from_raw(std.sync.next_unique_id()) else {
+                m.stop_admission()
+                m.retire(child,true,now)
+                return
+            }
+            m.routes.insert(id,Route { child })
+            m.reverse.insert(child,id)
+            out.push(.Connected { conn: id })
+            let buffered = m.take_orphans(child)
+            for item in move buffered {
+                out.push(.Message { conn: id, delivery: item.delivery, payload: move item.payload })
+            }
+        },
+        .Message { conn, delivery, payload } => {
+            let child = Child { source, conn }
+            if m.retired.contains(child) { return }
+            if (try m.reverse.get(child)) is .Ok(id) {
+                out.push(.Message { conn: id, delivery, payload: move payload })
+            } else if m.orphans.len() >= MAX_MUX_ORPHAN_MESSAGES || payload.len() > MAX_MUX_ORPHAN_BYTES-m.bytes {
+                m.retire(child,true,now)
+            } else {
+                m.bytes += payload.len()
+                m.orphans.push(Orphan { child, first: m.generation, message: Message { delivery, payload: move payload } })
+            }
+        },
+        .Disconnected { conn, reason } => {
+            let child = Child { source, conn }
+            if m.reverse.remove(child) is .Some(id) {
+                let _ = m.routes.remove(id)
+                out.push(.Disconnected { conn: id, reason })
+            }
+            m.retire(child,false,now)
+        }
+    }
+}
+fn ServerIoMux.expire(mut m: ServerIoMux, now: u64) {
+    while !m.orphans.is_empty() && m.orphans[0].first < m.generation { m.retire(m.orphans[0].child,true,now) }
+    let generation = m.generation
+    m.retired.retain { _, until => until > generation }
+}
+impl ServerIo for ServerIoMux {
+    fn poll(mut s: ServerIoMux, now_ms: u64) -> Vec<ServerEvent> {
+        s.generation = s.generation.saturating_add(1)
+        let out: Vec<ServerEvent> = []
+        for i in 0..s.source_count() {
+            let events = s.sources[i].poll(now_ms)
+            for event in move events { s.translate(i,move event,now_ms,mut out) }
+        }
+        s.expire(now_ms)
+        out
+    }
+    fn send(mut s: ServerIoMux, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+        let r = try { s.routes.get(conn)? } catch { std.NotFound {} => fail .UnknownConnection }
+        if r.closing { fail .UnknownConnection }
+        s.sources[r.child.source].send(r.child.conn,delivery,payload,now_ms)?
+    }
+    fn capacity(s: ServerIoMux, conn: ConnectionId, lane: Lane) -> ReliableCapacity {
+        let r = try { s.routes.get(conn)? } catch { std.NotFound {} => return ReliableCapacity {} }
+        if r.closing { return ReliableCapacity {} }
+        s.sources[r.child.source].capacity(r.child.conn,lane)
+    }
+    fn flush(mut s: ServerIoMux, now_ms: u64) {
+        for i in 0..s.source_count() { s.sources[i].flush(now_ms) }
+    }
+    fn disconnect(mut s: ServerIoMux, conn: ConnectionId, now_ms: u64) {
+        let r = try { s.routes.get(conn)? } catch { std.NotFound {} => return }
+        if r.closing { return }
+        r.closing = true
+        s.routes.insert(conn,r)
+        s.sources[r.child.source].disconnect(r.child.conn,now_ms)
+    }
+    fn stop_admission(mut s: ServerIoMux) {
+        s.admitting = false
+        for i in 0..s.source_count() { s.sources[i].stop_admission() }
+    }
+}

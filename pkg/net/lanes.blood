@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub const DEFAULT_RELIABLE_MESSAGE_BYTES: u64 = 65536
+pub const RELIABLE_MESSAGE_BYTES_LIMIT: u64 = 16777216
+pub const MAX_LANE_WEIGHT: u64 = 256
+pub const LANE_QUEUE_MESSAGES_LIMIT: u64 = 65536
+pub const LANE_QUEUE_BYTES_LIMIT: u64 = 268435456
+pub const DEFAULT_LANE_OUTBOUND_MESSAGES: u64 = 128
+pub const DEFAULT_LANE_OUTBOUND_BYTES: u64 = 262144
+pub const DEFAULT_LANE_INBOUND_MESSAGES: u64 = 128
+pub const DEFAULT_LANE_INBOUND_BYTES: u64 = 262144
+pub const DEFAULT_LANE_UNRELIABLE_MESSAGES: u64 = 128
+pub const DEFAULT_LANE_UNRELIABLE_BYTES: u64 = 65536
+
+@derive(Copy)
+pub struct LaneConfig {
+    weight: u64 = 1,
+    outbound_messages: u64 = DEFAULT_LANE_OUTBOUND_MESSAGES,
+    outbound_bytes: u64 = DEFAULT_LANE_OUTBOUND_BYTES,
+    inbound_messages: u64 = DEFAULT_LANE_INBOUND_MESSAGES,
+    inbound_bytes: u64 = DEFAULT_LANE_INBOUND_BYTES,
+    unreliable_messages: u64 = DEFAULT_LANE_UNRELIABLE_MESSAGES,
+    unreliable_bytes: u64 = DEFAULT_LANE_UNRELIABLE_BYTES
+}
+pub struct ReliableConfig {
+    max_message_bytes: u64 = DEFAULT_RELIABLE_MESSAGE_BYTES,
+    lanes: [LaneConfig; 4] = [LaneConfig {}; 4]
+}
+@derive(Copy, Eq)
+pub enum ReliableConfigError { InvalidWeight, InvalidBound, InvalidMessageBytes }
+pub fn ReliableConfig.validate(c: ReliableConfig) fails { ReliableConfigError } {
+    if c.max_message_bytes == 0 || c.max_message_bytes > RELIABLE_MESSAGE_BYTES_LIMIT { fail .InvalidMessageBytes }
+    for l in c.lanes {
+        if l.weight == 0 || l.weight > MAX_LANE_WEIGHT { fail .InvalidWeight }
+        if l.outbound_messages == 0 || l.outbound_messages > LANE_QUEUE_MESSAGES_LIMIT ||
+           l.inbound_messages == 0 || l.inbound_messages > LANE_QUEUE_MESSAGES_LIMIT ||
+           l.unreliable_messages == 0 || l.unreliable_messages > LANE_QUEUE_MESSAGES_LIMIT ||
+           l.outbound_bytes == 0 || l.outbound_bytes > LANE_QUEUE_BYTES_LIMIT ||
+           l.inbound_bytes == 0 || l.inbound_bytes > LANE_QUEUE_BYTES_LIMIT ||
+           l.unreliable_bytes < MAX_UNRELIABLE_BYTES || l.unreliable_bytes > LANE_QUEUE_BYTES_LIMIT { fail .InvalidBound }
+    }
+}
+fn LaneConfig.remaining(l: LaneConfig, messages: u64, bytes: u64, cap: u64) -> ReliableCapacity {
+    if messages >= l.outbound_messages || bytes > l.outbound_bytes { return ReliableCapacity {} }
+    let room = if bytes == 0 { cap } else { std.num.min(cap,l.outbound_bytes - bytes) }
+    ReliableCapacity { messages: l.outbound_messages - messages, bytes: room }
+}
+fn Delivery.check_size(d: Delivery, len: u64, cap: u64) fails { SendError } {
+    let limit = match d { .Reliable(_) => cap, .LatestState => MAX_LATEST_STATE_BYTES, .Unreliable(_) => MAX_UNRELIABLE_BYTES }
+    if len > limit { fail .PayloadTooLarge }
+}
+@derive(Copy)
+struct InboundUsage { messages: u64 = 0, bytes: u64 = 0, oversized: bool = false }
+fn InboundUsage.admit(mut u: InboundUsage, n: u64, config: LaneConfig) -> bool {
+    if u.messages >= config.inbound_messages { return false }
+    if n > config.inbound_bytes {
+        if u.oversized { return false }
+        u.oversized = true
+    } else {
+        if n > config.inbound_bytes - u.bytes { return false }
+        u.bytes += n
+    }
+    u.messages += 1
+    true
+}
+
+@derive(Copy)
+struct LaneScheduler { current: u64 = 0, remaining: u64 = 0 }
+fn LaneScheduler.next(mut s: LaneScheduler, c: ReliableConfig, ready: [bool; 4]) -> Option<u64> {
+    for _ in 0..RELIABLE_LANES {
+        let i = s.current
+        if s.remaining == 0 { s.remaining = c.lanes[i].weight }
+        if ready[i] { s.remaining -= 1 } else { s.remaining = 0 }
+        if s.remaining == 0 { s.current = (i+1)%RELIABLE_LANES }
+        if ready[i] { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Fragment { Whole, First(u32), Middle, Last }
+fn Fragment.at(n: u64, start: u64, size: u64, extra: u64) -> (Fragment,u64) {
+    if start == 0 {
+        if n <= size { return (.Whole,n) }
+        return (.First(n.to_u32()),size-extra)
+    }
+    if n-start <= size { return (.Last,n) }
+    (.Middle,start+size)
+}
+struct Reassembly { total: u64 = 0, data: Vec<u8> = [] }
+@derive(Copy)
+struct FramingViolation {}
+fn Reassembly.push(mut r: Reassembly, f: Fragment, bytes: [u8], cap: u64) -> Option<Vec<u8>> fails { FramingViolation } {
+    let n = r.data.len().saturating_add(bytes.len())
+    if n > cap { fail FramingViolation {} }
+    match f {
+        .Whole => {
+            if r.total != 0 { fail FramingViolation {} }
+            return .Some(bytes.to_vec())
+        },
+        .First(total) => {
+            if r.total != 0 || total.to_u64() <= n || total.to_u64() > cap { fail FramingViolation {} }
+            r.total = total.to_u64()
+        },
+        .Middle => { if n >= r.total { fail FramingViolation {} } },
+        .Last => { if r.total == 0 || n != r.total { fail FramingViolation {} } }
+    }
+    // Reserve only against received bytes, never against an untrusted declaration.
+    if n > r.data.cap() {
+        let next = Vec.filled(std.num.min(r.total,std.num.max(n,2*r.data.cap())),0u8)
+        next.truncate(0)
+        next.push_bytes(r.data)
+        r.data = move next
+    }
+    r.data.push_bytes(bytes)
+    if f == .Last {
+        r.total = 0
+        return .Some(std.mem.replace(mut r.data,[]))
+    }
+    .None
+}
+
+struct Message { delivery: Delivery, payload: Vec<u8>, sent: u64 = 0 }
+struct MessageQueue {
+    items: std.VecDeque<Message> = std.VecDeque.new(), bytes: u64 = 0
+}
+fn MessageQueue.full(q: MessageQueue, l: LaneConfig, n: u64) -> bool {
+    q.items.len() >= l.unreliable_messages || q.bytes+n > l.unreliable_bytes
+}
+fn MessageQueue.push(mut q: MessageQueue, move m: Message) {
+    q.bytes += m.payload.len()
+    q.items.push_back(move m)
+}
+fn MessageQueue.pop(mut q: MessageQueue) -> Option<Message> {
+    let m = q.items.pop_front()?
+    q.bytes -= m.payload.len()
+    .Some(move m)
+}
+fn MessageQueue.keep(mut q: MessageQueue, move m: Message, l: LaneConfig) {
+    while q.full(l,m.payload.len()) { let _ = q.pop() }
+    q.push(move m)
+}

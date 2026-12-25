@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+@derive(Eq)
+pub enum EndpointEvent {
+    Connected { peer: ConnectionId }, Denied { peer: ConnectionId, reason: DenyReason },
+    Message { peer: ConnectionId, delivery: Delivery, payload: Vec<u8> },
+    Disconnected { peer: ConnectionId, reason: DisconnectReason }
+}
+@derive(Copy)
+struct Notice { addr: std.sys.SocketAddr, nonces: Nonces, copies: u64 = 3, expires: u64 }
+pub linear struct Endpoint<T> {
+    transport: T, priv config: EndpointConfig, priv key: Option<[u8;32]>,
+    priv peers: Vec<Peer> = [], priv next_id: Option<ConnectionId> = .Some(SOLO_CONNECTION),
+    priv now: u64 = 0, priv accepting: bool = true, priv challenges: u64 = 0,
+    priv limiter: ChallengeLimiter = ChallengeLimiter {}, priv cache: ConfirmReplayCache = ConfirmReplayCache {},
+    priv pending: Vec<EndpointEvent> = [], priv notices: Vec<Notice> = [],
+    priv usage: PollUsage = PollUsage {}, priv rotation: u64 = 0
+}
+pub fn Endpoint.server<T: ?Discard + DatagramTransport>(move transport: T, config: EndpointConfig, key: [u8;32]) -> Endpoint<T> fails { EndpointError } {
+    errdefer transport.release()
+    config.validate()?
+    if key == [0;32] { fail .ZeroCookieKey }
+    Endpoint { transport: move transport, config: config.clone(), key: .Some(key) }
+}
+pub fn Endpoint.client<T: ?Discard + DatagramTransport>(move transport: T, config: EndpointConfig) -> Endpoint<T> fails { EndpointError } {
+    errdefer transport.release()
+    config.validate()?
+    Endpoint { transport: move transport, config: config.clone(), key: .None }
+}
+pub fn Endpoint.peer_count<T: ?Discard>(e: Endpoint<T>) -> u64 { e.peers.len() }
+fn Endpoint.find<T: ?Discard>(e: Endpoint<T>, id: ConnectionId) -> Option<u64> {
+    for i in 0..e.peers.len() { if e.peers[i].id == id { return .Some(i) } }
+    .None
+}
+fn Endpoint.route<T: ?Discard>(e: Endpoint<T>, addr: std.sys.SocketAddr, client: u64) -> Option<u64> {
+    for i in 0..e.peers.len() {
+        if e.peers[i].addr == addr && e.peers[i].nonces.client == client { return .Some(i) }
+    }
+    .None
+}
+pub fn Endpoint.peer_addr<T: ?Discard>(e: Endpoint<T>, id: ConnectionId) -> Option<std.sys.SocketAddr> {
+    let i = e.find(id)?
+    .Some(e.peers[i].addr)
+}
+pub fn Endpoint.rtt<T: ?Discard>(e: Endpoint<T>, id: ConnectionId) -> RttEstimate {
+    let .Some(i) = e.find(id) else { return RttEstimate {} }
+    e.peers[i].samples.estimate()
+}
+pub fn Endpoint.start_connect<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, now_ms: u64, nonce: u64) -> ConnectionId fails { EndpointError } {
+    if e.key is .Some(_) || !e.peers.is_empty() { fail .WrongRole }
+    if nonce == 0 { fail .NonceZero }
+    let .Some(id) = e.next_id else { fail .PeerIdExhausted }
+    e.next_id = id.checked_next()
+    e.now = std.num.max(e.now,now_ms)
+    let peer = Peer { id, addr, nonces: Nonces { client: nonce }, phase: REQUEST, last_receive: e.now, last_send: e.now }
+    peer.handshake(mut e.transport,e.config.magic,e.now)
+    e.peers.push(move peer)
+    id
+}
+pub fn Endpoint.stop_admission<T: ?Discard>(mut e: Endpoint<T>) { e.accepting = false }
+pub fn Endpoint.capacity<T: ?Discard>(e: Endpoint<T>, id: ConnectionId, lane: Lane) -> ReliableCapacity {
+    let .Some(i) = e.find(id) else { return ReliableCapacity {} }
+    if e.peers[i].closing is .Some(_) { return ReliableCapacity {} }
+    let tx = e.peers[i].lanes[lane.index()].tx
+    let room = e.config.reliable.lanes[lane.index()].remaining(tx.queue.len(),tx.bytes,e.config.reliable.max_message_bytes)
+    let count = e.config.global_reliable_outbound_messages
+    let bytes = e.config.global_reliable_outbound_bytes
+    for p in e.peers {
+        for l in p.lanes { count -= l.tx.queue.len(); bytes -= l.tx.bytes }
+    }
+    if count == 0 { return ReliableCapacity {} }
+    ReliableCapacity { messages: std.num.min(count,room.messages), bytes: std.num.min(bytes,room.bytes) }
+}
+pub fn Endpoint.send<T: ?Discard>(mut e: Endpoint<T>, id: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
+    let missing = if e.key is .Some(_) { SendError.UnknownConnection } else { SendError.Disconnected }
+    let .Some(i) = e.find(id) else { fail missing }
+    if e.peers[i].closing is .Some(_) { fail missing }
+    delivery.check_size(payload.len(),e.config.reliable.max_message_bytes)?
+    match delivery {
+        .Reliable(l) => {
+            let room = e.capacity(id,l)
+            if room.messages == 0 || room.bytes < payload.len() { fail .WouldBlock }
+            e.peers[i].lanes[l.index()].tx.queue.push_back(payload.to_vec())
+            e.peers[i].lanes[l.index()].tx.bytes += payload.len()
+        },
+        .Unreliable(l) => {
+            let j = l.index()
+            if e.peers[i].lanes[j].tx.unreliable.full(e.config.reliable.lanes[j],payload.len()) { fail .WouldBlock }
+            e.peers[i].lanes[j].tx.unreliable.push(Message { delivery, payload: payload.to_vec() })
+        },
+        .LatestState => { e.peers[i].latest = .Some(payload.to_vec()) }
+    }
+    e.now = std.num.max(e.now,now_ms)
+}
+fn Endpoint.control<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, kind: u8, n: Nonces) -> bool {
+    let b = header(e.config.magic,kind,n)
+    transmit(mut e.transport,addr,b,e.now)
+}
+fn Endpoint.notify<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, notice: Notice) {
+    let left = notice
+    while left.copies > 0 {
+        if !e.control(left.addr,DISCONNECT,left.nonces) {
+            e.notices.retain { n => n.addr != left.addr || n.nonces != left.nonces }
+            if e.notices.len() == e.config.max_peers { let _ = e.notices.try_remove(0) }
+            e.notices.push(left)
+            break
+        }
+        left.copies -= 1
+    }
+}
+fn Peer.drain_best_effort(mut p: Peer, mut out: Vec<EndpointEvent>) {
+    if std.mem.replace(mut p.incoming_latest,.None) is .Some(payload) {
+        out.push(.Message { peer: p.id, delivery: .LatestState, payload: move payload })
+    }
+}
+fn Endpoint.end<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, i: u64, reason: DisconnectReason, notify: bool) {
+    let .Some(p) = e.peers.try_remove(i) else { return }
+    if notify { e.notify(Notice { addr: p.addr, nonces: p.nonces, expires: e.now.saturating_add(e.config.timeout_ms) }) }
+    if p.closing is .None {
+        p.drain_best_effort(mut e.pending)
+        e.pending.push(.Disconnected { peer: p.id, reason })
+    }
+}
+fn Endpoint.finish<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, expire: bool) {
+    let i = 0u64
+    while i < e.peers.len() {
+        if e.peers[i].finished(e.now) { e.end(i,.Local,true) }
+        else if expire && e.peers[i].closing is .None && e.now.saturating_sub(e.peers[i].last_receive) >= e.config.timeout_ms {
+            e.end(i,.TimedOut,false)
+        } else { i += 1 }
+    }
+}
+pub fn Endpoint.disconnect<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, id: ConnectionId, now_ms: u64) {
+    e.now = std.num.max(e.now,now_ms)
+    e.disconnect_by(id,e.now,e.now.saturating_add(e.config.close_grace_ms))
+}
+fn Endpoint.disconnect_by<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, id: ConnectionId, now_ms: u64, deadline_ms: u64) {
+    e.now = std.num.max(e.now,now_ms)
+    let .Some(i) = e.find(id) else { return }
+    if e.peers[i].closing is .None {
+        e.pending.push(.Disconnected { peer: id, reason: .Local })
+        e.peers[i].closing = .Some(deadline_ms)
+        e.peers[i].latest = .None
+        for l in mut e.peers[i].lanes { for f in mut l.tx.flights { f.retransmits = 0 } }
+    }
+    if e.peers[i].phase != PAYLOAD { e.end(i,.Local,true); return }
+    if !e.peers[i].finished(e.now) { e.peers[i].flush_data(mut e.transport,e.config,e.now) }
+    e.finish(false)
+}
+pub fn Endpoint.flush<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, now_ms: u64) {
+    e.now = std.num.max(e.now,now_ms)
+    e.retry_notices()
+    e.finish(false)
+    let i = 0u64
+    while i < e.peers.len() {
+        if e.peers[i].phase != PAYLOAD {
+            if e.peers[i].blocked || e.now.saturating_sub(e.peers[i].last_send) >= e.config.handshake_retry_ms {
+                e.peers[i].handshake(mut e.transport,e.config.magic,e.now)
+            }
+        } else {
+            if e.peers[i].stall_deadline(e.config.timeout_ms) is .Some(deadline) {
+                if e.now >= deadline { e.end(i,.TimedOut,true); continue }
+            }
+            e.peers[i].flush_data(mut e.transport,e.config,e.now)
+        }
+        i += 1
+    }
+    e.finish(false)
+}
+fn Endpoint.retry_notices<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>) {
+    let notices = std.mem.replace(mut e.notices,[])
+    for n in notices { if e.now < n.expires { e.notify(n) } }
+}
+pub fn Endpoint.release<T: ?Discard + DatagramTransport>(move e: Endpoint<T>) {
+    e.retry_notices()
+    while !e.peers.is_empty() { e.end(e.peers.len()-1,.Local,true) }
+    let Endpoint { transport, .. } = move e
+    transport.release()
+}
+
+/// Earliest caller time for another poll or flush absent new traffic.
+pub fn Endpoint.next_deadline_ms<T: ?Discard>(e: Endpoint<T>) -> Option<u64> {
+    if !e.pending.is_empty() || !e.notices.is_empty() { return .Some(e.now) }
+    if e.peers.is_empty() { return .None }
+    let due = std.u64.MAX
+    for p in e.peers { due = std.num.min(due,p.deadline(e.config,e.now)) }
+    .Some(due)
+}

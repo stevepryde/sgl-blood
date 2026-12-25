@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+const COOKIE_EPOCH_MS: u64 = 5000
+const SOURCE_PREFIX_BUCKETS: u64 = 64
+fn cookie(key: [u8;32], source: std.sys.SocketAddr, client: u64, epoch: u64) -> u64 {
+    let hash = std.hash.Blake3.keyed(key)
+    hash.update(std.bytes.of_str("udp-connect-cookie/v1"))
+    let b: Vec<u8> = []
+    b.push_u64_le(epoch)
+    b.push_u64_le(client)
+    match source {
+        .V4 { ip, port } => { b.push(4); b.push_bytes(ip.octets()); b.push_u16_le(port) },
+        .V6 { ip, port, scope_id } => {
+            b.push(6)
+            b.push_bytes(ip.octets())
+            b.push_u16_le(port)
+            // Blood socket addresses have no flowinfo field.
+            b.push_u32_le(0)
+            b.push_u32_le(scope_id)
+        }
+    }
+    hash.update(b)
+    let digest = hash.finish()
+    std.num.max(1u64,std.bytes.load_u64_le(digest,0))
+}
+fn valid_epoch(key: [u8;32], source: std.sys.SocketAddr, n: Nonces, now: u64) -> Option<u64> {
+    if n.client == 0 || n.server == 0 { return .None }
+    let e = now/COOKIE_EPOCH_MS
+    if cookie(key,source,n.client,e) == n.server { return .Some(e) }
+    if e > 0 && cookie(key,source,n.client,e-1) == n.server { return .Some(e-1) }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Prefix { V4(u8,u8,u8), V6(u64) }
+fn prefix(source: std.sys.SocketAddr) -> Prefix {
+    match source {
+        .V4 { ip, .. } => { let b = ip.octets(); .V4(b[0],b[1],b[2]) },
+        .V6 { ip, .. } => {
+            let b = ip.octets()
+            let high = std.bytes.load_u64_le(b,0)
+            if high == 0 && std.bytes.load_u32_le(b,8) == 0xffff0000 { return .V4(b[12],b[13],b[14]) }
+            .V6(high)
+        }
+    }
+}
+@derive(Copy)
+struct Bucket { prefix: Prefix, tokens: u64, last: u64, seen: u64 }
+struct ChallengeLimiter { buckets: Vec<Bucket> = [] }
+fn ChallengeLimiter.allow(mut l: ChallengeLimiter, source: std.sys.SocketAddr, now: u64, burst: u64, interval: u64) -> bool {
+    let p = prefix(source)
+    let oldest = 0u64
+    for i in 0..l.buckets.len() {
+        let b = l.buckets[i]
+        if b.prefix == p {
+            let earned = now.saturating_sub(b.last)/interval
+            b.tokens = std.num.min(burst,b.tokens.saturating_add(earned))
+            b.last = if b.tokens == burst { now } else { b.last + earned*interval }
+            b.seen = now
+            let ok = b.tokens != 0
+            if ok { b.tokens -= 1 }
+            l.buckets[i] = b
+            return ok
+        }
+        if b.seen < l.buckets[oldest].seen { oldest = i }
+    }
+    let fresh = Bucket { prefix: p, tokens: burst-1, last: now, seen: now }
+    if l.buckets.len() < SOURCE_PREFIX_BUCKETS { l.buckets.push(fresh) } else { l.buckets[oldest] = fresh }
+    true
+}
+
+@derive(Copy, Eq, Hash)
+struct Confirm { source: std.sys.SocketAddr, nonces: Nonces }
+struct ReplayEpoch { epoch: u64 = 0, entries: Map<Confirm,bool> = Map.new() }
+struct ConfirmReplayCache { slots: Vec<ReplayEpoch> = [ReplayEpoch {}, ReplayEpoch {}] }
+fn ConfirmReplayCache.contains(c: ConfirmReplayCache, key: Confirm, epoch: u64) -> bool {
+    let slot = c.slots[epoch%2]
+    slot.epoch == epoch && slot.entries.contains(key)
+}
+fn ConfirmReplayCache.remember(mut c: ConfirmReplayCache, key: Confirm, epoch: u64) {
+    for k in 0..2u64 {
+        if c.slots[k].epoch + 1 < epoch { c.slots[k] = ReplayEpoch {} }
+    }
+    let i = epoch%2
+    if c.slots[i].epoch != epoch { c.slots[i] = ReplayEpoch { epoch } }
+    c.slots[i].entries.insert(key,true)
+}

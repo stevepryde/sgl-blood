@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+fn Endpoint.request<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, n: Nonces, route: Option<u64>) {
+    let .Some(key) = e.key else { return }
+    if n.server != 0 || n.client == 0 || e.challenges == 0 || (!e.accepting && route is .None) { return }
+    if !e.limiter.allow(addr,e.now,e.config.challenge_prefix_burst,e.config.challenge_prefix_refill_ms) { return }
+    e.challenges -= 1
+    if route is .Some(i) { let _ = e.control(addr,ACCEPT,e.peers[i].nonces); return }
+    let mac = cookie(key,addr,n.client,e.now/COOKIE_EPOCH_MS)
+    let _ = e.control(addr,CHALLENGE,Nonces { client: n.client, server: mac })
+}
+fn Endpoint.confirm<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, n: Nonces, route: Option<u64>) {
+    let .Some(key) = e.key else { return }
+    if !e.accepting && route is .None { return }
+    if route is .Some(i) {
+        if n == e.peers[i].nonces {
+            e.peers[i].last_receive = e.now
+            let _ = e.control(addr,ACCEPT,n)
+            return
+        }
+    }
+    let .Some(epoch) = valid_epoch(key,addr,n,e.now) else { return }
+    let entry = Confirm { source: addr, nonces: n }
+    if route is .Some(i) {
+        e.cache.remember(entry,epoch)
+        e.peers[i].last_receive = e.now
+        let _ = e.control(addr,ACCEPT,e.peers[i].nonces)
+        return
+    }
+    if e.cache.contains(entry,epoch) { return }
+    if e.peers.len() >= e.config.max_peers { let _ = e.control(addr,DENY,n); return }
+    let .Some(id) = e.next_id else { let _ = e.control(addr,DENY,n); return }
+    e.next_id = id.checked_next()
+    e.cache.remember(entry,epoch)
+    e.peers.push(Peer { id, addr, nonces: n, phase: PAYLOAD, last_receive: e.now, last_send: e.now })
+    let _ = e.control(addr,ACCEPT,n)
+    e.pending.push(.Connected { peer: id })
+}
+fn Endpoint.remote_close<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, n: Nonces, route: Option<u64>) {
+    if route is .Some(i) {
+        if e.peers[i].nonces == n { e.end(i,.Peer,false); return }
+    }
+    if e.key is .Some(key) {
+        if valid_epoch(key,addr,n,e.now) is .Some(epoch) {
+            e.cache.remember(Confirm { source: addr, nonces: n },epoch)
+            if route is .Some(i) { e.end(i,.Peer,false) }
+        }
+    }
+}
+fn Endpoint.connected<T: ?Discard>(mut e: Endpoint<T>, i: u64, n: Nonces) {
+    if e.peers[i].phase != PAYLOAD {
+        e.peers[i].phase = PAYLOAD
+        e.peers[i].nonces = n
+        e.pending.push(.Connected { peer: e.peers[i].id })
+    }
+    e.peers[i].last_receive = e.now
+}
+fn Endpoint.payload<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, i: u64, packet: Packet, bytes: [u8]) {
+    if packet.nonces != e.peers[i].nonces || packet.nonces.server == 0 { return }
+    e.connected(i,packet.nonces)
+    e.peers[i].acknowledge(packet,e.now)
+    let other = 0u64
+    for j in 0..e.peers.len() { if j != i { other += e.peers[j].retained() } }
+    let usage = e.usage
+    // Commit the datagram's messages together, after all framing and byte checks.
+    let messages = try { e.peers[i].receive(packet,bytes,e.config,other,mut usage)? }
+        catch { reason => { e.end(i,reason,true); return } }
+    if e.peers[i].closing is .Some(_) { return }
+    e.usage = usage
+    for m in move messages {
+        match m.delivery {
+            .Reliable(_) | .Unreliable(_) => e.pending.push(.Message { peer: e.peers[i].id, delivery: m.delivery, payload: move m.payload }),
+            .LatestState => { e.peers[i].incoming_latest = .Some(move m.payload) },
+        }
+    }
+}
+fn Endpoint.handle<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, addr: std.sys.SocketAddr, bytes: [u8]) {
+    let .Some(n) = read_nonces(bytes,e.config.magic) else { return }
+    let route = e.route(addr,n.client)
+    let .Some(packet) = parse_packet(bytes,e.config.magic) else {
+        if route is .Some(i) { if e.peers[i].nonces == n { e.end(i,.ProtocolViolation,true) } }
+        return
+    }
+    if packet.kind == REQUEST { e.request(addr,n,route); return }
+    if packet.kind == CONFIRM { e.confirm(addr,n,route); return }
+    if packet.kind == DISCONNECT { e.remote_close(addr,n,route); return }
+    let .Some(i) = route else { return }
+    if packet.kind == PAYLOAD { e.payload(i,packet,bytes); return }
+    if e.key is .Some(_) || n.server == 0 { return }
+    let phase = e.peers[i].phase
+    if packet.kind == CHALLENGE {
+        if phase == PAYLOAD || (phase == CONFIRM && n != e.peers[i].nonces) { return }
+        if phase == REQUEST { e.peers[i].confirms = 0 }
+        e.peers[i].nonces = n
+        e.peers[i].last_receive = e.now
+        e.peers[i].phase = CONFIRM
+        e.peers[i].handshake(mut e.transport,e.config.magic,e.now)
+    } else if packet.kind == ACCEPT {
+        if phase != PAYLOAD || n == e.peers[i].nonces { e.connected(i,n) }
+    } else if packet.kind == DENY && phase != PAYLOAD && n == e.peers[i].nonces {
+        let id = e.peers[i].id
+        let _ = e.peers.try_remove(i)
+        e.notify(Notice { addr, nonces: n, expires: e.now.saturating_add(e.config.timeout_ms) })
+        e.pending.push(.Denied { peer: id, reason: .ServerFull })
+    }
+}
+fn Endpoint.release_held<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>) {
+    let count = e.peers.len()*RELIABLE_LANES
+    let first = e.rotation
+    let rotated = false
+    let bad: Vec<ConnectionId> = []
+    for step in 0..count {
+        let at = (first+step)%count
+        let i = at/RELIABLE_LANES
+        let j = at%RELIABLE_LANES
+        if !e.peers[i].lanes[j].rx.ack().held { continue }
+        if !rotated { e.rotation = at+1; rotated = true }
+        let id = e.peers[i].id
+        if bad.contains(id) { continue }
+        let usage = e.usage
+        let messages: Vec<Message> = []
+        let lane = Lane { value: j }
+        let result = try e.peers[i].lanes[j].rx.consume(e.config,lane,mut usage,mut messages)
+        if result is .Err(_) {
+            bad.push(id)
+            let k = 0u64
+            while k < e.pending.len() {
+                if e.pending[k] is .Message { peer, payload, .. } {
+                    if peer == id {
+                        e.usage.messages -= 1
+                        e.usage.bytes -= payload.len()
+                        let _ = e.pending.try_remove(k)
+                        continue
+                    }
+                }
+                k += 1
+            }
+        } else if e.peers[i].closing is .None {
+            e.usage = usage
+            for m in move messages { e.pending.push(.Message { peer: id, delivery: m.delivery, payload: move m.payload }) }
+        }
+    }
+    for id in bad { if e.find(id) is .Some(i) { e.end(i,.ProtocolViolation,true) } }
+}
+pub fn Endpoint.poll<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, now_ms: u64) -> Vec<EndpointEvent> {
+    e.poll_within(now_ms) { _, _ => InboundUsage {} }
+}
+// Callers that retain earlier poll results can charge them to the same lane limits.
+fn Endpoint.poll_within<T: ?Discard + DatagramTransport>(mut e: Endpoint<T>, now_ms: u64, holding: (ConnectionId,Lane) -> InboundUsage) -> Vec<EndpointEvent> {
+    e.now = std.num.max(e.now,now_ms)
+    e.challenges = e.config.challenge_responses_per_poll
+    e.usage = PollUsage {}
+    for p in mut e.peers {
+        for i in 0..RELIABLE_LANES { p.lanes[i].rx.usage = holding(p.id,Lane { value: i }) }
+    }
+    e.release_held()
+    let buf: [u8;1201] = [0;1201]
+    for _ in 0..e.config.max_datagrams_per_poll {
+        let attempt = try e.transport.receive(mut buf,e.now)
+        if move attempt is .Ok(item) {
+            let .Some((len,source)) = item else { break }
+            if len <= DATAGRAM_BYTES { e.handle(source,buf[0..len]) }
+        }
+    }
+    e.finish(true)
+    for p in mut e.peers { p.drain_best_effort(mut e.pending) }
+    std.mem.replace(mut e.pending,[])
+}

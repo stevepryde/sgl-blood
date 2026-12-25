@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+// Inject local failures at the transport boundary, before the network sees bytes.
+linear struct RefusingTransport {
+    inner: SimulatedTransport, refusal: Option<DatagramError> = .None,
+    failures: u64 = 0, accepted: Vec<Vec<u8>> = []
+}
+impl DatagramTransport for RefusingTransport {
+    fn release(move t: RefusingTransport) {
+        let RefusingTransport { inner, .. } = move t
+        inner.release()
+    }
+    fn send(mut t: RefusingTransport, dst: std.sys.SocketAddr, payload: [u8], now_ms: u64) fails { DatagramError } {
+        if t.refusal is .Some(reason) { fail reason }
+        t.inner.send(dst,payload,now_ms)?
+        t.accepted.push(payload.to_vec())
+    }
+    fn receive(mut t: RefusingTransport, mut out: [u8], now_ms: u64) -> Option<(u64,std.sys.SocketAddr)> fails { DatagramError } {
+        if t.failures != 0 { t.failures -= 1; fail .Transport }
+        t.inner.receive(mut out,now_ms)?
+    }
+}
+test "retryable refusals preserve handshake, lane order, latest and unreliable work" {
+    let n = SimulatedNetwork.new(direct(),87)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[8;32])?
+    defer s.release()
+    let t = RefusingTransport { inner: n.transport(client_addr()), refusal: .Some(.Interrupted) }
+    let c = ClientEndpoint.connect(move t,server_addr(),settings(),0,70)?
+    defer c.release()
+    assert s.poll(0).is_empty()
+    c.endpoint.transport.refusal = .None
+    c.flush(1)
+    assert s.poll(1).is_empty()
+    c.endpoint.transport.failures = 2
+    assert c.poll(1).is_empty()
+    assert s.poll(1)[0] is .Connected { .. } && c.poll(1)[0] is .Connected
+    c.endpoint.transport.accepted.clear()
+    c.endpoint.transport.refusal = .Some(.WouldBlock)
+    c.send(.LatestState,[1],2)?
+    c.send(RELIABLE_ORDERED,[2],2)?
+    c.send(.Unreliable(Lane { value: 0 }),[3],2)?
+    c.send(.Reliable(Lane { value: 1 }),[4],2)?
+    c.flush(2)
+    assert s.poll(2).is_empty()
+    c.endpoint.transport.refusal = .None
+    c.flush(3)
+    assert c.endpoint.transport.accepted.len() == 1
+    let expected: Vec<u8> = [1,0,0,1,0,1,4,0,0,1,0,2,20,0,0,1,0,4,2,0,0,1,0,3]
+    assert c.endpoint.transport.accepted[0].slice(21,45) == expected
+    assert s.poll(3).len() == 4
+    c.flush(202)
+    assert c.endpoint.transport.accepted.len() == 1
+    c.flush(203)
+    assert c.endpoint.transport.accepted.len() == 2
+    assert c.endpoint.transport.accepted[1].len() == 33
+    assert s.poll(203).is_empty()
+}
+test "blocked close retries leave retransmit budget and grace deadline intact" {
+    let n = SimulatedNetwork.new(direct(),30)?
+    defer n.release()
+    let limits = settings()
+    limits.close_retransmits = 1
+    limits.close_grace_ms = 1400
+    let s = ServerEndpoint.new(n.transport(server_addr()),limits,[8;32])?
+    defer s.release()
+    let t = RefusingTransport { inner: n.transport(client_addr()) }
+    let c = ClientEndpoint.connect(move t,server_addr(),limits,0,81)?
+    defer c.release()
+    assert s.poll(0).is_empty() && c.poll(0).is_empty()
+    assert s.poll(0).len() == 1 && c.poll(0).len() == 1
+    c.endpoint.transport.accepted.clear()
+    c.send(RELIABLE_ORDERED,[6],1)?
+    c.flush(1)
+    c.disconnect(2)
+    c.endpoint.transport.refusal = .Some(.WouldBlock)
+    c.flush(201)
+    c.flush(202)
+    c.endpoint.transport.refusal = .None
+    c.flush(203)
+    assert c.endpoint.transport.accepted.len() == 2
+    assert c.endpoint.transport.accepted[1] == c.endpoint.transport.accepted[0]
+    c.disconnect(604)
+    c.flush(1200)
+    assert c.endpoint.transport.accepted[2].len() == 21
+    assert c.endpoint.transport.accepted[3].len() == 21
+    let local = c.poll(1401)
+    assert local.len() == 1 && local[0] is .Disconnected { reason: .Local }
+    assert c.endpoint.peer_count() == 1
+    c.endpoint.transport.refusal = .Some(.Interrupted)
+    assert c.poll(1402).is_empty() && c.endpoint.peer_count() == 0
+    c.endpoint.transport.refusal = .None
+    c.flush(1403)
+    assert c.endpoint.transport.accepted.len() == 7
+    for i in 4..7u64 { assert c.endpoint.transport.accepted[i][4] == 6 }
+    let events = s.poll(1403)
+    assert events.len() == 2 && events[0] is .Message { .. } && events[1] is .Disconnected { reason: .Peer, .. }
+}
+test "closing still answers reliable data until outstanding fragments are acknowledged" {
+    let n = SimulatedNetwork.new(direct(),51)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[6;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,81)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    let data = Vec.filled(49000,0x5au8)
+    c.send(RELIABLE_ORDERED,data,0)?
+    c.disconnect(1)
+    s.send(conn,RELIABLE_ORDERED,[8],2)?
+    s.flush(2)
+    let end = c.poll(3)
+    assert end.len() == 1 && end[0] is .Disconnected { reason: .Local }
+    c.flush(3)
+    assert s.poll(4).is_empty()
+    assert s.capacity(conn,Lane { value: 0 }).messages == 128
+    s.flush(4)
+    assert c.poll(5).is_empty()
+    c.flush(5)
+    let got = s.poll(6)
+    assert got.len() == 1 && got[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: move data }
+    s.flush(6)
+    assert c.poll(7).is_empty() && c.endpoint.peer_count() == 0
+    assert s.poll(7)[0] is .Disconnected { reason: .Peer, .. }
+}

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+test "mux isolates child routes and stops accepting sends immediately on close" {
+    let (a,x) = memory_duplex()
+    defer a.release()
+    let mux = ServerIoMux.new()
+    defer mux.release()
+    mux.push(.Memory(move x))
+    let (b,y) = memory_duplex()
+    defer b.release()
+    mux.push(.Memory(move y))
+    let started = mux.poll(0)
+    assert started.len() == 2
+    let .Connected { conn: one } = started[0] else { assert false; return }
+    let .Connected { conn: two } = started[1] else { assert false; return }
+    assert one != two
+    mux.send(two,RELIABLE_ORDERED,[9],1)?
+    mux.flush(1)
+    assert a.poll(2).len() == 1
+    assert b.poll(2)[1] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [9] }
+    a.send(.LatestState,[5],2)?
+    a.flush(2)
+    mux.disconnect(one,3)
+    let result = try mux.send(one,RELIABLE_ORDERED,[8],3)
+    assert result is .Err(.UnknownConnection)
+    let end = mux.poll(4)
+    assert end.len() == 2 && end[0] == ServerEvent.Message { conn: one, delivery: .LatestState, payload: [5] }
+    assert end[1] == ServerEvent.Disconnected { conn: one, reason: .Local }
+    assert mux.capacity(two,Lane { value: 0 }).messages > 0
+    let (c,z) = memory_duplex()
+    defer c.release()
+    let other = ServerIoMux.new()
+    defer other.release()
+    other.push(.Memory(move z))
+    let connected = other.poll(5)
+    let .Connected { conn } = connected[0] else { assert false; return }
+    assert conn != one && conn != two
+}
+
+test "mux claims orphans on next poll and suppresses late frames after retirement" {
+    let (c,s) = memory_duplex()
+    defer c.release()
+    let m = ServerIoMux.new()
+    defer m.release()
+    m.push(.Memory(move s))
+    let out: Vec<ServerEvent> = []
+    let child = ConnectionId { value: 99 }
+    m.translate(0,.Message { conn: child, delivery: .LatestState, payload: [1] },0,mut out)
+    assert out.is_empty()
+    m.generation += 1
+    m.translate(0,.Connected { conn: child },1,mut out)
+    let .Connected { conn } = out[0] else { assert false; return }
+    assert out[1] == ServerEvent.Message { conn, delivery: .LatestState, payload: [1] }
+    m.translate(0,.Disconnected { conn: child, reason: .Peer },1,mut out)
+    m.generation += 1
+    m.translate(0,.Message { conn: child, delivery: .LatestState, payload: [2] },2,mut out)
+    m.translate(0,.Connected { conn: child },2,mut out)
+    assert out.len() == 3 && m.orphans.is_empty()
+}
+test "mux closes an unclaimed child on expiry or when either shared bound is exceeded" {
+    for mode in 0..3u64 {
+        let (c,s) = memory_duplex()
+        defer c.release()
+        let m = ServerIoMux.new()
+        defer m.release()
+        m.push(.Memory(move s))
+        let _ = m.sources[0].poll(0)
+        let out: Vec<ServerEvent> = []
+        let bytes: [u8;4096] = [0;4096]
+        let count = if mode == 0 { 1u64 } else if mode == 1 { 64u64 } else { 32u64 }
+        for _ in 0..count {
+            let payload: Vec<u8> = if mode == 2 { std.slice.to_vec(bytes) } else { [] }
+            m.translate(0,.Message { conn: SOLO_CONNECTION, delivery: RELIABLE_ORDERED, payload: move payload },0,mut out)
+        }
+        assert c.poll(0).len() == 1
+        if mode == 0 { let _ = m.poll(1) }
+        else { m.translate(0,.Message { conn: SOLO_CONNECTION, delivery: RELIABLE_ORDERED, payload: [1] },1,mut out) }
+        assert c.poll(1)[0] is .Disconnected { reason: .Peer }
+        assert m.orphans.is_empty() && m.bytes == 0
+    }
+}
+
+test "a mux routes memory and simulated UDP peers with overlapping child ids" {
+    let n = SimulatedNetwork.new(direct(),15)?
+    defer n.release()
+    let mux = ServerIoMux.new()
+    defer mux.release()
+    let (local,server) = memory_duplex()
+    defer local.release()
+    mux.push(.Memory(move server))
+    mux.push(.SimulatedUdp(ServerEndpoint.new(n.transport(server_addr()),settings(),[1;32])?))
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,13)?
+    defer c.release()
+    let first = mux.poll(0)
+    let .Connected { conn: memory } = first[0] else { assert false; return }
+    assert c.poll(0).is_empty()
+    let second = mux.poll(0)
+    let .Connected { conn: udp } = second[0] else { assert false; return }
+    assert c.poll(0)[0] is .Connected && udp != memory
+    mux.send(udp,RELIABLE_ORDERED,[4],1)?
+    mux.send(memory,RELIABLE_ORDERED,[5],1)?
+    mux.flush(1)
+    assert c.poll(1)[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [4] }
+    assert local.poll(1)[1] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [5] }
+    mux.disconnect(udp,2)
+    assert mux.poll(2)[0] == ServerEvent.Disconnected { conn: udp, reason: .Local }
+}

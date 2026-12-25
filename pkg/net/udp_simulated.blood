@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+@derive(Copy)
+pub struct SimulatedConfig {
+    one_way_latency_ms: u64 = 50, jitter_ms: u64 = 12,
+    loss_per_10k: u32 = 2000, duplicate_per_10k: u32 = 500, reorder_per_10k: u32 = 1000,
+    reorder_extra_ms: u64 = 40, max_in_flight_datagrams: u64 = 4096,
+    lane_loss_per_10k: [u32;4] = [0;4]
+}
+@derive(Copy)
+pub enum SimulatedConfigError { InvalidBounds }
+struct Datagram {
+    src: std.sys.SocketAddr, dst: std.sys.SocketAddr, due: u64, bytes: Vec<u8>
+}
+struct Network {
+    config: SimulatedConfig, rng: u64, pending: Vec<Datagram> = []
+}
+@overflow(wrap)
+fn Network.random(mut n: Network) -> u64 {
+    let x = n.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    n.rng = x
+    x
+}
+fn Network.chance(mut n: Network, rate: u32) -> bool { n.random()%10000 < rate.to_u64() }
+fn WireItem.lane(item: WireItem) -> Option<u64> {
+    match item.delivery { .Reliable(l) => .Some(l.index()), .Unreliable(l) => .Some(l.index()), .LatestState => .None }
+}
+fn Network.filter_lanes(mut n: Network, data: [u8]) -> Option<Vec<u8>> {
+    let loss = n.config.lane_loss_per_10k
+    if data.len() < BASE_HEADER_LEN || loss == [0;4] { return .Some(data.to_vec()) }
+    let magic: [u8;3] = [data[0],data[1],data[2]]
+    let .Some(p) = parse_packet(data,magic) else { return .Some(data.to_vec()) }
+    let dropped = [false;4]
+    for item in p.items { if item.lane() is .Some(i) { dropped[i] = true } }
+    for i in 0..RELIABLE_LANES { dropped[i] = dropped[i] && loss[i] > 0 && n.chance(loss[i]) }
+    if dropped == [false;4] { return .Some(data.to_vec()) }
+    let out = begin_payload(magic,p.nonces,p.acks)
+    let start = out.len()
+    for item in p.items {
+        if item.lane() is .Some(i) { if dropped[i] { continue } }
+        push_item(mut out,item.delivery,item.sequence,item.fragment,data[item.start..item.end])
+    }
+    if out.len() == start { return .None }
+    .Some(move out)
+}
+fn Network.schedule(mut n: Network, src: std.sys.SocketAddr, dst: std.sys.SocketAddr, data: [u8], now: u64) {
+    let c = n.config
+    if data.len() > DATAGRAM_BYTES || n.pending.len() >= c.max_in_flight_datagrams || n.chance(c.loss_per_10k) { return }
+    let .Some(bytes) = n.filter_lanes(data) else { return }
+    let copies = if n.chance(c.duplicate_per_10k) { 2u64 } else { 1u64 }
+    for _ in 0..copies {
+        if n.pending.len() == c.max_in_flight_datagrams { break }
+        let delay = c.one_way_latency_ms
+        if c.jitter_ms > 0 { delay = (delay+n.random()%(2*c.jitter_ms+1)).saturating_sub(c.jitter_ms) }
+        if n.chance(c.reorder_per_10k) { delay += c.reorder_extra_ms }
+        n.pending.push(Datagram { src, dst, due: now.saturating_add(delay), bytes: bytes.clone() })
+    }
+}
+fn Network.take(mut n: Network, dst: std.sys.SocketAddr, now: u64) -> Option<Datagram> {
+    let best = n.pending.len()
+    for i in 0..n.pending.len() {
+        let d = n.pending[i]
+        if d.dst == dst && d.due <= now && (best == n.pending.len() || d.due < n.pending[best].due) { best = i }
+    }
+    n.pending.try_remove(best)
+}
+pub linear struct SimulatedNetwork { priv state: Shared<std.sync.Mutex<Network>> }
+pub linear struct SimulatedTransport { priv state: Shared<std.sync.Mutex<Network>>, priv local: std.sys.SocketAddr }
+pub fn SimulatedNetwork.new(config: SimulatedConfig, seed: u64) -> SimulatedNetwork fails { SimulatedConfigError } {
+    if config.one_way_latency_ms > 120000 || config.jitter_ms > 120000 || config.reorder_extra_ms > 120000 ||
+       config.max_in_flight_datagrams == 0 || config.max_in_flight_datagrams > 65536 ||
+       config.loss_per_10k > 10000 || config.duplicate_per_10k > 10000 || config.reorder_per_10k > 10000 { fail .InvalidBounds }
+    for rate in config.lane_loss_per_10k { if rate > 10000 { fail .InvalidBounds } }
+    SimulatedNetwork { state: Shared.new_mutex(Network { config, rng: std.num.max(seed,1u64) }) }
+}
+pub fn SimulatedNetwork.transport(n: SimulatedNetwork, local: std.sys.SocketAddr) -> SimulatedTransport {
+    SimulatedTransport { state: n.state.share(), local }
+}
+pub fn SimulatedNetwork.release(move n: SimulatedNetwork) {
+    let SimulatedNetwork { state } = move n
+    state.release_mutex()
+}
+impl DatagramTransport for SimulatedTransport {
+    fn send(mut t: SimulatedTransport, dst: std.sys.SocketAddr, payload: [u8], now_ms: u64) fails { DatagramError } {
+        let src = t.local
+        t.state.with_mutex { mut n => n.schedule(src,dst,payload,now_ms) }
+    }
+    fn receive(mut t: SimulatedTransport, mut out: [u8], now_ms: u64) -> Option<(u64,std.sys.SocketAddr)> fails { DatagramError } {
+        let dst = t.local
+        let packet = t.state.with_mutex { mut n => n.take(dst,now_ms) }
+        let .Some(d) = move packet else { return .None }
+        if d.bytes.len() > out.len() { fail .TooLarge }
+        let len = std.slice.copy_bytes(mut out,d.bytes)
+        .Some((len,d.src))
+    }
+    fn release(move t: SimulatedTransport) {
+        let SimulatedTransport { state, .. } = move t
+        state.release_mutex()
+    }
+}

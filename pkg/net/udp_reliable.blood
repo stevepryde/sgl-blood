@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub const WINDOW: u64 = 32
+const MAX_RTO_MS: u64 = 1000
+@derive(Copy)
+struct Flight {
+    seq: u16, message: u64, start: u64, end: u64, fragment: Fragment,
+    first: u64, last: u64, backoff: u8 = 0, retransmits: u64 = 0,
+    acked: bool = false, held: bool = false, repeated: bool = false
+}
+fn Flight.due(f: Flight, rto: u64) -> u64 {
+    f.last.saturating_add(std.num.min(MAX_RTO_MS,rto << f.backoff.to_u64()))
+}
+@derive(Copy)
+struct Cursor { seq: u16 = 0, message: u64 = 0, offset: u64 = 0, unreliable_seq: u16 = 0, unreliable_turn: bool = false }
+struct Sender {
+    queue: std.VecDeque<Vec<u8>> = std.VecDeque.new(), bytes: u64 = 0,
+    unreliable: MessageQueue = MessageQueue {}, cursor: Cursor = Cursor {},
+    flights: Vec<Flight> = [], progress: u64 = 0
+}
+fn Sender.acknowledge(mut s: Sender, a: Ack, now: u64, mut rtt: RttEstimator) -> bool {
+    if newer(a.next,s.cursor.seq) { return false }
+    let progress = false
+    for f in mut s.flights {
+        let d = seq_diff(f.seq,a.next)
+        let marked = d > 0 && d < 32 && (a.bits & (1u32 << (d-1).to_u32())) != 0
+        if !f.acked && (newer(a.next,f.seq) || marked) {
+            f.acked = true
+            progress = true
+            if !f.repeated && !f.held { rtt.sample(now.saturating_sub(f.last)) }
+        } else if d == 0 && a.held { f.held = true }
+    }
+    if progress { s.progress = now }
+    // Only cumulative acknowledgments move the base of the send window.
+    while !s.flights.is_empty() && newer(a.next,s.flights[0].seq) {
+        let f = s.flights[0]
+        let _ = s.flights.try_remove(0)
+        s.bytes -= f.end-f.start
+        if f.fragment is .Whole | .Last {
+            let _ = s.queue.pop_front()
+            s.cursor.message -= 1
+            for item in mut s.flights { item.message -= 1 }
+        }
+    }
+    progress
+}
+
+// Each datagram has its own tentative cursors. Nothing is popped, charged
+// or timed until the transport accepts the complete datagram.
+struct Stage {
+    cursor: Cursor, fresh: Vec<Flight> = [], retries: u32 = 0, unreliable: u64 = 0
+}
+@derive(Copy)
+enum Choice { Retry(u64), Fresh(Flight), Unreliable }
+fn Sender.choose(s: Sender, st: Stage, now: u64, rto: u64, budget: u64) -> Option<Choice> {
+    for i in 0..s.flights.len() {
+        let f = s.flights[i]
+        if !f.held && !f.acked && f.retransmits < budget && (st.retries & (1u32 << i.to_u32())) == 0 && now >= f.due(rto) {
+            return .Some(.Retry(i))
+        }
+    }
+    let c = st.cursor
+    let ready = s.flights.len()+st.fresh.len() < WINDOW && c.message < s.queue.len()
+    if (c.unreliable_turn || !ready) && st.unreliable < s.unreliable.items.len() { return .Some(.Unreliable) }
+    if !ready { return .None }
+    let msg = s.queue.get(c.message)?
+    let (fragment,end) = Fragment.at(msg.len(),c.offset,MAX_RELIABLE_FRAGMENT_BYTES,4)
+    .Some(.Fresh(Flight { seq: c.seq, message: c.message, start: c.offset, end, fragment, first: now, last: now }))
+}
+fn Sender.stage(s: Sender, mut st: Stage, choice: Choice, lane: Lane, mut out: Vec<u8>, room: u64) -> bool {
+    if choice is .Unreliable {
+        let .Some(m) = s.unreliable.items.get(st.unreliable) else { return false }
+        if ITEM_HEADER_LEN+m.payload.len() > room { return false }
+        push_item(mut out,.Unreliable(lane),st.cursor.unreliable_seq,.Whole,m.payload)
+        st.cursor.unreliable_seq = seq_add(st.cursor.unreliable_seq,1)
+        st.cursor.unreliable_turn = false
+        st.unreliable += 1
+        return true
+    }
+    let f = match choice { .Fresh(v) => v, .Retry(i) => s.flights[i], .Unreliable => return false }
+    let extra = if f.fragment is .First(_) { 4u64 } else { 0u64 }
+    if ITEM_HEADER_LEN+extra+f.end-f.start > room { return false }
+    let .Some(m) = s.queue.get(f.message) else { return false }
+    push_item(mut out,.Reliable(lane),f.seq,f.fragment,m.view_of()[f.start..f.end])
+    if choice is .Retry(i) { st.retries |= 1u32 << i.to_u32() }
+    else {
+        st.cursor.seq = seq_add(f.seq,1)
+        st.cursor.unreliable_turn = st.unreliable < s.unreliable.items.len()
+        st.cursor.offset = f.end
+        if f.end == m.len() { st.cursor.message += 1; st.cursor.offset = 0 }
+        st.fresh.push(f)
+    }
+    true
+}
+fn Sender.commit(mut s: Sender, move st: Stage, now: u64) {
+    for i in 0..s.flights.len() {
+        if (st.retries & (1u32 << i.to_u32())) != 0 {
+            s.flights[i].last = now
+            s.flights[i].backoff = std.num.min(5u8,s.flights[i].backoff+1)
+            s.flights[i].retransmits += 1
+            s.flights[i].repeated = true
+        }
+    }
+    for _ in 0..st.unreliable { let _ = s.unreliable.pop() }
+    s.cursor = st.cursor
+    s.flights.append_move(move st.fresh)
+}
+
+struct Received { seq: u16, fragment: Fragment, bytes: Vec<u8> }
+struct Receiver {
+    next: u16 = 0, window: Vec<Received> = [], assembly: Reassembly = Reassembly {},
+    usage: InboundUsage = InboundUsage {}, retained: u64 = 0, seen: bool = false, owed: u64 = 0
+}
+fn Receiver.ack(r: Receiver) -> Ack {
+    let a = Ack { next: r.next }
+    for x in r.window {
+        let d = seq_diff(x.seq,r.next)
+        if d == 0 { a.held = true } else { a.bits |= 1u32 << (d-1).to_u32() }
+    }
+    a
+}
+fn Receiver.receive(mut r: Receiver, item: WireItem, bytes: [u8], cap: u64) fails { DisconnectReason } {
+    r.seen = true
+    r.owed = 2
+    if item.fragment is .First(total) { if total.to_u64() > cap { fail .ProtocolViolation } }
+    if seq_diff(item.sequence,r.next).to_u64() >= WINDOW { return }
+    for x in r.window { if x.seq == item.sequence { return } }
+    r.retained += bytes.len()
+    r.window.push(Received { seq: item.sequence, fragment: item.fragment, bytes: bytes.to_vec() })
+}
+@derive(Copy)
+struct PollUsage { messages: u64 = 0, bytes: u64 = 0 }
+fn Receiver.consume(mut r: Receiver, config: EndpointConfig, lane: Lane, mut usage: PollUsage, mut messages: Vec<Message>) fails { DisconnectReason } {
+    loop {
+        let i = 0u64
+        while i < r.window.len() && r.window[i].seq != r.next { i += 1 }
+        if i == r.window.len() { break }
+        let f = r.window[i].fragment
+        let size = r.window[i].bytes.len()
+        let n = r.assembly.data.len()+size
+        let whole = f == .Whole && r.assembly.total == 0
+        let last = f == .Last && r.assembly.total != 0 && n == r.assembly.total
+        if whole || last {
+            if n > config.reliable.max_message_bytes { fail .ProtocolViolation }
+            if usage.messages == config.global_reliable_inbound_messages || !r.usage.admit(n,config.reliable.lanes[lane.index()]) { break }
+        }
+        let .Some(x) = r.window.try_remove(i) else { break }
+        let result = try { r.assembly.push(f,x.bytes,config.reliable.max_message_bytes)? }
+            catch { FramingViolation {} => fail .ProtocolViolation }
+        r.next = seq_add(r.next,1)
+        r.owed = 2
+        if move result is .Some(payload) {
+            r.retained -= payload.len()
+            usage.messages += 1
+            usage.bytes += payload.len()
+            messages.push(Message { delivery: .Reliable(lane), payload: move payload })
+        }
+    }
+}

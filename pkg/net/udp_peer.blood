@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+struct UdpLane {
+    tx: Sender = Sender {}, rx: Receiver = Receiver {},
+    duplicates: ReceiveWindow = ReceiveWindow {}
+}
+struct Peer {
+    id: ConnectionId, addr: std.sys.SocketAddr, nonces: Nonces, phase: u8,
+    last_receive: u64, last_send: u64, blocked: bool = false, confirms: u64 = 0,
+    lanes: Vec<UdpLane> = [UdpLane {},UdpLane {},UdpLane {},UdpLane {}],
+    latest: Option<Vec<u8>> = .None, latest_seq: u16 = 0,
+    newest: Option<u16> = .None, incoming_latest: Option<Vec<u8>> = .None,
+    scheduler: LaneScheduler = LaneScheduler {}, samples: RttEstimator = RttEstimator {},
+    closing: Option<u64> = .None
+}
+fn Peer.rto(p: Peer) -> u64 {
+    if !p.samples.seeded { return 200 }
+    let e = p.samples.estimate()
+    std.num.min(MAX_RTO_MS,std.num.max(50u64,e.srtt_ms.to_u64()+4*e.rttvar_ms.to_u64()))
+}
+fn Peer.stall_deadline(p: Peer, timeout: u64) -> Option<u64> {
+    if p.closing is .Some(_) { return .None }
+    let deadline: Option<u64> = .None
+    for l in p.lanes {
+        for f in l.tx.flights {
+            if !f.held && !f.acked {
+                let at = std.num.max(l.tx.progress,f.first).saturating_add(2*(timeout+MAX_RTO_MS))
+                deadline = .Some(std.num.min(at,deadline ?? at))
+            }
+        }
+    }
+    deadline
+}
+fn Peer.deadline(p: Peer, config: EndpointConfig, now: u64) -> u64 {
+    let timeout = p.last_receive.saturating_add(config.timeout_ms)
+    if p.phase != PAYLOAD {
+        if p.blocked { return now }
+        return std.num.min(timeout,p.last_send.saturating_add(config.handshake_retry_ms))
+    }
+    if p.latest is .Some(_) { return now }
+    let due = std.num.min(p.closing ?? timeout,p.last_send.saturating_add(config.keepalive_ms))
+    let budget = if p.closing is .Some(_) { config.close_retransmits } else { std.u64.MAX }
+    let rto = p.rto()
+    for l in p.lanes {
+        if l.rx.owed > 0 || l.rx.ack().held || !l.tx.unreliable.items.is_empty() ||
+           (l.tx.flights.len() < WINDOW && l.tx.cursor.message < l.tx.queue.len()) { return now }
+        for f in l.tx.flights {
+            if !f.held && !f.acked && f.retransmits < budget { due = std.num.min(due,f.due(rto)) }
+        }
+    }
+    std.num.min(due,p.stall_deadline(config.timeout_ms) ?? due)
+}
+fn Peer.finished(p: Peer, now: u64) -> bool {
+    let .Some(deadline) = p.closing else { return false }
+    if now >= deadline { return true }
+    for l in p.lanes { if !l.tx.queue.is_empty() || !l.tx.unreliable.items.is_empty() { return false } }
+    true
+}
+fn Peer.acknowledge(mut p: Peer, packet: Packet, now: u64) {
+    let progress = false
+    for i in 0..RELIABLE_LANES {
+        if packet.acks[i] is .Some(a) {
+            if p.lanes[i].tx.acknowledge(a,now,mut p.samples) { progress = true }
+        }
+    }
+    if progress { for l in mut p.lanes { for f in mut l.tx.flights { f.backoff = 0 } } }
+}
+fn Peer.retained(p: Peer) -> u64 {
+    let total = 0u64
+    for l in p.lanes { total += l.rx.retained }
+    total
+}
+fn Peer.receive(mut p: Peer, packet: Packet, data: [u8], config: EndpointConfig, other: u64, mut usage: PollUsage) -> Vec<Message> fails { DisconnectReason } {
+    let messages: Vec<Message> = []
+    for item in packet.items {
+        let bytes = data[item.start..item.end]
+        match item.delivery {
+            .Reliable(lane) => {
+                let i = lane.index()
+                p.lanes[i].rx.receive(item,bytes,config.reliable.max_message_bytes)?
+                p.lanes[i].rx.consume(config,lane,mut usage,mut messages)?
+                if other+p.retained()+usage.bytes > config.global_reliable_inbound_bytes { fail .InboundOverflow }
+            },
+            .Unreliable(lane) => {
+                if bytes.len() > MAX_UNRELIABLE_BYTES { fail .ProtocolViolation }
+                if p.lanes[lane.index()].duplicates.accept(item.sequence) {
+                    messages.push(Message { delivery: item.delivery, payload: bytes.to_vec() })
+                }
+            },
+            .LatestState => {
+                if bytes.len() > MAX_LATEST_STATE_BYTES { fail .ProtocolViolation }
+                if p.newest is .Some(last) { if !newer(item.sequence,last) { continue } }
+                p.newest = .Some(item.sequence)
+                messages.push(Message { delivery: .LatestState, payload: bytes.to_vec() })
+            }
+        }
+    }
+    messages
+}
+fn Peer.acks(p: Peer, room: u64, sent: [bool;4]) -> [Option<Ack>;4] {
+    let entries = room/ACK_LEN
+    let result: [Option<Ack>;4] = [.None;4]
+    for pass in 0..2u64 {
+        for i in 0..RELIABLE_LANES {
+            let r = p.lanes[i].rx
+            if entries != 0 && r.seen && (r.owed > 0 && !sent[i]) == (pass == 0) {
+                result[i] = .Some(r.ack())
+                entries -= 1
+            }
+        }
+    }
+    result
+}
+fn Peer.flush_data<T: ?Discard + DatagramTransport>(mut p: Peer, mut t: T, config: EndpointConfig, now: u64) {
+    let rto = p.rto()
+    let budget = if p.closing is .Some(_) { config.close_retransmits } else { std.u64.MAX }
+    let sent = [false;4]
+    let room = DATAGRAM_BYTES-BASE_HEADER_LEN
+    for l in p.lanes { if l.rx.seen { room -= ACK_LEN } }
+    for _ in 0..config.max_packets_per_peer_flush {
+        let body: Vec<u8> = []
+        if p.latest is .Some(bytes) { push_item(mut body,.LatestState,p.latest_seq,.Whole,bytes) }
+        let scheduler = p.scheduler
+        let stages: Vec<Stage> = []
+        let choices: [Option<Choice>;4] = [.None;4]
+        let ready = [false;4]
+        let owes = false
+        for i in 0..RELIABLE_LANES {
+            let l = p.lanes[i]
+            stages.push(Stage { cursor: l.tx.cursor })
+            choices[i] = l.tx.choose(stages[i],now,rto,budget)
+            ready[i] = choices[i] is .Some(_)
+            if l.rx.owed > 0 && !sent[i] { owes = true }
+        }
+        while body.len() < room {
+            let next = scheduler
+            let .Some(i) = next.next(config.reliable,ready) else { break }
+            let .Some(choice) = choices[i] else { break }
+            let available = if body.is_empty() { DATAGRAM_BYTES-BASE_HEADER_LEN } else { room-body.len() }
+            if !p.lanes[i].tx.stage(mut stages[i],choice,Lane { value: i },mut body,available) { break }
+            scheduler = next
+            choices[i] = p.lanes[i].tx.choose(stages[i],now,rto,budget)
+            ready[i] = choices[i] is .Some(_)
+        }
+        if body.is_empty() && !owes && now.saturating_sub(p.last_send) < config.keepalive_ms { break }
+        let acks = p.acks(DATAGRAM_BYTES-BASE_HEADER_LEN-body.len(),sent)
+        let packet = begin_payload(config.magic,p.nonces,acks)
+        packet.push_bytes(body)
+        if !transmit(mut t,p.addr,packet,now) { break }
+        p.last_send = now
+        p.scheduler = scheduler
+        if p.latest is .Some(_) { p.latest = .None; p.latest_seq = seq_add(p.latest_seq,1) }
+        let index = 0u64
+        for st in move stages {
+            if acks[index] is .Some(_) { sent[index] = true }
+            p.lanes[index].tx.commit(move st,now)
+            index += 1
+        }
+        if body.is_empty() { break }
+    }
+    for i in 0..RELIABLE_LANES {
+        if sent[i] { p.lanes[i].rx.owed = p.lanes[i].rx.owed.saturating_sub(1) }
+    }
+}
+fn Peer.handshake<T: ?Discard + DatagramTransport>(mut p: Peer, mut t: T, magic: [u8;3], now: u64) {
+    let request = p.phase == REQUEST || p.confirms >= 4
+    let n = if request { Nonces { client: p.nonces.client } } else { p.nonces }
+    let packet = header(magic,if request { REQUEST } else { CONFIRM },n)
+    p.blocked = !transmit(mut t,p.addr,packet,now)
+    if !p.blocked {
+        p.last_send = now
+        if request { p.phase = REQUEST } else { p.confirms += 1 }
+    }
+}

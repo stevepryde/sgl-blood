@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+test "loss, jitter, duplication and reordering deliver exact multi-window messages once" {
+    let network = SimulatedNetwork.new(SimulatedConfig { duplicate_per_10k: 4000, reorder_per_10k: 3500 },1234)?
+    defer network.release()
+    let s = ServerEndpoint.new(network.transport(server_addr()),settings(),[5;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(network.transport(client_addr()),server_addr(),settings(),0,91)?
+    defer c.release()
+    let sent: Vec<Vec<u8>> = []
+    for k in 0..4u64 {
+        let body: Vec<u8> = []
+        for j in 0..(61000+k) { body.push(((j*53+j/256+k)%256).to_u8()) }
+        c.send(RELIABLE_ORDERED,body,0)?
+        sent.push(move body)
+    }
+    let received = 0u64
+    let connections = 0u64
+    for tick in 0..3000u64 {
+        let now = tick*16
+        let events = s.poll(now)
+        for event in events {
+            match event {
+                .Connected { .. } => { connections += 1 },
+                .Disconnected { .. } => { assert false },
+                .Message { payload, delivery, .. } => {
+                    assert delivery == RELIABLE_ORDERED && received < sent.len()
+                    assert payload == sent[received]
+                    received += 1
+                }
+            }
+        }
+        let replies = c.poll(now)
+        for event in replies { assert event is .Connected }
+        c.flush(now)
+        s.flush(now)
+    }
+    assert connections == 1 && received == 4
+    assert c.capacity(Lane { value: 0 }).messages == 128
+}
+test "lane loss removes only lane 1 from mixed packets and latest bypasses a full window" {
+    let config = direct()
+    config.lane_loss_per_10k[1] = 10000
+    let network = SimulatedNetwork.new(config,13)?
+    defer network.release()
+    let s = ServerEndpoint.new(network.transport(server_addr()),settings(),[9;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(network.transport(client_addr()),server_addr(),settings(),0,77)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    for j in 0..40u64 { c.send(.Reliable(Lane { value: 1 }),[99],0)? }
+    for i in 0..4u64 { if i != 1 { c.send(.Reliable(Lane { value: i }),[i.to_u8()],0)? } }
+    c.flush(1)
+    let events = s.poll(2)
+    assert events.len() == 3
+    let lanes: Vec<u64> = [0,2,3]
+    for i in 0..3u64 {
+        assert events[i] == ServerEvent.Message { conn, delivery: .Reliable(Lane { value: lanes[i] }), payload: [lanes[i].to_u8()] }
+    }
+    c.send(.LatestState,[5],3)?
+    c.flush(3)
+    c.send(.LatestState,[6],4)?
+    c.send(RELIABLE_ORDERED,[7],4)?
+    c.flush(4)
+    let newer_events = s.poll(5)
+    assert newer_events.len() == 2
+    assert newer_events[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [7] }
+    assert newer_events[1] == ServerEvent.Message { conn, delivery: .LatestState, payload: [6] }
+    c.flush(250)
+    assert s.poll(251).is_empty()
+}
+test "simulated datagrams obey latency, cap and receive failures" {
+    let config = direct()
+    config.one_way_latency_ms = 20
+    config.duplicate_per_10k = 10000
+    config.max_in_flight_datagrams = 2
+    let network = SimulatedNetwork.new(config,7)?
+    defer network.release()
+    let tx = network.transport(client_addr())
+    defer tx.release()
+    let rx = network.transport(server_addr())
+    defer rx.release()
+    tx.send(server_addr(),[55,66],0)?
+    tx.send(server_addr(),[88],0)?
+    let small: [u8;1] = [0]
+    let out: [u8;2] = [0;2]
+    assert rx.receive(mut out,19)? is .None
+    assert (try rx.receive(mut small,20)) is .Err(.TooLarge)
+    let .Some((len,src)) = rx.receive(mut out,20)? else { assert false; return }
+    assert src == client_addr() && len == 2 && out == [55,66]
+    assert rx.receive(mut out,21)? is .None
+}
+test "caller-polled unreliable delivers all deduplicated datagrams in one poll and never retransmits" {
+    let config = direct()
+    config.duplicate_per_10k = 10000
+    let n = SimulatedNetwork.new(config,44)?
+    defer n.release()
+    let limits = settings()
+    limits.reliable.lanes[0].unreliable_messages = 1
+    let s = ServerEndpoint.new(n.transport(server_addr()),limits,[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),limits,0,4)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    let lane = Delivery.Unreliable(Lane { value: 0 })
+    for i in 0..4u64 { c.send(lane,[i.to_u8()],i)?; c.flush(i) }
+    let got = s.poll(10)
+    assert got.len() == 4
+    for i in 0..4u64 {
+        assert got[i] == ServerEvent.Message { conn, delivery: lane, payload: [i.to_u8()] }
+    }
+    c.flush(500)
+    let raw = n.transport(server_addr())
+    defer raw.release()
+    let buf: [u8;1200] = [0;1200]
+    while raw.receive(mut buf,500)? is .Some((size,_)) { assert size == 21 }
+}

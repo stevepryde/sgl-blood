@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+pub const UDP_VERSION: u8 = 3
+const HELD: u32 = 0x80000000
+const FIRST: u8 = 4
+const MORE: u8 = 8
+const LANE_SHIFT: u8 = 4
+const REQUEST: u8 = 1
+const CHALLENGE: u8 = 2
+const CONFIRM: u8 = 3
+const ACCEPT: u8 = 4
+const DENY: u8 = 5
+const DISCONNECT: u8 = 6
+const PAYLOAD: u8 = 7
+
+@derive(Copy, Eq, Hash)
+struct Nonces { client: u64, server: u64 = 0 }
+@derive(Copy, Eq)
+struct Ack { next: u16, bits: u32 = 0, held: bool = false }
+@derive(Copy)
+struct WireItem {
+    delivery: Delivery, sequence: u16, fragment: Fragment,
+    start: u64, end: u64
+}
+struct Packet {
+    kind: u8, nonces: Nonces, acks: [Option<Ack>;4] = [.None;4], items: Vec<WireItem> = []
+}
+fn header(magic: [u8;3], kind: u8, n: Nonces) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(magic)
+    out.push(UDP_VERSION)
+    out.push(kind)
+    out.push_u64_le(n.client)
+    out.push_u64_le(n.server)
+    out
+}
+fn begin_payload(magic: [u8;3], n: Nonces, acks: [Option<Ack>;4]) -> Vec<u8> {
+    let out = header(magic,PAYLOAD,n)
+    for i in 0..RELIABLE_LANES {
+        if acks[i] is .Some(a) {
+            out[4] |= 16u8 << i.to_u8()
+            out.push_u16_le(a.next)
+            out.push_u32_le(if a.held { a.bits | HELD } else { a.bits })
+        }
+    }
+    out
+}
+fn push_item(mut out: Vec<u8>, d: Delivery, seq: u16, f: Fragment, bytes: [u8]) {
+    let flags: u8 = match f { .Whole => FIRST, .First(_) => FIRST | MORE, .Middle => MORE, .Last => 0 }
+    match d {
+        .Reliable(l) => out.push((l.index().to_u8() << LANE_SHIFT) | flags),
+        .Unreliable(l) => out.push((l.index().to_u8() << LANE_SHIFT) | 2),
+        .LatestState => out.push(1)
+    }
+    out.push_u16_le(seq)
+    out.push_u16_le(bytes.len().to_u16())
+    if f is .First(total) { out.push_u32_le(total) }
+    out.push_bytes(bytes)
+}
+fn read_nonces(b: [u8], magic: [u8;3]) -> Option<Nonces> {
+    if b.len() < BASE_HEADER_LEN || !std.slice.eq(b[0..3],magic) || b[3] != UDP_VERSION { return .None }
+    .Some(Nonces { client: std.bytes.load_u64_le(b,5), server: std.bytes.load_u64_le(b,13) })
+}
+// Validate every offset before exposing any item to the peer.
+fn parse_packet(b: [u8], magic: [u8;3]) -> Option<Packet> {
+    if b.len() > DATAGRAM_BYTES { return .None }
+    let n = read_nonces(b,magic)?
+    let kind = b[4] & 15
+    let p = Packet { kind, nonces: n }
+    if kind != PAYLOAD {
+        if kind < REQUEST || kind > DISCONNECT || b[4] != kind || b.len() != BASE_HEADER_LEN { return .None }
+        return .Some(move p)
+    }
+    let at = BASE_HEADER_LEN
+    for i in 0..RELIABLE_LANES {
+        if (b[4] & (16u8 << i.to_u8())) != 0 {
+            if b.len()-at < ACK_LEN { return .None }
+            let bits = std.bytes.load_u32_le(b,at+2)
+            p.acks[i] = .Some(Ack { next: std.bytes.load_u16_le(b,at), bits: bits & 0x7fffffff, held: (bits & HELD) != 0 })
+            at += ACK_LEN
+        }
+    }
+    while at < b.len() {
+        if b.len()-at < ITEM_HEADER_LEN { return .None }
+        let tag = b[at]
+        let lane = Lane.new((tag >> LANE_SHIFT).to_u64())?
+        let sequence = std.bytes.load_u16_le(b,at+1)
+        let size = std.bytes.load_u16_le(b,at+3).to_u64()
+        at += ITEM_HEADER_LEN
+        let f = Fragment.Whole
+        let d = Delivery.Reliable(lane)
+        if (tag & 3) == 0 {
+            if (tag & (FIRST | MORE)) == (FIRST | MORE) {
+                if size > MAX_RELIABLE_FRAGMENT_BYTES - 4 { return .None }
+                if b.len()-at < 4 { return .None }
+                let total = std.bytes.load_u32_le(b,at)
+                if total.to_u64() <= size { return .None }
+                f = .First(total)
+                at += 4
+            } else {
+                if size > MAX_RELIABLE_FRAGMENT_BYTES { return .None }
+                if (tag & MORE) != 0 { f = .Middle }
+                else if (tag & FIRST) == 0 { f = .Last }
+            }
+        } else if tag == 1 { d = .LatestState }
+        else if (tag & 15) == 2 { d = .Unreliable(lane) }
+        else { return .None }
+        if size > b.len()-at { return .None }
+        p.items.push(WireItem { delivery: d, sequence, fragment: f, start: at, end: at+size })
+        at += size
+    }
+    .Some(move p)
+}
