@@ -24,6 +24,7 @@ typedef struct {
     uint32_t blend, mask, first, count, instances, clip[4];
     uint64_t indirect, offset;
     uint32_t indexed, stencil;
+    uint64_t pipeline, instances_buffer, positions, position_offset, position_bytes, indices, index_offset, index_bytes;
 } Draw;
 typedef struct {
     uint32_t kind, refs, width, height, format, blend, mask, usage;
@@ -247,6 +248,7 @@ uint64_t sgl_begin_mrt(uint64_t e, const uint64_t *views, size_t n, const uint32
 }
 void sgl_set_pipeline(uint64_t pass, uint64_t id) {
     Resource *r = live(id, 8);
+    logbook.current.pipeline = id;
     logbook.current.blend = r->blend;
     logbook.current.mask = r->mask;
 }
@@ -500,12 +502,21 @@ void sgl_index_ex(uint64_t pass, uint64_t buffer, uint64_t offset, uint64_t size
     live(pass,10);
     Resource *r = live(buffer,1);
     assert((r->usage & 16) && offset <= r->size && size <= r->size-offset);
+    logbook.current.indices = buffer;
+    logbook.current.index_offset = offset;
+    logbook.current.index_bytes = size;
 }
 
 void sgl_vertex_ex(uint64_t pass, uint32_t slot, uint64_t buffer, uint64_t offset, uint64_t size) {
     live(pass,10);
     Resource *r = live(buffer,1);
     assert((r->usage & 32) && offset <= r->size && size <= r->size-offset);
+    if (slot == 0) logbook.current.instances_buffer = buffer;
+    if (slot == 1) {
+        logbook.current.positions = buffer;
+        logbook.current.position_offset = offset;
+        logbook.current.position_bytes = size;
+    }
 }
 
 void sgl_set_stencil_ref(uint64_t pass, uint32_t ref_val) {
