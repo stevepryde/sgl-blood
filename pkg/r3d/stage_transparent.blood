@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct TransparentStage {
+    priv effects: EffectPrograms = EffectPrograms {}, priv compute: StagePrograms = StagePrograms {},
+    priv owned: Handles = Handles {}, priv bindings: ViewBindings = ViewBindings {},
+    priv wet: ViewBindings = ViewBindings {}, priv camera_layout: u64 = 0, priv noise: StageSet = StageSet {},
+    priv blank: u64 = 0, priv paths: WaterPaths = WaterPaths {}, priv old: Option<WaterPaths> = .None
+}
+pub fn TransparentStage.new() -> TransparentStage { TransparentStage {} }
+pub fn TransparentStage.release(mut s: TransparentStage) needs { sgl.gpu.Driver } {
+    s.effects.release()
+    s.compute.release()
+    s.bindings.release()
+    s.wet.release()
+    s.owned.release()
+    s.paths.owned.release()
+    if s.old.take() is .Some(p) { p.owned.release() }
+    s = TransparentStage {}
+}
+pub fn TransparentStage.settle(mut s: TransparentStage, submitted: bool) needs { sgl.gpu.Driver } {
+    if !submitted {
+        s.compute.forget()
+        s.bindings.release()
+        s.wet.release()
+    }
+    s.paths.history.settle(submitted)
+    if s.old.take() is .Some(old) {
+        if submitted { old.owned.release() } else { s.paths.owned.release(); s.paths = move old }
+    }
+}
+struct WaterPaths {
+    size: [u32;2] = [0;2], images: [u64;2] = [0;2], history: StageHistory = StageHistory {}, owned: Handles = Handles {}
+}
+
+pub struct TransparentOptions {
+    reflectors: Vec<PlanarReflectorId> = [],
+    incident: u64 = 0, reflections: u64 = 0, exposure: u64 = 0, volumes: bool = false,
+    receivers: bool = false, reflected_depth: bool = false
+}
+pub fn TransparentStage.encode(mut s: TransparentStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    frame: FrameContext, input: FrameInput, views: FrameViews, t: ViewTargets, f: FrameBindings,
+    options: TransparentOptions) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = scene.gpu.device
+    let h = Handles {}
+    defer h.release()
+    let composite = options.incident == 0
+    let masks = composite && t.options.masks
+    let beauty = if composite {t.composite.view_id} else {options.incident}
+    let blank = s.blank_view(scene.gpu)?
+    let picture = if composite && options.reflections != 0 {options.reflections} else {blank}
+    let water = visible_water(scene,frame)?
+    let wet = composite && water.is_some()
+    let lit = s.bindings.frame(d,scene.layouts,scene.samplers,f,true,0)?
+    let dry = StageSet {layout:scene.layouts.unlit,group:s.bindings.frame(d,scene.layouts,scene.samplers,f,false,0)?}
+    let active = if composite && frame.effective.planar != .Off { options.reflectors.clone() } else { Vec.new<PlanarReflectorId>() }
+    if masks { s.effects.composition(scene,encoder,mut pipelines,frame,views,t,lit,dry,active)? }
+    if picture == blank { active.clear() }
+    let ctx = EffectContext {frame:dry,masks,wet,depth:t.depth.view_id}
+    if views.sprites.masked_count != 0 || (masks && !views.sprites.footprints.is_empty()) {
+        let pass = effect_pass(encoder,effect_views(beauty,t,masks),7,ctx.depth,false,false)?
+        defer sgl.gpu.Driver.end(pass)
+        for i in 0..views.sprites.masked_count {
+            let list = scene.sprite_batch(views.sprites.batches[i].id)?
+            s.effects.sprite(scene,pass,list,ctx,if masks && !list.submitted {.Mark} else {.Masked},input.camera)?
+        }
+        if masks {
+            for i in views.sprites.footprints { s.effects.sprite(scene,pass,scene.sprites.footprints[i].list,ctx,.Departed,input.camera)? }
+        }
+    }
+    let light = lit
+    let span = 0u64
+    if wet {
+        let basin = s.waterline(scene,encoder,frame,input,t,f,picture,options.receivers,mut h)?
+        let resources = f.clone()
+        span = t.water_span.view_id
+        resources.basin = basin
+        resources.water_span = span
+        let layout = h.keep(sgl.gpu.LAYOUT,water_frame_layout(d,true))?
+        light = s.wet.frame(d,scene.layouts,scene.samplers,resources,true,layout)?
+        ctx.frame.layout = h.keep(sgl.gpu.LAYOUT,water_frame_layout(d,false))?
+        ctx.frame.group = s.bindings.frame(d,scene.layouts,scene.samplers,resources,false,ctx.frame.layout)?
+    }
+    let transmit = for b in views.blended.batches {
+        if composite && scene.layouts.tier == .Extended && water != .Some(b.key.material) && scene.material(b.key.material)?.values.transmissive() {
+            break true
+        }
+    } else { false }
+    if transmit { s.transmission(scene,encoder,t)? }
+    let bindings = Vec.new<DrawBinding>()
+    if !views.blended.batches.is_empty() {
+        let trace = Vec.new<u8>()
+        write_floats(mut trace,reflection_cutoff(frame.effective,picture != blank && frame.effective.screen_space != .Off))
+        trace.push_u32_le(flag(transmit,1))
+        trace.push_u32_le(flag(options.volumes,1))
+        let params = h.buffer(scene.gpu,trace,64)?
+        let z = t.depth.view_id
+        let layers = if options.volumes {[t.volume_entry.view_id,t.volume_exit.view_id,t.volume_second_exit.view_id]} else {[z;3]}
+        let group = s.bindings.blended_group(d,scene.layouts,picture,if options.receivers {t.surface_depth.view_id} else {z},params,
+            if transmit {t.transmission.view_id} else {blank},z,layers)?
+        // The pipeline also supplies environment refraction on views
+        // without a scene copy. The trace uniform selects that fallback.
+        let kind = if scene.materials.counts.transmissive > 0 {GeometryPass.Transmissive} else {GeometryPass.Blended}
+        let r = SurfacePass {kind,lit:light,extra:group,masks,wet,exclude:water,reflectors:move active}
+        bindings = r.bindings(scene,mut pipelines,views)?
+    }
+    let particles = s.cull_particles(scene,encoder,views,frame,mut h)?
+    if !particles.is_empty() || (frame.effective.glow && !scene.transient.batches.is_empty()) {
+        ctx.soft = h.soft_effects(scene,t.depth.view_id,options.exposure)?
+    }
+    let pass = effect_pass(encoder,effect_views(beauty,t,masks),7,ctx.depth,false,false)?
+    {
+        defer sgl.gpu.Driver.end(pass)
+        let first = 0u64
+        for item in views.sprites.order {
+            let end = first
+            while end < views.blended.batches.len() && views.blended.batches[end].depth < item.depth { end += 1 }
+            let binder = Binder.new(pass)
+            views.blended.draw_batches(mut binder,views.instances,bindings,UploadSpan {start:first,end})?
+            first = end
+            if item.glow {
+                if frame.effective.glow { s.effects.glow(scene,pass,item.index,ctx)? }
+            } else { s.effects.sprite(scene,pass,scene.sprite_batch(views.sprites.batches[item.index].id)?,ctx,.Color,input.camera)? }
+        }
+        let binder = Binder.new(pass)
+        views.blended.draw_batches(mut binder,views.instances,bindings,UploadSpan {start:first,end:bindings.len()})?
+        s.tail(scene,pass,frame,ctx,particles)?
+    }
+    if composite && options.reflected_depth {
+        let depth = effect_pass(encoder,[],0,t.depth.view_id,true,false)?
+        defer sgl.gpu.Driver.end(depth)
+        let r = SurfacePass {kind:.Depth,lit}
+        let binder = Binder.new(depth)
+        views.blended.draw(mut binder,views.instances,r.bindings(scene,mut pipelines,views)?)?
+        let depth_ctx = EffectContext {frame:dry,depth_only:true,soft:h.effect_set(d,2,[])?}
+        for b in views.sprites.batches {
+            if !b.masked { s.effects.sprite(scene,depth,scene.sprite_batch(b.id)?,depth_ctx,.Depth,input.camera)? }
+        }
+        s.tail(scene,depth,frame,depth_ctx,particles)?
+    }
+    span
+}
+fn TransparentStage.tail(mut s: TransparentStage, scene: Scene, pass: u64, frame: FrameContext, ctx: EffectContext,
+    particles: [VisibleParticles]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if frame.effective.glow {
+        for i in 0..scene.transient.batches.len() {
+            if ctx.depth_only || scene.transient.batches[i].blend == .Additive { s.effects.glow(scene,pass,i,ctx)? }
+        }
+    }
+    for draw in particles { s.effects.particles(scene,pass,draw,ctx)? }
+    s.mist(scene,pass,frame,ctx)?
+}

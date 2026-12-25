@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn visible_water(scene: Scene, frame: FrameContext) -> Option<MaterialId> fails { SceneError } {
+    let .Some(m) = scene.water.medium else { return .None }
+    let bounds = m.bounds
+    bounds[1].y += scene.water_bound(m)?
+    let v = frame.view.uniform
+    let widen = math.Mat4.from_scale(math.Vec3.new(v.viewport[0]/(v.viewport[0]+2.0),v.viewport[1]/(v.viewport[1]+2.0),1.0))
+    let view = view_matrix(v.view)
+    let f = Frustum.new(view,widen.mul(view_matrix(v.projection)),math.Mat4.IDENTITY,[0.0;2])
+    // The near plane must include water between the eye and near clip.
+    f.planes[5] = view.transpose().z_axis.scale(-1.0)
+    if f.reaches(bounds) { .Some(m.surface) } else { .None }
+}
+fn TransparentStage.waterline(mut s: TransparentStage, scene: Scene, encoder: u64, frame: FrameContext, input: FrameInput,
+    t: ViewTargets, f: FrameBindings, picture: u64, receivers: bool, mut h: Handles) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(m) = scene.water.medium else { fail .InvalidFrame }
+    if t.water_span.view_id == 0 { fail .InvalidFrame }
+    let gpu = scene.gpu
+    let masks = t.options.masks
+    let size = t.sizes.render
+    let views = [t.composite.view_id,t.water_span.view_id].to_vec()
+    let targets = [5u32,0,15,12,0,15].to_vec()
+    let valid = false
+    let previous = 0u64
+    if masks {
+        if s.paths.size != size {
+            if s.old.is_some() { fail .InvalidFrame }
+            let paths = WaterPaths {size}
+            errdefer paths.owned.release()
+            for image in mut paths.images {
+                let tex = paths.owned.image(gpu,size[0],size[1],1,1,17,20)?
+                image = paths.owned.stage_view(tex,1,1,0,1)?
+            }
+            s.old = .Some(std.mem.replace(mut s.paths,move paths))
+        }
+        let next = s.paths.history.begin(frame.history,false)
+        previous = s.paths.images[1-next.current.to_u64()]
+        valid = next.count > 0
+        views.push(t.reactive.view_id); views.push(t.composition.view_id); views.push(s.paths.images[next.current.to_u64()])
+        color_target(mut targets,7,6,1); color_target(mut targets,7,7,1); color_target(mut targets,17,0,15)
+    }
+    let bytes = scene.water.optics.bytes.clone()
+    let sky = std.num.clamp(input.fog.sky_affect,0.0,1.0).to_bits()
+    for i in 0..4 { bytes[44+i] = ((sky>>(8*i.to_u32())) & 255).to_u8() }
+    if valid { bytes[60] |= 2 }
+    let basin = h.buffer(gpu,bytes,192)?
+    let snapshot = h.effect_snapshot(gpu,encoder,t.composite)?
+    let waves = basin
+    let shore = snapshot
+    if m.field is .Some(id) {
+        let body = scene.water_body(id)?
+        waves = body.wave_buffer()
+        if body.sampled != 0 { shore = body.sampled }
+    }
+    let sea = basin
+    if m.ocean is .Some(id) && scene.options.ocean != .Off { sea = scene.resources.get_view(id.id)?.handle }
+    let (depth,_,normal) = t.surface(receivers)
+    let entries = [input_binding(0,1,f.camera),input_binding(1,1,f.frame),input_binding(2,1,basin),input_binding(3,2,waves),
+        input_binding(4,11,t.depth.view_id),input_binding(5,11,depth),input_binding(6,5,normal),
+        input_binding(7,5,snapshot),input_binding(8,5,picture),input_binding(9,18,f.fog),input_binding(10,3,scene.samplers.linear),
+        input_binding(11,6,f.environment),input_binding(14,2,sea),input_binding(15,10,shore)].to_vec()
+    if masks { entries.push(input_binding(12,12,previous)); entries.push(input_binding(13,5,t.motion.view_id)) }
+    let set = h.effect_set(gpu.device,2,entries)?
+    let pass = effect_pass(encoder,views,12,0,false,false)?
+    defer sgl.gpu.Driver.end(pass)
+    s.effects.bind(scene,pass,EffectKey {root:.Waterline,vs:"fullscreen_vs",fs:if masks {"water_temporal_fs"} else {"water_fs"},
+        depth:0,targets:move targets},[set])?
+    sgl.gpu.Driver.draw(pass,0,3,1,0)
+    basin
+}

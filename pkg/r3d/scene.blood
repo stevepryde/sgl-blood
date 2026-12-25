@@ -72,7 +72,7 @@ pub fn Scene.release(move s: Scene) needs { sgl.gpu.Driver } {
 
 pub fn Scene.ray_data(s: Scene) -> RayData { s.options.ray_data }
 pub fn Scene.last_finished(s: Scene) -> Option<u64> { s.frame.finished }
-pub fn Scene.begin_frame(mut s: Scene) -> u64 {
+pub fn Scene.begin_frame(mut s: Scene) -> u64 needs { sgl.gpu.Driver } {
     if s.frame.open is .Some(previous) { let _ = s.discard_frame(previous) }
     let attempt = std.sync.next_unique_id()
     s.frame.open = .Some(attempt)
@@ -80,20 +80,26 @@ pub fn Scene.begin_frame(mut s: Scene) -> u64 {
 }
 // RenderTextures.drawn() conservatively leaves pending set across discard.
 // Only a successful finish moves it to changed for the following frame.
-fn Scene.abandon(mut s: Scene) {
+fn Scene.abandon(mut s: Scene) needs { sgl.gpu.Driver } {
     s.sources.shaders.discard_frame(mut s.resources)
-    s.materials.discard_frame()
+    if s.water.bodies.len() != 0 {
+        for p in mut s.sources.shaders.surfaces.values { p.forget_water(s.resources) }
+        for p in mut s.sources.shaders.glows.values { p.forget_water(s.resources) }
+        for p in mut s.effects.slots.values { p.forget_water(s.resources) }
+    }
+    s.materials.discard_frame(s.gpu.queue)
     for img in mut s.ray_emission.images { img.encoded = false }
     for item in mut s.instances.slots.values { item.frame = .None }
     s.instances.frame_ids.clear()
     for p in mut s.particles.pools.values { p.advancing = false }
     for o in mut s.oceans.fields { o.trial = .None }
+    for b in mut s.water.bodies.values { b.discard(); b.select_inputs(mut s.resources) }
     s.surfaces.clear()
     s.footprints.clear_attempt()
     s.sprites.discard()
     s.frame.prepared = false
 }
-pub fn Scene.discard_frame(mut s: Scene, attempt: u64) -> bool {
+pub fn Scene.discard_frame(mut s: Scene, attempt: u64) -> bool needs { sgl.gpu.Driver } {
     if s.frame.open != .Some(attempt) { return false }
     s.abandon()
     s.transient.clear(mut s.sources.shaders)
@@ -130,12 +136,10 @@ pub fn Scene.prepare_view(mut s: Scene, camera: Camera, size: [u32;2]) needs { s
         p.upload(gpu)?
     }
     s.prepare_water()?
-    let perspective = is_perspective(camera.projection)
-    let pixel = std.num.max(2.0/(size[0].to_f32()*std.f32.abs(camera.projection.x_axis.x)),
-        2.0/(size[1].to_f32()*std.f32.abs(camera.projection.y_axis.y)))
-    if !perspective { pixel /= std.num.max(0.00000011920929f32,std.f32.abs(camera.view.y_axis.z)) }
-    if !pixel.is_finite() { fail .InvalidFrame }
-    for o in mut s.oceans.fields { o.prepare(gpu,s.resources,s.instances.origin,OceanFootprint {eye:camera.eye,pixel,perspective,bands:s.options.ocean.bands()})? }
+    let footprint = ocean_footprint(camera,size,s.options.ocean)?
+    for o in mut s.oceans.fields {
+        if o.trial.is_none() { o.prepare(gpu,s.resources,s.instances.origin,footprint)? }
+    }
     for p in mut s.scatter.slots.values { p.upload(gpu)? }
     for p in mut s.particles.pools.values { p.prepare(gpu.queue) }
     s.sprites.prune_abandoned()
@@ -150,6 +154,15 @@ pub fn Scene.prepare_view(mut s: Scene, camera: Camera, size: [u32;2]) needs { s
     s.transient.upload(gpu)?
     for b in s.transient.batches {
         if b.shader is .Some(g) { s.sources.shaders.bind_glow(g.shader,s.resources,gpu.device)? }
+    }
+    s.materials.frame_edits = s.materials.take_edits()
+    for instance in s.instances.frame_ids {
+        let item = s.instance(instance)?
+        if item.drawn is .Some(old) && item.placement.shader_data != old.shader_data {
+            for mesh in s.models.get_view(item.model)?.meshes {
+                if s.material(mesh.material)?.values.shader.is_some() { let _ = s.materials.frame_edits.insert(mesh.material) }
+            }
+        }
     }
     for i in 0..s.materials.slots.len() {
         let k = s.materials.slots.keys[i]
@@ -172,9 +185,20 @@ pub fn Scene.finish_frame(mut s: Scene, attempt: u64) -> bool needs { sgl.gpu.Dr
     s.materials.finish_frame(s.gpu.queue)
     s.sources.targets.finish_frame()
     for p in mut s.particles.pools.values { p.finish() }
-    for o in mut s.oceans.fields { o.finish() }
+    for o in mut s.oceans.fields {
+        // GPU simulation retains the submitted cells by exchanging buffers.
+        // CPU preparation retains them in the submitted byte snapshot.
+        if o.gpu_trial && o.trial.is_some() && s.resources.fields.find(o.id.id.index,o.id.id.generation) is .Some(i) {
+            let field = s.resources.fields.values[i]
+            let current = field.handle
+            s.resources.fields.values[i].handle = field.history
+            s.resources.fields.values[i].history = current
+        }
+        o.finish()
+    }
     for b in mut s.water.bodies.values {
-        if !b.trial.is_empty() { b.published = std.mem.replace(mut b.trial,[]) }
+        b.finish()
+        b.select_inputs(mut s.resources)
     }
     s.transient.clear(mut s.sources.shaders)
     s.frame = FrameRecord {finished:.Some(attempt)}

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "water stage retains sparse source and shore work until submission and republishes foam" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = WaterStage.new()
+        let blocked = [false;64]
+        blocked[0] = true
+        let id = s.add_water_field(WaterBasin {resolution:8,extent:8.0},blocked)?
+        let point = [2.5f32,1.5]
+        let wave = WaterImpulse {center:point,radius:0.5,height:0.25}
+        let _ = s.advance_water(id,0.005,[wave])?
+        let a = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        assert s.finish_frame(a)
+        assert s.sample_water(id,point)?.height == 0.0
+        assert sgl.gpu_mock.Record.dispatches() == 2
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(1).group,2) == s.water_body(id)?.sampled
+        let _ = s.advance_water(id,0.005,[])?
+        let last = s.water_body(id)?.wave_buffer()
+        let source = 0u64
+        for finish in [false,true] {
+            let attempt = s.begin_frame()
+            let start = sgl.gpu_mock.Record.dispatches()
+            stage.encode(mut s,1)?
+            s.prepare_frame()?
+            assert sgl.gpu_mock.Record.dispatches() == start+2
+            let step = stage_dispatch(start)
+            let publish = stage_dispatch(start+1)
+            let from = sgl.gpu_mock.Record.bound(step.group,1)
+            assert from != sgl.gpu_mock.Record.bound(step.group,2)
+            assert sgl.gpu_mock.Record.bound(publish.group,1) == sgl.gpu_mock.Record.bound(step.group,2)
+            assert sgl.gpu_mock.Record.bound(publish.group,2) != last
+            if finish {
+                assert from == source && s.finish_frame(attempt)
+            } else {
+                source = from
+                assert s.discard_frame(attempt)
+                assert s.water_body(id)?.wave_buffer() == last && s.sample_water(id,point)?.height == 0.0
+            }
+        }
+        assert s.sample_water(id,point)?.height > 0.24
+        s.set_water_foam(id,true)?
+        let b = s.begin_frame()
+        let start = sgl.gpu_mock.Record.dispatches()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        assert s.finish_frame(b) && s.sample_water(id,point)?.foam > 0.0
+        assert sgl.gpu_mock.Record.dispatches() == start+1
+        let submitted = s.water_body(id)?.wave_buffer()
+        s.reset_water(id)?
+        let reset = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        assert s.discard_frame(reset) && s.sample_water(id,point)?.height > 0.24
+        assert s.water_body(id)?.wave_buffer() == submitted
+        let cpu = s.begin_frame()
+        s.prepare_frame()?
+        let fallback = s.water_body(id)?.wave_buffer()
+        assert fallback != submitted && sgl.gpu_mock.Record.word(fallback,40) == 0
+        assert s.finish_frame(cpu) && s.sample_water(id,point)?.height == 0.0
+        let _ = s.advance_water(id,0.01,[wave])?
+        let pending = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        s.reset_water(id)?
+        let _ = s.advance_water(id,0.01,[])?
+        assert s.finish_frame(pending) && s.sample_water(id,point)?.height > 0.24
+        let prior = s.water_body(id)?.wave_buffer()
+        let flat = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        assert s.finish_frame(flat) && s.sample_water(id,point)?.height == 0.0
+        assert s.water_body(id)?.wave_buffer() != prior
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "ocean stage retries both FFT axes and copies paused displacement across camera motion" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {ocean:.High})?
+        errdefer Scene.release(move s)
+        let id = s.add_ocean(Ocean.default())?
+        let stage = OceanStage.new()
+        let cam = test_camera(math.Vec3.ZERO)
+        let dst = s.resources.get_view(id.id)?.handle
+        for submit in [false,true] {
+            let a = s.begin_frame()
+            let base = sgl.gpu_mock.Record.dispatches()
+            stage.encode(mut s,1,cam,[128;2])?
+            s.prepare_view(cam,[128;2])?
+            assert sgl.gpu_mock.Record.dispatches() == base+2
+            let x = stage_dispatch(base)
+            let y = stage_dispatch(base+1)
+            assert x.x == 64 && x.y == 4 && y.x == x.x && y.y == 4 && x.pipeline != y.pipeline
+            assert sgl.gpu_mock.Record.bound(y.group,2) == dst
+            if submit { assert s.finish_frame(a) } else { assert s.discard_frame(a) }
+        }
+        let attempt = s.begin_frame()
+        let copies = sgl.gpu_mock.Record.copies()
+        let dispatches = sgl.gpu_mock.Record.dispatches()
+        cam.eye = math.Vec3.X
+        stage.encode(mut s,1,cam,[128;2])?
+        assert sgl.gpu_mock.Record.dispatches() == dispatches && sgl.gpu_mock.Record.copies() == copies+1
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(copies,mut copy)
+        assert copy.src == dst && copy.dst != dst && copy.src_offset == 48 && copy.size == 524288
+        assert s.discard_frame(attempt)
+        assert s.resources.get_view(id.id)?.history == dst
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "fog stage packs visible boxes and fields and keeps unfiltered history across discard and resize" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let visible = FogVolume.default()
+        visible.center = math.Vec3.NEG_Z.scale(8.0)
+        let hidden = visible
+        hidden.center = math.Vec3.Z.scale(8.0)
+        s.update_fog_volumes([hidden,visible])?
+        let image_id = s.add_shader_volume([2,2,2],[1u8;32])?
+        let field = FogField.new(image_id.id)
+        field.volume = visible
+        field.emission = [3.0,1.0,0.5]
+        let _ = s.add_fog_field(move field)?
+        let _ = s.begin_frame()
+        s.prepare_frame()?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        input.fog.density = 0.4
+        let history = ViewHistory {}
+        let stage = FogStage.new()
+        let t = ViewTargets {}
+        let binding = ViewBindings {}
+        let committed = 0u64
+        let integrated = 0u64
+        let buffer = sgl.gpu.Driver.buffer(1,1024,192)
+        for i in 0..4 {
+            let size = if i == 2 {[96u32,96]} else {[256u32,64]}
+            t.resize(gpu,stage_sizes(size),TargetOptions {})?
+            let c = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+            c.fog = .Some(.Low)
+            c.fog_filter = true
+            c.fog_fields = true
+            c.aerial_perspective = i == 1
+            let frame = FrameContext.prepare(mut history,input,move c,size,size,[0.0;3],Jitter {},0.0,.None,VoxelGiUniform {})
+            stage.prepare(gpu,frame,input)?
+            let f = test_frame_bindings(buffer,t.normal.view_id)
+            f.fog = stage.volume()
+            let lit = binding.frame(1,s.layouts,s.samplers,f,true,0)?
+            let base = sgl.gpu_mock.Record.dispatches()
+            stage.encode(s,1,frame,input,lit,t.depth.view_id,0,[0.0;4])?
+            assert sgl.gpu_mock.Record.dispatches() == base+9
+            let inject = stage_dispatch(base+2)
+            let fields = stage_dispatch(base+5)
+            let integrate = stage_dispatch(base+8)
+            let params = sgl.gpu_mock.Record.bound(inject.group1,0)
+            assert sgl.gpu_mock.Record.word(params,57) == 1
+            assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(inject.group1,9),3) == 1
+            assert sgl.gpu_mock.Record.word(stage.targets.records,36) == 3.0f32.to_bits()
+            assert fields.group2 != 0 && fields.group == lit && fields.z == 16
+            let target = sgl.gpu_mock.Record.bound(inject.group1,3)
+            assert sgl.gpu_mock.Record.bound(fields.group1,1) == target
+            assert sgl.gpu_mock.Record.bound(integrate.group1,4) != target
+            if i == 0 {
+                committed = target
+                integrated = stage.volume()
+                assert inject.x == 32 && inject.y == 8
+            }
+            if i == 1 || i == 3 {
+                assert sgl.gpu_mock.Record.bound(inject.group1,1) == committed && target != committed
+                assert sgl.gpu_mock.Record.word(params,55) == 0.9f32.to_bits()
+            } else { assert sgl.gpu_mock.Record.word(params,55) == 0 }
+            let submit = i == 0 || i == 3
+            stage.settle(submit)
+            if !submit {
+                for p in stage.programs.programs { assert p.kernel.group.group == 0 }
+            }
+            history.settle(submit)
+            assert stage.volume() == integrated
+        }
+        binding.release()
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER,buffer)
+        stage.release()
+        t.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "fog stage rejects excessive slice depth and unwinds partial 3D allocation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:1}
+        sgl.gpu_mock.Record.limit(13,64)
+        assert (try FogTargets.new(gpu,[64;3],[64,64,97],false)) is .Err(.DeviceLimit)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+11)
+        assert (try FogTargets.new(gpu,[64;3],[64;3],true)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "water stage commits only encoded impulses across a reset before preparation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = WaterStage.new()
+        let id = s.add_water_field(WaterBasin {resolution:4,extent:4.0},[])?
+        let a = WaterImpulse {center:[0.5,0.5],radius:0.4,height:0.2}
+        let b = WaterImpulse {center:[2.5,2.5],radius:0.4,height:0.3}
+        let _ = s.advance_water(id,0.01,[a])?
+        let first = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.reset_water(id)?
+        let _ = s.advance_water(id,0.01,[b])?
+        s.prepare_frame()?
+        assert s.finish_frame(first)
+        assert s.sample_water(id,a.center)?.height == a.height && s.sample_water(id,b.center)?.height == 0.0
+        let base = sgl.gpu_mock.Record.dispatches()
+        let next = s.begin_frame()
+        stage.encode(mut s,1)?
+        assert sgl.gpu_mock.Record.dispatches() == base+2
+        let params = sgl.gpu_mock.Record.bound(stage_dispatch(base).group,0)
+        assert sgl.gpu_mock.Record.word(params,19) == b.height.to_bits()
+        let _ = s.advance_water(id,0.01,[a])?
+        s.prepare_frame()?
+        assert s.finish_frame(next)
+        assert s.sample_water(id,a.center)?.height == 0.0 && s.sample_water(id,b.center)?.height == b.height
+        let last = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        assert s.finish_frame(last) && s.sample_water(id,a.center)?.height == a.height
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "water shader inputs follow CPU and GPU trials, reset history and roll back discarded allocations" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = WaterStage.new()
+        let id = s.add_water_field(WaterBasin {resolution:4,extent:4.0},[false;16])?
+        let waves = s.water_surface_input(id)?
+        let .Some(shore) = s.water_shore_input(id)? else { fail SceneError.InvalidFrame }
+        let reply = Vec.new<u8>()
+        for w in [0u32,0,16,16,0,2,4,4,1,1,1,6,2,1,0] { reply.push_u32_le(w) }
+        sgl.gpu_mock.Record.validation(reply)
+        let shader = s.add_shader(WGSL_SHADER_DEFAULT,[waves,shore])?
+        let v = SurfaceMaterial.default()
+        v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        let material_id = s.add_material(AssetMaterial.default(),v,[])?
+        assert (try s.remove_water_body(id)) is .Err(.ShaderResourceInUse)
+        assert (try s.set_water_obstacles(id,[])) is .Err(.ShaderResourceInUse)
+        assert (try s.write_shader_resource(waves,[0u8;256])) is .Err(.ShaderResourceInUse)
+        let a = WaterImpulse {center:[0.5,0.5],radius:0.4,height:0.2}
+        let _ = s.advance_water(id,0.01,[a])?
+        let first = s.begin_frame()
+        s.prepare_frame()?
+        let group = s.sources.shaders.get_view(shader)?.initial_group
+        let committed = sgl.gpu_mock.Record.bound(group,4)
+        assert sgl.gpu_mock.Record.bound(group,6) == s.water_body(id)?.sampled
+        assert s.finish_frame(first) && s.water_body(id)?.wave_buffer() == committed
+        let _ = s.advance_water(id,0.01,[a])?
+        for gpu in [false,true] {
+            let attempt = s.begin_frame()
+            if gpu { stage.encode(mut s,1)? }
+            s.prepare_frame()?
+            let g = s.sources.shaders.get_view(shader)?.group
+            let current = sgl.gpu_mock.Record.bound(g,4)
+            assert current != committed && sgl.gpu_mock.Record.bound(g,5) == committed
+            assert current == s.water_body(id)?.wave_buffer()
+            if gpu { assert current == sgl.gpu_mock.Record.bound(stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group,2) }
+            else { assert sgl.gpu_mock.Record.word(current,0) != a.height.to_bits() }
+            assert s.discard_frame(attempt)
+            assert s.resources.get_view(waves)?.handle == committed && s.water_body(id)?.wave_buffer() == committed
+            assert sgl.gpu_mock.Record.word(committed,0) == s.sample_water(id,a.center)?.height.to_bits()
+        }
+        s.reset_water(id)?
+        let reset = s.begin_frame()
+        stage.encode(mut s,1)?
+        s.prepare_frame()?
+        let g = s.sources.shaders.get_view(shader)?.group
+        let flat = sgl.gpu_mock.Record.bound(g,4)
+        assert flat != committed && sgl.gpu_mock.Record.bound(g,5) == flat
+        assert s.finish_frame(reset) && s.resources.get_view(waves)?.handle == flat
+        s.remove_material(material_id)?
+        s.remove_shader(shader)?
+        assert (try s.remove_shader_resource(waves)) is .Err(.ShaderResourceInUse)
+        s.remove_water_body(id)?
+        assert (try s.resources.get_view(waves)) is .Err(.UnknownShaderResource)
+        assert (try s.resources.get_view(shore)) is .Err(.UnknownShaderResource)
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

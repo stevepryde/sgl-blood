@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn uses_reflector(m: SurfaceMaterial, active: [PlanarReflectorId]) -> bool {
+    if m.planar_reflector is .Some(id) { for v in active { if v == id { return true } } }
+    false
+}
+struct SurfacePass {
+    kind: GeometryPass, lit: u64, extra: u64 = 0, exclude: Option<MaterialId> = .None,
+    masks: bool = false, wet: bool = false, reflectors: Vec<PlanarReflectorId> = [], footprint: bool = false
+}
+fn SurfacePass.binding(r: SurfacePass, scene: Scene, mut pipelines: GeometryPipelines, draw: DrawKey) -> DrawBinding needs { sgl.gpu.Driver } fails { SceneError } {
+    r.binding_with(scene,mut pipelines,draw,0)?
+}
+fn SurfacePass.binding_with(r: SurfacePass, scene: Scene, mut pipelines: GeometryPipelines, draw: DrawKey, scatter: u64) -> DrawBinding needs { sgl.gpu.Driver } fails { SceneError } {
+    let m = scene.materials.get_view(draw.material)?
+    let pass = r.kind
+    if pass == .Receivers && !m.values.receives_screen_space_reflections() { return DrawBinding {pipeline:0} }
+    if r.exclude == .Some(draw.material) {
+        if pass == .Receivers { pass = .WaterReceiver } else { return DrawBinding {pipeline:0} }
+    }
+    if pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit {
+        let .Some(shader) = m.values.shader else { return DrawBinding {pipeline:0} }
+        if !scene.sources.shaders.get_view(shader.shader)?.validated.reads_volume_path { return DrawBinding {pipeline:0} }
+    }
+    let k = PipelineKey.for_draw(pass,scene.layouts.tier,draw,m,scene.sources.shaders)?
+    k.water_fog = r.wet
+    k.masks = r.masks
+    k.planar = k.planar && m.values.transmissive() && uses_reflector(m.values,r.reflectors)
+    k.footprint = r.footprint
+    let objects = scene.instances.objects.group
+    if k.shader is .Some(id) {
+        let shader = scene.sources.shaders.get_view(id)?
+        if shader.layout != 0 { objects = if shader.history_users.contains(draw.material) {shader.group} else {shader.initial_group} }
+    }
+    if scatter != 0 { k.source = .Scatter; objects = scatter }
+    let pipeline = pipelines.get(scene.gpu.device,scene.layouts,scene.sources.shaders,k)?
+    DrawBinding {pipeline,groups:[r.lit,objects,m.group,r.extra]}
+}
+fn SurfacePass.bindings(r: SurfacePass, scene: Scene, mut pipelines: GeometryPipelines, views: FrameViews) -> Vec<DrawBinding> needs { sgl.gpu.Driver } fails { SceneError } {
+    let list = Vec.new<DrawBinding>()
+    for b in views.blended.batches { list.push(r.binding(scene,mut pipelines,b.key)?) }
+    move list
+}
+pub fn TransparentStage.encode_receivers(scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    frame: FrameContext, views: FrameViews, t: ViewTargets, lit: u64) -> bool needs { sgl.gpu.Driver } fails { SceneError } {
+    if !t.options.surface { return false }
+    let any = for batch in views.blended.batches {
+        if scene.material(batch.key.material)?.values.receives_screen_space_reflections() { break true }
+    } else { false }
+    if !any { return false }
+    let r = SurfacePass {kind:.Receivers,lit,exclude:visible_water(scene,frame)?}
+    let bindings = r.bindings(scene,mut pipelines,views)?
+    sgl.gpu.Driver.copy_texture(encoder,t.depth.texture,0,0,t.surface_depth.texture,0,0,t.sizes.render[0],t.sizes.render[1],1)
+    let pass = effect_pass(encoder,[t.receivers.view_id,t.motion.view_id],2,t.surface_depth.view_id,true,false)?
+    defer sgl.gpu.Driver.end(pass)
+    let binder = Binder.new(pass)
+    views.blended.draw(mut binder,views.instances,bindings)?
+    true
+}
+fn TransparentStage.blank_view(mut s: TransparentStage, gpu: UploadContext) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.blank == 0 { s.blank = s.owned.stage_image(gpu,[1;2],1,5)? }
+    s.blank
+}
+pub fn TransparentStage.encode_volumes(mut s: TransparentStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    frame: FrameContext, views: FrameViews, t: ViewTargets, lit: u64) -> bool needs { sgl.gpu.Driver } fails { SceneError } {
+    if !frame.effective.volume_paths { return false }
+    let any = for b in views.blended.batches {
+        if scene.material(b.key.material)?.values.shader is .Some(m) && scene.sources.shaders.get_view(m.shader)?.validated.reads_volume_path { break true }
+    } else { false }
+    if !any { return false }
+    if !t.options.volume { fail .InvalidFrame }
+    let h = Handles {}
+    defer h.release()
+    let blank = s.blank_view(scene.gpu)?
+    let trace = h.buffer(scene.gpu,[0u8;16],64)?
+    let z = t.depth.view_id
+    let extra = s.bindings.blended_group(scene.gpu.device,scene.layouts,blank,z,trace,blank,z,[z,t.volume_exit.view_id,z])?
+    let layers = [t.volume_entry.view_id,t.volume_exit.view_id,t.volume_second_exit.view_id]
+    let kinds = [GeometryPass.VolumeEntry,.VolumeExit,.VolumeSecondExit]
+    for i in 0..3 {
+        let pass = effect_pass(encoder,[],0,layers[i],true,true)?
+        defer sgl.gpu.Driver.end(pass)
+        let binder = Binder.new(pass)
+        let r = SurfacePass {kind:kinds[i],lit,extra:if i == 2 {extra} else {0}}
+        views.blended.draw(mut binder,views.instances,r.bindings(scene,mut pipelines,views)?)?
+    }
+    true
+}
+
+fn composition_flags(scene: Scene, frame: FrameContext, active: [PlanarReflectorId], id: MaterialId) -> (bool, bool) fails { SceneError } {
+    let mat = scene.material(id)?
+    let edited = scene.materials.frame_edits.contains(id)
+    let mark = mat.surface_moves || uses_reflector(mat.values,active)
+    if mat.values.emission_render_texture is .Some(target) { mark = mark || scene.sources.targets.changed(target) }
+    if mat.values.shader is .Some(shader) {
+        let program = scene.sources.shaders.get_view(shader.shader)?
+        let triplanar = mat.values.active_detail() is .Some(detail) && detail.projection == .Triplanar
+        edited = edited || (program.validated.reads_sun && frame.history.primary_sun_changed) || program.inputs_changed(scene,triplanar)?
+        mark = mark || program.validated.reads_time
+    }
+    (edited,mark)
+}
+fn EffectPrograms.composition(mut p: EffectPrograms, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines, frame: FrameContext,
+    views: FrameViews, t: ViewTargets, lit: u64, unlit: StageSet, active: [PlanarReflectorId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let pass = effect_pass(encoder,[t.reactive.view_id,t.composition.view_id],0,t.depth.view_id,false,false)?
+    defer sgl.gpu.Driver.end(pass)
+    let sets = [unlit,StageSet {layout:scene.layouts.scene,group:scene.instances.objects.group}]
+    if !views.footprints.vacated.is_empty() {
+        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"departed_vs",fs:"departed_fs",targets:[7u32,6,1,7,7,1].to_vec()},sets)?
+        for mark in views.footprints.vacated {
+            let a = mark.pixels[0]
+            let b = mark.pixels[1]
+            sgl.gpu.Driver.set_viewport(pass,a.0.to_f32(),b.0.to_f32(),a.1.to_f32(),b.1.to_f32(),0.0,mark.nearest)
+            sgl.gpu.Driver.draw(pass,0,3,1,0)
+        }
+        sgl.gpu.Driver.set_viewport(pass,0.0,0.0,t.sizes.render[0].to_f32(),t.sizes.render[1].to_f32(),0.0,1.0)
+    }
+    if !views.footprints.stands.is_empty() {
+        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"footprint_vs",fs:"footprint_fs",depth:5,targets:[7u32,0,0,7,0,1].to_vec()},sets)?
+        sgl.gpu.Driver.vertex(pass,DRAW_INSTANCE_SLOT,views.instances.records.buffer)
+        for mark in views.footprints.stands { sgl.gpu.Driver.draw(pass,0,mark.vertices,1,mark.instance) }
+    }
+    let bindings = Vec.new<DrawBinding>()
+    let list = views.camera.list
+    for set in list.sets {
+        let (edited,mark) = composition_flags(scene,frame,active,set.key.material)?
+        if !edited && !mark { bindings.push(DrawBinding {pipeline:0}); continue }
+        let mode = SurfacePass {kind:.TemporalComposition,lit,footprint:edited && set.key.class == .Masked}
+        bindings.push(mode.binding(scene,mut pipelines,set.key)?)
+    }
+    let binder = Binder.new(pass)
+    for phase in [DrawPhase.Early,.Late] { list.draw(mut binder,phase,bindings)? }
+    if !list.scatter.is_empty() {
+        let temp = Handles {}
+        defer temp.release()
+        let scatter = Vec.new<DrawBinding>()
+        for run in list.scatter {
+            let (edited,mark) = composition_flags(scene,frame,active,run.material)?
+            if !edited && !mark { scatter.push(DrawBinding {pipeline:0}); continue }
+            let objects = temp.scatter_group(scene,run.material,run.placements,run.parameters())?
+            let key = raster_key(scene,run.material,run.mirrored)?
+            let mode = SurfacePass {kind:.TemporalComposition,lit,footprint:edited && key.class == .Masked}
+            scatter.push(mode.binding_with(scene,mut pipelines,key,objects)?)
+        }
+        for phase in [DrawPhase.Early,.Late] {
+            for i in 0..list.scatter.len() { list.scatter[i].draw(mut binder,phase,scatter[i]) }
+        }
+    }
+}

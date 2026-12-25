@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct WaveStep {
+    start: [u32;2] = [0;2], end: [u32;2] = [0;2], count: u32 = 0,
+    impulses: [WaterImpulse;12] = [WaterImpulse {center:[0.0;2],radius:0.0,height:0.0};12]
+}
+fn WaveStep.grow(mut s: WaveStep, side: u32) {
+    if s.start == s.end { return }
+    for i in 0..2 {
+        if s.start[i] > 0 { s.start[i] -= 1 }
+        s.end[i] = std.num.min(side,s.end[i]+1)
+    }
+}
+fn WaveStep.include(mut s: WaveStep, v: WaterImpulse, spacing: f32, side: u32) {
+    let empty = s.start == s.end
+    for i in 0..2 {
+        let lo = std.num.clamp((v.center[i]-v.radius)/spacing,0.0,(side-1).to_f32()).to_u32()
+        let hi = std.num.clamp(std.f32.ceil((v.center[i]+v.radius)/spacing),(lo+1).to_f32(),side.to_f32()).to_u32()
+        s.start[i] = if empty {lo} else {std.num.min(s.start[i],lo)}
+        s.end[i] = if empty {hi} else {std.num.max(s.end[i],hi)}
+    }
+    s.impulses[s.count.to_u64()] = v
+    s.count += 1
+}
+fn WaterBasin.tick(d: WaterBasin) -> f32 {
+    std.num.min(0.01f32,0.5*(d.extent/d.resolution.to_f32())/std.f32.sqrt(9.81*d.depth))
+}
+fn WaveStep.pack(s: WaveStep, d: WaterBasin, masked: bool, mut bytes: Vec<u8>) {
+    for v in [s.start[0],s.start[1],s.end[0],s.end[1],d.resolution,s.count,flag(masked,1),flag(d.foam,1)] { bytes.push_u32_le(v) }
+    write_floats(mut bytes,[d.extent/d.resolution.to_f32(),d.depth,d.tick(),std.f32.exp(-d.tick()),d.displacement_bound,9.81,0.0,0.0])
+    for v in s.impulses { write_floats(mut bytes,[v.center[0],v.center[1],v.radius,v.height]) }
+}
+@derive(Copy)
+struct WaveState { source: u64 = 0, surface: u64 = 0, foam: bool = false, consumed: u64 = 0 }
+struct WaveGrid {
+    owned: Handles = Handles {}, states: [u64;3] = [0;3], surfaces: [u64;2] = [0;2],
+    mask: u64 = 0, uniforms: u64 = 0, current: WaveState = WaveState {}, trial: Option<WaveState> = .None,
+    pending: Vec<WaveStep> = [], area: WaveStep = WaveStep {}, deferred: Vec<WaterImpulse> = [],
+    remainder: f64 = 0.0, gpu_current: bool = false, reset: bool = true, shore_dirty: bool = true, seed: Vec<u8> = []
+}
+fn WaveGrid.allocate(mut g: WaveGrid, d: u64, cells: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if g.uniforms != 0 { return }
+    let h = Handles {}
+    errdefer h.release()
+    let _ = checked_count(cells,16,storage_limit(d))?
+    for v in mut g.states { v = h.stage_buffer(d,cells*16,136)? }
+    for v in mut g.surfaces { v = h.stage_buffer(d,cells*16,136)? }
+    g.mask = h.stage_buffer(d,(cells+31)/32*4,136)?
+    g.uniforms = h.stage_buffer(d,65*256,72)?
+    g.owned = move h
+}
+pub struct WaterStage { priv programs: StagePrograms = StagePrograms {} }
+pub fn WaterStage.new() -> WaterStage { WaterStage {} }
+pub fn WaterStage.release(mut s: WaterStage) needs { sgl.gpu.Driver } { s.programs.release() }
+pub fn WaterStage.encode(mut s: WaterStage, mut scene: Scene, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if scene.frame.open.is_none() || scene.frame.prepared { fail .InvalidFrame }
+    for b in mut scene.water.bodies.values {
+        if b.grid.trial.is_some() { fail .InvalidFrame }
+        {
+            let grid = std.mem.replace(mut b.grid,WaveGrid {})
+            defer b.grid = move grid
+            s.record(scene.gpu,encoder,b.basin,b.blocked,b.sampled,mut grid)?
+        }
+        b.snapshot()
+        b.select_inputs(mut scene.resources)
+    }
+}
+fn WaterStage.record(mut s: WaterStage, gpu: UploadContext, encoder: u64, basin: WaterBasin, blocked: [bool],
+    shore: u64, mut g: WaveGrid) needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = gpu.device
+    let n = basin.resolution
+    let cells = n.to_u64()*n.to_u64()
+    g.allocate(d,cells)?
+    let next = g.current
+    next.consumed = g.pending.len()
+    next.foam = basin.foam
+    let publish = g.area.start != g.area.end && (g.reset || next.consumed > 0 || next.foam != g.current.foam)
+    let build_shore = g.shore_dirty && shore != 0
+    if g.reset || publish {
+        next.surface = 1-next.surface
+        for i in 0..3 {
+            if i != g.current.source { sgl.gpu.Driver.clear_buffer(encoder,g.states[i],0,cells*16) }
+        }
+        sgl.gpu.Driver.clear_buffer(encoder,g.surfaces[next.surface],0,cells*16)
+        if g.reset {
+            next.source = (g.current.source+1)%3
+            if !g.seed.is_empty() {
+                // A CPU-only frame preceded this attempt. Seed the first scratch state.
+                let seed = Handles {}
+                defer seed.release()
+                let copy = seed.buffer(gpu,g.seed,4)?
+                sgl.gpu.Driver.copy_buffer(encoder,copy,0,g.states[next.source],0,cells*16)
+            }
+        }
+    }
+    if !publish && !build_shore { g.trial = .Some(next); return }
+    if build_shore {
+        let bits = Vec.filled((cells+31)/32,0u32)
+        for i in 0..cells { if blocked[i] { bits[i/32] |= 1u32 << (i%32).to_u32() } }
+        let data = Vec.new<u8>()
+        for word in bits { data.push_u32_le(word) }
+        sgl.gpu.Driver.write(gpu.queue,g.mask,data)
+    }
+    let bytes = Vec.new<u8>()
+    for step in g.pending { step.pack(basin,shore != 0,mut bytes) }
+    let surface = g.area.clone()
+    surface.grow(n)
+    surface.pack(basin,shore != 0,mut bytes)
+    sgl.gpu.Driver.write(gpu.queue,g.uniforms,bytes)
+    let h = Handles {}
+    defer h.release()
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let uniform = StageBinding {slot:0,kind:1,resource:g.uniforms,size:256}
+    let mask = input_binding(3,2,g.mask)
+    if build_shore {
+        let lines = h.stage_buffer(d,cells*16,128)?
+        for entry in ["shore_rows","shore_columns"] {
+            s.programs.run(d,pass,.WaterShore,entry,[uniform,input_binding(1,8,lines),output_binding(2,13,10,shore),mask],[(n+63)/64,1])?
+        }
+    }
+    if publish {
+        for i in 0..(next.consumed+1) {
+            let last = i == next.consumed
+            let step = if last {surface.clone()} else {g.pending[i].clone()}
+            if step.start == step.end { continue }
+            let to = if next.source == (g.current.source+1)%3 {(g.current.source+2)%3} else {(g.current.source+1)%3}
+            uniform.offset = i*256
+            let target = if last {g.surfaces[next.surface]} else {g.states[to]}
+            let grid = [(step.end[0]-step.start[0]+7)/8,(step.end[1]-step.start[1]+7)/8]
+            s.programs.run(d,pass,.WaterSimulation,if last {"publish"} else {"advance"},
+                [uniform,input_binding(1,2,g.states[next.source]),input_binding(2,8,target),mask],grid)?
+            if !last { next.source = to }
+        }
+    }
+    g.trial = .Some(next)
+}
+pub fn WaterBody.wave_buffer(b: WaterBody) -> u64 {
+    if b.grid.trial is .Some(t) { return b.grid.surfaces[t.surface] }
+    if b.trial_surface.buffer != 0 { return b.trial_surface.buffer }
+    b.committed_buffer()
+}
+fn WaterBody.committed_buffer(b: WaterBody) -> u64 {
+    if b.grid.gpu_current { b.grid.surfaces[b.grid.current.surface] } else { b.surface.buffer }
+}

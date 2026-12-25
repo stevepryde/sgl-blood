@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn Handles.soft_effects(mut h: Handles, scene: Scene, depth: u64, exposure: u64) -> StageSet needs { sgl.gpu.Driver } fails { SceneError } {
+    // The red channel of the scene's white texel is the identity multiplier.
+    let scale = if exposure == 0 { scene.sources.textures.white } else { exposure }
+    h.effect_set(scene.gpu.device,2,[input_binding(1,11,depth),input_binding(2,10,scale)])?
+}
+fn EffectPrograms.glow(mut p: EffectPrograms, scene: Scene, pass: u64, index: u64, ctx: EffectContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let t = scene.transient
+    let batch = t.batches[index]
+    if batch.vertices.is_empty() { return }
+    let h = Handles {}
+    defer h.release()
+    let blended = batch.blend == .Blended
+    let value = flag(blended,1)
+    let key = EffectKey {root:.Glow,vs:"glow_vs",fs:if ctx.depth_only {"glow_depth_fs"} else if ctx.masks {"glow_soft_masked_fs"} else {"glow_soft_fs"},
+        constants:if ctx.depth_only {""} else {"glow_blended=$value\n"},wet:ctx.wet,write:ctx.depth_only,targets:ctx.colors(if blended {3} else {5})}
+    let sets = [ctx.frame,ctx.soft].to_vec()
+    if batch.shader is .Some(g) {
+        let shader = scene.sources.shaders.get_glow_view(g.shader)?
+        key.custom = .Some(g.shader)
+        sets.push(h.effect_set(scene.gpu.device,2,[StageBinding {slot:0,kind:1,resource:t.parameters.buffer,
+            offset:t.parameter_offsets[index],size:shader.validated.layout.size.to_u64()}])?)
+        if shader.layout != 0 { sets.push(StageSet {layout:shader.layout,group:shader.group}) }
+    }
+    p.bind(scene,pass,move key,sets)?
+    let first = 0u64
+    for i in 0..index { first += t.batches[i].vertices.len() }
+    sgl.gpu.Driver.vertex(pass,0,t.glow.buffer)
+    sgl.gpu.Driver.draw_vertices(pass,first.to_u32(),batch.vertices.len().to_u32())
+}
+
+// MaterialX gradient noise via three.js, see LICENSE-three.txt.
+fn mist_rotate(x: u32, n: u32) -> u32 { (x<<n)|(x>>(32-n)) }
+@overflow(wrap)
+fn mist_hash(x: u32, y: u32) -> u32 {
+    let c = 0xdeadbeefu32+21
+    let a = c+x
+    let b = c+y
+    c = (c^b)-mist_rotate(b,14)
+    a = (a^c)-mist_rotate(c,11)
+    b = (b^a)-mist_rotate(a,25)
+    c = (c^b)-mist_rotate(b,16)
+    a = (a^c)-mist_rotate(c,4)
+    b = (b^a)-mist_rotate(a,14)
+    ((c^b)-mist_rotate(b,24)) & 7
+}
+fn mist_gradient(h: u32, x: f32, y: f32) -> f32 {
+    let (u,v) = if h < 4 {(x,2.0*y)} else {(y,2.0*x)}
+    (if (h & 1) != 0 {-u} else {u})+(if (h & 2) != 0 {-v} else {v})
+}
+fn mist_mix(a: f32, b: f32, t: f32) -> f32 { a+(b-a)*(t*t*t*(t*(t*6.0-15.0)+10.0)) }
+fn mist_table() -> Vec<u8> {
+    let corners = Vec.new<u32>()
+    for i in 0..1024 { corners.push(mist_hash((i%32).to_u32(),(i/32).to_u32())) }
+    let bytes = Vec.with_capacity<u8>(512*512)
+    for y in 0..512 {
+        let b = (y%16).to_f32()/16.0
+        for x in 0..512 {
+            let a = (x%16).to_f32()/16.0
+            let left = (y/16)*32+x/16
+            let right = (y/16)*32+(x/16+1)%32
+            let lo = mist_mix(mist_gradient(corners[left],a,b),mist_gradient(corners[right],a-1.0,b),a)
+            let hi = mist_mix(mist_gradient(corners[(left+32)%1024],a,b-1.0),mist_gradient(corners[(right+32)%1024],a-1.0,b-1.0),a)
+            bytes.push(std.f32.round(std.num.clamp(0.6616*mist_mix(lo,hi,b)*0.5+0.5,0.0,1.0)*255.0).to_u8())
+        }
+    }
+    move bytes
+}
+fn TransparentStage.mist(mut s: TransparentStage, scene: Scene, pass: u64, frame: FrameContext, ctx: EffectContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let positions = scene.transient.mist
+    if !frame.effective.mist || positions.is_empty() || frame.uniform.mist_opacity <= 0.0 { return }
+    let size = frame.uniform.mist_size
+    let radius = 0.5*std.f32.hypot(size[0],size[1])
+    let order = Vec.new<(f32,u64)>()
+    let normal = facing_normal(view_matrix(frame.view.uniform.view),.Camera)
+    let frustum = frame.view.frustum(math.Mat4.IDENTITY)
+    for i in 0..positions.len() {
+        if frustum.sphere(positions[i],radius) { order.push((positions[i].dot(normal),i)) }
+    }
+    if order.is_empty() { return }
+    order.sort_by { a,b => if a.0 == b.0 {a.1.cmp(b.1)} else if a.0 < b.0 {.Less} else {.Greater} }
+    let bytes = Vec.new<u8>()
+    for pair in order { MistInstance {center:array3(positions[pair.1]),index:pair.1.to_u32()}.write_bytes(mut bytes) }
+    let gpu = scene.gpu
+    if s.noise.layout == 0 {
+        let owned = Handles {}
+        errdefer owned.release()
+        let texture = owned.image(gpu,512,512,1,1,7,6)?
+        sgl.gpu.Driver.write_texture(gpu.queue,texture,0,0,0,512,512,512,mist_table())
+        let sampled = owned.stage_view(texture,1,1,0,1)?
+        let sampler = owned.keep(sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_ex(gpu.device,1,0,0,1,1,0,1))?
+        s.noise = owned.effect_set(gpu.device,2,[input_binding(0,5,sampled),input_binding(1,3,sampler)])?
+        for item in owned.entries { s.owned.entries.push(item) }
+    }
+    let h = Handles {}
+    defer h.release()
+    let buffer = h.buffer(gpu,bytes,32)?
+    let suffix = ctx.suffix()
+    s.effects.bind(scene,pass,EffectKey {root:.Mist,vs:"mist_vs",fs:"mist${suffix}_fs",targets:ctx.colors(4),wet:ctx.wet,write:ctx.depth_only},[ctx.frame,s.noise])?
+    sgl.gpu.Driver.vertex(pass,0,buffer)
+    sgl.gpu.Driver.draw(pass,0,6,order.len().to_u32(),0)
+}
+
+// The driver copies from the origin, so snapshot the full source. Restrict
+// rasterization to the affected triangles and skip an empty reach entirely.
+fn heat_scissor(vertices: [HeatDistortion], clip: math.Mat4, size: [u32;2]) -> Option<[u32;4]> {
+    let lo = [std.f32.INFINITY;2]
+    let hi = [-std.f32.INFINITY;2]
+    for i in 0..vertices.len()/3 {
+        let triangle = vertices[i*3..i*3+3]
+        let weighted = false
+        let displaced = false
+        for v in triangle {
+            weighted = weighted || v.weight > 0.0
+            displaced = displaced || v.displacement != [0.0;2]
+        }
+        if !weighted || !displaced { continue }
+        for v in triangle {
+            let p = clip.mul_vec4(math.Vec4.new(v.position[0],v.position[1],v.position[2],1.0))
+            if p.w <= 0.00000011920929 { return .Some([0,0,size[0],size[1]]) }
+            let uv = [0.5+0.5*p.x/p.w,0.5-0.5*p.y/p.w]
+            for j in 0..2 {
+                let pixel = uv[j]*size[j].to_f32()
+                lo[j] = std.num.min(lo[j],pixel)
+                hi[j] = std.num.max(hi[j],pixel)
+            }
+        }
+    }
+    let area = [0u32;4]
+    for j in 0..2 {
+        let start = std.num.max(0.0f32,std.f32.floor(lo[j])-1.0)
+        let end = std.num.min(size[j].to_f32(),std.f32.ceil(hi[j])+1.0)
+        if start >= end { return .None }
+        area[j] = start.to_u32()
+        area[j+2] = end.to_u32()-area[j]
+    }
+    .Some(area)
+}
+pub fn TransparentStage.encode_heat(mut s: TransparentStage, scene: Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
+    color: ViewTarget, water_span: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !frame.effective.heat { return }
+    let .Some(rect) = heat_scissor(scene.transient.heat,view_matrix(frame.view.uniform.view_projection),color.size) else { return }
+    let h = Handles {}
+    defer h.release()
+    let bytes = Vec.new<u8>()
+    let v = frame.view.uniform
+    for col in v.view_projection { write_floats(mut bytes,col) }
+    for col in v.view { bytes.push_u32_le(col[2].to_bits()) }
+    for i in 0..2 { bytes.push_u32_le((color.size[i].to_f32()/t.sizes.scene[i].to_f32()).to_bits()) }
+    bytes.resize_u8(96,0)
+    let view = h.buffer(scene.gpu,bytes,64)?
+    let snapshot = h.effect_snapshot(scene.gpu,encoder,color)?
+    let entries = [input_binding(0,1,view),input_binding(1,10,snapshot),input_binding(2,11,t.depth.view_id)].to_vec()
+    if water_span != 0 { entries.push(output_binding(3,14,12,water_span)) }
+    let group = h.effect_set(scene.gpu.device,3,entries)?
+    let views = [color.view_id].to_vec()
+    let targets = effect_targets(0,false)
+    if t.options.masks { views.push(t.composition.view_id); color_target(mut targets,7,7,1) }
+    let pass = effect_pass(encoder,views,3,0,false,false)?
+    defer sgl.gpu.Driver.end(pass)
+    s.effects.bind(scene,pass,EffectKey {root:if water_span != 0 {.HeatWet} else {.Heat},vs:"vs",
+        fs:if t.options.masks {"fs_masked"} else {"fs"},depth:0,targets:move targets},[group])?
+    sgl.gpu.Driver.set_scissor(pass,rect[0],rect[1],rect[2],rect[3])
+    sgl.gpu.Driver.vertex(pass,0,scene.transient.heat_records.buffer)
+    sgl.gpu.Driver.draw(pass,0,scene.transient.heat.len().to_u32(),1,0)
+}

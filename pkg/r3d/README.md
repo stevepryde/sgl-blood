@@ -721,6 +721,41 @@ Of the 22 upstream reflection WGSL files, `shaders/stage_reflections.blood`
 embeds 19 and `shaders/lighting.blood` already supplies the three source
 completion modules. Hardware ray queries remain tracked in issue #7.
 
+## Water, ocean, fog and transparency (Layer 5b)
+
+- After `Scene.begin_frame`, encode `WaterStage` and `OceanStage` once
+  before `PrepareStage.frame`. Use the primary camera and render size for
+  the ocean footprint. Scene preparation alone uses CPU simulation.
+  `sample_water` reads the last submitted surface in either mode.
+  `water_surface_input` and `water_shore_input` return scene-owned shader
+  resource IDs for the wave buffer and optional shore texture. The surface
+  follows the current attempt and reverts on discard. Detach shader users
+  before removing a field or clearing its shore mask.
+  `OpaqueStage.project_water` takes the selected wave buffer for caustics.
+- Call `FogStage.prepare` per view before creating frame bindings. Bind
+  `volume()` as the fog texture. After depth and light culling, call
+  `FogStage.encode` with the lit group, depth, aerial view (zero when
+  absent) and clip plane (all zero when unused). Lighting, sky and
+  transparent shaders composite the integrated volume and analytical fog.
+- Call `TransparentStage.encode_sprite_depth` during the depth prepass.
+  After opaque depth, use `encode_receivers` and `encode_volumes` and
+  pass their results in `TransparentOptions`. Request surface and water
+  targets for a visible water medium and volume targets for volume paths.
+- For transparency in reflection sources, pass the incident view to
+  `TransparentStage.encode`. For the final composite, leave `incident`
+  at zero and supply resolved reflections. Set `reflectors` to the IDs
+  whose planar pictures contributed to this view. Leave it empty for
+  screen-space reflections alone. Pass the returned water span
+  to `encode_heat` with the destination color. Heat snapshots the whole
+  image and clips draws to the affected pixels.
+- Settle fog and transparency with the submission result on every attempt.
+  `PrepareStage.settle` commits or discards both simulations with the
+  scene. If recording fails before preparation, discard the scene attempt
+  directly. Release all four stages when retiring their owners.
+
+The 16 embedded WGSL files include separate simulation and waterline
+grids. See `LICENSE-webgl-water.txt` for the waterline shader attribution.
+
 ## Checks
 
 Run from the workspace root.

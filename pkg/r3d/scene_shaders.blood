@@ -70,13 +70,18 @@ fn RegisteredShader.clear_group(mut p: RegisteredShader) needs { sgl.gpu.Driver 
     if p.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.group); p.group = 0 }
     if p.initial_group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.initial_group); p.initial_group = 0 }
 }
+fn RegisteredShader.forget_water(mut p: RegisteredShader, r: ShaderResources) needs { sgl.gpu.Driver } {
+    for id in p.current {
+        if r.fields.find(id.index,id.generation) is .Some(i) && r.fields.values[i].water { p.clear_group(); return }
+    }
+}
 fn RegisteredShader.replace(mut p: RegisteredShader, mut r: ShaderResources, ids: [ShaderResourceId]) needs { sgl.gpu.Driver } fails { SceneError } {
     if ids.len() != p.current.len() { fail .ShaderInputCount {expected:p.current.len(),given:ids.len()} }
     for i in 0..ids.len() {
         if r.get_view(ids[i])?.kind != p.validated.inputs[i].kind { fail .InvalidShaderResource("shader input kind changed") }
     }
     if p.current.view_of() == ids { return }
-    p.clear_group()
+    if p.rendered.is_empty() { p.clear_group() }
     p.input_revision = std.sync.next_unique_id()
     for i in 0..ids.len() {
         r.reference(p.current[i],false)
@@ -84,10 +89,11 @@ fn RegisteredShader.replace(mut p: RegisteredShader, mut r: ShaderResources, ids
         p.current[i] = ids[i]
     }
 }
-fn RegisteredShader.discard(mut p: RegisteredShader, mut r: ShaderResources) {
+fn RegisteredShader.discard(mut p: RegisteredShader, mut r: ShaderResources) needs { sgl.gpu.Driver } {
     for saved in p.rendered { if saved is .Some(s) { r.unpin(s) } }
     p.rendered.clear()
     p.frame_users = Set.new<MaterialId>()
+    p.clear_group()
 }
 fn RegisteredShader.clear_history(mut p: RegisteredShader, mut r: ShaderResources) needs { sgl.gpu.Driver } {
     for saved in mut p.previous {
@@ -100,11 +106,30 @@ fn RegisteredShader.clear_history(mut p: RegisteredShader, mut r: ShaderResource
 fn RegisteredShader.prepare_frame(mut p: RegisteredShader, user: Option<MaterialId>, mut r: ShaderResources) fails { SceneError } {
     if p.rendered.is_empty() {
         for i in 0..p.current.len() {
-            if (p.validated.inputs[i].stages & 1) != 0 { p.rendered.push(.Some(r.pin(p.current[i])?)) }
-            else { p.rendered.push(.None) }
+            let vertex = (p.validated.inputs[i].stages & 1) != 0
+            p.rendered.push(.Some(r.snapshot(p.current[i],vertex)?))
         }
     }
     if user is .Some(mat) { let _ = p.frame_users.insert(mat) }
+}
+fn RegisteredShader.inputs_changed(p: RegisteredShader, scene: Scene, triplanar: bool) -> bool fails { SceneError } {
+    for i in 0..p.rendered.len() {
+        let .Some(old) = p.previous[i] else { continue }
+        let .Some(now) = p.rendered[i] else { continue }
+        let input = p.validated.inputs[i]
+        let vertex = (input.stages & 1) != 0
+        let lost = !scene.resources.readable(old)
+        if vertex && lost { return true }
+        if input.shades || (triplanar && vertex) {
+            if lost || old.id != now.id || old.revision != now.revision { return true }
+            if input.kind == .Ocean {
+                // Paused oceans alternate buffers even when the sampling footprint is unchanged.
+                let ocean = scene.oceans.fields[scene.oceans.resolve(OceanId {id:now.id})?]
+                if ocean.trial != ocean.committed || ocean.trial_sea != ocean.previous_sea { return true }
+            } else if old.handle != now.handle { return true }
+        }
+    }
+    false
 }
 fn RegisteredShader.detach(mut p: RegisteredShader, user: MaterialId, mut r: ShaderResources) needs { sgl.gpu.Driver } {
     if p.frame_users.remove(user) && p.frame_users.is_empty() { p.discard(mut r) }
@@ -128,9 +153,11 @@ fn RegisteredShader.build_group(p: RegisteredShader, r: ShaderResources, device:
     for i in 0..p.current.len() {
         let input = p.validated.inputs[i]
         let ty = if input.kind == .Buffer || input.kind == .Ocean { 1u64 } else { 3u64 }
-        group_entry(mut entries,input.binding,ty,r.get_view(p.current[i])?.handle)
+        let current = if i < p.rendered.len() && p.rendered[i] is .Some(snap) { snap.handle } else { r.get_view(p.current[i])?.handle }
+        group_entry(mut entries,input.binding,ty,current)
         if (input.stages & 1) != 0 {
             let previous = p.current[i]
+            if i < p.rendered.len() && p.rendered[i] is .Some(snap) { previous = snap.id }
             if use_history && p.previous[i] is .Some(saved) && r.readable(saved) { previous = saved.id }
             let old = r.get_view(previous)?
             group_entry(mut entries,input.binding+1,ty,if use_history && old.history != 0 { old.history } else { old.handle })
@@ -222,7 +249,7 @@ pub fn Shaders.detach(mut s: Shaders, id: ShaderId, user: MaterialId, mut r: Sha
         s.surfaces.values[i].detach(user,mut r)
     }
 }
-pub fn Shaders.discard_frame(mut s: Shaders, mut r: ShaderResources) {
+pub fn Shaders.discard_frame(mut s: Shaders, mut r: ShaderResources) needs { sgl.gpu.Driver } {
     for i in 0..s.surfaces.len() { s.surfaces.values[i].discard(mut r) }
 }
 pub fn Shaders.finish(mut s: Shaders, id: ShaderId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
