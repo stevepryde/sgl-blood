@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.capture
+
+// Stereo PCM fixture from the Rust tests, with opposite channel polarity.
+fn stereo_wav(frames: u32) -> Vec<u8> {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + frames * 4)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(2)
+    wav.push_u32_le(48000)
+    wav.push_u32_le(192000)
+    wav.push_u16_le(4)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(frames * 4)
+    for i in 0u32..frames {
+        let sample = if i % 100 < 50 { 8000i16 } else { -8000i16 }
+        wav.push_u16_le(sample.to_u16())
+        wav.push_u16_le((-sample).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move wav)
+}
+
+test "audio validation precedes probe and follows symbolic and hard links" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let wav = dir.join("source.wav")?
+        let link = dir.join("link.wav")?
+        let c = VideoConfig.new(64, 32, 30, dir.join("output.mp4")?)
+        let missing = "./missing-encoder"
+        let paths: Vec<str> = ["", wav.clone(), dir.path()]
+        for path in paths {
+            assert open_error(c, missing, .Some(path.clone())) is .InvalidConfig(_)
+        }
+        std.sys.Fs.write(wav, stereo_wav(4800))?
+        std.sys.Fs.symlink(wav, link)?
+        assert open_error(c, missing, .Some(link.clone())) is .EncoderNotFound(_)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wav), std.path.OsPath.from_str(c.path))?
+        assert open_error(c, missing, .Some(wav.clone())) is .InvalidConfig(_)
+        assert open_error(c, missing, .Some(link.clone())) is .InvalidConfig(_)
+    }
+}
+
+fn mux(wav: str, output: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
+    let writer = VideoWriter.open_with_audio(VideoConfig.new(32, 32, 30, output), wav)?
+    let frame = black_frame()
+    for _ in 0..6 {
+        try { writer.write_frame(frame[0..4096])? } catch { e => { VideoWriter.abort(move writer); fail e } }
+    }
+    VideoWriter.finish(move writer)?
+}
+
+fn fast_start(mp4: [u8]) -> bool {
+    let pos = 0u64
+    let seen_moov = false
+    while pos + 8 <= mp4.len() {
+        let size = std.bytes.load_u32_be(mp4, pos).to_u64()
+        if size < 8 || size > mp4.len() - pos { return false }
+        let tag = std.text.from_utf8_slice(mp4[pos+4..pos+8]) ?? ""
+        if tag == "moov" { seen_moov = true }
+        if tag == "mdat" { return seen_moov }
+        pos += size
+    }
+    false
+}
+
+test "short and long stereo WAV match six video frames in faststart MP4" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.join("-audio")?
+        std.sys.Fs.make_dir_all(root)?
+        let lengths: Vec<u32> = [4800, 28800]
+        for frames in lengths {
+            let wav = "$root/$frames.wav"
+            let path = "$root/$frames.mp4"
+            std.sys.Fs.write(wav, stereo_wav(frames))?
+            assert mux(wav, path)? == 6
+            let streams = probe(path, "codec_name,channels,duration,nb_read_frames")?.lines()
+            assert streams.len() == 2
+            let video = streams[0].split(",")
+            let audio = streams[1].split(",")
+            assert video[0] == "h264" && video[2] == "6"
+            assert audio[0] == "aac" && audio[1] == "2"
+            let duration = std.num.parse_f64(video[1])?
+            assert (duration - 0.2).abs() < 0.02
+            assert (std.num.parse_f64(audio[2])? - duration).abs() < 0.06
+            let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000"])?
+            let peak = 0i32
+            for i in 0u64..(pcm.len() / 2) {
+                let sample = std.bytes.load_i16_le(pcm, i * 2).to_i32()
+                peak = std.num.max(peak, sample.abs())
+            }
+            assert peak > 2000
+            assert fast_start(std.sys.Fs.read(path)?)
+        }
+    }
+}
+
+test "invalid header and truncated PCM fail encoding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let wav = dir.join("bad.wav")?
+        let output = dir.join("bad.mp4")?
+        std.sys.Fs.write(wav, std.bytes.of_str("invalid"))?
+        assert (try mux(wav, output)) is .Err(.EncodeFailed(_))
+        std.sys.Fs.write(wav, stereo_wav(4800).slice(0, 145))?
+        assert (try mux(wav, output)) is .Err(.EncodeFailed(_))
+    }
+}

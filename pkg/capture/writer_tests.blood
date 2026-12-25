@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.capture
+
+test "frame dimensions, rate, output and byte budget" {
+    let invalid: Vec<VideoConfig> = [
+        VideoConfig.new(0, 32, 30, "x"), VideoConfig.new(64, 0, 30, "x"),
+        VideoConfig.new(63, 32, 30, "x"), VideoConfig.new(64, 31, 30, "x"),
+        VideoConfig.new(64, 32, 0, "x"), VideoConfig.new(64, 32, 1001, "x"),
+        VideoConfig.new(64, 32, 30, ""), VideoConfig.new(4294967294, 4294967294, 1, "x"),
+    ]
+    for c in invalid { assert (try c.expected_frame_bytes()) is .Err(.InvalidConfig(_)) }
+    assert VideoConfig.new(64, 32, 30, "x").expected_frame_bytes()? == 8192
+}
+
+test "ffmpeg treats output and input names as local paths" {
+    assert ffmpeg_path("-clip.mp4") == "./-clip.mp4"
+    assert ffmpeg_path("-") == "./-"
+    assert ffmpeg_path("-dir/clip.mp4") == "./-dir/clip.mp4"
+    assert ffmpeg_path("file:clip.wav") == "./file:clip.wav"
+    assert ffmpeg_path("dir/file:clip.wav") == "dir/file:clip.wav"
+    assert ffmpeg_path("dir\\file:clip.wav") == "dir\\file:clip.wav"
+    assert ffmpeg_path("clip.mp4") == "clip.mp4"
+    assert ffmpeg_path("/tmp/-clip.mp4") == "/tmp/-clip.mp4"
+}
+
+fn open_error(c: VideoConfig, program: str, wav: Option<str>) -> VideoError needs { std.sys.Fs, std.sys.Process } {
+    let w = try { VideoWriter.open_with_program(c, program, wav)? } catch { e => return e }
+    VideoWriter.abort(move w)
+    .Io("unexpected encoder launch")
+}
+
+test "missing and failing encoder fail at probe" {
+    provide { std.sys.Host } {
+        assert open_error(VideoConfig.new(64, 32, 30, "x"), "./missing-encoder", .None) is .EncoderNotFound(_)
+        assert open_error(VideoConfig.new(64, 32, 30, "x"), "false", .None) is .EncoderNotFound(_)
+    }
+}
+
+fn black_frame() -> Vec<u8> {
+    let frame = std.bytes.Bytes.new()
+    for _ in 0..2048 { frame.push_u32_le(0xff000000) }
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+fn probe(path: str, fields: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-count_frames", "-show_entries", "stream=$fields", "-of", "csv=p=0", path.clone()]
+    std.sys.Process.run(cmd)?.stdout.trim()
+}
+
+fn decode(path: str, move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-i", path.clone()]
+    cmd.args.append_move(move args)
+    cmd.args.push("pipe:1")
+    let out = std.sys.run_bytes(cmd, 0)?
+    assert out.status == .Code(0) && !out.truncated
+    move out.stdout
+}
+
+test "bad frame is recoverable and lossless MP4 preserves ten moving markers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("nested/marker.mp4")?
+        let c = VideoConfig.new(64, 32, 30, path)
+        c.quality = .Lossless
+        let w = VideoWriter.open(c)?
+        let bad: Vec<u8> = [0, 1, 2]
+        assert (try w.write_frame(bad)) is .Err(.FrameSizeMismatch { expected: 8192, actual: 3 })
+        assert w.frames_written() == 0
+        for i in 0u64..10 {
+            let frame = black_frame()
+            for y in 12u64..20 {
+                for x in 4u64..8 {
+                    let p = (y * 64 + x + 5 * i) * 4
+                    for j in 0u64..3 { frame[p+j] = 255 }
+                }
+            }
+            try { w.write_frame(frame)? } catch { e => { VideoWriter.abort(move w); fail e } }
+        }
+        assert VideoWriter.finish(move w)? == 10
+        assert probe(path, "width,height,r_frame_rate,nb_read_frames")? == "64,32,30/1,10"
+        let pixels = decode(path, ["-f", "rawvideo", "-pix_fmt", "rgba"])?
+        assert pixels.len() == 81920
+        for i in 0u64..10 {
+            for x in 0u64..64 {
+                let red = pixels[i * 8192 + (16 * 64 + x) * 4]
+                if x >= 4 + i * 5 && x < 8 + i * 5 { assert red > 240 } else { assert red < 15 }
+            }
+        }
+    }
+}
+
+fn read_stderr_line(mut slot: Option<std.sys.IoChild>) -> str {
+    let .Some(c) = move slot else { slot = .None; return "" }
+    let pid_buf = std.bytes.Bytes.new()
+    let tries = 0u64
+    while tries < 200 && !std.text.from_utf8_lossy(pid_buf).contains("\n") {
+        let _ = c.read_stderr_within(mut pid_buf, 10_000_000) ?? 0u64
+        tries += 1
+    }
+    slot = .Some(move c)
+    std.text.from_utf8_lossy(pid_buf).trim()
+}
+
+test "abort reaps an active encoder and its process group" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let w = VideoWriter.open(VideoConfig.new(64, 32, 30, dir.join("abort.mp4")?))?
+        let pid = match w.child { .Some(child) => child.pid().to_u64(), .None => 0u64 }
+        let result = try w.write_frame(black_frame())
+        VideoWriter.abort(move w)
+        assert result is .Ok(_)
+        assert (try std.sys.Process.kill(pid, 0)) is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+        let wrapper = dir.join("wrapper")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(wrapper), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nsleep 30 &\necho $! >&2\ncat >/dev/null\nwait\n"))?
+        }
+        let gw = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, dir.join("g.mp4")?), wrapper, .None)?
+        let gres = try gw.write_frame(black_frame())
+        let read_err = read_stderr_line(mut gw.child)
+        VideoWriter.abort(move gw)
+        assert gres is .Ok(_)
+        let child_pid = std.num.parse_u64(read_err)?
+        let reaped = false
+        for _ in 0..100000 {
+            if (try std.sys.Process.kill(child_pid, 0)) is .Err(std.os.Errno { code }) && code == std.os.ESRCH {
+                reaped = true
+                break
+            }
+        }
+        assert reaped
+    }
+}
+
+test "stderr flood before stdin and escaped dash output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let script = dir.join("encoder")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(r#"#!/bin/sh
+if [ "$1" = "-version" ]; then exit 0; fi
+for last do :; done
+if [ "$last" != "./-dash.mp4" ]; then exit 2; fi
+awk 'BEGIN {for(i=0;i<10000;i++) print "encoder diagnostic 0123456789"}' >&2
+cat >/dev/null
+exit 1
+"#))?
+        }
+        let w = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, "-dash.mp4"), script, .None)?
+        let frame = black_frame()
+        for _ in 0..32 {
+            try { w.write_frame(frame)? } catch { e => { VideoWriter.abort(move w); fail e } }
+        }
+        let .Err(.EncodeFailed(message)) = try VideoWriter.finish(move w) else { assert false; return }
+        assert message.contains("encoder diagnostic") && message.ends_with("... [stderr truncated]")
+        assert message.len() <= 65536 + 23
+    }
+}
+
+test "finishing without a frame fails even if the encoder succeeds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let config = VideoConfig.new(64, 32, 30, dir.join("empty.mp4")?)
+        let writer = VideoWriter.open_with_program(config, "true", .None)?
+        assert (try VideoWriter.finish(move writer)) is .Err(.EncodeFailed(_))
+    }
+}
+
+test "broken pipe closes the writer, reports exit status, and does not count the failed frame" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let script = dir.join("silent42")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nexit 42\n"))?
+        }
+        let config = VideoConfig.new(64, 32, 30, dir.join("closed.mp4")?)
+        let writer = VideoWriter.open_with_program(config, script, .None)?
+        let frame = black_frame()
+        for _ in 0..128 {
+            let before = writer.frames_written()
+            if (try writer.write_frame(frame)) is .Err(.EncodeFailed(msg)) {
+                assert msg.contains("42")
+                assert writer.frames_written() == before
+                assert (try writer.write_frame(frame)) is .Err(.EncodeFailed(_))
+                assert (try VideoWriter.finish(move writer)) is .Err(.EncodeFailed(_))
+                return
+            }
+        }
+        VideoWriter.abort(move writer)
+        assert false
+    }
+}
+
+test "output alias through uncreated parent directory cannot overwrite WAV" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let wav = dir.join("sound.wav")?
+        std.sys.Fs.write(wav, std.bytes.of_str("RIFF"))?
+        let alias = dir.join("alias.mp4")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wav), std.path.OsPath.from_str(alias))?
+        let sneaky = "${dir.path()}/missing/../alias.mp4"
+        assert open_error(VideoConfig.new(64, 32, 30, sneaky), "true", .Some(wav)) is .InvalidConfig(_)
+    }
+}

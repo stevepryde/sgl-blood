@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.capture
+
+pub linear struct VideoWriter {
+    priv config: VideoConfig,
+    priv expected: u64,
+    priv frames: u64 = 0,
+    priv child: Option<std.sys.IoChild>,
+    priv diagnostic: Diagnostic,
+}
+
+fn ffmpeg_path(path: str) -> str {
+    if std.path.OsPath.from_str(path).is_absolute() { return path.clone() }
+    if path.starts_with("-") { return "./$path" }
+    if (try path.find(":")) is .Ok(colon) {
+        let first = path[0..colon]
+        if !first.contains("/") && !first.contains("\\") { return "./$path" }
+    }
+    path.clone()
+}
+
+fn validate_audio(output: str, wav: str) needs { std.sys.Fs } fails { VideoError } {
+    if wav.is_empty() { fail .InvalidConfig("empty WAV path") }
+    let input = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(wav))? }
+        catch { e => fail .InvalidConfig("$wav: ${e.kind.message()}") }
+    if input.kind != .File { fail .InvalidConfig("$wav is not a regular file") }
+    let flavor = std.path.host_flavor()
+    if std.path.normalize_in(flavor, output) == std.path.normalize_in(flavor, wav) {
+        fail .InvalidConfig("output would overwrite WAV input")
+    }
+    if (try std.sys.Fs.resolve(wav)) is .Ok(rw) && (try std.sys.Fs.resolve(output)) is .Ok(ro) && rw == ro {
+        fail .InvalidConfig("output would overwrite WAV input")
+    }
+    let dest = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output))? }
+        catch {
+            std.sys.IoError { kind: .NotFound, .. } => return,
+            e => fail .Io("$output: ${e.kind.message()}"),
+        }
+    if input.file_id() != .None && input.file_id() == dest.file_id() {
+        fail .InvalidConfig("output would overwrite WAV input")
+    }
+}
+
+fn encoder_args(c: VideoConfig, wav: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format",
+        "rgba", "-video_size", "${c.width}x${c.height}", "-framerate", "${c.fps}", "-i", "pipe:0"]
+    if wav is .Some(path) {
+        args.append_move(["-xerror", "-f", "wav", "-i", ffmpeg_path(path), "-map", "0:v:0",
+            "-map", "1:a:0", "-c:a", "aac", "-af", "apad=packet_size=1024", "-shortest",
+            "-max_interleave_delta", "0"])
+    } else { args.push("-an") }
+    args.append_move(["-c:v", "libx264"])
+    args.append_move(c.quality.args())
+    args.append_move(["-movflags", "+faststart", ffmpeg_path(c.path)])
+    move args
+}
+
+pub fn VideoWriter.open(config: VideoConfig) -> VideoWriter needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
+    VideoWriter.open_with_program(config, "ffmpeg", .None)?
+}
+
+pub fn VideoWriter.open_with_audio(config: VideoConfig, wav_path: str) -> VideoWriter needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
+    VideoWriter.open_with_program(config, "ffmpeg", .Some(wav_path.clone()))?
+}
+
+pub fn VideoWriter.open_with_program(config: VideoConfig, program: str, wav_path: Option<str>) -> VideoWriter
+    needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
+    let expected = config.expected_frame_bytes()?
+    if std.os.target() is .Wasm { fail .EncoderNotFound("capture requires a native encoder") }
+    if wav_path is .Some(wav) { validate_audio(config.path, wav)? }
+    let cmd = std.sys.command(program)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.args = ["-version"]
+    let probe = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .EncoderNotFound("$program not found"),
+        e => fail .Io("$program: ${e.kind.message()}"),
+    }
+    if probe.status != .Code(0) { fail .EncoderNotFound("$program -version failed") }
+    let parent = std.path.parent_in(std.path.host_flavor(), config.path) ?? ""
+    if !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail .Io("$parent: ${e.kind.message()}") }
+    }
+    if wav_path is .Some(wav) { validate_audio(config.path, wav)? }
+    cmd.args = encoder_args(config, wav_path)
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .EncoderNotFound("$program not found"),
+        e => fail .Io("$program: ${e.kind.message()}"),
+    }
+    VideoWriter { config: config.clone(), expected, child: .Some(move child), diagnostic: Diagnostic {} }
+}
+
+pub fn VideoWriter.config(w: VideoWriter) -> view VideoConfig { w.config }
+pub fn VideoWriter.frames_written(w: VideoWriter) -> u64 { w.frames }
+
+const MAX_STDERR_BYTES: u64 = 65536
+struct Diagnostic {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    truncated: bool = false,
+}
+
+fn Diagnostic.append(mut d: Diagnostic, chunk: [u8]) {
+    let keep = std.num.min(chunk.len(), MAX_STDERR_BYTES - d.bytes.len())
+    d.bytes.push_bytes(chunk[0..keep])
+    if keep < chunk.len() { d.truncated = true }
+}
+
+fn Diagnostic.message(d: Diagnostic, fallback: str) -> str {
+    let text = std.text.from_utf8_lossy(d.bytes).trim()
+    if d.truncated { return "$text ... [stderr truncated]" }
+    if text.is_empty() { return fallback.clone() }
+    move text
+}
+
+// Keep stderr out of IoChild's unbounded write_all backlog while stdin is full.
+fn stream(mut child: std.sys.IoChild, mut d: Diagnostic, frame: [u8]) fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let pos = 0u64
+    while pos < frame.len() {
+        let count = try { child.write_some(frame[pos..frame.len()])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            _ => ?,
+        }
+        pos += count
+        if count == 0 {
+            chunk.clear()
+            let read = try { child.read_stderr_within(mut chunk, 1_000_000)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                _ => ?,
+            }
+            if read == 0 { return child.write_all(frame[pos..frame.len()])? }
+            d.append(chunk)
+        }
+    }
+}
+
+fn collect(move child: std.sys.IoChild, mut d: Diagnostic) -> std.sys.Exit needs { std.sys.Process } fails { VideoError } {
+    child.close_stdin()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = try { child.read_stderr_some(mut chunk)? } catch {
+            e => { std.sys.IoChild.abort(move child); fail .Io(e.kind.message()) },
+        }
+        if count == 0 { break }
+        d.append(chunk)
+    }
+    let output = try { std.sys.IoChild.close(move child)? } catch { e => fail .Io(e.kind.message()) }
+    d.append(std.bytes.of_str(output.stderr))
+    output.status
+}
+
+pub fn VideoWriter.write_frame(mut w: VideoWriter, rgba8: [u8]) needs { std.sys.Process } fails { VideoError } {
+    if rgba8.len() != w.expected { fail .FrameSizeMismatch { expected: w.expected, actual: rgba8.len() } }
+    write_active(mut w.child, mut w.diagnostic, rgba8)?
+    w.frames += 1
+}
+
+fn exit_note(status: std.sys.Exit) -> Option<str> {
+    match status {
+        .Code(code) => .Some("encoder exited with code $code"),
+        .Signal(number) => .Some("encoder terminated by signal $number"),
+        .Unknown => .None,
+    }
+}
+
+fn write_active(mut slot: Option<std.sys.IoChild>, mut diagnostic: Diagnostic, rgba8: [u8])
+    needs { std.sys.Process } fails { VideoError } {
+    let .Some(child) = move slot else { slot = .None; fail .EncodeFailed("encoder already exited") }
+    try { stream(mut child, mut diagnostic, rgba8)? } catch {
+        e => {
+            slot = .None
+            let status = collect(move child, mut diagnostic) ?? std.sys.Exit.Unknown
+            let base = e.kind.message()
+            let fallback = match exit_note(status) {
+                .Some(note) => "$base ($note)",
+                .None => base,
+            }
+            fail .EncodeFailed(diagnostic.message(fallback))
+        },
+    }
+    slot = .Some(move child)
+}
+
+pub fn VideoWriter.finish(move w: VideoWriter) -> u64 needs { std.sys.Process } fails { VideoError } {
+    let VideoWriter { child, diagnostic, frames, .. } = move w
+    let .Some(active) = move child else { fail .EncodeFailed("encoder already exited") }
+    let status = collect(move active, mut diagnostic)?
+    if frames == 0 { fail .EncodeFailed(diagnostic.message("no frames were written")) }
+    let reason = match status {
+        .Code(0) => return frames,
+        .Code(code) => "encoder exited with code $code",
+        .Signal(number) => "encoder terminated by signal $number",
+        .Unknown => "unknown encoder exit status",
+    }
+    fail .EncodeFailed(diagnostic.message(reason))
+}
+
+pub fn VideoWriter.abort(move w: VideoWriter) needs { std.sys.Process } {
+    let VideoWriter { child, .. } = move w
+    if move child is .Some(active) { std.sys.IoChild.abort(move active) }
+}
