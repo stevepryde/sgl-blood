@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct OutlineStage {
+    priv owned: Handles = Handles {}, priv screen: Fullscreen = Fullscreen {}, priv bindings: ViewBindings = ViewBindings {},
+    priv mask: ViewTarget = ViewTarget {}, priv rows: ViewTarget = ViewTarget {}, priv uniform: u64 = 0, priv camera: u64 = 0
+}
+pub fn OutlineStage.new() -> OutlineStage { OutlineStage {} }
+fn outline_clip(scene: Scene, outline: Outline, stable: math.Mat4, size: [u32;2], reach: u32) -> [u32;4] fails { SceneError } {
+    let low = [size[0].to_f32(),size[1].to_f32()]
+    let high = [0.0f32;2]
+    let clip = Frustum.from_clip(stable)
+    let selected = scene.selections.live(outline.selection,scene.instances)?
+    for id in selected {
+        let item = scene.instances.get_view(id)?
+        let b = item.bounds
+        if !item.placement.visible || !clip.reaches(b) { continue }
+        for i in 0..8 {
+            let q = stable.mul_vec4(math.Vec4.new(b[i&1].x,b[(i>>1)&1].y,b[(i>>2)&1].z,1.0))
+            if q.w <= 0.00000011920929 { return [0,0,size[0],size[1]] }
+            let uv = [0.5f32+0.5*q.x/q.w,0.5-0.5*q.y/q.w]
+            for j in 0..2 {
+                let pixel = uv[j]*size[j].to_f32()
+                low[j] = std.num.min(low[j],pixel)
+                high[j] = std.num.max(high[j],pixel)
+            }
+        }
+    }
+    let rect = [0u32;4]
+    let grow = (reach+1).to_f32()
+    for i in 0..2 {
+        let a = std.num.max(0.0f32,std.f32.floor(low[i]-grow))
+        let b = std.num.min(size[i].to_f32(),std.f32.ceil(high[i]+grow))
+        if a >= b { return [0;4] }
+        rect[i] = a.to_u32(); rect[i+2] = b.to_u32()-rect[i]
+    }
+    rect
+}
+fn outline_view(camera: ViewUniform, size: [u32;2]) -> ViewUniform {
+    let v = camera.clone()
+    v.view_projection = camera.stable_view_projection
+    v.inverse_view_projection = matrix_columns(view_matrix(v.view_projection).try_inverse().unwrap_or(math.Mat4.IDENTITY))
+    v.jitter = [0.0;2]; v.mip_bias = 0.0
+    v.viewport = [size[0].to_f32(),size[1].to_f32()]
+    move v
+}
+fn OutlineStage.resize(mut s: OutlineStage, gpu: UploadContext, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.mask.size == size { return }
+    frame_extent(gpu.device,size)?
+    let h = Handles {}
+    errdefer h.release()
+    let mask = h.frame_target(gpu,size,.Depth32Float,20)?
+    let rows = h.frame_target(gpu,size,.R8Uint,20)?
+    let camera = h.stage_buffer(gpu.device,ViewUniform.BYTE_SIZE,72)?
+    let uniform = h.stage_buffer(gpu.device,64,72)?
+    s.settle(false); s.owned.release()
+    s.owned = move h; s.camera = camera; s.uniform = uniform; s.mask = mask; s.rows = rows
+}
+fn OutlineStage.composite(mut s: OutlineStage, device: u64, encoder: u64, depth: u64, output: PostOutput,
+    scissor: [u32;4]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let u = input_binding(0,1,s.uniform)
+    s.screen.draw(device,encoder,s.rows,ScreenPass {root:.ScreenOutline,vs:FULLSCREEN_VS_ENTRY,fs:"outline_rows",clear:127.0,scissor},
+        [u,input_binding(1,11,s.mask.view_id),input_binding(2,11,depth)],[])?
+    let encode = flag(output.encodes_srgb,1)
+    s.screen.draw(device,encoder,output.target,ScreenPass {root:.ScreenOutline,vs:FULLSCREEN_VS_ENTRY,fs:"outline_composite",blend:4,
+        constants:"OUTLINE_ENCODES_SRGB=$encode\n",scissor},[u,input_binding(3,12,s.rows.view_id)],[])?
+}
+pub fn OutlineStage.encode(mut s: OutlineStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    views: FrameViews, camera: ViewUniform, selection: Option<Outline>, depth: ViewTarget, output: PostOutput) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(o) = selection else { s.release(); return }
+    let width = o.drawn_width()
+    if width == 0.0 || views.selection.batches.is_empty() || output.target.format == .Rgba32Float { s.release(); return }
+    let gpu = scene.gpu
+    let size = output.target.size
+    let reach = std.f32.ceil(width).to_u32()
+    let scissor = outline_clip(scene,o,view_matrix(camera.stable_view_projection),size,reach)?
+    if scissor[2] == 0 { return }
+    s.resize(gpu,size)?
+    errdefer s.settle(false)
+    let bytes = Vec.new<u8>()
+    for rgba in [o.visible_color,o.hidden_color] {
+        for v in rgba { bytes.push_u32_le((if v.is_nan() {0.0f32} else {std.num.clamp(v,0.0,1.0)}).to_bits()) }
+    }
+    bytes.push_u32_le(width.to_bits()); bytes.push_u32_le(reach)
+    write_floats(mut bytes,render_scale(depth.size,size))
+    write_floats(mut bytes,[camera.jitter[0]*depth.size[0].to_f32(),-camera.jitter[1]*depth.size[1].to_f32(),0.0,0.0])
+    sgl.gpu.Driver.write(gpu.queue,s.uniform,bytes)
+    sgl.gpu.Driver.write(gpu.queue,s.camera,outline_view(camera,size).pack_bytes())
+    let frame = s.bindings.shadow_group(gpu.device,scene.layouts,s.camera,views.frame.buffer,0,0)?
+    let draws = RasterDraws {pass:.LocalShadow,frame}
+    let bindings = Vec.new<DrawBinding>()
+    for batch in views.selection.batches { bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
+    let pass = shadow_pass(encoder,s.mask.view_id)?
+    let binder = Binder.new(pass)
+    let result = try views.selection.draw(mut binder,views.instances,bindings)
+    sgl.gpu.Driver.end(pass)
+    if result is .Err(e) { fail move e }
+    s.composite(gpu.device,encoder,depth.view_id,output,scissor)?
+}
+pub fn OutlineStage.settle(mut s: OutlineStage, submitted: bool) needs { sgl.gpu.Driver } {
+    if !submitted { s.bindings.release(); s.screen.forget() }
+}
+pub fn OutlineStage.release(mut s: OutlineStage) needs { sgl.gpu.Driver } {
+    s.bindings.release(); s.screen.release(); s.owned.release(); s = OutlineStage {}
+}

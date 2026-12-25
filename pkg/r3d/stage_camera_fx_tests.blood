@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "camera fx temporal retries preserve TAA color and FSR parity through discarded resizes and switches" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [Antialiasing.Taa,Antialiasing.Fsr3] {
+            sgl.gpu_mock.Record.reset(1048576)
+            let gpu = UploadContext {device:1,queue:2}
+            let t = ViewTargets {}
+            let size = stage_sizes([128,96])
+            t.resize(gpu,size,TargetOptions {masks:true})?
+            let e = ExposureStage.new(gpu)?
+            let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+            let history = ViewHistory {}
+            let aa = AntialiasingStage.new()
+            errdefer AntialiasingStage.release(move aa)
+            for off in [Antialiasing.Off,Antialiasing.Smaa] {
+                let f = history.begin(input,Jitter {},[0.0;3],0.0)
+                let j = aa.prepare(gpu,size,off,f)?
+                assert j.ndc == [0.0f32;2]
+                let out = aa.encode(3,t,f,false,TemporalFrame {},16.0,e.output().view_id)?
+                assert out.view_id == t.composite.view_id && sgl.gpu_mock.Record.dispatches() == 0
+                aa.settle(true); history.settle(true)
+            }
+            let first = history.begin(input,Jitter {},[0.0;3],0.0)
+            first.camera.jitter = aa.prepare(gpu,size,mode,first)?
+            let initial = aa.encode(3,t,first,false,TemporalFrame {},16.0,e.output().view_id)?
+            assert initial.view_id != t.composite.view_id
+            aa.settle(true); history.settle(true)
+            t.finish_depth(); t.begin_depth()
+            let f = history.begin(input,Jitter {},[0.0;3],0.0)
+            let j = aa.prepare(gpu,size,mode,f)?
+            f.camera.jitter = j
+            let retry = aa.encode(3,t,f,false,TemporalFrame {},16.0,e.output().view_id)?
+            let last = sgl.gpu_mock.Record.dispatches()
+            let prior = 0u64
+            if mode == .Fsr3 { prior = sgl.gpu_mock.Record.bound(stage_dispatch(last-1).group,3) }
+            aa.settle(false)
+            let _ = aa.prepare(gpu,size,.Off,f)?
+            aa.settle(false)
+            t.resize(gpu,stage_sizes([96,96]),TargetOptions {masks:true})?
+            let _ = aa.prepare(gpu,t.sizes,mode,f)?
+            let _ = aa.encode(3,t,f,false,TemporalFrame {},16.0,e.output().view_id)?
+            aa.settle(false)
+            t.resize(gpu,size,TargetOptions {masks:true})?
+            let shifted = f.clone()
+            shifted.origin_delta = [10.0,0.0,0.0]
+            let reset = aa.prepare(gpu,size,mode,shifted)?
+            if mode == .Taa { assert reset.ndc == [0.0f32;2] }
+            aa.settle(false)
+            let again = aa.prepare(gpu,size,mode,f)?
+            assert again.ndc == j.ndc && again.ndc != [0.0f32;2]
+            let out = aa.encode(3,t,f,false,TemporalFrame {},16.0,e.output().view_id)?
+            assert retry.view_id == out.view_id
+            if mode == .Fsr3 {
+                let group = stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group
+                assert prior != 0 && sgl.gpu_mock.Record.bound(group,3) == prior
+            } else {
+                let group = sgl.gpu_mock.Record.render_group(sgl.gpu_mock.Record.passes()-1)
+                assert sgl.gpu_mock.Record.bound(group,5) == initial.view_id
+                assert sgl.gpu_mock.Record.bound(group,4) != t.previous_depth.view_id
+                assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),24) & sgl.post_fx.FLAG_RESET != 0
+            }
+            aa.settle(true)
+            AntialiasingStage.release(move aa)
+            e.release(); t.release()
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+test "camera fx exposure retains submitted exposure on discarded manual and automatic attempts" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let h = Handles {}
+        let frame = h.frame_target(gpu,[129,65],.Rgba16Float,20)?
+        let s = ExposureStage.new(gpu)?
+        assert sgl.gpu_mock.Record.texture_word(s.output().texture,0) == 0x3f800000
+        let auto = Exposure {stops:1.0,automatic:.Some(AutoExposure.default())}
+        let manual = Exposure {stops:2.0,automatic:.None}
+        let fixed = s.encode(gpu,3,frame,manual,16.0,true)?
+        s.settle(true)
+        assert sgl.gpu_mock.Record.texture_word(fixed.texture,0) == 0x40800000
+        for submit in [false,true] {
+            let n = sgl.gpu_mock.Record.dispatches()
+            let current = s.encode(gpu,3,frame,auto,16.0,true)?
+            let hist = stage_dispatch(n)
+            assert hist.x == 3 && hist.y == 2
+            assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(hist.group,0),12) == 1
+            assert sgl.gpu_mock.Record.bound(stage_dispatch(n+1).group,5) == current.view_id
+            s.settle(submit)
+            assert (s.output().view_id == fixed.view_id) != submit
+        }
+        let committed = s.output().view_id
+        let _ = s.encode(gpu,3,frame,manual,16.0,true)?
+        s.settle(false)
+        assert s.output().view_id == committed
+        let _ = s.encode(gpu,3,frame,auto,16.0,true)?
+        let group = stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group
+        assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),12) == 0
+        s.settle(true); s.release(); h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "camera fx depth gather and motion blur chain odd extents and gate history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([257,65]),TargetOptions {})?
+        let d = DepthOfFieldStage.new()
+        let m = MotionBlurStage.new()
+        let history = ViewHistory {}
+        let f = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+        let lens = DepthOfFieldFrame {focus_distance:5.0,sensor_height:0.02,f_number:1.4,focal_length:0.01,rings:3}
+        let before = sgl.gpu_mock.Record.created()
+        sgl.gpu_mock.Record.limit(4,1)
+        assert (try d.encode(gpu,3,t.composite,t.depth,0.1,.Some(lens))) is .Err(.DeviceLimit)
+        assert sgl.gpu_mock.Record.created() == before
+        sgl.gpu_mock.Record.limit(4,8)
+        let result = d.encode(gpu,3,t.composite,t.depth,0.1,.Some(lens))?
+        assert stage_dispatch(0).x == 9 && stage_dispatch(0).y == 3 && stage_dispatch(2).x == 17
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(2).group,5) == sgl.gpu_mock.Record.bound(stage_dispatch(3).group,6)
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(5).group,4) == result.view_id
+        let off = m.encode(gpu,3,result,t.depth,t.motion.view_id,f,.Some(0.5))?
+        assert off.view_id == result.view_id && sgl.gpu_mock.Record.dispatches() == 6
+        f.valid = true
+        let blurred = m.encode(gpu,3,result,t.depth,t.motion.view_id,f,.Some(0.5))?
+        assert stage_dispatch(8).x == 33 && stage_dispatch(8).y == 9
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(8).group,5) == blurred.view_id
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(7).group,5) == sgl.gpu_mock.Record.bound(stage_dispatch(8).group,4)
+        d.settle(false); m.settle(false); d.release(); m.release(); t.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "camera fx capture retries resume the committed mean and probe copies all five rows" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([83,49]),TargetOptions {layout:GBufferTargets {coated:false,anisotropy:false,source_id:true}})?
+        let a = AccumulateStage.new()
+        let request = CaptureRequest {frame:8,samples:3,seconds:2.0}
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let mean = 0u64
+        for i in [0u32,1,0,1,2] {
+            let sample = request.prepare(i,mut input,t.sizes.render)?
+            let n = sgl.gpu_mock.Record.passes()
+            let resolved = a.encode(gpu,3,t.composite,sample)?
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(n,0,mut draw)
+            assert draw.first == i && resolved.is_some() == (i == 2)
+            if n == 0 { let pass = sgl.gpu_mock.Pass {}; sgl.gpu_mock.Record.pass(n,mut pass); mean = pass.view_id }
+            if i == 1 { assert sgl.gpu_mock.Record.bound(sgl.gpu_mock.Record.render_group(n),1) == mean }
+            a.settle(n == 0 || n >= 3)
+            if n <= 2 { assert a.samples() == 1 }
+        }
+        assert a.samples() == 3
+        let probe = FrameProbeStage.new(1)?
+        let h = Handles {}
+        let readback = h.stage_buffer(1,640,9)?
+        probe.begin(3)
+        probe.coverage(1,3,t.depth,t.source_id.view_id)?
+        probe.observe(gpu,3,.SssrComposed,t.composite,.Some(t.color.view_id))?
+        probe.finish(3,readback)
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(0,mut copy)
+        assert copy.size == 640 && copy.dst == readback && copy.src == sgl.gpu_mock.Record.bound(stage_dispatch(0).group,2)
+        let group = stage_dispatch(1).group
+        assert stage_dispatch(1).x == 11 && stage_dispatch(1).y == 7
+        assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,3),0) == 2
+        assert sgl.gpu_mock.Record.bound(group,2) == copy.src
+        probe.settle(false); probe.release(); h.release(); a.release(); t.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "camera fx HDR resource replacement after preparation keeps the prepared group through removal" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move scene)
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([64,48]),TargetOptions {surface:true})?
+        let e = ExposureStage.new(gpu)?
+        let a = scene.add_shader_buffer([1u8;16])?.id
+        let b = scene.add_shader_buffer([2u8;16])?.id
+        let first = scene.resources.get_view(a)?.handle
+        mock_program(16,true)
+        let id = scene.add_hdr_effect(HDR_EFFECT_IDENTITY,[a])?
+        let hdr = HdrEffectStage.new()
+        let effect = HdrEffect.new(id,[0u8;16])?
+        hdr.prepare(scene,.Some(effect.clone()))?
+        scene.set_hdr_effect_resources(id,[b])?
+        scene.remove_shader_resource(a)?
+        scene.remove_hdr_effect(id)?
+        let history = ViewHistory {}
+        let f = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+        let n = sgl.gpu_mock.Record.passes()
+        let out = hdr.encode(gpu,3,t,t.composite,true,e.output().view_id,f.camera,PrimarySunUniform {})?
+        assert out.view_id != t.composite.view_id
+        assert sgl.gpu_mock.Record.bound(sgl.gpu_mock.Record.render_group(n),4) == first
+        hdr.settle(false)
+        assert (try hdr.prepare(scene,.Some(effect.clone()))) is .Err(.UnknownHdrEffect)
+        hdr.release(); e.release(); t.release()
+        Scene.release(move scene)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "camera fx outline draws indexed selection and composites a clipped row map" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move scene)
+        let model = view_model(mut scene,false)?
+        let id = view_place(mut scene,model,-3.0)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        input.outline = .Some(Outline.new(scene.add_selection([id])?))
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([128;2]),TargetOptions {})?
+        let history = ViewHistory {}
+        let views = FrameViews {}
+        let attempt = scene.begin_frame()
+        scene.prepare_view(input.camera,t.sizes.render)?
+        let config = EffectiveConfig.for_scene(Settings.default(),input,scene,ViewCapabilities {})
+        let ctx = FrameContext.prepare(mut history,input,move config,t.sizes.render,t.sizes.output,scene.render_origin(),Jitter {},0.0,.None,VoxelGiUniform {})
+        views.prepare(scene,input,ctx,.None)?
+        let pipelines = GeometryPipelines.new()
+        let outline = OutlineStage.new()
+        let n = sgl.gpu_mock.Record.passes()
+        outline.encode(scene,3,mut pipelines,views,ctx.view.uniform,input.outline,t.depth,PostOutput.texture(t.output))?
+        let mask = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(n,0,mut mask)
+        assert mask.indexed == 1 && mask.positions != 0 && mask.indices != 0
+        let rows = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(n+1,mut rows)
+        assert rows.clear[0] == 127.0 && sgl.gpu_mock.Record.format(rows.view_id) == 17
+        let composite = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(n+2,0,mut composite)
+        assert composite.clip[0] > 0 && composite.clip[2] < 128
+        assert sgl.gpu_mock.Record.bound(sgl.gpu_mock.Record.render_group(n+2),3) == rows.view_id
+        outline.settle(false); outline.release(); pipelines.release(); views.release(); t.release()
+        assert scene.discard_frame(attempt)
+        Scene.release(move scene)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "camera fx failed temporal replacements unwind partial tables layouts and history textures" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for failure in [5u32,6,9,12,42,44,59] {
+            sgl.gpu_mock.Record.reset(1048576)
+            let gpu = UploadContext {device:1,queue:2}
+            let history = ViewHistory {}
+            let f = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+            let mode = if failure < 12 {Antialiasing.Taa} else {Antialiasing.Fsr3}
+            let aa = AntialiasingStage.new()
+            errdefer AntialiasingStage.release(move aa)
+            sgl.gpu_mock.Record.fail_at(failure)
+            let sizes = ViewSizes {render:[64,48],scene:[128,96],output:[128,96]}
+            if mode == .Taa {
+                assert (try aa.prepare(gpu,sizes,mode,f)) is .Err(.GpuAllocation)
+            } else {
+                let _ = aa.prepare(gpu,sizes,mode,f)?
+                assert !aa.fsr_available()
+                aa.settle(false)
+                let _ = aa.prepare(gpu,sizes,mode,f)?
+                let t = ViewTargets {}
+                t.resize(gpu,stage_sizes(sizes.scene),TargetOptions {})?
+                let result = aa.encode(3,t,f,false,TemporalFrame {},16.0,0)?
+                assert result.size == sizes.scene && result.view_id != t.composite.view_id
+                assert sgl.gpu_mock.Record.dispatches() == 0
+                aa.settle(true)
+                t.release()
+            }
+            AntialiasingStage.release(move aa)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "camera fx TAA flags track submitted backdrops and camera cuts" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move scene)
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([64,48]),TargetOptions {masks:true})?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let history = ViewHistory {}
+        let aa = AntialiasingStage.new()
+        errdefer AntialiasingStage.release(move aa)
+        for i in 0..5 {
+            let color = if i == 0 {[0.0f32;3]} else {[1.0f32;3]}
+            input.backdrop = .Color(color)
+            input.camera_cut = i == 4
+            let f = history.begin(input,Jitter {},[0.0;3],0.0)
+            f.camera.jitter = aa.prepare(gpu,t.sizes,.Taa,f)?
+            let flags = aa.responsive(scene,input,FrameUniform {backdrop_color:color},false)
+            let _ = aa.encode(3,t,f,false,flags,16.0,0)?
+            let group = sgl.gpu_mock.Record.render_group(sgl.gpu_mock.Record.passes()-1)
+            let bits = sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),24)
+            assert ((bits & sgl.post_fx.FLAG_BACKGROUND_CHANGED) != 0) == (i == 1 || i == 2)
+            assert ((bits & sgl.post_fx.FLAG_RESET) != 0) == (i == 0 || i == 4)
+            aa.settle(i != 1); history.settle(i != 1)
+        }
+        AntialiasingStage.release(move aa)
+        t.release(); Scene.release(move scene)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "FSR dispatch failure leaves composite usable and switches to scene sized TAA" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let history = ViewHistory {}
+        let f = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+        let t = ViewTargets {}
+        let sizes = ViewSizes {render:[64,48],scene:[128,96],output:[128,96]}
+        t.resize(gpu,sizes,TargetOptions {})?
+        let aa = AntialiasingStage.new()
+        errdefer AntialiasingStage.release(move aa)
+        let _ = aa.prepare(gpu,sizes,.Fsr3,f)?
+        // Two reset clears precede the first bind group.
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+        let fallback = aa.encode(3,t,f,false,TemporalFrame {},16.0,0)?
+        assert fallback.view_id == t.composite.view_id && !aa.fsr_available()
+        aa.settle(true)
+        let _ = aa.prepare(gpu,sizes,.Fsr3,f)?
+        t.resize(gpu,stage_sizes(aa.render_size()),TargetOptions {})?
+        let result = aa.encode(3,t,f,false,TemporalFrame {},16.0,0)?
+        assert result.size == sizes.scene && result.view_id != t.composite.view_id
+        aa.settle(true)
+        AntialiasingStage.release(move aa)
+        t.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "fixed exposure reaches transparency and tone mapping together and rolls back" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move scene)
+        let h = Handles {}
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([128,96]),TargetOptions {})?
+        let e = ExposureStage.new(gpu)?
+        let prior = e.output()
+        let manual = Exposure {stops:2.0,automatic:.None}
+        let staged = e.prepare_fixed(gpu,manual)
+        let soft = h.soft_effects(scene,t.depth.view_id,staged.view_id)?
+        let scale = e.encode(gpu,3,t.composite,manual,16.0,true)?
+        let post = PostStage.new()
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let _ = post.encode(gpu,3,t.composite,scale.view_id,input,Presentation {},PostOutput.texture(t.output))?
+        let tone = sgl.gpu_mock.Record.render_group(sgl.gpu_mock.Record.passes()-1)
+        assert sgl.gpu_mock.Record.bound(soft.group,2) == sgl.gpu_mock.Record.bound(tone,0)
+        assert sgl.gpu_mock.Record.texture_word(staged.texture,0) == 0x40800000
+        e.settle(false)
+        assert e.output().view_id == prior.view_id && sgl.gpu_mock.Record.texture_word(prior.texture,0) == 0x3f800000
+        post.release(); h.release(); e.release(); t.release()
+        Scene.release(move scene)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

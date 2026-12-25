@@ -21,10 +21,12 @@ pub fn Upscaler.new(device: u64, queue: u64, desc: ContextDesc) -> Upscaler need
             desc.max_upscale_size[i].to_u64() > limit { fail .OutOfRange }
     }
     if sgl.gpu.Driver.limit(device,4) < 6 || sgl.gpu.Driver.limit(device,5) == 0 ||
-        size[0].to_u64()*size[1].to_u64()*4 > sgl.gpu.Driver.limit(device,2) { fail .UnsupportedDevice }
+        size[0].to_u64()*size[1].to_u64() > std.num.min(sgl.gpu.Driver.limit(device,1),sgl.gpu.Driver.limit(device,2))/4 { fail .UnsupportedDevice }
     let passes = kernels(device,desc.flags.bits)
     if !passes.all_ready() { passes.release(); fail .UnsupportedDevice }
-    Upscaler { desc,queue,res:resources(device,desc),passes:move passes }
+    errdefer passes.release()
+    let res = resources(device,desc)?
+    Upscaler { desc,queue,res:move res,passes:move passes }
 }
 
 pub fn Upscaler.release(move u: Upscaler) needs { sgl.gpu.Driver } {
@@ -48,7 +50,7 @@ pub fn Upscaler.generate_reactive_mask(mut u: Upscaler, encoder: u64, d: Generat
     if encoder == 0 || d.color_opaque_only == 0 || d.color_pre_upscale == 0 || d.out_reactive == 0 { fail .InvalidArgument }
     check_size(d.render_size,1,u.desc.max_render_size)?
     write_words(u.queue,u.res.generate,[d.scale.to_bits(),d.cutoff_threshold.to_bits(),d.binary_value.to_bits(),d.flags.bits])
-    u.passes.generate.run(encoder,[d.color_opaque_only,d.color_pre_upscale,d.out_reactive,u.res.generate],grid(d.render_size))
+    u.passes.generate.run(encoder,[d.color_opaque_only,d.color_pre_upscale,d.out_reactive,u.res.generate],grid(d.render_size))?
 }
 
 pub fn Upscaler.dispatch(mut u: Upscaler, encoder: u64, shared: SharedResources, d: DispatchDesc)
@@ -69,6 +71,8 @@ pub fn Upscaler.dispatch(mut u: Upscaler, encoder: u64, shared: SharedResources,
         !(d.pre_exposure.is_finite() && d.pre_exposure != 0.0)) {
         fail .InvalidArgument
     }
+    let saved = u.history()
+    errdefer u.restore(move saved)
     let reset = u.first || d.reset
     let pre = if d.pre_exposure == 0.0 { 1.0f32 } else { d.pre_exposure }
     update_constants(mut u.constants,u.desc,d,output,reset,u.pre_exposure,pre)
@@ -84,20 +88,20 @@ pub fn Upscaler.dispatch(mut u: Upscaler, encoder: u64, shared: SharedResources,
     let current = u.resource_frame_index
     let next = 1-current
     if reset {
-        clear_zero(encoder,r.accumulation[current])
+        clear_zero(encoder,r.accumulation[current])?
         // The SDK's (-1,1,0,0) frame info occupies four R32Float columns.
         let data = Vec.new<u8>()
         for value in [-1.0f32,1.0,0.0,0.0] { data.push_u32_le(value.to_bits()) }
         sgl.gpu.Driver.write_texture(u.queue,r.frame_texture,0,0,0,4,1,16,data)
     }
-    clear_zero(encoder,r.mips[0])
+    clear_zero(encoder,r.mips[0])?
     sgl.gpu.Driver.clear_buffer(encoder,r.counter,0,4)
     let depth_handles = [r.depth,shared.reconstructed_prev_nearest_depth]
     let depth_grid = grid(shared.size)
     if std.mem.replace(mut u.passes.clear_depth,.None) is .Some(owned) {
         let clear = move owned
-        clear.run(encoder,depth_handles,depth_grid)
-        u.passes.clear_depth = .Some(move clear)
+        defer u.passes.clear_depth = .Some(move clear)
+        clear.run(encoder,depth_handles,depth_grid)?
     } else {
         sgl.gpu.Driver.clear_buffer(encoder,r.depth,0,std.u64.MAX)
     }
@@ -113,28 +117,58 @@ pub fn Upscaler.dispatch(mut u: Upscaler, encoder: u64, shared: SharedResources,
     // Farthest depth and luma instability share a surface. Their live ranges
     // end at the luma pyramid and start at LumaInstability respectively.
     u.passes.prepare.run(encoder,[d.motion_vectors,d.depth,d.color,motion,shared.dilated_depth,
-        r.depth,r.scratch,luma,cb],low)
-    u.passes.transfer.run(encoder,depth_handles,depth_grid)
+        r.depth,r.scratch,luma,cb],low)?
+    u.passes.transfer.run(encoder,depth_handles,depth_grid)?
     let pyramid_inputs = [luma,r.scratch,r.counter,r.frame_info,r.mips[5],r.far_mip,cb,r.spd]
-    u.passes.luma.run(encoder,pyramid_inputs,spd.dispatch)
-    if spd.mips > 6 { u.passes.tail.run(encoder,pyramid_inputs,[1,1]) }
+    u.passes.luma.run(encoder,pyramid_inputs,spd.dispatch)?
+    if spd.mips > 6 { u.passes.tail.run(encoder,pyramid_inputs,[1,1])? }
     u.passes.pyramid.run(encoder,[luma,r.luma[next],motion,exposure,r.counter,r.mips[0],r.mips[1],
-        r.mips[2],r.mips[3],r.mips[4],r.mips[5],cb,r.spd],spd.dispatch)
-    u.passes.shading.run(encoder,[r.pyramid,r.shading,cb,r.linear],grid([w/2,h/2]))
+        r.mips[2],r.mips[3],r.mips[4],r.mips[5],cb,r.spd],spd.dispatch)?
+    u.passes.shading.run(encoder,[r.pyramid,r.shading,cb,r.linear],grid([w/2,h/2]))?
     u.passes.reactivity.run(encoder,[shared.reconstructed_prev_nearest_depth,motion,shared.dilated_depth,
-        reactive,composition,r.accumulation[current],r.shading,luma,exposure,r.masks,r.locks,r.accumulation[next],cb,r.linear],low)
-    u.passes.instability.run(encoder,[exposure,r.masks,motion,r.history[current],luma,r.history[next],r.scratch,cb,r.linear],low)
+        reactive,composition,r.accumulation[current],r.shading,luma,exposure,r.masks,r.locks,r.accumulation[next],cb,r.linear],low)?
+    u.passes.instability.run(encoder,[exposure,r.masks,motion,r.history[current],luma,r.history[next],r.scratch,cb,r.linear],low)?
     let mv = if flags & ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS != 0 { d.motion_vectors } else { motion }
     if d.enable_sharpening {
         u.passes.sharpen.run(encoder,[exposure,r.masks,mv,r.color[current],r.far_mip,r.scratch,d.color,
-            r.color[next],r.locks,cb,r.linear],high)
-        u.passes.rcas.run(encoder,[exposure,r.color[next],d.output,r.rcas],[(output[0]+15)/16,(output[1]+15)/16])
+            r.color[next],r.locks,cb,r.linear],high)?
+        u.passes.rcas.run(encoder,[exposure,r.color[next],d.output,r.rcas],[(output[0]+15)/16,(output[1]+15)/16])?
     } else {
         u.passes.accumulate.run(encoder,[exposure,r.masks,mv,r.color[current],r.far_mip,r.scratch,d.color,
-            r.color[next],d.output,r.locks,cb,r.linear],high)
+            r.color[next],d.output,r.locks,cb,r.linear],high)?
     }
     if d.flags.bits & DRAW_DEBUG_VIEW != 0 {
-        u.passes.debug.run(encoder,[r.masks,motion,shared.dilated_depth,r.color[current],d.output,cb,r.linear],high)
+        u.passes.debug.run(encoder,[r.masks,motion,shared.dilated_depth,r.color[current],d.output,cb,r.linear],high)?
     }
     u.resource_frame_index = next
+}
+
+// Only the encoder writes temporal images on a continuous frame. A caller
+// discarding that encoder must rewind the CPU constants and image parity too.
+// Reset dispatches also write frame info on the queue, so stage those on a
+// fresh context when the old history may still be needed.
+pub struct DispatchHistory {
+    priv constants: Fsr3UpscalerConstants, priv index: u64, priv exposure: f32, priv first: bool
+}
+pub fn Upscaler.history(u: Upscaler) -> DispatchHistory {
+    DispatchHistory {constants:u.constants.clone(),index:u.resource_frame_index,exposure:u.pre_exposure,first:u.first}
+}
+pub fn Upscaler.restore(mut u: Upscaler, move h: DispatchHistory) needs { sgl.gpu.Driver } {
+    u.resource_frame_index = h.index
+    u.pre_exposure = h.exposure
+    u.first = h.first
+    u.constants = move h.constants
+    u.passes.transfer.forget()
+    if std.mem.replace(mut u.passes.clear_depth,.None) is .Some(clear) {
+        clear.forget()
+        u.passes.clear_depth = .Some(move clear)
+    }
+    u.passes.prepare.forget()
+    u.passes.reactivity.forget()
+    u.passes.instability.forget()
+    u.passes.pyramid.forget()
+    u.passes.accumulate.forget()
+    u.passes.sharpen.forget()
+    u.passes.rcas.forget()
+    u.passes.debug.forget()
 }

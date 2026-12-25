@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Writes of a fixed multiplier are immediate queue operations. Keep those
+// away from the last submitted view. Adaptation itself is encoder-ordered.
+pub struct ExposureStage {
+    priv owned: Handles = Handles {}, priv programs: StagePrograms = StagePrograms {},
+    priv values: [ViewTarget;2] = [ViewTarget {};2], priv current: u64 = 0,
+    priv uniform: u64 = 0, priv correction: u64 = 0, priv histogram: u64 = 0, priv mask: ViewTarget = ViewTarget {},
+    priv automatic: bool = false, priv pending: Option<bool> = .None
+}
+pub fn ExposureStage.new(gpu: UploadContext) -> ExposureStage needs { sgl.gpu.Driver } fails { SceneError } {
+    let s = ExposureStage {}
+    errdefer s.owned.release()
+    for i in 0..2 {
+        s.values[i] = s.owned.frame_target(gpu,[1;2],.R32Float,15)?
+        sgl.gpu.Driver.write_texture(gpu.queue,s.values[i].texture,0,0,0,1,1,4,float_words([1.0]))
+    }
+    move s
+}
+pub fn ExposureStage.output(s: ExposureStage) -> ViewTarget {
+    s.values[if s.pending.is_some() {1-s.current} else {s.current}]
+}
+pub fn ExposureStage.prepare_fixed(mut s: ExposureStage, gpu: UploadContext, e: Exposure) -> ViewTarget needs { sgl.gpu.Driver } {
+    if e.automatic.is_none() {
+        let target = s.values[1-s.current]
+        sgl.gpu.Driver.write_texture(gpu.queue,target.texture,0,0,0,1,1,4,float_words([std.f32.pow(2.0,e.stops)]))
+        s.pending = .Some(false)
+    }
+    s.output()
+}
+fn exposure_speed(v: f32, fallback: f32) -> f32 { if v.is_finite() && v >= 0.0 {v} else {fallback} }
+fn exposure_bytes(a: AutoExposure, stops: f32, ms: f32, reset: bool) -> Vec<u8> {
+    let valid = a.correction_min.is_finite() && a.correction_max.is_finite() && a.correction_min <= a.correction_max
+    let bytes = float_words([-8.0,0.0625,16.0,0.1,0.9,exposure_speed(a.speed_brighten,3.0),exposure_speed(a.speed_darken,1.0),1.5,
+        if valid {a.correction_min} else {std.f32.MIN},if valid {a.correction_max} else {std.f32.MAX},
+        std.num.min(std.f32.MAX,std.num.max(0.0f32,ms/1000.0)),stops])
+    bytes.push_u32_le(flag(reset,1))
+    bytes.push_u32_le(a.compensation.points().len().to_u32())
+    write_floats(mut bytes,[std.f32.pow(2.0,stops),0.00390625])
+    for p in a.compensation.points() { write_floats(mut bytes,p) }
+    bytes.resize_u8(128,0)
+    move bytes
+}
+pub fn ExposureStage.encode(mut s: ExposureStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, e: Exposure, ms: f32, valid: bool) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
+    let target = s.values[1-s.current]
+    let .Some(a) = e.automatic else {
+        if s.pending is .Some(false) { return s.output() }
+        return s.prepare_fixed(gpu,e)
+    }
+    frame_extent(gpu.device,frame.size)?
+    if s.uniform == 0 {
+        let h = Handles {}
+        errdefer h.release()
+        let histogram = h.stage_buffer(gpu.device,256,128)?
+        let correction = h.stage_buffer(gpu.device,4,128)?
+        let mask = h.frame_target(gpu,[16;2],.R8Unorm,6)?
+        s.uniform = h.stage_buffer(gpu.device,128,72)?
+        s.mask = mask; s.histogram = histogram; s.correction = correction
+        for item in h.entries { s.owned.entries.push(item) }
+    }
+    let weights = Vec.new<u8>()
+    for row in a.metering_mask.weights { for w in row { weights.push(w) } }
+    sgl.gpu.Driver.write_texture(gpu.queue,s.mask.texture,0,0,0,16,16,16,weights)
+    sgl.gpu.Driver.write(gpu.queue,s.uniform,exposure_bytes(a,e.stops,ms,!valid || !s.automatic))
+    let bindings = [input_binding(0,1,s.uniform),input_binding(1,10,frame.view_id),input_binding(2,10,s.mask.view_id),
+        input_binding(3,8,s.histogram),input_binding(4,8,s.correction),output_binding(5,13,10,target.view_id)]
+    let groups = ComputeGroups {encoder}
+    let pass = groups.group(0,0)?
+    defer groups.finish()
+    errdefer s.programs.forget()
+    s.programs.run(gpu.device,pass,.Exposure,"compute_histogram",bindings,view_grid(frame.size,64))?
+    s.programs.run(gpu.device,pass,.Exposure,"compute_average",bindings,[1,1])?
+    s.pending = .Some(true)
+    target
+}
+pub fn ExposureStage.settle(mut s: ExposureStage, submitted: bool) needs { sgl.gpu.Driver } {
+    if submitted && s.pending is .Some(auto) { s.automatic = auto; s.current = 1-s.current }
+    if !submitted { s.programs.forget() }
+    s.pending = .None
+}
+pub fn ExposureStage.release(mut s: ExposureStage) needs { sgl.gpu.Driver } { s.programs.release(); s.owned.release() }

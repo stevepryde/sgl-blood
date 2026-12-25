@@ -1,0 +1,1530 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// stages/post/inputs.wgsl
+priv const STAGE_POST_INPUTS: str = r#"// What every post pass binds as group 0, and their full-screen vertex.
+struct Output {
+ @builtin(position) position:vec4<f32>,
+ @location(0) uv:vec2<f32>,
+}
+// What the tone map's read of the scene mixes bloom in by (tone_map.wgsl
+// hdr_scene), and local exposure's build alike: Bevy's blend constant of
+// its last upsample, the share of the completed scene the bloom replaces,
+// 0 in a frame without bloom.
+struct BloomSettings {
+ composite_blend:f32,
+}
+@group(0) @binding(0) var scene:texture_2d<f32>;
+@group(0) @binding(1) var bloom:texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler:sampler;
+@group(0) @binding(3) var<uniform> bloom_settings:BloomSettings;
+@vertex fn vs(@builtin(vertex_index) id:u32)->Output {
+ let p=fullscreen_corner(id);
+ var o:Output;
+ o.position=fullscreen_position(p);
+ o.uv=vec2(p.x,1.-p.y);
+ return o;
+}
+"#
+
+// stages/post/bloom_tent.wgsl
+priv const STAGE_BLOOM_TENT: str = r#"// Bloom's upsample filter, which the chain's upsamples (bloom.wgsl), the
+// tone map's composite (tone_map.wgsl) and local exposure's build
+// (local_exposure_passes.wgsl) share. Ports Bevy 9d12036
+// crates/bevy_post_process/src/bloom/bloom.wesl sample_input_3x3_tent,
+// MIT OR Apache-2.0 (src/LICENSE-bevy.txt). Changes: the input and its
+// linear sampler are parameters, sampled at level 0; the separable 3x3 tent
+// over ClampToEdge bilinear taps is evaluated via algebraically equivalent
+// phase-dependent 4-tap grouped bilinear sampling (2.25x fewer fetches;
+// matches exact real arithmetic everywhere and stays within hardware 8-bit
+// subtexel filter quantization on GPU samplers).
+
+// [COD] slide 162, algebraically grouped to four bilinear fetches.
+fn sample_input_3x3_tent(input_texture:texture_2d<f32>,input_sampler:sampler,uv:vec2<f32>)->vec3<f32> {
+ let size=vec2<f32>(textureDimensions(input_texture));
+ let pos=uv*size-0.5;
+ let base=floor(pos);
+ let s=pos-base;
+ // In 1D, 0.25*T(u-1/N) + 0.5*T(u) + 0.25*T(u+1/N) expands over texels
+ // (i-1, i, i+1, i+2) with weights (0.25-0.25s, 0.5-0.25s, 0.25+0.25s, 0.25s).
+ // Grouping (i-1, i) and (i+1, i+2) preserves ClampToEdge borders identically.
+ let w0=0.75-0.5*s;
+ let w1=1.0-w0;
+ let u0=(base-0.5+(0.5-0.25*s)/w0)/size;
+ let u1=(base+1.5+(0.25*s)/w1)/size;
+ let t00=textureSampleLevel(input_texture,input_sampler,vec2(u0.x,u0.y),0.).rgb;
+ let t10=textureSampleLevel(input_texture,input_sampler,vec2(u1.x,u0.y),0.).rgb;
+ let t01=textureSampleLevel(input_texture,input_sampler,vec2(u0.x,u1.y),0.).rgb;
+ let t11=textureSampleLevel(input_texture,input_sampler,vec2(u1.x,u1.y),0.).rgb;
+ return (t00*w0.x+t10*w1.x)*w0.y+(t01*w0.x+t11*w1.x)*w1.y;
+}
+"#
+
+// stages/post/bloom.wgsl
+priv const STAGE_BLOOM: str = r#"// Bloom. Ports Bevy 9d12036 crates/bevy_post_process/src/bloom/bloom.wesl
+// (sample_input_13_tap at uniform scale, downsample_first, downsample,
+// upsample; its sample_input_3x3_tent is bloom_tent.wgsl), MIT OR Apache-2.0
+// (src/LICENSE-bevy.txt): its energy-conserving form, without the threshold
+// prefilter, over the whole target. References: Jimenez, "Next Generation
+// Post Processing in Call of Duty: Advanced Warfare" (SIGGRAPH 2014), and
+// LearnOpenGL's "Physically Based Bloom". Changes: the input is a
+// parameter, sampled at level 0; luminance is the shared Rec. 709
+// `luminance`; the first downsample's Karis average is a weighted average,
+// the blocks by their weights over the weights' sum, each weight Karis's of
+// its block's mean (karis_block, D-113), where Bevy weighs each block's
+// share of the filter and divides by nothing, so a bright frame lost its
+// light; its weights and the first downsample's floor take the scene in
+// the frame's exposed light, the exposure the tone map applies
+// (`exposure`), where Bevy's take the light its camera has exposed; the
+// first downsample writes no more than the chain's formats hold
+// (BLOOM_MAX); the last upsample, of mip 0 into the completed scene, is
+// the tone map's own read of the scene (tone_map.wgsl hdr_scene, by
+// `bloom_settings.composite_blend`), not a pass into a target of its own
+// (D-175); the completed scene is read within the bound the passes after
+// composition read it within (bounded_filter and finite_filtered,
+// shading/scene_color_filter.wgsl), where a texel of +infinity would make
+// the Karis average NaN.
+
+// The frame's exposure multiplier (`stages::exposure`), which the first
+// downsample alone reads.
+@group(1) @binding(0) var exposure:texture_2d<f32>;
+// The first downsample's floor, in exposed light (Bevy's).
+const BLOOM_FLOOR:f32=.0001;
+// The most the first downsample writes: Rg11b10Ufloat's largest finite blue,
+// (1 + 31/32) × 2^15, the least of the chain formats' ranges, so the chain
+// is finite on a backend that rounds a write past a format's range to
+// infinity (#464), which an upsample's blend would make NaN.
+const BLOOM_MAX:f32=64512.;
+// The exposures the first downsample takes the frame's within: outside
+// them the floor is past the chain's range either way, and a frame so
+// exposed shows nothing but black or white. Within them the weights and
+// the floor are finite and positive.
+const BLOOM_EXPOSURE_MIN:f32=BLOOM_FLOOR/BLOOM_MAX;
+const BLOOM_EXPOSURE_MAX:f32=BLOOM_MAX/BLOOM_FLOOR;
+// A block of the first downsample, the sum of its four samples, as its mean
+// by Karis's weight ("Tone mapping", Graphic Rants, 2013), 1 / (1 + luma)
+// of the mean's luminance in exposed light, with the weight in w. Blocks
+// summed by the filter's weights and divided by their w are Karis's
+// weighted average, as Filament ef1a133 normalises its own
+// (bloomDownsample2x.mat): a block far brighter than the others counts for
+// little, and equal blocks give themselves.
+fn karis_block(sum:vec3<f32>,exposed:f32)->vec4<f32> {
+ let mean=sum*.25;
+ return vec4(mean,1.)/(1.+max(luminance(mean),0.)*exposed);
+}
+// A tap of sample_input_13_tap: `sampled`, the linear sampler's filter at
+// `uv`, `offset` texels across; or, where `bounded`, the same filter
+// through bounded_filter (shading/scene_color_filter.wgsl).
+fn bloom_tap(input_texture:texture_2d<f32>,sampled:vec4<f32>,uv:vec2<f32>,offset:vec2<i32>,bounded:bool)->vec3<f32> {
+ if bounded {
+  return bounded_filter(input_texture,uv,offset).rgb;
+ }
+ return sampled.rgb;
+}
+// [COD] slide 153, each tap bounded where `bounded`; where
+// `first_downsample`, with the Karis average (slide 168) at the exposure
+// `exposed`, which no other downsample reads.
+fn sample_input_13_tap(input_texture:texture_2d<f32>,uv:vec2<f32>,first_downsample:bool,exposed:f32,bounded:bool)->vec3<f32> {
+ let a=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(-2,2)),uv,vec2<i32>(-2,2),bounded);
+ let b=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(0,2)),uv,vec2<i32>(0,2),bounded);
+ let c=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(2,2)),uv,vec2<i32>(2,2),bounded);
+ let d=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(-2,0)),uv,vec2<i32>(-2,0),bounded);
+ let e=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.),uv,vec2(0),bounded);
+ let f=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(2,0)),uv,vec2<i32>(2,0),bounded);
+ let g=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(-2,-2)),uv,vec2<i32>(-2,-2),bounded);
+ let h=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(0,-2)),uv,vec2<i32>(0,-2),bounded);
+ let i=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(2,-2)),uv,vec2<i32>(2,-2),bounded);
+ let j=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(-1,1)),uv,vec2<i32>(-1,1),bounded);
+ let k=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(1,1)),uv,vec2<i32>(1,1),bounded);
+ let l=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(-1,-1)),uv,vec2<i32>(-1,-1),bounded);
+ let m=bloom_tap(input_texture,textureSampleLevel(input_texture,linear_sampler,uv,0.,vec2<i32>(1,-1)),uv,vec2<i32>(1,-1),bounded);
+ if first_downsample {
+  // A weighted average of the groups against fireflies.
+  let group0=karis_block(a+b+d+e,exposed);
+  let group1=karis_block(b+c+e+f,exposed);
+  let group2=karis_block(d+e+g+h,exposed);
+  let group3=karis_block(e+f+h+i,exposed);
+  let group4=karis_block(j+k+l+m,exposed);
+  let average=(group0+group1+group2+group3)*.125+group4*.5;
+  return average.rgb/average.w;
+ }
+ var sample=(a+c+g+i)*.03125;
+ sample+=(b+d+f+h)*.0625;
+ sample+=(e+j+k+l+m)*.125;
+ return sample;
+}
+// The completed scene into mip 0.
+@fragment fn downsample_first(i:Output)->@location(0) vec4<f32> {
+ let exposed=clamp(textureLoad(exposure,vec2(0),0).r,BLOOM_EXPOSURE_MIN,BLOOM_EXPOSURE_MAX);
+ var sample=sample_input_13_tap(scene,i.uv,true,exposed,false);
+ // Only an infinite or NaN texel under a tap makes it non-finite (the Karis
+ // average of infinity is NaN); then every tap is taken again bounded, so a
+ // finite scene costs one test a pixel. A NaN texel, outside the scene
+ // colour contract (shading/scene_color.wgsl), may stay NaN.
+ if !all_finite(vec4(sample,1.)) {
+  sample=sample_input_13_tap(scene,i.uv,true,exposed,true);
+ }
+ // The floor, in exposed light, keeps zeros from spreading black boxes
+ // through the chain, and the most its formats hold keeps it finite.
+ sample=min(max(sample,vec3(BLOOM_FLOOR/exposed)),vec3(BLOOM_MAX));
+ return vec4(sample,1.);
+}
+// Mip n - 1 into mip n.
+@fragment fn downsample(i:Output)->@location(0) vec4<f32> {
+ return vec4(sample_input_13_tap(scene,i.uv,false,0.,false),1.);
+}
+// Mip n into mip n - 1, blended by the pass's constant.
+@fragment fn upsample(i:Output)->@location(0) vec4<f32> {
+ return vec4(sample_input_3x3_tent(scene,linear_sampler,i.uv),1.);
+}
+"#
+
+// stages/post/fsr1.wgsl
+priv const STAGE_FSR1: str = r#"// AMD FidelityFX SDK 1.1.4, revision c6efa6bf7f2027b3ec94f28578bb5965eabb9e55.
+// Port of gpu/fsr1/ffx_fsr1.h: fsrEasuSetFloat, fsrEasuTapFloat,
+// ffxFsrEasuFloat and FsrRcasF. Copyright (C) 2024 Advanced Micro Devices, Inc.
+// MIT, see ../../LICENSE-amd-fidelityfx.txt. Godot b130438's
+// effects/fsr_upscale.glsl supplies the reference EASU -> RCAS schedule.
+// Portable f32 fragment passes, no optional device features. Explicit
+// clamped loads replace gathers. AMD's bit reciprocal approximations
+// are retained; a zero gradient remains finite. EASU (fsr1_easu_at) returns
+// gamma 2 as AMD requires perceptual colour; RCAS takes gamma-2 taps. Post's
+// final pass (tone_map.wgsl) decodes EASU's colour where nothing sharpens
+// it, and else loads, sharpens and decodes the gamma-2 image EASU wrote.
+// Each fragment reads the scene's size once (`last`), not once a tap.
+// ffx_core_gpu_common.h scalar approximation helpers, kept bit-for-bit.
+fn fsr1_rcp(value:f32)->f32 {
+ return bitcast<f32>(0x7ef07ebbu-bitcast<u32>(value));
+}
+fn fsr1_rcp_medium(value:f32)->f32 {
+ let b=bitcast<f32>(0x7ef19fffu-bitcast<u32>(value));
+ return b*(-b*value+2.);
+}
+fn fsr1_rsqrt(value:f32)->f32 {
+ return bitcast<f32>(0x5f347d74u-(bitcast<u32>(value)>>1u));
+}
+// The scene's last texel, which loads clamp to.
+fn fsr1_last()->vec2<i32> {
+ return vec2<i32>(textureDimensions(scene))-vec2(1);
+}
+fn fsr1_load_linear(p:vec2<i32>,last:vec2<i32>)->vec3<f32> {
+ return textureLoad(scene,clamp(p,vec2(0),last),0).rgb;
+}
+// Linear 0..1 colour in FSR1's gamma-2 form.
+fn fsr1_encode(c:vec3<f32>)->vec3<f32> {
+ return sqrt(clamp(c,vec3(0.),vec3(1.)));
+}
+fn fsr1_load(p:vec2<i32>,last:vec2<i32>)->vec3<f32> {
+ return fsr1_encode(fsr1_load_linear(p,last));
+}
+fn fsr1_luma(c:vec3<f32>)->f32 {
+ return c.b*.5+(c.r*.5+c.g);
+}
+// fsrEasuSetFloat, bilinear weight supplied by the caller.
+fn fsr1_edge(w:f32,a:f32,b:f32,c:f32,d:f32,e:f32)->vec3<f32> {
+ let dir=vec2(d-b,e-a);
+ let magnitude=max(vec2(abs(d-c),abs(e-c)),vec2(abs(c-b),abs(c-a)));
+ let len=clamp(abs(dir)*vec2(fsr1_rcp(magnitude.x),fsr1_rcp(magnitude.y)),vec2(0.),vec2(1.));
+ return vec3(dir*w,dot(len,len)*w);
+}
+// fsrEasuTapFloat. RGB weighted colour and weight are accumulated together.
+fn fsr1_tap(off:vec2<f32>,dir:vec2<f32>,len:vec2<f32>,lob:f32,clp:f32,c:vec3<f32>)->vec4<f32> {
+ let v=vec2(dot(off,dir),dot(off,vec2(-dir.y,dir.x)))*len;
+ let d2=min(dot(v,v),clp);
+ let weight_b=(2./5.)*d2-1.;
+ let weight_a=lob*d2-1.;
+ let weight=((25./16.)*weight_b*weight_b-(25./16.-1.))*weight_a*weight_a;
+ return vec4(c*weight,weight);
+}
+// EASU's gamma-2 colour at `uv`, an output pixel's centre over the output
+// size. FsrEasuCon for a whole input texture.
+fn fsr1_easu_at(uv:vec2<f32>)->vec3<f32> {
+ let size=vec2<i32>(textureDimensions(scene));
+ let last=size-vec2(1);
+ let position=uv*vec2<f32>(size)-.5;
+ let fp=vec2<i32>(floor(position));
+ let pp=fract(position);
+ let b=fsr1_load(fp+vec2(0,-1),last);
+ let bL=fsr1_luma(b);
+ let c=fsr1_load(fp+vec2(1,-1),last);
+ let cL=fsr1_luma(c);
+ let i=fsr1_load(fp+vec2(-1,1),last);
+ let iL=fsr1_luma(i);
+ let j=fsr1_load(fp+vec2(0,1),last);
+ let jL=fsr1_luma(j);
+ let f=fsr1_load(fp+vec2(0,0),last);
+ let fL=fsr1_luma(f);
+ let e=fsr1_load(fp+vec2(-1,0),last);
+ let eL=fsr1_luma(e);
+ let k=fsr1_load(fp+vec2(1,1),last);
+ let kL=fsr1_luma(k);
+ let l=fsr1_load(fp+vec2(2,1),last);
+ let lL=fsr1_luma(l);
+ let h=fsr1_load(fp+vec2(2,0),last);
+ let hL=fsr1_luma(h);
+ let g=fsr1_load(fp+vec2(1,0),last);
+ let gL=fsr1_luma(g);
+ let o=fsr1_load(fp+vec2(1,2),last);
+ let oL=fsr1_luma(o);
+ let n=fsr1_load(fp+vec2(0,2),last);
+ let nL=fsr1_luma(n);
+ let edge=fsr1_edge((1.-pp.x)*(1.-pp.y),bL,eL,fL,gL,jL)
+          +fsr1_edge(pp.x*(1.-pp.y),cL,fL,gL,hL,kL)
+          +fsr1_edge((1.-pp.x)*pp.y,fL,iL,jL,kL,nL)
+          +fsr1_edge(pp.x*pp.y,gL,jL,kL,lL,oL);
+ var dir=edge.xy;
+ let dir_r=dot(dir,dir);
+ if dir_r<1./32768. {
+  dir=vec2(1.,dir.y);
+ } else {
+  dir*=fsr1_rsqrt(dir_r);
+ }
+ let len=(edge.z*.5)*(edge.z*.5);
+ let stretch=dot(dir,dir)*fsr1_rcp(max(abs(dir.x),abs(dir.y)));
+ let len2=vec2(1.+(stretch-1.)*len,1.-.5*len);
+ let lob=.5+((1./4.-.04)-.5)*len;
+ let clp=fsr1_rcp(lob);
+ let min4=min(min(f,g),min(j,k));
+ let max4=max(max(f,g),max(j,k));
+ var accumulated=vec4(0.);
+ accumulated+=fsr1_tap(vec2(0.,-1.)-pp,dir,len2,lob,clp,b);
+ accumulated+=fsr1_tap(vec2(1.,-1.)-pp,dir,len2,lob,clp,c);
+ accumulated+=fsr1_tap(vec2(-1.,1.)-pp,dir,len2,lob,clp,i);
+ accumulated+=fsr1_tap(vec2(0.,1.)-pp,dir,len2,lob,clp,j);
+ accumulated+=fsr1_tap(vec2(0.,0.)-pp,dir,len2,lob,clp,f);
+ accumulated+=fsr1_tap(vec2(-1.,0.)-pp,dir,len2,lob,clp,e);
+ accumulated+=fsr1_tap(vec2(1.,1.)-pp,dir,len2,lob,clp,k);
+ accumulated+=fsr1_tap(vec2(2.,1.)-pp,dir,len2,lob,clp,l);
+ accumulated+=fsr1_tap(vec2(2.,0.)-pp,dir,len2,lob,clp,h);
+ accumulated+=fsr1_tap(vec2(1.,0.)-pp,dir,len2,lob,clp,g);
+ accumulated+=fsr1_tap(vec2(1.,2.)-pp,dir,len2,lob,clp,o);
+ accumulated+=fsr1_tap(vec2(0.,2.)-pp,dir,len2,lob,clp,n);
+ return clamp(accumulated.rgb/accumulated.a,min4,max4);
+}
+// EASU into the gamma-2 target RCAS then sharpens.
+@fragment fn fsr1_easu(vertex:Output)->@location(0) vec4<f32> {
+ return vec4(fsr1_easu_at(vertex.uv),1.);
+}
+// FsrRcasF with FSR_RCAS_DENOISE, as AMD's FSR2 and FSR3 define it for the
+// RCAS that post's replaces (D-61, D-127): the five taps b (above), d
+// (left), e (centre), f (right) and h (below), in gamma 2 (perceptual 0..1,
+// as FSR1 requires of its input), sharpened at `strength`, FsrRcasCon's
+// exp2(-stops). The lobe is halved where the centre stands alone against its
+// ring, a 1-pixel spike, and kept whole on an edge or a gradient. A ring
+// and centre of one luma give 0 times AMD's medium reciprocal of 0, which
+// is finite (about 3.2e38), so the lobe stays whole. The result is gamma 2.
+fn fsr1_rcas(b:vec3<f32>,d:vec3<f32>,e:vec3<f32>,f:vec3<f32>,h:vec3<f32>,strength:f32)->vec3<f32> {
+ // Luma times 2.
+ let bL=fsr1_luma(b);
+ let dL=fsr1_luma(d);
+ let eL=fsr1_luma(e);
+ let fL=fsr1_luma(f);
+ let hL=fsr1_luma(h);
+ // Noise detection.
+ let range=max(max(max(bL,dL),max(eL,fL)),hL)-min(min(min(bL,dL),min(eL,fL)),hL);
+ let nz=clamp(abs(.25*bL+.25*dL+.25*fL+.25*hL-eL)*fsr1_rcp_medium(range),0.,1.);
+ let mn4=min(min(b,d),min(f,h));
+ let mx4=max(max(b,d),max(f,h));
+ // At a flat black/white channel the unconstrained limiter is zero.
+ let hit_min=mn4/select(vec3(1.),4.*mx4,mx4>vec3(0.));
+ let hit_max=(vec3(1.)-mx4)/select(vec3(-1.),4.*mn4-4.,mn4<vec3(1.));
+ let lobes=max(-hit_min,hit_max);
+ let lobe=max(-(.25-1./16.),min(max(max(lobes.r,lobes.g),lobes.b),0.))*strength*(-.5*nz+1.);
+ return clamp((lobe*b+lobe*d+lobe*h+lobe*f+e)*fsr1_rcp_medium(4.*lobe+1.),vec3(0.),vec3(1.));
+}
+"#
+
+// stages/post/local_exposure.wgsl
+priv const STAGE_LOCAL_EXPOSURE: str = r#"// Local exposure (stages/post/local_exposure.rs): the constants its passes
+// and the tone map share, the log luminance they grid, and the tone map's
+// lookup. Built from Patry, "Real-Time Samurai Cinema" (SIGGRAPH 2021
+// Advances, slides 130-146), on Chen, Paris and Durand's bilateral grid
+// (SIGGRAPH 2007); no code is ported. The Rust owner of each constant is
+// local_exposure.rs, which the layout test ties to these twins.
+
+// Grid cells along the frame's longer side.
+const LOCAL_EXPOSURE_CELLS:u32=64u;
+// Slices spanning -RANGE..=RANGE stops, 4/3 stop apart.
+const LOCAL_EXPOSURE_SLICES:u32=13u;
+// The stops about middle grey the grid spans, auto exposure's range.
+const LOCAL_EXPOSURE_RANGE:f32=8.;
+// The pivot: middle grey after the frame's exposure.
+const LOCAL_EXPOSURE_MIDDLE_GREY:f32=.18;
+// Patry's blend: 40% bilateral, 60% wide Gaussian.
+const LOCAL_EXPOSURE_BILATERAL_SHARE:f32=.4;
+// Below this sampled grid weight the neighbourhood is empty and the base
+// is the Gaussian alone. A texel's own contribution keeps its own lookup
+// above it.
+const LOCAL_EXPOSURE_MIN_WEIGHT:f32=1e-4;
+
+// V: the exposed colour's log2 luminance in stops about middle grey, within
+// the grid's range.
+fn local_exposure_v(exposed:vec3<f32>)->f32 {
+ let stops=log2(max(luminance(exposed),exp2(-24.))/LOCAL_EXPOSURE_MIDDLE_GREY);
+ return clamp(stops,-LOCAL_EXPOSURE_RANGE,LOCAL_EXPOSURE_RANGE);
+}
+
+// V's position along the slices, 0 at -RANGE and SLICES - 1 at +RANGE.
+fn local_exposure_slice(v:f32)->f32 {
+ return (v+LOCAL_EXPOSURE_RANGE)*f32(LOCAL_EXPOSURE_SLICES-1u)/(2.*LOCAL_EXPOSURE_RANGE);
+}
+
+// `LocalExposureUniform`: the authored contrasts while the lookup runs.
+struct LocalExposure {
+ highlight_contrast:f32,
+ shadow_contrast:f32,
+ // 0 while local exposure is off: the tone map takes no sample.
+ enabled:u32,
+ _padding:u32,
+}
+
+// The multiplier local exposure applies to the exposed colour at `uv`:
+// 2^((c - 1) B), Patry's Io = c (B - M) + d (Ii - B) + M with d = 1 and
+// M = 0 in V. B is 40% the grid sliced at the pixel's own V (trilinear,
+// normalised by its weight; the grid holds V / RANGE) and 60% the
+// upsampled Gaussian base, or the Gaussian alone where the grid holds no
+// weight. c is the highlight contrast above middle grey, the shadow
+// contrast below.
+fn local_exposure_multiplier(
+ grid:texture_3d<f32>,
+ base:texture_2d<f32>,
+ linear:sampler,
+ uv:vec2<f32>,
+ exposed:vec3<f32>,
+ contrasts:LocalExposure,
+)->f32 {
+ let z=(local_exposure_slice(local_exposure_v(exposed))+.5)/f32(LOCAL_EXPOSURE_SLICES);
+ let cell=textureSampleLevel(grid,linear,vec3(uv,z),0.).rg;
+ let gaussian=textureSampleLevel(base,linear,uv,0.).r;
+ var b=gaussian;
+ if cell.y>=LOCAL_EXPOSURE_MIN_WEIGHT {
+  b=mix(gaussian,LOCAL_EXPOSURE_RANGE*cell.x/cell.y,LOCAL_EXPOSURE_BILATERAL_SHARE);
+ }
+ let c=select(contrasts.shadow_contrast,contrasts.highlight_contrast,b>0.);
+ return exp2((c-1.)*b);
+}
+"#
+
+// stages/post/local_exposure_passes.wgsl
+priv const STAGE_LOCAL_EXPOSURE_PASSES: str = r#"// Local exposure's passes (stages/post/local_exposure.rs), one compute pass
+// of dispatches: the bilateral grid and cell means built from the image the
+// tone map is about to read, the grid blurred along x, y and slice, the
+// means blurred by a wide Gaussian along x and y, and the blurred means
+// upsampled four times each way by a cubic B-spline. Patry (SIGGRAPH 2021
+// Advances, slides 130-146) and Chen, Paris and Durand (SIGGRAPH 2007,
+// sections 2.3 and 3); see local_exposure.wgsl.
+
+// The build reads the image and the frame's 1x1 exposure multiplier and
+// writes the grid's sums and the cells' mean V. The image is the completed
+// scene with the frame's bloom, as the tone map reads it (tone_map.wgsl
+// hdr_scene): mip 0 of bloom's chain through its tent, by the blend
+// `bloom::BloomSettings` holds, 0 in a frame without bloom.
+@group(0) @binding(0) var local_exposure_scene:texture_2d<f32>;
+@group(0) @binding(1) var local_exposure_exposure:texture_2d<f32>;
+@group(0) @binding(2) var local_exposure_grid_out:texture_storage_3d<rgba16float,write>;
+@group(0) @binding(3) var local_exposure_mean_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(9) var local_exposure_bloom:texture_2d<f32>;
+struct LocalExposureBloom {
+ composite_blend:f32,
+}
+@group(0) @binding(10) var<uniform> local_exposure_bloom_settings:LocalExposureBloom;
+// The grid blur reads one grid and writes the other.
+@group(0) @binding(4) var local_exposure_grid_in:texture_3d<f32>;
+@group(0) @binding(5) var local_exposure_grid_blurred:texture_storage_3d<rgba16float,write>;
+// The Gaussian and the upsample read one 2D image and write another; the
+// upsample filters it through an edge-clamping linear sampler, which the
+// build filters the bloom through.
+@group(0) @binding(6) var local_exposure_image_in:texture_2d<f32>;
+@group(0) @binding(7) var local_exposure_image_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(8) var local_exposure_linear:sampler;
+
+// The axis a blur pipeline runs along: 0 x, 1 y, 2 slice.
+override LOCAL_EXPOSURE_AXIS:u32=0u;
+
+// The build walks at most TILE_SIDE x TILE_SIDE texels of a cell, one
+// budget for both axes: a cell of a scene 8192 texels on its longer side
+// is 128 across, beyond any size WebGPU's default limits allow. A larger
+// cell is walked at a uniform stride, so the walk never grows. It also
+// keeps every per-slice sum within binary16 (at most 16384) and a lone
+// texel's weight far above binary16's smallest normal after the blur.
+const LOCAL_EXPOSURE_TILE_SIDE:u32=128u;
+// Chen's five-tap kernel an axis: the binomial 1 4 6 4 1 / 16, a variance
+// of one cell (one slice).
+const LOCAL_EXPOSURE_GRID_TAPS:i32=5;
+// The Gaussian of the cells' mean: Patry's radius of 13 cells, sigma a
+// third of it, 27 taps.
+const LOCAL_EXPOSURE_GAUSSIAN_RADIUS:i32=13;
+const LOCAL_EXPOSURE_GAUSSIAN_SIGMA:f32=13./3.;
+// Its weight at each distance from the centre, 0 to the radius:
+// exp(-d² / (2 sigma²)), evaluated when the shader is compiled.
+const LOCAL_EXPOSURE_GAUSSIAN_FALLOFF:f32=-1./(2.*LOCAL_EXPOSURE_GAUSSIAN_SIGMA*LOCAL_EXPOSURE_GAUSSIAN_SIGMA);
+const LOCAL_EXPOSURE_GAUSSIAN_WEIGHTS=array<f32,LOCAL_EXPOSURE_GAUSSIAN_RADIUS+1>(
+ exp(0.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(1.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(4.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(9.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(16.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(25.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(36.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(49.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(64.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(81.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(100.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(121.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),
+ exp(144.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF),exp(169.*LOCAL_EXPOSURE_GAUSSIAN_FALLOFF));
+// The upsample's factor each way.
+const LOCAL_EXPOSURE_UPSAMPLE:u32=4u;
+
+// The build's workgroup: BUILD_THREADS invocations share a cell, each
+// walking every BUILD_THREADS-th of its texels; their sums are added in a
+// tree of BUILD_STEPS halvings (local_exposure.rs gives the measurements).
+const LOCAL_EXPOSURE_BUILD_THREADS:u32=32u;
+const LOCAL_EXPOSURE_BUILD_STEPS:u32=5u;
+var<workgroup> local_exposure_partial_sums:array<vec2<f32>,LOCAL_EXPOSURE_BUILD_THREADS*LOCAL_EXPOSURE_SLICES>;
+var<workgroup> local_exposure_partial_totals:array<f32,LOCAL_EXPOSURE_BUILD_THREADS>;
+
+// One workgroup a cell: the cell's texels (every one, or a uniform stride
+// of them past TILE_SIDE) each add V / RANGE and 1, weighted linearly
+// between the two nearest slices and not at all in x or y (Patry, slide
+// 136), to the cell's slice sums, which are stored undivided as (sum of
+// w V / RANGE, sum of w). The cell's mean V is stored beside them. A cell
+// is the texels from floor(i size / cells) to floor((i + 1) size / cells),
+// at least one each way. The dispatch is one workgroup a cell exactly.
+@compute @workgroup_size(LOCAL_EXPOSURE_BUILD_THREADS,1,1)
+fn local_exposure_build(
+ @builtin(workgroup_id) cell:vec3<u32>,
+ @builtin(local_invocation_index) thread:u32,
+) {
+ let cells=textureDimensions(local_exposure_mean_out);
+ let size=textureDimensions(local_exposure_scene);
+ let start=cell.xy*size/cells;
+ let extent=max((cell.xy+1u)*size/cells-start,vec2(1u));
+ let stride=(extent+LOCAL_EXPOSURE_TILE_SIDE-1u)/LOCAL_EXPOSURE_TILE_SIDE;
+ let steps=(extent+stride-1u)/stride;
+ let count=steps.x*steps.y;
+ let exposure=textureLoad(local_exposure_exposure,vec2(0),0).r;
+ let blend=local_exposure_bloom_settings.composite_blend;
+ var sums:array<vec2<f32>,LOCAL_EXPOSURE_SLICES>;
+ var total=0.;
+ // The thread's texels, every BUILD_THREADS-th of the cell's in row
+ // order: texel k is step (k % steps.x, k / steps.x), walked by adding
+ // the stride's own remainder and quotient, one division a thread
+ // instead of one a texel.
+ var step=vec2(thread%steps.x,thread/steps.x);
+ let advance=vec2(LOCAL_EXPOSURE_BUILD_THREADS%steps.x,LOCAL_EXPOSURE_BUILD_THREADS/steps.x);
+ // At most TILE_SIDE x TILE_SIDE texels a cell, shared by the threads.
+ for (var i=0u;i<LOCAL_EXPOSURE_TILE_SIDE*LOCAL_EXPOSURE_TILE_SIDE/LOCAL_EXPOSURE_BUILD_THREADS;i++) {
+  if step.y>=steps.y {
+   break;
+  }
+  let p=start+step*stride;
+  step+=advance;
+  if step.x>=steps.x {
+   step-=vec2(steps.x,0u);
+   step.y+=1u;
+  }
+  var color=finite_scene_color(textureLoad(local_exposure_scene,p,0)).rgb;
+  if blend>0. {
+   let uv=(vec2<f32>(p)+.5)/vec2<f32>(size);
+   color=mix(color,sample_input_3x3_tent(local_exposure_bloom,local_exposure_linear,uv),blend);
+  }
+  let v=local_exposure_v(max(color,vec3(0.))*exposure);
+  let z=local_exposure_slice(v);
+  let lower=min(u32(z),LOCAL_EXPOSURE_SLICES-2u);
+  let upper_weight=z-f32(lower);
+  sums[lower]+=(1.-upper_weight)*vec2(v/LOCAL_EXPOSURE_RANGE,1.);
+  sums[lower+1u]+=upper_weight*vec2(v/LOCAL_EXPOSURE_RANGE,1.);
+  total+=v;
+ }
+ for (var s=0u;s<LOCAL_EXPOSURE_SLICES;s++) {
+  local_exposure_partial_sums[thread*LOCAL_EXPOSURE_SLICES+s]=sums[s];
+ }
+ local_exposure_partial_totals[thread]=total;
+ workgroupBarrier();
+ for (var level=0u;level<LOCAL_EXPOSURE_BUILD_STEPS;level++) {
+  let partner=LOCAL_EXPOSURE_BUILD_THREADS>>(level+1u);
+  if thread<partner {
+   for (var s=0u;s<LOCAL_EXPOSURE_SLICES;s++) {
+    local_exposure_partial_sums[thread*LOCAL_EXPOSURE_SLICES+s]+=
+     local_exposure_partial_sums[(thread+partner)*LOCAL_EXPOSURE_SLICES+s];
+   }
+   local_exposure_partial_totals[thread]+=local_exposure_partial_totals[thread+partner];
+  }
+  workgroupBarrier();
+ }
+ if thread==0u {
+  for (var s=0u;s<LOCAL_EXPOSURE_SLICES;s++) {
+   textureStore(local_exposure_grid_out,vec3(cell.xy,s),vec4(local_exposure_partial_sums[s],0.,0.));
+  }
+  textureStore(local_exposure_mean_out,cell.xy,vec4(local_exposure_partial_totals[0]/f32(count),0.,0.,0.));
+ }
+}
+
+// The unit step along LOCAL_EXPOSURE_AXIS.
+fn local_exposure_axis()->vec3<i32> {
+ return vec3(
+  i32(LOCAL_EXPOSURE_AXIS==0u),
+  i32(LOCAL_EXPOSURE_AXIS==1u),
+  i32(LOCAL_EXPOSURE_AXIS==2u));
+}
+
+// One axis of the grid's blur: the binomial kernel, the frame's edges
+// clamped in x and y. Past the end slices the grid holds nothing, since V
+// is clamped within the range, so the slice blur takes no tap there
+// (Chen's grid is zero where no texel lies) rather than repeating an end
+// slice, which would weigh its texels 11/16 at their own slice where the
+// kernel gives 6/16.
+@compute @workgroup_size(8,8,1)
+fn local_exposure_blur_grid(@builtin(global_invocation_id) id:vec3<u32>) {
+ let size=vec3<i32>(textureDimensions(local_exposure_grid_in));
+ let p=vec3<i32>(id);
+ if any(p>=size) {
+  return;
+ }
+ let weights=array<f32,LOCAL_EXPOSURE_GRID_TAPS>(1.,4.,6.,4.,1.);
+ var sum=vec4(0.);
+ for (var t=0;t<LOCAL_EXPOSURE_GRID_TAPS;t++) {
+  let q=p+(t-LOCAL_EXPOSURE_GRID_TAPS/2)*local_exposure_axis();
+  if q.z<0||q.z>=size.z {
+   continue;
+  }
+  sum+=weights[t]*textureLoad(local_exposure_grid_in,clamp(q,vec3(0),size-1),0);
+ }
+ textureStore(local_exposure_grid_blurred,id,sum/16.);
+}
+
+// One axis of the cells' mean's Gaussian, normalised, edges clamped.
+@compute @workgroup_size(8,8,1)
+fn local_exposure_gaussian(@builtin(global_invocation_id) id:vec3<u32>) {
+ let size=vec2<i32>(textureDimensions(local_exposure_image_in));
+ let p=vec2<i32>(id.xy);
+ if any(p>=size) {
+  return;
+ }
+ let axis=local_exposure_axis().xy;
+ var sum=0.;
+ var weights=0.;
+ for (var t=-LOCAL_EXPOSURE_GAUSSIAN_RADIUS;t<=LOCAL_EXPOSURE_GAUSSIAN_RADIUS;t++) {
+  let w=LOCAL_EXPOSURE_GAUSSIAN_WEIGHTS[abs(t)];
+  let q=clamp(p+t*axis,vec2(0),size-1);
+  sum+=w*textureLoad(local_exposure_image_in,q,0).r;
+  weights+=w;
+ }
+ textureStore(local_exposure_image_out,p,vec4(sum/weights,0.,0.,0.));
+}
+
+// The uniform cubic B-spline's weights at fraction f for the taps at
+// -1, 0, 1 and 2.
+fn local_exposure_spline(f:f32)->vec4<f32> {
+ let g=1.-f;
+ return vec4(
+  g*g*g,
+  3.*f*f*f-6.*f*f+4.,
+  -3.*f*f*f+3.*f*f+3.*f+1.,
+  f*f*f)/6.;
+}
+
+// The blurred means upsampled UPSAMPLE times each way by the cubic
+// B-spline (Patry, slide 140) in four linear samples, as Godot b130438's
+// texture2D_bicubic (servers/rendering/renderer_rd/shaders/effects/
+// tonemap.glsl, MIT, src/LICENSE-godot.txt) upsamples its glow, after Sigg
+// and Hadwiger (GPU Gems 2, chapter 20): along each axis, each pair of the
+// spline's four taps is one linear sample between them at the offset that
+// weighs them as the spline does (Godot's h0 and h1), scaled by their
+// summed weight (g0 and g1). The sampler clamps to the edge, as the taps
+// are clamped. Modified: translated to WGSL, the spline's weights taken
+// once a pixel, and positions in texels of the means.
+@compute @workgroup_size(8,8,1)
+fn local_exposure_upsample(@builtin(global_invocation_id) id:vec3<u32>) {
+ let out_size=textureDimensions(local_exposure_image_out);
+ if any(id.xy>=out_size) {
+  return;
+ }
+ let size=vec2<f32>(textureDimensions(local_exposure_image_in));
+ let position=(vec2<f32>(id.xy)+.5)/f32(LOCAL_EXPOSURE_UPSAMPLE)-.5;
+ let corner=floor(position);
+ let wx=local_exposure_spline(position.x-corner.x);
+ let wy=local_exposure_spline(position.y-corner.y);
+ // Each over 1/6 at any fraction, so the offsets are finite.
+ let g0=vec2(wx.x+wx.y,wy.x+wy.y);
+ let g1=vec2(wx.z+wx.w,wy.z+wy.w);
+ // The samples' positions as UV: texel centres lie at whole positions.
+ let p0=(corner-.5+vec2(wx.y,wy.y)/g0)/size;
+ let p1=(corner+1.5+vec2(wx.w,wy.w)/g1)/size;
+ let s00=textureSampleLevel(local_exposure_image_in,local_exposure_linear,p0,0.).r;
+ let s10=textureSampleLevel(local_exposure_image_in,local_exposure_linear,vec2(p1.x,p0.y),0.).r;
+ let s01=textureSampleLevel(local_exposure_image_in,local_exposure_linear,vec2(p0.x,p1.y),0.).r;
+ let s11=textureSampleLevel(local_exposure_image_in,local_exposure_linear,p1,0.).r;
+ let sum=g0.y*(g0.x*s00+g1.x*s10)+g1.y*(g0.x*s01+g1.x*s11);
+ textureStore(local_exposure_image_out,id.xy,vec4(sum,0.,0.,0.));
+}
+"#
+
+// stages/post/dither.wgsl
+priv const STAGE_POST_DITHER: str = r#"// The output's deband dither and transfer, which every pass that writes
+// the output shares: the tone map's final passes (tone_map.wgsl) and SMAA's
+// blend where it is the last pass (smaa/smaa.wgsl).
+//
+// Ports Bevy 9d12036's DebandDither::Enabled
+// (crates/bevy_core_pipeline/src/tonemapping.wesl screen_space_dither, after
+// Vlachos 2015, "Advanced VR Rendering", slide 49, and its use in
+// tonemapping/tonemapping_frag.wesl), MIT OR Apache-2.0
+// (src/LICENSE-bevy.txt). Changes: it dithers the output, not the
+// tone-mapped target, so diagnostics capture the undithered scene and the
+// copy from it dithers as the direct path does; and in the exact sRGB
+// encoding, not a 2.2 power (D-117), which for an attachment that encodes
+// sRGB itself is linear colour stepped by the encoding's own slope
+// (srgb_step, D-175).
+
+// Bevy's screen_space_dither: up to half an 8-bit step either way per
+// channel, from the output pixel's position.
+fn screen_space_dither(frag_coord:vec2<f32>)->vec3<f32> {
+ var dither=vec3(dot(vec2(171.,231.),frag_coord));
+ dither=fract(dither/vec3(103.,71.,97.));
+ return (dither-.5)/255.;
+}
+// Whether the output stores what is written, so its colour is written
+// sRGB-encoded (post::Output): a pipeline constant of the
+// pipelines that write the output.
+override OUTPUT_ENCODES_SRGB:bool=false;
+// How far linear `color` moves per unit of its sRGB encoding: the
+// derivative of the sRGB transfer function's decode (IEC 61966-2-1) at it,
+// 1 / 12.92 in the linear toe and (2.4 / 1.055) c^(1.4 / 2.4) above, since
+// the encoding there is 1.055 c^(1 / 2.4) - 0.055.
+fn srgb_step(color:vec3<f32>)->vec3<f32> {
+ return select(vec3(2.4/1.055)*pow(color,vec3(1.4/2.4)),vec3(1./12.92),color<=vec3(.0031308));
+}
+// Display-referred `color` as the output takes it, dithered at the output
+// pixel `frag_coord` as Bevy's tonemapping_frag.wesl does, against banding
+// where it quantizes to 8 bits: in the sRGB encoding written here where the
+// output stores what is written (OUTPUT_ENCODES_SRGB), as sgl-2d's blit
+// encodes for such a surface; else linear, moved by the dither's share of
+// the encoding's step there (srgb_step), which is the dither in the sRGB
+// encoding its attachment then performs: exactly in the toe, where the
+// encoding is linear, and within a hundredth of a code above it, half a
+// step's curvature. Bevy dithers in a 2.2 power approximation of the
+// encoding, a fifth to two thirds as far in the dark toe (D-117); encoding,
+// dithering and decoding here instead took two powers a channel where this
+// takes one (D-175).
+fn dither(color:vec3<f32>,frag_coord:vec2<f32>)->vec3<f32> {
+ let linear=max(color,vec3(0.));
+ let noise=screen_space_dither(frag_coord);
+ if OUTPUT_ENCODES_SRGB {
+  return linear_to_srgb(linear)+noise;
+ }
+ return max(linear+noise*srgb_step(linear),vec3(0.));
+}
+// Display-referred `color` written to the output pixel `frag_coord` as the
+// tone-mapped target's copy writes it: rounded through half floats as the
+// RGBA16F target holds them (within one 8-bit code of it; WGSL leaves the
+// conversion's rounding open), then dithered, without an otherwise
+// redundant full-resolution image.
+fn present_rounded(color:vec3<f32>,frag_coord:vec2<f32>)->vec4<f32> {
+ let rg=unpack2x16float(pack2x16float(color.rg));
+ let ba=unpack2x16float(pack2x16float(vec2(color.b,1.)));
+ return vec4(dither(vec3(rg,ba.x),frag_coord),ba.y);
+}
+"#
+
+// stages/post/tone_map.wgsl
+priv const STAGE_TONE_MAP: str = r#"// Tone mapping: the frame's exposure, Bevy's colour grading and the selected
+// display transform, from the HDR scene to display-referred linear colour, dithered as it
+// is written to the output. Where SMAA runs, the scene is tone mapped at the
+// scene size first, SMAA antialiases that, and the result is resampled to
+// the output and dithered, as Godot and Bevy run SMAA after tone mapping
+// and before upscaling. Where sharpening is in effect, the final pass, which
+// writes the output transfer and dither, runs AMD's RCAS (fsr1.wgsl) over
+// the display-referred image at the output size first; where spatial
+// upscaling runs unsharpened, it runs EASU (fsr1.wgsl) itself.
+//
+// Colour grading ports Bevy 9d12036
+// crates/bevy_core_pipeline/src/tonemapping.wesl (LEVEL_MARGIN,
+// saturation, sectional_color_grading and tone_mapping's
+// grading), crates/bevy_render/src/color_operations.wesl (rgb_to_hsv,
+// hsv_to_rgb) and crates/bevy_render/src/maths.wesl (powsafe), MIT OR
+// Apache-2.0 (src/LICENSE-bevy.txt). Changes: the frame's one exposure
+// multiplies the scene first and grading has none of its own; the white
+// balance always runs; rgb_to_hsv gives grey a hue of 0 instead of dividing
+// by its zero chroma; a negative hue remainder is shifted into [0, 2π),
+// hsv_to_rgb's input range, instead of retaining Bevy's signed remainder;
+// the dark crossfade's residual weights shadows, fixing Bevy 9d12036's
+// highlights residual (sectional_color_grading, line 306); the crossfades
+// narrow to meet where the midtone range is narrower than both, where
+// Bevy's overlap and jump; and the graded colour is held within the
+// scene's bound, as a section's ASC CDL can overflow it.
+//
+// AgX ports Filament ef1a133 filament/src/ToneMapper.cpp (AgxToneMapper with
+// its looks, agxLook) as filament/src/details/ColorGrading.cpp applies a
+// custom ToneMapper on its non-FILMIC path: from sRGB to Rec. 2020 primaries
+// (selectColorGradingTransformIn, 743-755, with filament/src/ColorSpaceUtils.h),
+// the tone mapper, back to sRGB and saturated (hdrColorAt, 1068-1088);
+// Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL; the colour space
+// matrices and AgXOutsetMatrix (the inverse of AgXOutsetMatrixInv) are
+// evaluated; the looks' zero CDL offset is left out; a look saturates about
+// the luminance after its slope and power (agx_look, D-117).
+//
+// The output's deband dither and transfer are dither.wgsl's.
+struct ColorGrading {
+ balance:mat3x3<f32>,
+ saturation:vec3<f32>,
+ contrast:vec3<f32>,
+ gamma:vec3<f32>,
+ gain:vec3<f32>,
+ lift:vec3<f32>,
+ midtone_range:vec2<f32>,
+ hue:f32,
+ post_saturation:f32,
+ // TONE_KHRONOS_NEUTRAL, TONE_ACES_FILMIC or an AGX_LOOK value.
+ tone_mapping:u32,
+ // Nonzero where the three sections grade nothing
+ // (ColorGradingUniform::new): sectional_color_grading is then the
+ // identity and runs none of its arithmetic.
+ neutral:u32,
+}
+// The frame's exposure multiplier (`stages::exposure`).
+@group(1) @binding(0) var exposure:texture_2d<f32>;
+@group(1) @binding(1) var<uniform> grading:ColorGrading;
+// Local exposure's blurred grid and upsampled base (`local_exposure.wgsl`),
+// 1-texel placeholders while it is off, and whether it is on.
+@group(1) @binding(3) var local_exposure_grid:texture_3d<f32>;
+@group(1) @binding(4) var local_exposure_base:texture_2d<f32>;
+@group(1) @binding(5) var<uniform> local_exposure:LocalExposure;
+const FRAC_PI_3:f32=1.0471975512;
+const PI_2:f32=6.283185307179586;
+// Half the crossfade between shadows and midtones and between midtones and
+// highlights, where the midtone range spans both.
+const LEVEL_MARGIN:f32=.1;
+fn powsafe(color:vec3<f32>,power:f32)->vec3<f32> {
+ return pow(abs(color),vec3(power))*sign(color);
+}
+fn hsv_to_rgb(hsv:vec3<f32>)->vec3<f32> {
+ let n=vec3(5.,3.,1.);
+ let k=(n+hsv.x/FRAC_PI_3)%6.;
+ return hsv.z-hsv.z*hsv.y*max(vec3(0.),min(k,min(4.-k,vec3(1.))));
+}
+fn rgb_to_hsv(rgb:vec3<f32>)->vec3<f32> {
+ let x_max=max(rgb.r,max(rgb.g,rgb.b));
+ let x_min=min(rgb.r,min(rgb.g,rgb.b));
+ let c=x_max-x_min;
+ var swizzle=vec3(0.);
+ if x_max==rgb.r {
+  swizzle=vec3(rgb.gb,0.);
+ } else if x_max==rgb.g {
+  swizzle=vec3(rgb.br,2.);
+ } else {
+  swizzle=vec3(rgb.rg,4.);
+ }
+ var h=0.;
+ if c>0. {
+  h=FRAC_PI_3*fract(((swizzle.x-swizzle.y)/c+swizzle.z)/6.)*6.;
+ }
+ var s=0.;
+ if x_max>0. {
+  s=c/x_max;
+ }
+ return vec3(h,s,x_max);
+}
+// Rec. 709 luminance mixed with the colour: 0 is grey, 1 unchanged.
+fn saturation(color:vec3<f32>,saturation_amount:f32)->vec3<f32> {
+ let luma=luminance(color);
+ return mix(vec3(luma),color,vec3(saturation_amount));
+}
+// Bevy's grading of shadows, midtones and highlights, blended near the
+// midtone range's ends. Bevy 9d12036 assigns the dark crossfade's residual
+// to highlights; corrected here to blend the adjacent shadows and midtones.
+// Reference consulted (no code copied): Blender c31386f6's
+// source/blender/compositor/shaders/library/gpu_shader_compositor_color_correction.glsl,
+// node_composite_color_correction, whose dark crossfade weights shadows.
+// Each crossfade is half the midtone range wide either side where that is
+// under LEVEL_MARGIN, so the two meet at its middle and never overlap,
+// where Bevy's fixed margins overlap and highlights jump from none to half
+// at its end; a range that is empty or reversed has no crossfades.
+// Each section's gamma is at least 1e-4 (ColorGradingUniform::new).
+// Sections that are all neutral (saturation, contrast, gamma and gain 1,
+// lift 0: `grading.neutral`) leave the colour as it is, which the
+// arithmetic below would only round: none of it runs then, its power
+// included, and the colour takes the scene's bound alone (D-175).
+fn sectional_color_grading(in:vec3<f32>)->vec3<f32> {
+ if grading.neutral!=0u {
+  return clamp(in,vec3(0.),vec3(SCENE_COLOR_MAX));
+ }
+ var color=in;
+ let level=(color.r+color.g+color.b)/3.;
+ var levels=vec3(0.);
+ let midtone_range=grading.midtone_range;
+ let margin=min(LEVEL_MARGIN,.5*max(midtone_range.y-midtone_range.x,0.));
+ // Each crossfade's branch runs only where its margin is above 0.
+ if level<midtone_range.x-margin {
+  levels.x=1.;
+ } else if level<midtone_range.x+margin {
+  levels.y=(level-midtone_range.x)*.5/margin+.5;
+  levels.x=1.-levels.y;
+ } else if level<midtone_range.y-margin {
+  levels.y=1.;
+ } else if level<midtone_range.y+margin {
+  levels.z=(level-midtone_range.y)*.5/margin+.5;
+  levels.y=1.-levels.z;
+ } else {
+  levels.z=1.;
+ }
+ let contrast=dot(levels,grading.contrast);
+ let saturation=dot(levels,grading.saturation);
+ let gamma=dot(levels,grading.gamma);
+ let gain=dot(levels,grading.gain);
+ let lift=dot(levels,grading.lift);
+ let luma=luminance(color);
+ color=luma+saturation*(color-luma);
+ color=.5+(color-.5)*contrast;
+ // ASC CDL: (i × gain + lift)^(1 / gamma), which can overflow to
+ // infinity: held within the scene's bound, which the curves take to
+ // their white, as they take an infinite scene texel (finite_filtered).
+ color=powsafe(color*gain+lift,1./gamma);
+ return clamp(color,vec3(0.),vec3(SCENE_COLOR_MAX));
+}
+const SRGB_TO_REC2020=mat3x3<f32>(
+ vec3(.627507389,.069107726,.016396480),
+ vec3(.329277724,.919504464,.088024333),
+ vec3(.043303847,.011359092,.895513475));
+const REC2020_TO_SRGB=mat3x3<f32>(
+ vec3(1.660213470,-.124552041,-.018155023),
+ vec3(-.587564290,1.132946134,-.100604795),
+ vec3(-.072827578,-.008348331,1.118831873));
+// Blender's AgX matrices for Rec. 2020 primaries
+// (EaryChow/AgX_LUT_Gen AgXBaseRec2020.py), column by column.
+const AGX_INSET_MATRIX=mat3x3<f32>(
+ vec3(.856627153315983,.137318972929847,.11189821299995),
+ vec3(.0951212405381588,.761241990602591,.0767994186031903),
+ vec3(.0482516061458583,.101439036467562,.811302368396859));
+const AGX_OUTSET_MATRIX=mat3x3<f32>(
+ vec3(1.127100587,-.141329765,-.141329765),
+ vec3(-.110606641,1.157823682,-.110606641),
+ vec3(-.016493939,-.016493937,1.251936436));
+// log2(2^-10 × 0.18) and log2(2^6.5 × 0.18).
+const AGX_MIN_EV:f32=-12.47393;
+const AGX_MAX_EV:f32=4.026069;
+// The iolite engine's polynomial fit of AgX's sigmoid.
+fn agx_default_contrast_approx(x:vec3<f32>)->vec3<f32> {
+ let x2=x*x;
+ let x4=x2*x2;
+ let x6=x4*x2;
+ return -17.86*x6*x+78.01*x6-126.7*x4*x+92.06*x4-28.72*x2*x+4.361*x2-.1718*x+.002857;
+}
+// Filament's AgxLook values.
+const TONE_KHRONOS_NEUTRAL:u32=0u;
+const TONE_ACES_FILMIC:u32=1u;
+const AGX_LOOK_NONE:u32=2u;
+const AGX_LOOK_PUNCHY:u32=3u;
+const AGX_LOOK_GOLDEN:u32=4u;
+// Filament's agxLook of the sigmoid's output: an ASC CDL slope and power,
+// then saturation about the Rec. 709 luminance of their result, as ASC CDL
+// 1.2 saturates; Filament takes the luminance before the slope and power
+// (D-117).
+fn agx_look(in:vec3<f32>)->vec3<f32> {
+ let look=grading.tone_mapping;
+ if look==AGX_LOOK_NONE {
+  return in;
+ }
+ var slope=vec3(1.);
+ var power=vec3(1.);
+ var sat=1.;
+ if look==AGX_LOOK_GOLDEN {
+  slope=vec3(1.,.9,.5);
+  power=vec3(.8);
+  sat=1.3;
+ }
+ if look==AGX_LOOK_PUNCHY {
+  power=vec3(1.35);
+  sat=1.4;
+ }
+ let v=pow(in*slope,power);
+ let luma=luminance(v);
+ return luma+sat*(v-luma);
+}
+// Filament's AgX of linear Rec. 2020 colour.
+fn agx(color:vec3<f32>)->vec3<f32> {
+ var v=max(vec3(0.),color);
+ v=AGX_INSET_MATRIX*v;
+ // Log2 encoding.
+ v=max(v,vec3(1e-10));
+ v=log2(v);
+ v=(v-AGX_MIN_EV)/(AGX_MAX_EV-AGX_MIN_EV);
+ v=clamp(v,vec3(0.),vec3(1.));
+ v=agx_default_contrast_approx(v);
+ v=agx_look(v);
+ v=AGX_OUTSET_MATRIX*v;
+ // Linearize.
+ return pow(max(vec3(0.),v),vec3(2.2));
+}
+// KhronosGroup/ToneMapping 180b1a7, PBR_Neutral/pbrNeutral.glsl,
+// PBRNeutralToneMapping; Apache-2.0, LICENSE-khronos-tone-mapping.txt.
+// Translated to WGSL; exposure is applied once by tone_map before grading.
+fn khronos_pbr_neutral(input:vec3<f32>)->vec3<f32> {
+ const START_COMPRESSION:f32=.8-.04;
+ const DESATURATION:f32=.15;
+ let x=min(input.r,min(input.g,input.b));
+ var offset=.04;
+ if x<.08 { offset=x-6.25*x*x; }
+ var color=input-vec3(offset);
+ let peak=max(color.r,max(color.g,color.b));
+ if peak<START_COMPRESSION { return color; }
+ let d=1.-START_COMPRESSION;
+ let new_peak=1.-d*d/(peak+d-START_COMPRESSION);
+ color*=new_peak/peak;
+ let g=1.-1./(DESATURATION*(peak-new_peak)+1.);
+ return mix(color,vec3(new_peak),g);
+}
+// Three.js r185 (2431a09), ACESFilmicToneMapping / RRTAndODTFit,
+// src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js;
+// MIT, smaa/LICENSE-three.txt. Stephen Hill's ACES fit follows
+// selfshadow/ltc_code; LICENSE-ltc.txt. Translated to WGSL; exposure remains
+// the frame's one multiplier. The intrinsic Three.js 1/0.6 scale is retained.
+fn aces_filmic(color:vec3<f32>)->vec3<f32> {
+ let input_matrix=mat3x3<f32>(
+  vec3(.59719,.07600,.02840),
+  vec3(.35458,.90834,.13383),
+  vec3(.04823,.01566,.83777));
+ let output_matrix=mat3x3<f32>(
+  vec3(1.60475,-.10208,-.00327),
+  vec3(-.53108,1.10813,-.07276),
+  vec3(-.07367,-.00605,1.07602));
+ let v=input_matrix*(color/.6);
+ let a=v*(v+.0245786)-.000090537;
+ let b=v*(.983729*v+.4329510)+.238081;
+ return clamp(output_matrix*(a/b),vec3(0.),vec3(1.));
+}
+// The exposed, locally exposed, graded and tone-mapped colour of linear
+// HDR `hdr` at `uv`.
+fn tone_map(hdr:vec3<f32>,uv:vec2<f32>)->vec3<f32> {
+ var color=max(hdr,vec3(0.))*textureLoad(exposure,vec2(0),0).r;
+ if local_exposure.enabled!=0u {
+  color*=local_exposure_multiplier(
+   local_exposure_grid,local_exposure_base,linear_sampler,uv,color,local_exposure);
+ }
+ if grading.hue!=0. {
+  var hsv=rgb_to_hsv(color);
+  hsv.r=(hsv.r+grading.hue)%PI_2;
+  // WGSL's remainder keeps the dividend's sign; HSV needs a positive angle.
+  if hsv.r<0. {
+   hsv.r+=PI_2;
+  }
+  color=hsv_to_rgb(hsv);
+ }
+ color=max(grading.balance*color,vec3(0.));
+ color=sectional_color_grading(color);
+ if grading.tone_mapping==TONE_KHRONOS_NEUTRAL {
+  color=khronos_pbr_neutral(color);
+ } else if grading.tone_mapping==TONE_ACES_FILMIC {
+  color=aces_filmic(color);
+ } else {
+  color=REC2020_TO_SRGB*agx(SRGB_TO_REC2020*color);
+ }
+ color=saturation(color,grading.post_saturation);
+ return clamp(color,vec3(0.),vec3(1.));
+}
+// The tone-mapped target is already at output resolution: the copy dithers
+// each texel as the direct path does, encoded for the output alike.
+@fragment fn copy_pixel(i:Output)->@location(0) vec4<f32> {
+ let color=textureLoad(scene,vec2<i32>(i.position.xy),0);
+ return vec4(dither(color.rgb,i.position.xy),color.a);
+}
+// The completed scene at `uv`, within the bound the passes after
+// composition read it within (finite_filtered,
+// shading/scene_color_filter.wgsl), with the frame's bloom: Bevy's last
+// upsample (bloom.wesl upsample, its blend constant
+// `bloom_settings.composite_blend`), mip 0 of the chain through the tent
+// mixed into the scene, taken here as the scene is read where Bevy blends
+// it into the scene's own target in a pass (D-175). A frame without bloom
+// has a blend of 0 and reads no bloom. Both are bounded (the scene by
+// finite_filtered, the chain by BLOOM_MAX), so their mix is.
+fn hdr_scene(uv:vec2<f32>)->vec3<f32> {
+ let completed=finite_filtered(scene,textureSampleLevel(scene,linear_sampler,uv,0.),uv,vec2(0)).rgb;
+ let blend=bloom_settings.composite_blend;
+ if blend>0. {
+  return mix(completed,sample_input_3x3_tent(bloom,linear_sampler,uv),blend);
+ }
+ return completed;
+}
+@fragment fn present(i:Output)->@location(0) vec4<f32> {
+ return vec4(tone_map(hdr_scene(i.uv),i.uv),1.);
+}
+@fragment fn present_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(tone_map(hdr_scene(i.uv),i.uv),i.position.xy);
+}
+// Into the output-size gamma-2 target RCAS sharpens (fsr1::ENCODED).
+@fragment fn present_encoded(i:Output)->@location(0) vec4<f32> {
+ return vec4(fsr1_encode(tone_map(hdr_scene(i.uv),i.uv)),1.);
+}
+// The antialiased tone-mapped scene, at the scene size, resampled to the
+// tone-mapped target.
+@fragment fn resample(i:Output)->@location(0) vec4<f32> {
+ return vec4(textureSample(scene,linear_sampler,i.uv).rgb,1.);
+}
+// The antialiased tone-mapped scene resampled to the output, as `resample`
+// and the copy write it.
+@fragment fn resample_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(textureSample(scene,linear_sampler,i.uv).rgb,i.position.xy);
+}
+// Sharpening (`tone_map::SharpeningUniform`): RCAS's strength, FsrRcasCon's
+// exp2(-stops) of AMD's sharpness s, 2 - 2s stops, and the output size.
+// Bindings 0 and 1 of group 1 are tone mapping's look, which the final pass
+// does not bind.
+struct Sharpening {
+ strength:f32,
+ output_size:vec2<u32>,
+}
+@group(1) @binding(2) var<uniform> sharpening:Sharpening;
+// The final pass's RCAS at the output pixel `p`, decoded to linear colour,
+// over the display-referred image at the output size: linear display colour
+// loaded, whose taps take FSR1's gamma-2 form first (`sharpen_display`);
+// the same, linearly sampled from a smaller scene at the output pixels'
+// centres, which is RCAS over the scene resampled to the output without
+// that image (`sharpen_resampled`); or gamma 2 already, from EASU or
+// tone mapping (`sharpen_encoded_at`).
+fn sharpen_display(p:vec2<i32>)->vec3<f32> {
+ let last=fsr1_last();
+ let color=fsr1_rcas(
+  fsr1_load(p+vec2(0,-1),last),fsr1_load(p+vec2(-1,0),last),fsr1_load(p,last),
+  fsr1_load(p+vec2(1,0),last),fsr1_load(p+vec2(0,1),last),sharpening.strength);
+ return color*color;
+}
+// The scene linearly sampled at the output pixel `p`, clamped to the
+// output's edge as RCAS's loads clamp, in gamma 2.
+fn resampled_tap(p:vec2<i32>)->vec3<f32> {
+ let size=vec2<i32>(sharpening.output_size);
+ let uv=(vec2<f32>(clamp(p,vec2(0),size-vec2(1)))+.5)/vec2<f32>(size);
+ return fsr1_encode(textureSampleLevel(scene,linear_sampler,uv,0.).rgb);
+}
+fn sharpen_resampled(p:vec2<i32>)->vec3<f32> {
+ let color=fsr1_rcas(
+  resampled_tap(p+vec2(0,-1)),resampled_tap(p+vec2(-1,0)),resampled_tap(p),
+  resampled_tap(p+vec2(1,0)),resampled_tap(p+vec2(0,1)),sharpening.strength);
+ return color*color;
+}
+fn sharpen_encoded_at(p:vec2<i32>)->vec3<f32> {
+ let last=fsr1_last();
+ let color=fsr1_rcas(
+  fsr1_load_linear(p+vec2(0,-1),last),fsr1_load_linear(p+vec2(-1,0),last),fsr1_load_linear(p,last),
+  fsr1_load_linear(p+vec2(1,0),last),fsr1_load_linear(p+vec2(0,1),last),sharpening.strength);
+ return color*color;
+}
+// EASU from the scene to the output, unsharpened, decoded.
+fn upscale_at(uv:vec2<f32>)->vec3<f32> {
+ let color=fsr1_easu_at(uv);
+ return color*color;
+}
+// Each final pass into the tone-mapped target, then the same written to the
+// output as the copy writes it.
+@fragment fn sharpen(i:Output)->@location(0) vec4<f32> {
+ return vec4(sharpen_display(vec2<i32>(i.position.xy)),1.);
+}
+@fragment fn sharpen_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(sharpen_display(vec2<i32>(i.position.xy)),i.position.xy);
+}
+@fragment fn sharpen_resampled_linear(i:Output)->@location(0) vec4<f32> {
+ return vec4(sharpen_resampled(vec2<i32>(i.position.xy)),1.);
+}
+@fragment fn sharpen_resampled_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(sharpen_resampled(vec2<i32>(i.position.xy)),i.position.xy);
+}
+@fragment fn sharpen_encoded(i:Output)->@location(0) vec4<f32> {
+ return vec4(sharpen_encoded_at(vec2<i32>(i.position.xy)),1.);
+}
+@fragment fn sharpen_encoded_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(sharpen_encoded_at(vec2<i32>(i.position.xy)),i.position.xy);
+}
+@fragment fn upscale(i:Output)->@location(0) vec4<f32> {
+ return vec4(upscale_at(i.uv),1.);
+}
+@fragment fn upscale_direct(i:Output)->@location(0) vec4<f32> {
+ return present_rounded(upscale_at(i.uv),i.position.xy);
+}
+"#
+
+// stages/post/smaa/smaa.wgsl
+priv const STAGE_SMAA: str = r#"// SMAA 1x, color edge detection, at the preset the pipeline constants set.
+// Port of Three.js SMAANode.js (SMAA 1x Medium), with SMAA.hlsl's own search
+// table addressing (SMAASearchLength), edge mask (usage note 9) and two-sided
+// SMAANeighborhoodBlendingPS in place of Three's. The presets are SMAA.hlsl's
+// (iryoku/smaa 27fad0b, SMAA_PRESET_*): each one's threshold and search
+// steps, and for High and Ultra its diagonal and corner detection
+// (SMAADecodeDiagBilinearAccess, SMAASearchDiag1 and 2, SMAAAreaDiag,
+// SMAACalculateDiagWeights, SMAADetectHorizontalCornerPattern and
+// SMAADetectVerticalCornerPattern), translated with Bevy 9d12036's WGSL port
+// of them (crates/bevy_anti_alias/src/smaa/smaa.wesl, MIT OR Apache-2.0,
+// src/LICENSE-bevy.txt) as a guide. Changes: SMAA 1x's zero subsample
+// offsets are left out, and the corners take Three's search ends and
+// distances, rounded as SMAA.hlsl rounds its own; the input is tone-mapped,
+// display-linear colour, whose sRGB encoding edges are detected on
+// (`encoded`) and which blending mixes linearly, as SMAA.hlsl asks of its
+// colour input; and where SMAA's is the frame's last pass, blending
+// writes the output, with its transfer and dither (`blend_direct`,
+// dither.wgsl; D-175). Local contrast keeps SMAAColorEdgeDetectionPS's centre-to-
+// left-left/top-top pairs (iryoku/smaa 27fad0b, SMAA.hlsl), as Three does.
+// SMAALumaEdgeDetectionPS instead compares each neighbour with its next one;
+// that luma-specific arithmetic does not belong in this colour detector.
+// Copyright and permission notices: LICENSE-three.txt and LICENSE-smaa.txt.
+
+// SMAA_THRESHOLD and SMAA_MAX_SEARCH_STEPS; diagonal and corner detection
+// run where SMAA_DISABLE_DIAG_DETECTION and SMAA_DISABLE_CORNER_DETECTION
+// are not defined, with SMAA_MAX_SEARCH_STEPS_DIAG and SMAA_CORNER_ROUNDING.
+override SMAA_THRESHOLD: f32;
+override SMAA_MAX_SEARCH_STEPS: i32;
+override SMAA_DIAG_DETECTION: bool;
+override SMAA_MAX_SEARCH_STEPS_DIAG: i32;
+override SMAA_CORNER_DETECTION: bool;
+override SMAA_CORNER_ROUNDING: f32;
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+@group(0) @binding(2) var edges: texture_2d<f32>;
+@group(0) @binding(3) var area: texture_2d<f32>;
+@group(0) @binding(4) var search: texture_2d<f32>;
+@group(0) @binding(5) var point_sampler: sampler;
+@group(0) @binding(6) var weights: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> inverse_size: vec2<f32>;
+
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) o0: vec4<f32>,
+    @location(2) o1: vec4<f32>,
+    @location(3) o2: vec4<f32>,
+    @location(4) pixel: vec2<f32>,
+}
+fn fullscreen(index: u32) -> Varyings {
+    // Same triangle and UVs as Three's QuadGeometry. Offsets must be computed
+    // before interpolation: recomputing them per fragment changes searches at
+    // discontinuous edges, even when the expressions are algebraically equal.
+    let uv = array(vec2<f32>(0.0,-1.0),vec2<f32>(0.0,1.0),vec2<f32>(2.0,1.0))[index];
+    var out: Varyings;
+    out.position = vec4<f32>(uv * vec2<f32>(2.0,-2.0) + vec2<f32>(-1.0,1.0),0.0,1.0);
+    out.uv = uv;
+    out.pixel = uv / inverse_size;
+    return out;
+}
+@vertex fn detect_vertex(@builtin(vertex_index) index: u32) -> Varyings {
+    var out = fullscreen(index);
+    out.o0 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(-1.0,0.0,0.0,-1.0);
+    out.o1 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(1.0,0.0,0.0,1.0);
+    out.o2 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(-2.0,0.0,0.0,-2.0);
+    return out;
+}
+@vertex fn calculate_vertex(@builtin(vertex_index) index: u32) -> Varyings {
+    var out = fullscreen(index);
+    out.o0 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(-0.25,-0.125,1.25,-0.125);
+    out.o1 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(-0.125,-0.25,-0.125,1.25);
+    out.o2 = vec4<f32>(out.o0.xz,out.o1.yw) + (vec4<f32>(-2.0,2.0,-2.0,2.0)*inverse_size.xxyy)*f32(SMAA_MAX_SEARCH_STEPS);
+    return out;
+}
+@vertex fn blend_vertex(@builtin(vertex_index) index: u32) -> Varyings {
+    var out = fullscreen(index);
+    out.o1 = out.uv.xyxy + inverse_size.xyxy * vec4<f32>(1.0,0.0,0.0,1.0);
+    return out;
+}
+fn color(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(source, linear_sampler, uv, 0.0);
+}
+// The source is tone-mapped, display-linear colour, which blending mixes;
+// edges are detected on its sRGB encoding, the gamma-space colour SMAA.hlsl's
+// thresholds are for (SMAAColorEdgeDetectionPS), as Godot's SMAA detects on
+// its tone mapper's sRGB output.
+fn encoded(uv: vec2<f32>) -> vec3<f32> {
+    return linear_to_srgb(max(color(uv).rgb, vec3<f32>(0.0)));
+}
+fn edge(uv: vec2<f32>) -> vec2<f32> {
+    return textureSampleLevel(edges, linear_sampler, uv, 0.0).rg;
+}
+fn difference(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let d = abs(a-b);
+    return max(d.r, max(d.g,d.b));
+}
+@fragment fn detect(v: Varyings) -> @location(0) vec2<f32> {
+    let uv = v.uv;
+    let c = encoded(uv);
+    let d = vec2<f32>(difference(c, encoded(v.o0.xy)),
+                      difference(c, encoded(v.o0.zw)));
+    var e = step(vec2<f32>(SMAA_THRESHOLD), d);
+    // A pixel without an edge keeps the cleared target and is left out of
+    // the pass's stencil mark, so `calculate` does not run on it (SMAA.hlsl
+    // usage note 9; its SMAAColorEdgeDetectionPS discards here).
+    if dot(e,vec2<f32>(1.0)) == 0.0 { discard; }
+    let right = difference(c,encoded(v.o1.xy));
+    let bottom = difference(c,encoded(v.o1.zw));
+    let left2 = difference(c,encoded(v.o2.xy));
+    let top2 = difference(c,encoded(v.o2.zw));
+    let largest = max(max(d.x,d.y),max(max(right,bottom),max(left2,top2)));
+    e *= step(vec2<f32>(0.5*largest),d);
+    return e;
+}
+// SMAASearchLength for the uncropped 66x33 table: how far a search's last
+// step went (0, 1 or 2 pixels), from the edges `e` it fetched. The fetch
+// takes 33 values each way, texel 32 * e; the left searches' table is the
+// left half (`bias` 0) and the right searches' the right (`bias` 0.5). The
+// texel's centre is addressed, as SMAA.hlsl's scale and bias do: Three's
+// `bias + e.x * 0.5` puts a left search's `e.x` of 1, crossing edges at all
+// four fetched texels, on the boundary with the right half, whose first
+// texel a point sampler then returns.
+const SEARCH_SIZE = vec2<f32>(66.0, 33.0);
+fn search_length(e: vec2<f32>, bias: f32) -> f32 {
+    let texel = vec2<f32>(bias * SEARCH_SIZE.x, 0.0) + 32.0 * e + 0.5;
+    return 255.0 * textureSampleLevel(search,point_sampler,texel / SEARCH_SIZE,0.0).r;
+}
+// Keep upstream arithmetic sequencing; collecting these corrections changes
+// subtexel lookup rounding and can flip the final neighborhood direction.
+// Explicit fma preserves Three WebGPU's final correction and prevents the
+// Metal compiler from reassociating px * 255 * the atlas sample differently.
+fn search_left(start: vec2<f32>, end: f32, px: vec2<f32>) -> f32 {
+    var coord = start;
+    var e = vec2<f32>(0.0,1.0);
+    for(var i=0; i<SMAA_MAX_SEARCH_STEPS; i++) {
+        e = edge(coord);
+        coord = coord - vec2<f32>(2.0,0.0) * px;
+        if coord.x<=end || e.g<=0.8281 || e.r!=0.0 { break; }
+    }
+    coord.x += 0.25 * px.x;
+    coord.x += px.x;
+    coord.x += 2.0 * px.x;
+    coord.x = fma(-px.x,search_length(e,0.0),coord.x);
+    return coord.x;
+}
+fn search_right(start: vec2<f32>, end: f32, px: vec2<f32>) -> f32 {
+    var coord = start;
+    var e = vec2<f32>(0.0,1.0);
+    for(var i=0; i<SMAA_MAX_SEARCH_STEPS; i++) {
+        e = edge(coord);
+        coord = coord + vec2<f32>(2.0,0.0) * px;
+        if coord.x>=end || e.g<=0.8281 || e.r!=0.0 { break; }
+    }
+    coord.x -= 0.25 * px.x;
+    coord.x -= px.x;
+    coord.x -= 2.0 * px.x;
+    coord.x = fma(px.x,search_length(e,0.5),coord.x);
+    return coord.x;
+}
+fn search_up(start: vec2<f32>, end: f32, px: vec2<f32>) -> f32 {
+    var coord = start;
+    var e = vec2<f32>(1.0,0.0);
+    for(var i=0; i<SMAA_MAX_SEARCH_STEPS; i++) {
+        e = edge(coord);
+        coord = coord + vec2<f32>(0.0,-2.0) * px;
+        if coord.y<=end || e.r<=0.8281 || e.g!=0.0 { break; }
+    }
+    coord.y += 0.25 * px.y;
+    coord.y += px.y;
+    coord.y += 2.0 * px.y;
+    coord.y = fma(-px.y,search_length(e.gr,0.0),coord.y);
+    return coord.y;
+}
+fn search_down(start: vec2<f32>, end: f32, px: vec2<f32>) -> f32 {
+    var coord = start;
+    var e = vec2<f32>(1.0,0.0);
+    for(var i=0; i<SMAA_MAX_SEARCH_STEPS; i++) {
+        e = edge(coord);
+        coord = coord - vec2<f32>(0.0,-2.0) * px;
+        if coord.y>=end || e.r<=0.8281 || e.g!=0.0 { break; }
+    }
+    coord.y -= 0.25 * px.y;
+    coord.y -= px.y;
+    coord.y -= 2.0 * px.y;
+    coord.y = fma(px.y,search_length(e.gr,0.5),coord.y);
+    return coord.y;
+}
+fn area_weight(distance: vec2<f32>, e1: f32, e2: f32) -> vec2<f32> {
+    // SMAA 1x uses subpixel index zero. The full upstream atlas is retained.
+    let pixel = vec2<f32>(1.0/160.0,1.0/560.0);
+    let coord = pixel*(16.0*round(4.0*vec2<f32>(e1,e2))+distance)+0.5*pixel;
+    return textureSampleLevel(area,linear_sampler,coord,0.0).rg;
+}
+// SMAADecodeDiagBilinearAccess: the two edges a bilinear fetch at a 0.25
+// offset blends, red to 0.25 or 1 and green to 0.75 or 1, as 0 or 1.
+fn decode_diag_bilinear_access_2(blended: vec2<f32>) -> vec2<f32> {
+    var e = blended;
+    e.r = e.r * abs(5.0 * e.r - 5.0 * 0.75);
+    return round(e);
+}
+fn decode_diag_bilinear_access_4(blended: vec4<f32>) -> vec4<f32> {
+    var e = blended;
+    let rb = e.rb * abs(5.0 * e.rb - 5.0 * 0.75);
+    e.r = rb.x;
+    e.b = rb.y;
+    return round(e);
+}
+// SMAASearchDiag1: steps along `dir` while both edges continue the line;
+// returns the steps taken and whether the last fetch held both, and the
+// last fetch's edges in `e`.
+fn search_diag_1(uv: vec2<f32>, dir: vec2<f32>, e: ptr<function, vec2<f32>>) -> vec2<f32> {
+    var coord = vec4<f32>(uv, -1.0, 1.0);
+    let t = vec3<f32>(inverse_size, 1.0);
+    while coord.z < f32(SMAA_MAX_SEARCH_STEPS_DIAG - 1) && coord.w > 0.9 {
+        coord = vec4<f32>(t * vec3<f32>(dir, 1.0) + coord.xyz, coord.w);
+        *e = edge(coord.xy);
+        coord.w = dot(*e, vec2<f32>(0.5));
+    }
+    return coord.zw;
+}
+// SMAASearchDiag2: as search_diag_1 for the other diagonal, fetching the
+// pixel's top edge and its right neighbour's left edge in one bilinear
+// access.
+fn search_diag_2(uv: vec2<f32>, dir: vec2<f32>, e: ptr<function, vec2<f32>>) -> vec2<f32> {
+    var coord = vec4<f32>(uv, -1.0, 1.0);
+    coord.x += 0.25 * inverse_size.x;
+    let t = vec3<f32>(inverse_size, 1.0);
+    while coord.z < f32(SMAA_MAX_SEARCH_STEPS_DIAG - 1) && coord.w > 0.9 {
+        coord = vec4<f32>(t * vec3<f32>(dir, 1.0) + coord.xyz, coord.w);
+        *e = decode_diag_bilinear_access_2(edge(coord.xy));
+        coord.w = dot(*e, vec2<f32>(0.5));
+    }
+    return coord.zw;
+}
+// SMAAAreaDiag: the areas for a diagonal of `distance` with crossing edges
+// `e`, from the atlas's diagonal half (SMAA_AREATEX_MAX_DISTANCE_DIAG 20).
+fn area_diag(distance: vec2<f32>, e: vec2<f32>) -> vec2<f32> {
+    let pixel = vec2<f32>(1.0/160.0,1.0/560.0);
+    var coord = pixel*(20.0*e+distance)+0.5*pixel;
+    coord.x += 0.5;
+    return textureSampleLevel(area,linear_sampler,coord,0.0).rg;
+}
+// SMAACalculateDiagWeights: the weights of the diagonal lines through a
+// pixel with edge `e` at its north.
+fn calculate_diag_weights(uv: vec2<f32>, e: vec2<f32>) -> vec2<f32> {
+    let px = inverse_size;
+    var weights = vec2<f32>(0.0);
+    var d = vec4<f32>(0.0);
+    var end = vec2<f32>(0.0);
+    if e.r > 0.0 {
+        let xz = search_diag_1(uv, vec2<f32>(-1.0, 1.0), &end);
+        d.x = xz.x + f32(end.y > 0.9);
+        d.z = xz.y;
+    }
+    let yw = search_diag_1(uv, vec2<f32>(1.0, -1.0), &end);
+    d.y = yw.x;
+    d.w = yw.y;
+    if d.x + d.y > 2.0 {
+        // The crossing edges, two at a time.
+        let coords = vec4<f32>(-d.x + 0.25, d.x, d.y, -d.y - 0.25) * px.xyxy + uv.xyxy;
+        let c = decode_diag_bilinear_access_4(vec4<f32>(
+            textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(-1, 0)).rg,
+            textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(1, 0)).rg)).yxwz;
+        // Each side's crossing edges as one value, none where the line's
+        // end was not found.
+        let cc = select(2.0 * c.xz + c.yw, vec2<f32>(0.0), d.zw >= vec2<f32>(0.9));
+        weights += area_diag(d.xy, cc);
+    }
+    let xz = search_diag_2(uv, vec2<f32>(-1.0, -1.0), &end);
+    d.x = xz.x;
+    d.z = xz.y;
+    if textureSampleLevel(edges, linear_sampler, uv, 0.0, vec2<i32>(1, 0)).r > 0.0 {
+        let yw = search_diag_2(uv, vec2<f32>(1.0, 1.0), &end);
+        d.y = yw.x + f32(end.y > 0.9);
+        d.w = yw.y;
+    } else {
+        d.y = 0.0;
+        d.w = 0.0;
+    }
+    if d.x + d.y > 2.0 {
+        let coords = vec4<f32>(-d.x, -d.x, d.y, d.y) * px.xyxy + uv.xyxy;
+        let c = vec4<f32>(
+            textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(-1, 0)).g,
+            textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(0, -1)).r,
+            textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(1, 0)).gr);
+        let cc = select(2.0 * c.xz + c.yw, vec2<f32>(0.0), d.zw >= vec2<f32>(0.9));
+        weights += area_diag(d.xy, cc).gr;
+    }
+    return weights;
+}
+// SMAADetectHorizontalCornerPattern: less blending at a horizontal line's
+// sharp corners, at its ends `coords` (left in xy, right in zw), `d` pixels
+// away.
+fn detect_horizontal_corner_pattern(weights: vec2<f32>, coords: vec4<f32>, d: vec2<f32>) -> vec2<f32> {
+    let left_right = step(d.xy, d.yx);
+    // Less for pixels in the centre of a line.
+    let rounding = (1.0 - SMAA_CORNER_ROUNDING / 100.0) * left_right / (left_right.x + left_right.y);
+    var factor = vec2<f32>(1.0);
+    factor.x -= rounding.x * textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(0, 1)).r;
+    factor.x -= rounding.y * textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(1, 1)).r;
+    factor.y -= rounding.x * textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(0, -2)).r;
+    factor.y -= rounding.y * textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(1, -2)).r;
+    return weights * saturate(factor);
+}
+// SMAADetectVerticalCornerPattern: as detect_horizontal_corner_pattern for
+// a vertical line, top in xy and bottom in zw.
+fn detect_vertical_corner_pattern(weights: vec2<f32>, coords: vec4<f32>, d: vec2<f32>) -> vec2<f32> {
+    let left_right = step(d.xy, d.yx);
+    let rounding = (1.0 - SMAA_CORNER_ROUNDING / 100.0) * left_right / (left_right.x + left_right.y);
+    var factor = vec2<f32>(1.0);
+    factor.x -= rounding.x * textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(1, 0)).g;
+    factor.x -= rounding.y * textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(1, 1)).g;
+    factor.y -= rounding.x * textureSampleLevel(edges, linear_sampler, coords.xy, 0.0, vec2<i32>(-2, 0)).g;
+    factor.y -= rounding.y * textureSampleLevel(edges, linear_sampler, coords.zw, 0.0, vec2<i32>(-2, 1)).g;
+    return weights * saturate(factor);
+}
+@fragment fn calculate(v: Varyings) -> @location(0) vec4<f32> {
+    let px = inverse_size;
+    let uv = v.uv;
+    let e = edge(uv);
+    let o0 = v.o0;
+    let o1 = v.o1;
+    let ends = v.o2;
+    var w = vec4<f32>(0.0);
+    if e.g>0.0 {
+        if SMAA_DIAG_DETECTION {
+            // Diagonals have north and west edges, so the north finds them;
+            // a diagonal takes priority over horizontal and vertical lines.
+            let diagonal = calculate_diag_weights(uv, e);
+            if diagonal.r + diagonal.g != 0.0 {
+                return vec4<f32>(diagonal, 0.0, 0.0);
+            }
+        }
+        let left = search_left(o0.xy,ends.x,px);
+        let right = search_right(o0.zw,ends.y,px);
+        let e1 = edge(vec2<f32>(left,o1.y)).r;
+        let e2 = edge(vec2<f32>(right+px.x,o1.y)).r;
+        let d = abs(vec2<f32>(left,right)/px.x-v.pixel.x);
+        let a = area_weight(sqrt(d),e1,e2);
+        w = vec4<f32>(a,w.ba);
+        if SMAA_CORNER_DETECTION {
+            w = vec4<f32>(detect_horizontal_corner_pattern(w.rg, vec4<f32>(left, uv.y, right, uv.y), round(d)), w.ba);
+        }
+    }
+    if e.r>0.0 {
+        let up = search_up(o1.xy,ends.z,px);
+        let down = search_down(o1.zw,ends.w,px);
+        let e1 = edge(vec2<f32>(o0.x,up)).g;
+        let e2 = edge(vec2<f32>(o0.x,down+px.y)).g;
+        let d = abs(vec2<f32>(up,down)/px.y-v.pixel.y);
+        let a = area_weight(sqrt(d),e1,e2);
+        w = vec4<f32>(w.rg,a);
+        if SMAA_CORNER_DETECTION {
+            w = vec4<f32>(w.rg, detect_vertical_corner_pattern(w.ba, vec4<f32>(uv.x, up, uv.x, down), round(d)));
+        }
+    }
+    return w;
+}
+// SMAANeighborhoodBlendingPS (SMAA.hlsl, iryoku/smaa 27fad0b): a pixel
+// crossed by a line on each of two opposite sides takes from both
+// neighbours, each by its own weight and in proportion to it, where Three's
+// blend (SMAA 2.7's) took from the heavier side alone. Each of the two
+// fetches is offset from the pixel's centre by its weight, so the linear
+// sampler mixes the pixel with that neighbour.
+fn blended(v: Varyings) -> vec4<f32> {
+    let px = inverse_size;
+    let uv = v.uv;
+    let center = textureSampleLevel(weights,linear_sampler,uv,0.0);
+    // Toward the right, below, the left and above.
+    let a = vec4<f32>(textureSampleLevel(weights,linear_sampler,v.o1.xy,0.0).a,
+        textureSampleLevel(weights,linear_sampler,v.o1.zw,0.0).g,
+        center.b,center.r);
+    if dot(a,vec4<f32>(1.0))<0.00001 { return color(uv); }
+    // The axis holding the heaviest weight.
+    let horizontal = max(a.x,a.z)>max(a.y,a.w);
+    let offset = select(vec4<f32>(0.0,a.y,0.0,a.w),vec4<f32>(a.x,0.0,a.z,0.0),horizontal);
+    var share = select(a.yw,a.xz,horizontal);
+    share /= dot(share,vec2<f32>(1.0));
+    let coord = offset*vec4<f32>(px,-px)+uv.xyxy;
+    return share.x*color(coord.xy)+share.y*color(coord.zw);
+}
+// Into SMAA's own target, which a later pass resamples, upscales or
+// sharpens to the output.
+@fragment fn blend(v: Varyings) -> @location(0) vec4<f32> {
+    return blended(v);
+}
+// To the output, where the scene is at its size and nothing follows SMAA:
+// as the tone map's resample of SMAA's own target wrote it there texel for
+// texel (present_rounded), without that target or pass.
+@fragment fn blend_direct(v: Varyings) -> @location(0) vec4<f32> {
+    return present_rounded(blended(v).rgb, v.position.xy);
+}
+"#

@@ -423,6 +423,7 @@ static void indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t i
 }
 
 SglHandle sgl_group(SglHandle device, SglHandle layout, const uint64_t *words, size_t count) {
+    if (fail_creation()) return 0;
     return group_entries(layout,words,count,3);
 }
 

@@ -546,7 +546,7 @@ with the submission result, including `false` for abandoned attempts.
 - `view_camera`, `view_history` and `view_effective` build stable, jittered,
   reflected, cube and shadow views and pack the frame lighting. The shader
   offsets clip coordinates by twice the jitter stored in the view uniform.
-  Use `Jitter.halton` for TAA and `Jitter.fsr` for FSR pixel offsets.
+  Use the jitter returned by `AntialiasingStage.prepare` for temporal rendering.
   A reflected camera keeps its unclipped lens for depth, LOD and shadows.
 - `view_culling` and `view_cascades` select visible mesh ranges and LODs
   and fit overlapping, texel-snapped directional shadows. Each split
@@ -755,6 +755,57 @@ completion modules. Hardware ray queries remain tracked in issue #7.
 
 The 16 embedded WGSL files include separate simulation and waterline
 grids. See `LICENSE-webgl-water.txt` for the waterline shader attribution.
+
+## Camera effects, presentation and capture (Layer 5c)
+
+Keep these stages per view. Each encode returns a borrowed target for the
+next consumer. Settle each attempted stage and the view history with the
+same submission result. On failure, discard the encoder and call
+`settle(false)` before retrying. This preserves the last submitted temporal
+images, exposure and sample count. Release the stages when retiring the
+view. The linear owner `AntialiasingStage.release(move aa)` releases its
+TAA context or FidelityFX upscaler and shared resources.
+
+- Include `aa.fsr_available()` in the device FSR capability before resolving
+  settings. Resolve `ViewSizes` with `effective.fsr`. Preview history with
+  `ViewHistory.begin(input, Jitter {}, origin, teleport)`. Pass that frame
+  and `effective.temporal_mode()` to `AntialiasingStage.prepare`. Use
+  `aa.render_size()` for target allocation. Creation failure selects scene-sized
+  TAA immediately. Dispatch failure returns the composite and disables FSR
+  for later frames. Supply
+  its jitter to `FrameContext.prepare` with the same origin and teleport
+  distance. For TAA, call `responsive` with the prepared frame uniform and
+  the view's rigid motion flag. Pass the result to `encode`. Off and SMAA
+  pass the composite through unchanged.
+- Call `ExposureStage.prepare_fixed(gpu, exposure)` before transparency and
+  bind the returned view. Automatic exposure uses the last submitted value
+  (initially 1.0). Call `encode` on the HDR composite with the same settings
+  and pass the returned multiplier to FSR, HDR effects and post processing.
+  Durations are in milliseconds.
+- Prepare `HdrEffectStage` with the scene and the frame's effect during
+  scene preparation. It retains its own bindings and parameter snapshot
+  through registration changes. Encode it with the camera and primary sun.
+  `DepthOfFieldStage` takes the lens and depth. `MotionBlurStage` reduces
+  motion into tiles and skips frames without valid history.
+- Use `Presentation.resolve` with the completed AA mode and capture flag.
+  Set `compact` only if RG11B10 float render attachments are available.
+  `PostStage.encode` combines bloom, local exposure and tone mapping,
+  then applies SMAA, FSR1 upscaling and sharpening as selected. SMAA
+  uploads the embedded PNG tables on first use and masks weights with
+  Stencil8. See `LICENSE-smaa.txt`, `LICENSE-three.txt` and
+  `LICENSE-khronos-tone-mapping.txt` for attribution.
+- Use `PostOutput.texture` for automatic transfer by texture format.
+  For a surface, pass its linear color-space flag to `PostOutput.surface`.
+  Draw `OutlineStage` after presentation and before the HUD. Its unjittered
+  selection mask and distance passes use output pixels for line width.
+- For a progressive capture, feed the HDR composite and each
+  `CaptureSample` to `AccumulateStage.encode`. Index zero starts a new
+  sequence. Apply exposure and tone mapping only to the resolved target
+  returned by the last sample.
+- For diagnostics, call `FrameProbeStage.begin`, `observe` once per desired
+  `ProbePoint`, and `coverage` for depth and identity. Pass a host-owned
+  `MAP_READ | COPY_DST` buffer of `FRAME_PROBE_BYTES` to `finish`. The host
+  maps the buffer after submission and controls in-flight readbacks.
 
 ## Checks
 

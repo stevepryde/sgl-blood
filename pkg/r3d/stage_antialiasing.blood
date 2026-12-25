@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+linear struct TemporalState {
+    mode: Antialiasing = .Off, render: [u32;2] = [0;2], scene: [u32;2] = [0;2],
+    backdrop: Option<TemporalBackdrop> = .None, pending: Option<TemporalBackdrop> = .None,
+    taa: Option<PostFx> = .None, fsr: Option<FsrState> = .None
+}
+fn TemporalState.release(move s: TemporalState) needs { sgl.gpu.Driver } {
+    let TemporalState {taa,fsr,..} = move s
+    if taa.take() is .Some(fx) { PostFx.release(move fx) }
+    if move fsr is .Some(u) { FsrState.release(move u) }
+}
+pub linear struct AntialiasingStage {
+    priv active: TemporalState, priv previous: Option<TemporalState> = .None, priv prepared: bool = false, priv failed_fsr: bool = false
+}
+pub fn AntialiasingStage.new() -> AntialiasingStage { AntialiasingStage {active:TemporalState {}} }
+pub fn AntialiasingStage.fsr_available(s: AntialiasingStage) -> bool { !s.failed_fsr }
+pub fn AntialiasingStage.render_size(s: AntialiasingStage) -> [u32;2] { s.active.render }
+pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, requested: ViewSizes, selection: Antialiasing,
+    history: HistoryFrame) -> Jitter needs { sgl.gpu.Driver } fails { SceneError } {
+    let sizes = requested
+    let mode = selection
+    if mode == .Fsr3 && s.failed_fsr { mode = .Taa; sizes.render = sizes.scene }
+    if s.prepared || mode == .Preset { fail .InvalidFrame }
+    frame_extent(gpu.device,sizes.render)?
+    frame_extent(gpu.device,sizes.scene)?
+    let valid = history.valid && history.origin_delta == [0.0;3]
+    if mode != s.active.mode || s.active.render != sizes.render || s.active.scene != sizes.scene || (mode == .Fsr3 && !valid) {
+        let next = if mode == .Fsr3 {
+            match try FsrState.new(gpu,sizes) {
+                .Ok(u) => TemporalState {mode,render:sizes.render,scene:sizes.scene,fsr:.Some(move u)}
+                .Err(_) => {
+                    s.failed_fsr = true
+                    sizes.render = sizes.scene
+                    TemporalState {mode:.Taa,render:sizes.render,scene:sizes.scene,taa:.Some(PostFx.new(gpu,true)?)}
+                }
+            }
+        } else {
+            let taa: Option<PostFx> = if mode == .Taa { Option.Some(PostFx.new(gpu,true)?) } else { .None }
+            TemporalState {mode,render:sizes.render,scene:sizes.scene,taa:move taa}
+        }
+        if std.mem.replace(mut s.previous,.Some(std.mem.replace(mut s.active,move next))) is .Some(displaced) { TemporalState.release(move displaced) }
+    }
+    s.prepared = true
+    let jitter = Jitter {}
+    if s.active.taa.take() is .Some(fx) {
+        jitter = fx.prepare(sizes.render,history.frames,valid)
+        s.active.taa = .Some(move fx)
+    }
+    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
+        jitter = u.prepare(sizes)
+        s.active.put(move u)
+    }
+    jitter
+}
+pub fn AntialiasingStage.encode(mut s: AntialiasingStage, encoder: u64, t: ViewTargets, history: HistoryFrame,
+    receivers: bool, options: TemporalFrame, ms: f32, exposure: u64) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
+    if !s.prepared || s.active.render != t.sizes.render || s.active.scene != t.sizes.scene { fail .InvalidFrame }
+    if s.active.taa.take() is .Some(fx) {
+        defer s.active.taa = .Some(move fx)
+        fx.begin(encoder,t,history,receivers,.None)?
+        let flags = TemporalFrame {rigid:options.rigid || history.visibility_changed,background_changed:options.background_changed}
+        let view_id = fx.temporal_anti_aliasing(encoder,t,t.composite.view_id,flags)?
+        return ViewTarget {view_id,size:t.sizes.render}
+    }
+    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
+        let result = try u.encode(encoder,t,history,receivers,ms,exposure)
+        if result is .Ok(v) { s.active.put(move u); return v }
+        FsrState.release(move u)
+        s.failed_fsr = true
+        s.active.mode = .Off
+        if encoder == 0 { fail .InvalidFrame }
+        return t.composite
+    }
+    t.composite
+}
+pub fn AntialiasingStage.settle(mut s: AntialiasingStage, submitted: bool) needs { sgl.gpu.Driver } {
+    if s.active.pending.take() is .Some(bg) && submitted { s.active.backdrop = .Some(move bg) }
+    if s.active.taa.take() is .Some(fx) {
+        fx.settle(submitted)
+        if !submitted { fx.forget_inputs() }
+        s.active.taa = .Some(move fx)
+    }
+    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) { u.settle(submitted); s.active.put(move u) }
+    if std.mem.replace(mut s.previous,.None) is .Some(old) {
+        if submitted { TemporalState.release(move old) }
+        else { TemporalState.release(std.mem.replace(mut s.active,move old)) }
+    }
+    s.prepared = false
+}
+pub fn AntialiasingStage.release(move s: AntialiasingStage) needs { sgl.gpu.Driver } {
+    let AntialiasingStage {active,previous,..} = move s
+    TemporalState.release(move active)
+    if move previous is .Some(old) { TemporalState.release(move old) }
+}
+fn TemporalState.put(mut state: TemporalState, move u: FsrState) needs { sgl.gpu.Driver } {
+    if std.mem.replace(mut state.fsr,.Some(move u)) is .Some(old) { FsrState.release(move old) }
+}
+
+pub fn EffectiveConfig.temporal_mode(e: EffectiveConfig) -> Antialiasing {
+    if e.taa { .Taa } else if e.fsr { .Fsr3 } else if e.antialiasing == .Smaa && e.smaa { .Smaa } else { .Off }
+}
+
+// Panorama yaw already reaches TAA via motion. Shadow and fog changes
+// leave the sky itself unchanged.
+@derive(Copy, Eq)
+struct TemporalLight { direction: [f32;3], color: [f32;3], illuminance: f32, disc: [f32;4] }
+@derive(Eq)
+enum TemporalBackdrop {
+    Color([f32;3]), Panorama(EnvironmentId,f32),
+    Sky { brightness: f32, sky: Sky, clock: Option<f64>, radius: f32, lights: [Option<TemporalLight>;2] }
+}
+fn temporal_backdrop(scene: Scene, input: FrameInput, frame: FrameUniform) -> TemporalBackdrop {
+    let .Environment {brightness,..} = input.backdrop else { return .Color(frame.backdrop_color) }
+    if input.environment is .Map(id) && (try scene.environments.get_view(id)) is .Ok(_) { return .Panorama(id,brightness) }
+    let .Sky(authored) = input.environment else { return .Color([0.0;3]) }
+    let sky = authored.resolved()
+    let clock: Option<f64> = .None
+    if sky.layer is .Some(layer) {
+        if (try scene.sky.get_view(layer.id)) is .Ok(program) {
+            if program.validated.reads_time { clock = .Some(input.elapsed_seconds) }
+        } else { sky.layer = .None }
+    }
+    let lights: [Option<TemporalLight>;2] = [.None,.None]
+    for i in 0..2 {
+        if input.directional_lights[i] is .Some(l) && l.is_on() {
+            lights[i] = .Some(TemporalLight {direction:array3(l.direction),color:l.color,illuminance:l.illuminance,disc:frame.sky_discs[i]})
+        }
+    }
+    .Sky {brightness,sky:move sky,clock,radius:frame.sky_camera_radius,lights}
+}
+pub fn AntialiasingStage.responsive(mut s: AntialiasingStage, scene: Scene, input: FrameInput,
+    frame: FrameUniform, rigid: bool) -> TemporalFrame {
+    if s.active.mode != .Taa { return TemporalFrame {} }
+    let backdrop = temporal_backdrop(scene,input,frame)
+    let background_changed = s.active.backdrop is .Some(last) && last != backdrop
+    s.active.pending = .Some(move backdrop)
+    TemporalFrame {rigid,background_changed}
+}
