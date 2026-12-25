@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Velox style validation only. See README.md for source and ABI.
+//! Velox style and SGL3D contract validation. See README.md for source and ABI.
 mod loops;
+mod r3d;
 
 const INVALID: u32 = 1;
 const LOOP_ERROR: u32 = 2;

@@ -1,7 +1,8 @@
 # sgl.r3d
 
-The content, animation and shading layers use pure Blood. The package has
-no FFI or GPU dependency. File entry points use `std.sys.Fs`. Applications
+Content, animation, WGSL composition and record packing use pure Blood.
+GPU creation and shader validation use `sgl.gpu.Driver`. File entry points
+use `std.sys.Fs`. Applications
 that already have bytes can import assets without providing a filesystem.
 
 ## Loading a scene
@@ -261,6 +262,59 @@ rectangle, a compressed quaternion frame and sRGB color in seven words.
 [Layout tests](shading_layout_tests.blood) exercise field offsets against
 Naga and Rust layouts. [Program tests](shading_tests.blood) use digests of
 upstream debug-build WGSL, where the Rust embed macro retains comments.
+
+## Layer 2b · GPU bindings and shader registration
+
+Declare the package dependency with `allow_ffi: true`. Provide
+`sgl.gpu.Driver` when creating resources or validating game code.
+`BindingTier.of(device)` selects Extended at 48 sampled textures per
+stage. `BindLayouts.new(device)` owns the selected tier’s frame, scene,
+material, blended and caster layouts. Use `for_material(modifiers)` to
+select the plain, wet or detail layout. Detail and wet detail share a
+layout. `MAP_BINDINGS` preserves the 19-map order used by material records.
+
+`Samplers.new(device)` creates the shared shadow, environment, linear,
+trilinear and nearest samplers. Release both owners exactly once with
+`Samplers.release(move samplers)` and `BindLayouts.release(move layouts)`.
+Standalone layout constructors and `Sampler.key(anisotropy).create(device)`
+return handles the caller releases separately.
+
+Validate before passing game WGSL to a program builder. For example, in a
+function with `needs { sgl.gpu.Driver } fails { ShaderError }`:
+
+```blood
+let checked = validate_material_shader(source, layouts.tier, [.Texture2D])
+let program = geometry_program(.Instance, .Plain, layouts.tier,
+    .Game(checked.source.clone()), false, Modifiers {})
+```
+
+- Material and glow take source, tier and ordered input kinds. HDR effects
+  take source and input kinds. Use `[]` for no inputs. Sky, emission and
+  displacement take source alone. The other functions are
+  `validate_glow_shader`, `validate_hdr_effect`, `validate_sky_layer`,
+  `validate_emission` and `validate_displacement`.
+- Write `shader_input_N` for fragment reads and `shader_vertex_N` for
+  material vertex reads. Kinds are Texture2D, Texture2DArray, Texture3D,
+  Buffer and Ocean. A vertex read reserves a second binding for previous
+  data. The validator rejects game-declared bindings.
+- Use the returned `ValidatedShader.source` for composition. It includes
+  generated resource accessors and any entry wrappers. The renderer calls
+  `glow_fragment`, `ray_emission` and `material_vertex` for displacement.
+  Registration also accepts `glow_surface`, `emission_surface` and
+  `displace_vertex` with the same signatures.
+- The result includes parameter size, alignment, ordered fields and byte
+  offsets, input bindings, stage visibility and the coat, volume, time,
+  vertex-time and sun flags. Failures use the typed `ShaderError` cases.
+  [Naga 30](../../tools/wgsl/README.md) checks the isolated contract and
+  every composed program selected for the tier.
+
+The [GPU bridge](../gpu/driver.h) supports 3D uploads, explicit views,
+per-axis sampling, ranged bindings, copies and indirect draws.
+`VertexLayout.append_attributes` emits a slot for `pipeline_3d`. Render
+and compute pipelines accept zero to four layouts. `begin_render_3d`
+accepts up to eight colors, optional resolves, independent depth and
+stencil operations, and timestamps. A depth-only pass has empty color
+slices. Supply 0.0 for reverse-Z depth clear.
 
 ## Checks
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Test host. Capture descriptors and the actual data sent across driver.h.
-#include "../gpu/driver.h"
+#include "../gpu/descriptors.h"
 #include <assert.h>
 #include <string.h>
 
@@ -8,6 +8,7 @@ typedef struct {
     uint64_t texture;
     uint32_t width, height, format, x, y, w, h, pitch;
     uint8_t pixel[4];
+    uint32_t z, mip, depth, rows;
 } Upload;
 typedef struct {
     uint64_t view;
@@ -15,27 +16,36 @@ typedef struct {
     float clear[4], viewport[4];
 } Pass;
 typedef struct {
+    uint64_t depth, resolve, query;
+    uint32_t start, end, read_only, stencil_clear;
+    float depth_clear;
+} Pass3D;
+typedef struct {
     uint32_t blend, mask, first, count, instances, clip[4];
+    uint64_t indirect, offset;
+    uint32_t indexed, stencil;
 } Draw;
 typedef struct {
     uint32_t kind, refs, width, height, format, blend, mask, usage;
     uint64_t size;
     uint32_t mip, mips, layers, base, entry_count;
-    uint32_t binding_nums[32];
+    uint32_t binding_nums[MAX_LAYOUT_ENTRIES];
     union {
-        uint64_t bindings[32];
-        uint32_t words[64];
+        uint64_t bindings[MAX_LAYOUT_ENTRIES];
+        uint32_t words[MAX_LAYOUT_ENTRIES * 2];
     };
 } Resource;
 
 typedef struct {
     uint64_t pipeline, group, indirect, offset, query;
     uint32_t start, end, x, y, z;
-    uint64_t group1;
+    uint64_t group1, group2, group3;
 } Dispatch;
 typedef struct {
     uint64_t src, dst;
     uint32_t sm, sl, dm, dl, w, h, layers;
+    uint64_t src_offset, dst_offset, size;
+    uint32_t x, y, pitch, rows;
 } CopyRegion;
 typedef struct { uint64_t buffer, offset, size; } Clear;
 static _Thread_local struct {
@@ -46,9 +56,15 @@ static _Thread_local struct {
     uint64_t groups[64];
     Resource objects[1024];
     uint32_t created, released, uploads, passes;
-    uint64_t max_buffer;
+    uint64_t max_buffer, limits[15];
+    uint32_t override_limits, fail_at;
+    uint32_t offsets[64], offset_count;
+    uint8_t validation[4096];
+    size_t validation_len;
     Upload upload;
     Pass pass[64];
+    Pass3D pass3d[64];
+    float constant[4];
     Draw draws[64][64], current;
     float vertices[512], uniforms[532];
 } logbook;
@@ -57,12 +73,21 @@ void record_reset(uint64_t max_buffer) {
     memset(&logbook, 0, sizeof logbook);
     logbook.max_buffer = max_buffer;
 }
+void record_fail_at(uint32_t index) { logbook.fail_at = index; }
+uint32_t record_offset_count(void) { return logbook.offset_count; }
+uint32_t record_dynamic_offset(uint32_t i) { return i < logbook.offset_count ? logbook.offsets[i] : 0; }
+static int fail_creation(void) {
+    if (logbook.created + 1 != logbook.fail_at) return 0;
+    logbook.fail_at = 0;
+    return 1;
+}
 void record_compact(uint32_t enabled) { logbook.compact = enabled; }
 uint32_t record_created(void) { return logbook.created; }
 uint32_t record_released(void) { return logbook.released; }
 uint32_t record_uploads(void) { return logbook.uploads; }
 void record_upload(Upload *out) { *out = logbook.upload; }
 uint32_t record_passes(void) { return logbook.passes; }
+void record_pass_3d(uint32_t i, Pass3D *out) { assert(i < logbook.passes); *out = logbook.pass3d[i]; }
 void record_pass(uint32_t i, Pass *out) { assert(i < logbook.passes); *out = logbook.pass[i]; }
 void record_draw(uint32_t i, uint32_t j, Draw *out) {
     assert(i < logbook.passes && j < logbook.pass[i].draws);
@@ -91,6 +116,12 @@ void sgl_retain(uint32_t kind, uint64_t id) {
 }
 void sgl_retain_view(uint64_t id) { ++live(id, 3)->refs; }
 uint64_t sgl_limit(uint64_t device, uint32_t which) {
+    if (which >= 15) return 0;
+    if (logbook.override_limits & (1u << which)) return logbook.limits[which];
+    if (which >= 6) {
+        static const uint32_t defaults[] = {16,4,65535,0,0,0,0,2048,256};
+        return defaults[which-6];
+    }
     if (which == 4) return 8;
     if (which == 5) return 1;
     return which == 3 ? logbook.compact : which ? logbook.max_buffer : 2048;
@@ -103,17 +134,18 @@ uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
     return id;
 }
 void sgl_write(uint64_t q, uint64_t id, const uint8_t *bytes, size_t n) {
+    if (!bytes || !n) return;
     Resource *r = live(id, 1);
     assert(n <= r->size);
     memcpy(r->words, bytes, n < sizeof r->words ? n : sizeof r->words);
     if ((r->usage & 64) && n <= sizeof logbook.uniforms) memcpy(logbook.uniforms, bytes, n);
 }
 void sgl_rows(uint64_t q, uint64_t id, const float (*rows)[4], size_t n) {
+    if (!rows || !n || n > SIZE_MAX / 16) return;
     Resource *r = live(id, 1);
-    assert(n * 16 <= r->size);
+    if (n > r->size / 16 || ((r->usage & 64) && n > sizeof logbook.uniforms / 16)) return;
     if (r->usage & 32) memcpy(logbook.vertices, rows, n > 128 ? sizeof logbook.vertices : n * 16);
     if (r->usage & 64 && n > 4) {
-        assert(n * 16 <= sizeof logbook.uniforms);
         memcpy(logbook.uniforms, rows, n * 16);
     }
 }
@@ -136,7 +168,8 @@ uint64_t sgl_view(uint64_t texture, uint32_t base, uint32_t layers) {
 }
 uint64_t sgl_view_mip(uint64_t texture, uint32_t base, uint32_t layers, uint32_t mip, uint32_t mips, uint32_t format) {
     Resource *r = live(texture, 4);
-    assert(mips && mip + mips <= r->mips && base + (layers ? layers : 1) <= r->layers);
+    if (!mips || mip > r->mips || mips > r->mips-mip || base > r->layers ||
+        (layers ? layers : 1) > r->layers-base) return 0;
     uint64_t id = create(3);
     logbook.objects[id].base = base;
     logbook.objects[id].layers = layers;
@@ -147,23 +180,24 @@ uint64_t sgl_view_mip(uint64_t texture, uint32_t base, uint32_t layers, uint32_t
 }
 void sgl_write_texture(uint64_t q, uint64_t texture, uint32_t x, uint32_t y, uint32_t layer,
                        uint32_t w, uint32_t h, uint32_t pitch, const uint8_t *data, size_t length) {
+    if (!data || !length) return;
     Resource *r = live(texture, 4);
-    assert(x + w <= r->width && y + h <= r->height && length > 0);
+    if (x > r->width || w > r->width-x || y > r->height || h > r->height-y) return;
     ++logbook.uploads;
-    logbook.upload = (Upload){texture, r->width, r->height, r->format, x, y, w, h, pitch, {0}};
+    logbook.upload = (Upload){texture, r->width, r->height, r->format, x, y, w, h, pitch, {0},layer,0,1,0};
     memcpy(logbook.upload.pixel, data, length < 4 ? length : 4);
 }
 uint64_t sgl_sampler_filter(uint64_t d, uint32_t linear, uint32_t compare, uint32_t repeat, uint32_t aniso) { return create(2); }
-uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) { return create(5); }
-uint64_t sgl_layout(uint64_t d, const uint32_t *words, size_t n) { return create(6); }
-uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t n) {
+uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) { return !source && n ? 0 : create(5); }
+uint64_t sgl_layout(uint64_t d, const uint32_t *words, size_t n) { return !words && n ? 0 : create(6); }
+static uint64_t group_entries(uint64_t layout, const uint64_t *words, size_t n, size_t stride) {
+    if ((!words && n) || n % stride || n / stride > MAX_LAYOUT_ENTRIES) return 0;
     Resource *desc = live(layout, 6);
-    if (desc->size) assert(desc->entry_count == n / 3);
-    assert(n / 3 <= 32);
+    if (desc->size && desc->entry_count != n / stride) return 0;
     uint64_t id = create(7);
     Resource *grp = &logbook.objects[id];
-    grp->entry_count = (uint32_t)(n / 3);
-    for (size_t i = 0, idx = 0; i < n; i += 3, ++idx) {
+    grp->entry_count = (uint32_t)(n / stride);
+    for (size_t i = 0, idx = 0; i < n; i += stride, ++idx) {
         uint32_t bnum = (uint32_t)words[i];
         Resource *bound = live(words[i+2], (uint32_t)words[i+1]);
         if (desc->size) {
@@ -176,10 +210,13 @@ uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t n)
                 }
             }
             assert(kind);
-            if (kind >= 13) assert(fmt == bound->format);
-            if (kind == 11) assert(bound->format == 6);
-            if (kind == 1) assert(bound->usage & 64);
+            if (storage_kind(kind)) assert(fmt == bound->format);
+            if (kind == 11 || kind == 23) assert(bound->format == 6 || bound->format == 23);
+            if (kind == 1 || kind == 28) assert(bound->usage & 64);
             if (kind == 2 || kind == 8) assert(bound->usage & 128);
+        }
+        if (stride == 5 && words[i+1] == 1) {
+            assert(words[i+3] <= bound->size && words[i+4] <= bound->size - words[i+3]);
         }
         grp->binding_nums[idx] = bnum;
         grp->bindings[idx] = words[i+2];
@@ -189,6 +226,7 @@ uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t n)
 uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, const uint8_t *vs, size_t nv,
                          const uint8_t *fs, size_t nf, const uint32_t *targets, size_t words, uint32_t samples,
                          uint32_t depth, const uint8_t *overrides, size_t length, const uint32_t *attrs, size_t n) {
+    if ((!vs && nv) || (!fs && nf) || !targets || words < 3 || (!overrides && length) || (!attrs && n)) return 0;
     uint64_t id = create(8);
     logbook.objects[id].blend = targets[1];
     logbook.objects[id].mask = targets[2];
@@ -196,7 +234,8 @@ uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, 
 }
 uint64_t sgl_begin_mrt(uint64_t e, const uint64_t *views, size_t n, const uint32_t *ops, size_t no,
                        const float *clears, size_t nc, uint64_t depth, uint32_t load, uint32_t store) {
-    assert(logbook.passes < 64 && n > 0 && no == n*2 && nc == n*4);
+    if (!views || !ops || !clears || !n || n > 4 || no != n*2 || nc != n*4) return 0;
+    assert(logbook.passes < 64);
     Pass *p = &logbook.pass[logbook.passes++];
     p->view = views[0];
     p->targets = (uint32_t)n;
@@ -209,6 +248,12 @@ void sgl_set_pipeline(uint64_t pass, uint64_t id) {
     Resource *r = live(id, 8);
     logbook.current.blend = r->blend;
     logbook.current.mask = r->mask;
+}
+void sgl_set_group_dynamic(uint64_t pass, uint32_t slot, uint64_t group, const uint32_t *offsets, size_t count) {
+    if ((!offsets && count) || count > MAX_LAYOUT_ENTRIES) return;
+    sgl_set_group(pass, slot, group);
+    logbook.offset_count = (uint32_t)count;
+    if (count) memcpy(logbook.offsets, offsets, count * sizeof *offsets);
 }
 void sgl_set_group(uint64_t pass, uint32_t slot, uint64_t group) { live(group, 7); logbook.groups[logbook.passes-1] = group; }
 void sgl_vertex(uint64_t pass, uint32_t slot, uint64_t buffer) { live(buffer, 1); }
@@ -223,6 +268,7 @@ void sgl_draw(uint64_t pass, uint32_t indexed, uint32_t count, uint32_t instance
     Pass *p = &logbook.pass[i];
     assert(p->draws < 64);
     Draw d = logbook.current;
+    d.indexed = indexed;
     d.first = first;
     d.count = count;
     d.instances = instances;
@@ -251,13 +297,7 @@ uint32_t record_word(uint64_t id, uint32_t i) { assert(i < 64); return live(id,1
 uint64_t record_render_group(uint32_t i) { assert(i < logbook.passes); return logbook.groups[i]; }
 
 uint64_t sgl_layout_ex(uint64_t d, const uint32_t *words, size_t n) {
-    if (n % 4 || n > 128) return 0;
-    for (size_t i = 0; i < n; i += 4) {
-        uint32_t k = words[i+2], f = words[i+3];
-        if (!words[i+1] || words[i+1] > 7 || !k || k > 15) return 0;
-        if (k >= 13 ? (!f || f > 17 || f == 2 || f == 4 || f == 6) : f != 0) return 0;
-        for (size_t j = 0; j < i; j += 4) if (words[i] == words[j]) return 0;
-    }
+    if (!valid_layout(words,n) || fail_creation()) return 0;
     uint64_t id = create(6);
     Resource *layout = live(id, 6);
     layout->size = n;
@@ -271,10 +311,10 @@ uint64_t sgl_layout_ex(uint64_t d, const uint32_t *words, size_t n) {
 }
 uint64_t sgl_compute_pipeline(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1,
                               const uint8_t *entry, size_t n, const uint8_t *overrides, size_t length) {
+    if (!entry || !n || (!overrides && length)) return 0;
     live(shader, 5);
     live(l0, 6);
     if (l1) live(l1, 6);
-    if (!n) return 0;
     uint64_t id = create(9);
     Resource *pipeline = live(id, 9);
     pipeline->bindings[0] = l0;
@@ -290,11 +330,19 @@ void sgl_set_compute_pipeline(uint64_t pass, uint64_t pipeline) {
     live(pipeline, 9);
     logbook.compute.pipeline = pipeline;
 }
+void sgl_set_compute_group_dynamic(uint64_t pass, uint32_t slot, uint64_t group, const uint32_t *offsets, size_t count) {
+    if ((!offsets && count) || count > MAX_LAYOUT_ENTRIES) return;
+    sgl_set_compute_group(pass, slot, group);
+    logbook.offset_count = (uint32_t)count;
+    if (count) memcpy(logbook.offsets, offsets, count * sizeof *offsets);
+}
 void sgl_set_compute_group(uint64_t pass, uint32_t slot, uint64_t group) {
     live(pass, 11);
     live(group, 7);
     if (!slot) logbook.compute.group = group;
     else if (slot == 1) logbook.compute.group1 = group;
+    else if (slot == 2) logbook.compute.group2 = group;
+    else if (slot == 3) logbook.compute.group3 = group;
 }
 void sgl_dispatch(uint64_t pass, uint32_t x, uint32_t y, uint32_t z) {
     live(pass, 11);
@@ -305,7 +353,7 @@ void sgl_dispatch(uint64_t pass, uint32_t x, uint32_t y, uint32_t z) {
 }
 void sgl_dispatch_indirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
     Resource *r = live(buffer, 1);
-    assert((r->usage & 256) && offset + 12 <= r->size);
+    assert((r->usage & 256) && offset <= r->size && 12 <= r->size-offset);
     sgl_dispatch(pass, 0, 0, 0);
     Dispatch *d = &logbook.dispatch[logbook.dispatches-1];
     d->indirect = buffer;
@@ -324,6 +372,194 @@ void sgl_copy_texture(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, 
     if (!w || !h || !layers) return;
     Resource *s = live(src,4), *d = live(dst,4);
     assert(logbook.copies < 64 && (s->usage & 1) && (d->usage & 2));
-    assert(sm < s->mips && dm < d->mips && sl + layers <= s->layers && dl + layers <= d->layers);
-    logbook.copy[logbook.copies++] = (CopyRegion){src,dst,sm,sl,dm,dl,w,h,layers};
+    if (sm >= s->mips || dm >= d->mips || sl > s->layers || layers > s->layers-sl ||
+        dl > d->layers || layers > d->layers-dl) return;
+    logbook.copy[logbook.copies++] = (CopyRegion){.src=src,.dst=dst,.sm=sm,.sl=sl,.dm=dm,.dl=dl,.w=w,.h=h,.layers=layers};
+}
+
+void record_limit(uint32_t which, uint64_t value) {
+    assert(which < 15);
+    logbook.limits[which] = value;
+    logbook.override_limits |= 1u << which;
+}
+uint32_t record_binding_kind(uint64_t id, uint32_t binding) {
+    Resource *layout = live(id,6);
+    for (uint32_t i=0; i<layout->entry_count; ++i)
+        if (layout->binding_nums[i] == binding) return layout->words[2*i];
+    return 0;
+}
+void record_validation(const uint8_t *data, size_t n) {
+    if (n > sizeof logbook.validation || (!data && n)) { logbook.validation_len = 0; return; }
+    if (n) memcpy(logbook.validation,data,n);
+    logbook.validation_len = n;
+}
+static void indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t indexed) {
+    Resource *r = live(buffer,1);
+    assert((r->usage & 256) && offset <= r->size && r->size-offset >= (indexed ? 20 : 16));
+    sgl_draw(pass,indexed,0,0,0);
+    uint32_t i = logbook.passes-1;
+    Draw *draw = &logbook.draws[i][logbook.pass[i].draws-1];
+    draw->indirect = buffer;
+    draw->offset = offset;
+}
+
+SglHandle sgl_group(SglHandle device, SglHandle layout, const uint64_t *words, size_t count) {
+    return group_entries(layout,words,count,3);
+}
+
+uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, size_t words_len) {
+    if (!valid_group(words,words_len)) return 0;
+    return group_entries(layout,words,words_len,5);
+}
+
+uint64_t sgl_texture_3d(uint64_t device, uint32_t w, uint32_t h, uint32_t d, uint32_t mips, uint32_t format, uint32_t usage) {
+    if (!w || !h || !d || !mips || !format || format > 28) return 0;
+    return sgl_texture_ex(device,w,h,d,mips,format,1,usage);
+}
+
+uint64_t sgl_view_ex(uint64_t texture, uint32_t dim, uint32_t base_layer, uint32_t layers, uint32_t base_mip, uint32_t mips, uint32_t format, uint32_t aspect) {
+    if (!valid_view(dim,base_layer,layers,mips,format,aspect)) return 0;
+    return sgl_view_mip(texture,base_layer,layers,base_mip,mips,format);
+}
+
+uint64_t sgl_sampler_ex(uint64_t device, uint32_t linear, uint32_t mip_linear, uint32_t compare, uint32_t addr_u, uint32_t addr_v, uint32_t addr_w, uint32_t anisotropy) {
+    if (!valid_sampler(linear,mip_linear,compare,addr_u,addr_v,addr_w,anisotropy) || fail_creation()) return 0;
+    return create(2);
+}
+
+uint64_t sgl_sampler_material(uint64_t device, uint32_t mag, uint32_t min, uint32_t mip, uint32_t addr_u, uint32_t addr_v, uint32_t anisotropy) {
+    if (mag > 1 || min > 1 || mip > 2 || !valid_sampler(mag && min,mip == 2,0,addr_u,addr_v,0,anisotropy)) return 0;
+    return create(2);
+}
+
+void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t x, uint32_t y, uint32_t z, uint32_t mip, uint32_t w, uint32_t h, uint32_t d, uint32_t bytes_per_row, uint32_t rows_per_image, const uint8_t *data, size_t data_len) {
+    if (!data || !data_len) return;
+    if (!w || !h || !d) return;
+    Resource *r = live(texture,4);
+    if (!valid_upload(r->format,w,h,d,bytes_per_row,rows_per_image,data_len)) return;
+    if (mip >= r->mips || z > r->layers || d > r->layers-z ||
+        x > r->width || w > r->width-x || y > r->height || h > r->height-y) return;
+    sgl_write_texture(queue,texture,x,y,z,w,h,bytes_per_row,data,data_len);
+    logbook.upload.mip = mip;
+    logbook.upload.depth = d;
+    logbook.upload.rows = rows_per_image;
+}
+
+void sgl_write_offset(uint64_t queue, uint64_t buffer, uint64_t offset, const uint8_t *data, size_t data_len) {
+    if (!data || !data_len) return;
+    Resource *r = live(buffer,1);
+    assert(offset <= r->size && data_len <= r->size - offset);
+    if (offset >= sizeof r->words) return;
+    size_t room = sizeof r->words - offset;
+    memcpy((uint8_t *)r->words + offset,data,data_len < room ? data_len : room);
+}
+
+void sgl_copy_buffer(uint64_t encoder, uint64_t src, uint64_t src_offset, uint64_t dst, uint64_t dst_offset, uint64_t size) {
+    if (!size) return;
+    Resource *s = live(src,1), *d = live(dst,1);
+    assert(logbook.copies < 64 && (s->usage & 4) && (d->usage & 8));
+    assert(src_offset <= s->size && size <= s->size-src_offset && dst_offset <= d->size && size <= d->size-dst_offset);
+    logbook.copy[logbook.copies++] = (CopyRegion){.src=src,.dst=dst,.src_offset=src_offset,.dst_offset=dst_offset,.size=size};
+}
+
+void sgl_copy_texture_to_buffer(uint64_t encoder, uint64_t src_tex, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t dst_buf, uint64_t offset, uint32_t bytes_per_row, uint32_t rows_per_image) {
+    if (!w || !h) return;
+    Resource *s = live(src_tex,4), *d = live(dst_buf,1);
+    assert(logbook.copies < 64 && (s->usage & 1) && (d->usage & 8));
+    assert(mip < s->mips && layer < s->layers && offset < d->size);
+    logbook.copy[logbook.copies++] = (CopyRegion){.src=src_tex,.dst=dst_buf,.sm=mip,.sl=layer,.x=x,.y=y,
+        .w=w,.h=h,.layers=1,.dst_offset=offset,.pitch=bytes_per_row,.rows=rows_per_image};
+}
+
+void sgl_draw_indexed_indirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
+    indirect(pass,buffer,offset,1);
+}
+
+void sgl_draw_indirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
+    indirect(pass,buffer,offset,0);
+}
+
+void sgl_index_ex(uint64_t pass, uint64_t buffer, uint64_t offset, uint64_t size, uint32_t u32_indices) {
+    live(pass,10);
+    Resource *r = live(buffer,1);
+    assert((r->usage & 16) && offset <= r->size && size <= r->size-offset);
+}
+
+void sgl_vertex_ex(uint64_t pass, uint32_t slot, uint64_t buffer, uint64_t offset, uint64_t size) {
+    live(pass,10);
+    Resource *r = live(buffer,1);
+    assert((r->usage & 32) && offset <= r->size && size <= r->size-offset);
+}
+
+void sgl_set_stencil_ref(uint64_t pass, uint32_t ref_val) {
+    live(pass,10);
+    logbook.current.stencil = ref_val;
+}
+
+void sgl_set_blend_constant(uint64_t pass, float r, float g, float b, float a) {
+    live(pass,10);
+    memcpy(logbook.constant,(float[]){r,g,b,a},4*sizeof(float));
+}
+
+uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *entry, size_t entry_len, const uint8_t *overrides, size_t overrides_len) {
+    Override entries[32];
+    size_t count;
+    if (!entry || !entry_len || entry_len > 256 || !valid_layouts(layouts,layouts_len) ||
+        !strict_overrides(overrides,overrides_len,entries,&count)) return 0;
+    live(shader,5);
+    uint64_t id = create(9);
+    for (size_t i=0; i<layouts_len; ++i) {
+        live(layouts[i],6);
+        logbook.objects[id].bindings[i] = layouts[i];
+    }
+    return id;
+}
+
+uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len, const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len, const uint8_t *overrides, size_t overrides_len, const uint32_t *attribs, size_t attribs_len) {
+    Override entries[32];
+    size_t count;
+    if ((!vs && vs_len) || (!fs && fs_len) || !valid_layouts(layouts,layouts_len) ||
+        !valid_pipeline(vs_len,fs_len,targets,targets_len,state,state_len,attribs,attribs_len) ||
+        !strict_overrides(overrides,overrides_len,entries,&count)) return 0;
+    live(shader,5);
+    for (size_t i=0; i<layouts_len; ++i) live(layouts[i],6);
+    uint64_t id = create(8);
+    if (targets_len) {
+        logbook.objects[id].blend = targets[1];
+        logbook.objects[id].mask = targets[2];
+    }
+    return id;
+}
+
+uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t views_len, const uint64_t *resolves, size_t resolves_len, const uint32_t *ops, size_t ops_len, const float *clears, size_t clears_len, uint64_t depth_view, const uint32_t *depth_ops, size_t depth_ops_len, float depth_clear, uint32_t stencil_clear, uint64_t query, uint32_t start, uint32_t end) {
+    if ((!resolves && resolves_len) || (!clears && clears_len) ||
+        !valid_pass(views,views_len,resolves_len,ops,ops_len,clears_len,depth_view,depth_ops,depth_ops_len,depth_clear)) return 0;
+    assert(logbook.passes < 64);
+    Pass *p = &logbook.pass[logbook.passes++];
+    p->targets = (uint32_t)views_len;
+    Pass3D *extra = &logbook.pass3d[logbook.passes-1];
+    if (views_len) {
+        p->view = views[0];
+        p->load = ops[0];
+        memcpy(p->clear,clears,sizeof p->clear);
+        if (resolves_len) extra->resolve = resolves[0];
+    }
+    extra->depth = depth_view;
+    extra->read_only = depth_view ? depth_ops[2] : 0;
+    extra->stencil_clear = stencil_clear;
+    extra->depth_clear = depth_clear;
+    extra->query = query;
+    extra->start = start;
+    extra->end = end;
+    logbook.current = (Draw){0};
+    return create(10);
+}
+
+// A scripted reply lets Blood tests exercise the ABI without linking Naga.
+uint32_t sgl_r3d_validate(uint32_t kind, uint32_t tier, const uint8_t *prefix, size_t prefix_len, const uint8_t *source, size_t source_len, const uint8_t *programs, size_t programs_len, const uint8_t *inputs, size_t inputs_len, uint8_t *out, size_t out_len) {
+    if ((!prefix && prefix_len) || (!source && source_len) || (!programs && programs_len) ||
+        (!inputs && inputs_len) || (!out && out_len)) return 0;
+    if (logbook.validation_len && logbook.validation_len <= out_len)
+        memcpy(out,logbook.validation,logbook.validation_len);
+    return (uint32_t)logbook.validation_len;
 }

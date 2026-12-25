@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+pub enum ShaderInputKind { Texture2D, Texture2DArray, Texture3D, Buffer, Ocean }
+
+@derive(Copy, Eq)
+pub struct ShaderInput {
+    kind: ShaderInputKind, binding: u32, stages: u32, shades: bool
+}
+
+pub struct ValidatedShader {
+    source: str, layout: ShaderParamsLayout, inputs: Vec<ShaderInput>
+    may_coat: bool, reads_volume_path: bool, reads_time: bool, vertex_reads_time: bool, reads_sun: bool
+}
+
+priv const SLOT: str = "// SGL game module here"
+priv const NEXT_PROGRAM: str = "\n// SGL next program\n"
+
+priv fn shader_prefix(kind: u32) -> str {
+    match kind {
+        1 => compose([.GlowContext])
+        2 => compose([.SkyLayerContext])
+        3 => compose([.HdrEffectInputsNone])
+        4 => EMISSION_CONTEXT.clone()
+        _ => {
+            let prefix = compose([.ShaderSceneDepthNone])
+            prefix.push("fn sgl_filter_roughness(r:f32,v:f32)->f32{return r;}\n")
+            move prefix
+        }
+    }
+}
+
+priv fn shader_programs(kind: u32, tier: BindingTier) -> str {
+    if kind == 3 { return hdr_effect_program(SLOT) }
+    if kind == 4 { return emission_program(SLOT) }
+    if kind == 5 { return displacement_program(.Some(SLOT)) }
+    let p = ""
+    if kind == 1 {
+        p.push(glow_program(.Some(SLOT),false))
+        p.push(NEXT_PROGRAM)
+        p.push(glow_program(.Some(SLOT),true))
+    } else if kind == 2 {
+        p.push(sky_layer_program(.Backdrop,SLOT))
+        p.push(NEXT_PROGRAM)
+        p.push(sky_layer_program(.SkyEnvironment,SLOT))
+    } else {
+        let shader = ProgramShader.Game(SLOT)
+        for form in [GeometryForm.Plain,.Outline,.Camera(.ShadowMask),.Camera(.WaterContactMask),.Blended,.WaterBlended,.Depth] {
+            if form == .Blended && tier == .Basic { continue }
+            let mods = Modifiers {detail:form == .Plain,wet:form == .Plain}
+            p.push(geometry_program(.Instance,form,tier,shader,false,mods))
+            p.push(NEXT_PROGRAM)
+        }
+        p.push(caster_program(.Instance,tier,shader,false,Modifiers {}))
+        // Reserve scatter entry points and the other tier's provider names too.
+        p.push(NEXT_PROGRAM)
+        p.push("// SGL names only\n")
+        p.push(caster_program(.Scatter,.Basic,shader,false,Modifiers {}))
+        let other = if tier == .Basic { BindingTier.Extended } else { BindingTier.Basic }
+        p.push(geometry_program(.Instance,.Blended,other,shader,false,Modifiers {}))
+    }
+    move p
+}
+
+priv fn validation_word(mut r: std.bytes.Reader) -> u32 fails { ShaderError } {
+    let .Some(value) = r.u32_le() else { fail .Validate { message:"truncated shader result" } }
+    value
+}
+
+priv fn validation_text(mut r: std.bytes.Reader) -> str fails { ShaderError } {
+    let size = validation_word(mut r)?
+    let .Some(bytes) = r.take(size.to_u64()) else { fail .Validate {message:"truncated shader string"} }
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .Validate {message:"invalid shader string"} }
+}
+
+priv fn decode_shader(data: [u8]) -> ValidatedShader fails { ShaderError } {
+    let r = std.bytes.Reader.new(data)
+    let status = validation_word(mut r)?
+    match status {
+        0 => {}
+        1 => fail .Input { slot: validation_word(mut r)?.to_u64(), reason: validation_text(mut r)? }
+        2 => fail .Limit { resource: validation_text(mut r)?, required: validation_word(mut r)?, limit: validation_word(mut r)? }
+        3 => fail .Parse { message: validation_text(mut r)?, line: validation_word(mut r)?, column: validation_word(mut r)? }
+        4 => fail .Validate { message: validation_text(mut r)? }
+        5 => fail .MissingFunction { name: validation_text(mut r)? }
+        6 => fail .Signature { name: validation_text(mut r)?, expected: validation_text(mut r)? }
+        7 => {
+            let item: ForbiddenItem = match validation_word(mut r)? {
+                0 => ForbiddenItem.Variable, 1 => .Override, 2 => .Binding, 3 => .EntryPoint, 4 => .Directive, 5 => .Assertion
+                _ => fail .Validate {message:"unknown forbidden shader item"}
+            }
+            fail .Forbidden { item, name: validation_text(mut r)? }
+        }
+        8 => fail .Discard { function: validation_text(mut r)? }
+        9 => fail .UnboundedLoop { function: validation_text(mut r)? }
+        10 => {
+            let function = validation_text(mut r)?
+            let .Some(iterations) = r.u64_le() else { fail .Validate { message:"missing loop count" } }
+            fail .LoopBudget { function:move function, iterations }
+        }
+        11 => fail .SceneDepthInVertex { function: validation_text(mut r)? }
+        12 => fail .NonUniformDerivative { function: validation_text(mut r)? }
+        13 => fail .NameTaken { name: validation_text(mut r)? }
+        14 => fail .ParamsTooLarge { size: validation_word(mut r)?, max: validation_word(mut r)? }
+        _ => fail .Validate {message:"unknown shader status"}
+    }
+    let flags = validation_word(mut r)?
+    let size = validation_word(mut r)?
+    let alignment = validation_word(mut r)?
+    let fields = Vec.new<ShaderParamField>()
+    let count = validation_word(mut r)?
+    for _ in 0..count {
+        fields.push(ShaderParamField { name: validation_text(mut r)?, offset: validation_word(mut r)?, size: validation_word(mut r)? })
+    }
+    let inputs = Vec.new<ShaderInput>()
+    let n = validation_word(mut r)?
+    for _ in 0..n {
+        let kind: ShaderInputKind = match validation_word(mut r)? {
+            1 => ShaderInputKind.Texture2D, 2 => .Texture2DArray, 3 => .Texture3D, 4 => .Buffer, 5 => .Ocean
+            _ => fail .Validate {message:"unknown shader input"}
+        }
+        inputs.push(ShaderInput { kind, binding: validation_word(mut r)?, stages: validation_word(mut r)?, shades: validation_word(mut r)? != 0 })
+    }
+    ValidatedShader { source: validation_text(mut r)?, layout: ShaderParamsLayout { size, alignment, fields:move fields },
+        inputs:move inputs, may_coat: (flags & 1) != 0, reads_volume_path: (flags & 2) != 0,
+        reads_time: (flags & 4) != 0, vertex_reads_time: (flags & 8) != 0, reads_sun: (flags & 16) != 0 }
+}
+
+priv fn validate_shader(kind: u32, tier: BindingTier, source: str, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    let prefix = shader_prefix(kind)
+    let programs = shader_programs(kind,tier)
+    let codes = Vec.new<u8>()
+    for input in inputs {
+        codes.push(match input { .Texture2D => 1, .Texture2DArray => 2, .Texture3D => 3, .Buffer => 4, .Ocean => 5 })
+    }
+    let result = Vec.filled(source.len()+4096,0u8)
+    let extended = flag(tier == .Extended,1)
+    let n = sgl.gpu.Driver.validate_r3d(kind,extended,prefix,source,programs,codes,mut result)
+    if n.to_u64() > result.len() && n <= 16777216 {
+        result = Vec.filled(n.to_u64(),0u8)
+        n = sgl.gpu.Driver.validate_r3d(kind,extended,prefix,source,programs,codes,mut result)
+    }
+    if n == 0 || n.to_u64() > result.len() { fail .Validate {message:"shader validator unavailable or input exceeds ABI limits"} }
+    decode_shader(result[0..n.to_u64()])?
+}
+
+pub fn validate_material_shader(source: str, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(0,tier,source,inputs)?
+}
+pub fn validate_glow_shader(source: str, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(1,tier,source,inputs)?
+}
+pub fn validate_sky_layer(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(2,.Basic,source,[])?
+}
+pub fn validate_hdr_effect(source: str, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(3,.Basic,source,inputs)?
+}
+pub fn validate_emission(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(4,.Basic,source,[])?
+}
+pub fn validate_displacement(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(5,.Basic,source,[])?
+}

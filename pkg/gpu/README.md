@@ -31,8 +31,10 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 - Allocate upload destinations with `TEX_COPY_DST` and readback sources with
   `TEX_COPY_SRC`. `write_texture` writes one layer at mip zero with a texel origin
   and byte row pitch. Empty rectangles, short pitches and short slices are ignored.
-  Include at least `(height - 1) * pitch + width * bytes_per_pixel` bytes.
-  The final row needs no trailing padding.
+  For uncompressed color textures include at least `(height - 1) * pitch + width * bytes_per_pixel` bytes.
+  The final row needs no trailing padding. The compressed formats in
+  this package use 16 bytes per 4×4 block. Round up both dimensions to
+  whole blocks and specify rows per image in block rows.
 - `sampler_filter` takes 0 for nearest and 1 for linear. Nearest disables
   anisotropy. `sampler` retains the linear behavior. For `view`, a layer count of
   1 gives a 2D view, 0 a single-layer array view, and 2 or more an array view.
@@ -59,9 +61,13 @@ whole chain. `view_mip` selects a base and count for both layers and mips.
 A zero format inherits the texture format. RGBA8 and BGRA8 textures also
 allow their matching linear or sRGB view. Use one mip per storage binding.
 
-`layout_ex` takes up to 32 groups of four u32 words. Each gives a binding
+`layout_ex` takes up to 64 groups of four u32 words. Each gives a binding
 number, stage mask (vertex 1, fragment 2, compute 4), kind and format.
-[driver.h](driver.h) lists the kinds. Write-only, read-only and read-write storage textures require
+[driver.h](driver.h) lists the kinds. Kind 18 samples filterable float 3D
+textures and 29 samples unfilterable float 3D textures. For dynamic uniforms
+(kind 28), pass up to 64 byte offsets in binding-number order to
+`set_group_dynamic` or `set_compute_group_dynamic`.
+Write-only, read-only and read-write storage textures require
 a format and all other kinds require zero. Malformed descriptors return
 zero. Device-specific support and pipeline compatibility are checked by
 WebGPU. Limit selector 3 reports the native adapter-specific texture format
