@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const MAX_PUSH_OUT_PLANES: u64 = 8
+priv const MAX_PLANE_ITERATIONS: u64 = 20
+
+priv fn press_along<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, d: V, skip: [Collider<V>],
+) -> V fails { Unanswered, Unsound } {
+    if !lands(m.body, m.origin, at, d) { fail Unsound {} }
+    let met = first_met(m.body, m.origin, at, d, w, m.mask, .Some(m.cfg), false, m.drop, skip)?
+    if met is .Some(x) { return back_off(d, x.hit, m.cfg.skin()) }
+    d
+}
+
+@derive(Copy)
+priv struct Plane<V> { n: V, offset: f32, limit: f32, push: f32 = 0.0, id: u64 }
+// b2SolvePlanes, Box2D v3.2.0 (LICENSE-box2d.txt). Accumulated
+// impulses stay clamped independently for each neighbour.
+priv fn solve_planes<V: Vector + std.Copy + std.Storable>(mut planes: Vec<Plane<V>>, tolerance: f32) -> V {
+    let d = Vector.zero<V>()
+    for _ in 0..MAX_PLANE_ITERATIONS {
+        let total = 0.0f32
+        for p in mut planes {
+            let separation = (inner(p.n, d) - p.offset) - tolerance
+            let old = p.push
+            p.push = min(max(old - separation, 0.0), p.limit)
+            let change = p.push - old
+            d = d.plus(p.n.times(change))
+            total += change.abs()
+        }
+        if total < tolerance { break }
+    }
+    d
+}
+
+priv fn soft<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V,
+) -> (V, Option<u64>) fails { Unanswered, Unsound } {
+    let solids = overlaps(m.body, m.origin.plus(at), w, m.mask)?
+    let planes = Vec.new<Plane<V>>()
+    for c in solids {
+        let .Soft(limit) = c.push else { continue }
+        if c.kind != .Solid || !limit.is_finite() || limit <= 0.0 { continue }
+        let p = pair(m.body, c, c.position.minus(m.origin).minus(at))
+        if way_apart(p, tie_order(m.cfg)) is .Some((n, offset)) {
+            planes.push(Plane { n: n.clone(), offset, limit, id: c.id })
+        }
+    }
+    if planes.is_empty() { return (Vector.zero<V>(), .None) }
+    let nudge = solve_planes(mut planes, m.cfg.skin())
+    if largest(nudge) == 0.0 { return (Vector.zero<V>(), .None) }
+    let moved = press_along(m, w, at, nudge, [])?
+    let best = -infinity()
+    let id: Option<u64> = .None
+    for p in planes {
+        let amount = dot(moved, p.n)
+        if p.push > 0.0 && amount > best {
+            id = .Some(p.id)
+            best = amount
+        }
+    }
+    (moved, id)
+}
+
+priv fn solid_core<V: Vector + std.Copy + std.Storable>(c: Collider<V>) -> Collider<V> {
+    let r = rounding(c)
+    let out = owned_collider(c)
+    out.shape = match c.shape {
+        .Box(h) => .Box(h.minus(r)),
+        .Ball(x) => .Ball(x - largest(r)),
+        .Capsule { half_axis, radius } => .Capsule { half_axis: half_axis.clone(), radius: radius - largest(r) },
+        .Convex(h) => .Convex(h.clone()),
+    }
+    if c.cut is .Some(p) { out.cut = .Some(Cut { offset: p.offset - reach(r, p.normal), ..p }) }
+    out
+}
+
+priv fn in_core<V: Vector + std.Copy + std.Storable>(body: Shape<V>, at: V, c: Collider<V>) -> bool {
+    if !occupies(c) { return false }
+    let p = pair(body, c, c.position.minus(at))
+    if !boxes(p) {
+        let h = body.half_extents()
+        let lo = at.minus(h)
+        let hi = at.plus(h)
+        let grow = pad(lo, hi).times(0.5)
+        if !reaches(lo.minus(grow), hi.plus(grow), Vector.zero<V>(), c) { return false }
+    }
+    overlap(p)
+}
+
+priv fn solid_at<V: Vector + std.Copy + std.Storable, W: World>(m: Mover<V>, w: W, at: V) -> bool fails { Unanswered } {
+    let inside = false
+    visit_overlaps(m.body, at, w, m.mask) { c =>
+        if rigid(c) && in_core(m.body, at, solid_core(c)) { inside = true }
+    }?
+    inside
+}
+
+@derive(Copy)
+priv struct Offset { x: f32, ramp: Option<u64> = .None }
+priv struct Choices { values: [Offset; 8], count: u64 }
+priv fn choices_with_origin() -> Choices {
+    Choices { values: [Offset { x: 0.0 }; 8], count: 1 }
+}
+
+// Stable bounded insertion gives the first eight unique offsets without
+// storing the rest. Equal ramp depths keep canonical collider order.
+priv fn include_offset(mut choices: Choices, v: Offset) {
+    let at = choices.count
+    for i in 0..choices.count {
+        let old = choices.values[i]
+        if key(v.x) == key(old.x) && old.ramp is .None && v.ramp is .None { return }
+        if v.x.abs() < old.x.abs() || (v.x.abs() == old.x.abs() && key(v.x) < key(old.x)) {
+            at = i
+            break
+        }
+    }
+    if at >= MAX_PUSH_OUT_PLANES { return }
+    choices.count = std.num.min(choices.count + 1, MAX_PUSH_OUT_PLANES)
+    let i = choices.count - 1
+    while i > at {
+        choices.values[i] = choices.values[i - 1]
+        i -= 1
+    }
+    choices.values[at] = v
+}
+
+// For one ramp, solve the remaining coordinate on its plane. A pair of
+// ramps would not determine a unique coordinate in this search.
+priv fn resolve<V: Vector + std.Copy + std.Storable>(choices: [Choices; 3], index: [u64; 3], ramps: [(V, f32)]) -> Option<V> {
+    let d = Vector.zero<V>()
+    let plane: Option<(u64, u64)> = .None
+    for i in 0..Vector.axes<V>() {
+        let v = choices[i].values[index[i]]
+        if v.ramp is .Some(k) {
+            if plane is .Some(_) { return .None }
+            plane = .Some((i, k))
+        } else { d.put(i, v.x) }
+    }
+    if plane is .Some((axis, k)) {
+        let (n, depth) = ramps[k]
+        let rest = depth
+        for j in 0..Vector.axes<V>() { if j != axis { rest -= n.at(j) * d.at(j) } }
+        d.put(axis, rest / n.at(axis))
+    }
+    .Some(d)
+}
+
+priv fn candidate<V: Vector + std.Copy + std.Storable>(mut list: Vec<(f32, V)>, at: V, span: V, d: V) {
+    if largest(d) == 0.0 || !finite(at.plus(d)) { return }
+    for i in 0..Vector.axes<V>() { if d.at(i).abs() > span.at(i) { return } }
+    list.push((inner(d, d), d.clone()))
+}
+
+// Enumerate bounded offsets relative to the start. Prefer the shortest
+// displacement, then the highest, then the first in vector order.
+priv fn places<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, initial: [Collider<V>],
+) -> (Vec<(f32, V)>, Vec<Collider<V>>) fails { Unanswered } {
+    let h = m.body.half_extents()
+    let span = h.times(2.0)
+    let lo = at.minus(h).minus(span)
+    let hi = at.plus(h).plus(span)
+    let grow = pad(lo, hi)
+    let solids = Vec.new<Collider<V>>()
+    near(w, lo.minus(grow), hi.plus(grow)) { c =>
+        if rigid(c) && (c.layers & m.mask) != 0 && occupies(c) { solids.push(owned_collider(c)) }
+    }?
+    canonical(mut solids)
+    let cores = Vec.new<Collider<V>>()
+    let ramps = Vec.new<(V, f32)>()
+    let skin = m.cfg.skin()
+    for c in solids {
+        cores.push(owned_collider(solid_core(c)))
+        if c.cut is .Some(p) {
+            let n = p.normal
+            let depth = p.offset + skin + reach(h, n) - dot(n, at.minus(c.position))
+            ramps.push((n.clone(), depth))
+        }
+    }
+    let choices = [choices_with_origin(), choices_with_origin(), choices_with_origin()]
+    for i in 0..Vector.axes<V>() {
+        for c in solids {
+            let rel = c.position.at(i) - at.at(i)
+            let width = c.shape.half_extents().at(i) + h.at(i) + skin
+            for x in [rel - width, rel + width] {
+                if x.abs() <= span.at(i) { include_offset(mut choices[i], Offset { x }) }
+            }
+        }
+        for j in 0..ramps.len() {
+            let (n, depth) = ramps[j]
+            if n.at(i) != 0.0 {
+                let x = depth / n.at(i)
+                if x.abs() <= span.at(i) { include_offset(mut choices[i], Offset { x, ramp: .Some(j) }) }
+            }
+        }
+    }
+    let list = Vec.new<(f32, V)>()
+    for z in 0..choices[2].count {
+        for y in 0..choices[1].count {
+            for x in 0..choices[0].count {
+                if resolve<V>(choices, [x, y, z], ramps) is .Some(d) { candidate(mut list, at, span, d) }
+            }
+        }
+    }
+    for r in ramps { candidate(mut list, at, span, r.0.times(r.1)) }
+    for c in initial {
+        if rigid(c) && way_out(pair(m.body, c, c.position.minus(at))) is .Some((n, depth)) {
+            candidate(mut list, at, span, n.times(depth + skin))
+        }
+    }
+    list.sort_by { a, b =>
+        let order = key(a.0).cmp(key(b.0))
+        if order == .Equal { order = key(dot(b.1, m.cfg.up)).cmp(key(dot(a.1, m.cfg.up))) }
+        if order == .Equal { compare(a.1, b.1) } else { order }
+    }
+    (move list, move cores)
+}
+
+@derive(Copy)
+priv enum Escape<V> { Free, Moved { by: V, pusher: Option<u64> }, Stuck, Crushed { by: V, pusher: u64 } }
+priv fn push_out<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, offset: V, at: V, dt: f32,
+) -> Escape<V> fails { Unanswered, Unsound } {
+    let initial = overlaps(m.body, at, w, m.mask)?
+    let pushers = Vec.new<Collider<V>>()
+    let inside = false
+    for c in initial {
+        if rigid(c) && in_core(m.body, at, solid_core(c)) {
+            inside = true
+            if largest(motion(c, dt)) != 0.0 { pushers.push(owned_collider(c)) }
+        }
+    }
+    if !inside { return .Free }
+    let best = -infinity()
+    let by = Vector.zero<V>()
+    let pusher: Option<u64> = .None
+    for c in pushers {
+        let d = motion(c, dt)
+        let was = c.position.minus(m.origin).minus(offset).minus(d)
+        let contact = sweep(pair(m.body, c, was), d.negated(), .Sweep, tie_order(m.cfg), .Some(m.cfg.skin()), Vector.zero<V>(), { _ => true })
+        if contact is .Some(x) {
+            let met = max(0.0, x.t - m.cfg.skin() / dot(d, x.normal).abs())
+            let advance_by = d.times(1.0 - met)
+            let sq = dot(advance_by, advance_by)
+            if sq > best {
+                best = sq
+                by = advance_by
+                pusher = .Some(c.id)
+            }
+        }
+    }
+    if pusher is .Some(_) {
+        by = press_along(m, w, offset, by, pushers)?
+        if !solid_at(m, w, m.origin.plus(offset.plus(by)))? { return .Moved { by, pusher } }
+    } else if !pushers.is_empty() { pusher = .Some(pushers[0].id) }
+    let (list, cores) = places(m, w, at, initial)?
+    for item in list {
+        let d = item.1
+        let clear = true
+        for c in pushers { if dot(d, motion(c, dt)) < 0.0 { clear = false } }
+        if !clear { continue }
+        for c in cores {
+            if in_core(m.body, at.plus(d), c) {
+                clear = false
+                break
+            }
+        }
+        if clear { return .Moved { by: native<V>(lanes(d)), pusher } }
+    }
+    if pusher is .Some(id) { return .Crushed { by, pusher: id } }
+    .Stuck
+}

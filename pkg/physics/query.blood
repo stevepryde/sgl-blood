@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+priv fn pad<V: Vector + std.Copy + std.Storable>(lo: V, hi: V) -> V { splat<V>(max(largest(lo), largest(hi)) * (8.0 * EPS)) }
+priv fn reaches<V: Vector + std.Copy + std.Storable>(lo: V, hi: V, delta: V, c: Collider<V>) -> bool {
+    let h = c.shape.half_extents().plus(rounding(c))
+    let a = c.position.minus(h)
+    let b = c.position.plus(h)
+    let enter = 0.0f32
+    let leave = 1.0f32
+    for i in 0..Vector.axes<V>() {
+        let d = delta.at(i)
+        if d == 0.0 {
+            if hi.at(i) < a.at(i) || lo.at(i) > b.at(i) { return false }
+        } else {
+            let x = (a.at(i) - hi.at(i)) / d
+            let y = (b.at(i) - lo.at(i)) / d
+            enter = max(enter, if d > 0.0 { x } else { y })
+            leave = min(leave, if d > 0.0 { y } else { x })
+        }
+    }
+    enter <= leave
+}
+
+priv fn lands<V: Vector + std.Copy + std.Storable>(body: Shape<V>, origin: V, offset: V, delta: V) -> bool {
+    finite(body.half_extents()) && finite(origin.plus(offset).plus(delta))
+}
+
+priv fn back_off<V: Vector + std.Copy + std.Storable>(delta: V, hit: Hit<V>, skin: f32) -> V {
+    delta.times(max(0.0, hit.t - skin / dot(delta, hit.normal).abs()))
+}
+
+priv fn pair<V: Vector + std.Copy + std.Storable>(body: Shape<V>, c: Collider<V>, rel: V) -> Pair<V> {
+    Pair { body, target: c.shape, cut: c.cut, rel }
+}
+
+pub fn distance<V: Vector + std.Copy + std.Storable>(body: Shape<V>, position: V, c: Collider<V>) -> Option<Separation<V>> {
+    if !occupies(c) || !shape_sound(body) || !finite(position) { return .None }
+    let p = pair(body, c, c.position.minus(position))
+    if boxes(p) && p.cut is .None {
+        let h = box_depths(p)
+        let gaps = Vector.zero<V>()
+        for i in 0..Vector.axes<V>() {
+            if h.at(i) < 0.0 { gaps.put(i, if p.rel.at(i) > 0.0 { h.at(i) } else { -h.at(i) }) }
+        }
+        if direction(gaps) is .Some((n, d)) { return .Some(Separation { distance: d, normal: n }) }
+    } else if pair_gap(p) is .Some(g) && g.gap > 0.0 {
+        return .Some(Separation { distance: g.gap, normal: g.normal })
+    }
+    .Some(Separation { distance: 0.0, normal: Vector.zero<V>() })
+}
+
+@derive(Copy)
+priv struct Met<V> { hit: Hit<V>, on_floor_face: bool, inside: bool }
+@derive(Copy)
+priv struct Candidate<V> { met: Met<V>, collider: Collider<V> }
+priv fn earlier<V: Vector + std.Copy + std.Storable>(a: Candidate<V>, b: Candidate<V>) -> bool {
+    let x = a.met.hit
+    let y = b.met.hit
+    if key(x.t) != key(y.t) { return key(x.t) < key(y.t) }
+    if x.id != y.id { return x.id < y.id }
+    let c = compare(a.collider.position, b.collider.position)
+    if c != .Equal { return c == .Less }
+    c = compare(x.normal, y.normal)
+    if c != .Equal { return c == .Less }
+    c = shape_order(a.collider.shape, b.collider.shape)
+    if c != .Equal { return c == .Less }
+    cut_order(a.collider.cut, b.collider.cut) == .Less
+}
+priv fn test_pair<V: Vector + std.Copy + std.Storable>(
+    p: Pair<V>, c: Collider<V>, d: V, config: Option<MoverConfig<V>>, floor_only: bool,
+) -> Option<Met<V>> {
+    let inside = overlap(p)
+    let one = c.kind == .OneWay
+    let .Some(cfg) = config else {
+        let mode = if inside { Mode.Resting } else { Mode.Sweep }
+        let .Some(x) = sweep(p, d, mode, TIE_ORDER, .None, rounding(c), { n => dot(d, n) < 0.0 }) else { return .None }
+        return .Some(Met { hit: Hit { t: x.t, normal: x.normal, id: c.id }, inside: false, on_floor_face: false })
+    }
+    let mode = if !inside { Mode.Sweep } else if one { Mode.Resting } else { Mode.Embedded }
+    let allowance = rounding(c).plus(splat<V>(cfg.skin()))
+    let .Some(x) = sweep(p, d, mode, tie_order(cfg), .Some(cfg.skin()), allowance,
+        { n => cfg.is_floor(n) && dot(d, n) < 0.0 }) else { return .None }
+    if one && !meets(x, { n => cfg.is_floor(n) && dot(d, n) < 0.0 }) { return .None }
+    if floor_only && !cfg.is_floor(x.normal) { return .None }
+    .Some(Met { hit: Hit { t: x.t, normal: x.normal, id: c.id }, inside: inside && !one,
+        on_floor_face: meets(x, { n => cfg.is_floor(n) }) })
+}
+
+priv fn skipped<V: Vector + std.Copy + std.Storable>(c: Collider<V>, skip: [Collider<V>]) -> bool {
+    for s in skip { if collider_order(c, s) == .Equal { return true } }
+    false
+}
+
+priv fn first_met<V: Vector + std.Copy + std.Storable, W: World>(body: Shape<V>, origin: V, offset: V, delta: V, world: W, mask: u32,
+    config: Option<MoverConfig<V>>, floor_only: bool, drop: bool, skip: [Collider<V>]) -> Option<Met<V>> fails { Unanswered } {
+    let h = body.half_extents()
+    let at = origin.plus(offset)
+    let lo = at.minus(h)
+    let hi = at.plus(h)
+    let grow = pad(min_each(lo, lo.plus(delta)), max_each(hi, hi.plus(delta)))
+    let a = lo.minus(grow.times(0.5))
+    let b = hi.plus(grow.times(0.5))
+    let best: Option<Candidate<V>> = .None
+    along(world, lo.minus(grow), hi.plus(grow), delta) { c =>
+        if (c.layers & mask) == 0 || c.kind == .Sensor || !occupies(c) { return }
+        if drop && c.kind == .OneWay { return }
+        if config is .Some(_) && c.kind == .Solid && c.push is .Soft(_) { return }
+        if skipped(c, skip) { return }
+        let p = pair(body, c, c.position.minus(origin).minus(offset))
+        if !boxes(p) && !reaches(a, b, delta, c) { return }
+        if test_pair(p, c, delta, config, floor_only) is .Some(met) {
+            let candidate = owned_candidate(met, c)
+            if best is .Some(prev) && !earlier(candidate, prev) { return }
+            best = .Some(candidate)
+        }
+    }?
+    if best is .Some(candidate) { return .Some(candidate.met.clone()) }
+    .None
+}
+
+/// First blocking contact over the supplied displacement. Sensors are ignored.
+pub fn cast<V: Vector + std.Copy + std.Storable, W: World>(
+    body: Shape<V>, position: V, motion: V, world: W, mask: u32,
+) -> Option<Hit<V>> fails { Unanswered } {
+    if !finite(motion) || largest(motion) == 0.0 { return .None }
+    let m = first_met(body, position, Vector.zero<V>(), motion, world, mask, .None, false, false, [])?
+    if m is .Some(x) { return .Some(x.hit) }
+    .None
+}
+pub fn ray<V: Vector + std.Copy + std.Storable, W: World>(
+    origin: V, motion: V, world: W, mask: u32,
+) -> Option<Hit<V>> fails { Unanswered } {
+    cast(Shape.Box(Vector.zero<V>()), origin, motion, world, mask)?
+}
+
+/// Returns the safe displacement, stopping a skin short of the hit.
+pub fn move_and_collide<V: Vector + std.Copy + std.Storable, W: World>(
+    body: Shape<V>, position: V, delta: V, world: W, mask: u32, config: MoverConfig<V>,
+) -> (V, Option<Hit<V>>) fails { Unanswered } {
+    if largest(delta) == 0.0 || !lands(body, position, Vector.zero<V>(), delta) { return (Vector.zero<V>(), .None) }
+    let m = first_met(body, position, Vector.zero<V>(), delta, world, mask, .Some(config), false, false, [])?
+    if m is .Some(x) { return (back_off(delta, x.hit, config.skin()), .Some(x.hit)) }
+    (delta, .None)
+}
+
+priv fn visit_overlaps<V: Vector + std.Copy + std.Storable, W: World>(body: Shape<V>, position: V, world: W, mask: u32, visit: Collider<V> -> ()) fails { Unanswered } {
+    let h = body.half_extents()
+    let lo = position.minus(h)
+    let hi = position.plus(h)
+    let grow = pad(lo, hi)
+    let a = lo.minus(grow.times(0.5))
+    let b = hi.plus(grow.times(0.5))
+    near(world, lo.minus(grow), hi.plus(grow)) { c =>
+        if (c.layers & mask) != 0 && occupies(c) {
+            let p = pair(body, c, c.position.minus(position))
+            if (boxes(p) || reaches(a, b, Vector.zero<V>(), c)) && overlap(p) { visit(c) }
+        }
+    }?
+}
+
+priv fn canonical<V: Vector + std.Copy + std.Storable>(mut found: Vec<Collider<V>>) {
+    found.sort_by { a, b => collider_order(a, b) }
+    let n = 0u64
+    for i in 0..found.len() {
+        if n == 0 || collider_order(found[n - 1], found[i]) != .Equal {
+            let c = found[i].clone()
+            found[n] = c
+            n += 1
+        }
+    }
+    found.truncate(n)
+}
+pub fn overlaps<V: Vector + std.Copy + std.Storable, W: World>(
+    body: Shape<V>, position: V, world: W, mask: u32,
+) -> Vec<Collider<V>> fails { Unanswered } {
+    let found = Vec.new<Collider<V>>()
+    visit_overlaps(body, position, world, mask) { c => found.push(owned_collider(c)) }?
+    canonical(mut found)
+    found
+}
+
+// Blood treats a generic clone from a callback as a view. Rebuild the
+// retained value from scalar lanes to give the result independent storage.
+priv fn owned_collider<V: Vector + std.Copy + std.Storable>(c: Collider<V>) -> Collider<V> from {} { convert<V, V>(c) }
+priv fn owned_candidate<V: Vector + std.Copy + std.Storable>(m: Met<V>, c: Collider<V>) -> Candidate<V> from {} {
+    let hit = Hit { t: m.hit.t, id: m.hit.id, normal: native<V>(lanes(m.hit.normal)) }
+    let met = Met { hit, inside: m.inside, on_floor_face: m.on_floor_face }
+    Candidate { met, collider: owned_collider(c) }
+}

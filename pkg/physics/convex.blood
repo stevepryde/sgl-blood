@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+// b2ComputeShapeDistance, b3ShapeDistance and b2CastShape/b3ShapeCast.
+// Box2D v3.2.0 and Box3D v0.1.0, see LICENSE-box2d.txt and LICENSE-box3d.txt.
+priv const MAX_GJK_ITERATIONS_2D: u64 = 20
+priv const MAX_GJK_ITERATIONS_3D: u64 = 32
+priv const MAX_CAST_ITERATIONS: u64 = 20
+priv const MIN_DIRECTION_SQUARED: f32 = 1.17549435e-35
+
+@derive(Copy)
+priv struct Hull<V> { points: [V; 16], count: u64, radius: f32 }
+priv fn hull_push<V: Vector + std.Copy + std.Storable>(mut h: Hull<V>, p: V) {
+    h.points[h.count] = p
+    h.count += 1
+}
+
+priv fn translated<V: Vector + std.Copy + std.Storable>(h: Hull<V>, by: V) -> Hull<V> {
+    let r = h.clone()
+    for i in 0..h.count { r.points[i] = h.points[i].plus(by) }
+    r
+}
+
+priv fn Hull.support<V: Vector + std.Copy + std.Storable>(h: Hull<V>, d: V) -> u64 {
+    let best = 0u64
+    let score = if Vector.axes<V>() == 2 { inner(h.points[0], d) } else { 0.0 }
+    for i in 1..h.count {
+        let x = if Vector.axes<V>() == 2 { inner(h.points[i], d) } else { inner(d, h.points[i].minus(h.points[0])) }
+        if x > score {
+            score = x
+            best = i
+        }
+    }
+    best
+}
+
+priv fn vertex<V: Vector + std.Copy + std.Storable>(a: Hull<V>, b: Hull<V>, i: u64, j: u64) -> Vertex<V> {
+    let x = a.points[i]
+    let y = b.points[j]
+    Vertex { w_a: x, w_b: y, index_a: i, index_b: j, a: 1.0,
+        w: if Vector.axes<V>() == 2 { x.minus(y) } else { y.minus(x) } }
+}
+
+priv fn blend<V: Vector + std.Copy + std.Storable>(s: Simplex<V>, x: V, y: V, z: V, w: V) -> V {
+    if s.count == 1 { return x }
+    let p = x.times(s.v[0].a).plus(y.times(s.v[1].a))
+    if s.count == 2 { return p }
+    let q = z.times(s.v[2].a)
+    if s.count == 3 { p.plus(q) } else { p.plus(q.plus(w.times(s.v[3].a))) }
+}
+
+priv fn witness<V: Vector + std.Copy + std.Storable>(s: Simplex<V>) -> (V, V) {
+    let a = blend(s, s.v[0].w_a, s.v[1].w_a, s.v[2].w_a, s.v[3].w_a)
+    if s.count > Vector.axes<V>() { return (a, a) }
+    (a, blend(s, s.v[0].w_b, s.v[1].w_b, s.v[2].w_b, s.v[3].w_b))
+}
+
+priv fn search3<V: Vector + std.Copy + std.Storable>(s: Simplex<V>) -> V {
+    if s.count == 1 { return from_vertex(s.v[0].w) }
+    let points = [s.v[0].w, s.v[1].w, s.v[2].w]
+    let k = unit_scale(points[0..s.count])
+    let a = points[0].times(k)
+    let ab = points[1].times(k).minus(a)
+    if s.count == 2 { return cross3(cross3(ab, a.negated()), ab) }
+    let n = cross3(ab, points[2].times(k).minus(a))
+    if inner(n, a) < 0.0 { n } else { n.negated() }
+}
+
+priv fn is_unit<V: Vector + std.Copy + std.Storable>(n: V) -> bool { (1.0 - inner(n, n)).abs() < 100.0 * EPS }
+priv fn length<V: Vector + std.Copy + std.Storable>(v: V) -> f32 {
+    let k = unit_scale([v])
+    let u = v.times(k)
+    std.f32.sqrt(inner(u, u)) / k
+}
+
+@derive(Copy, Eq)
+priv enum DistanceState { Separated, Overlapped, IterationCap }
+@derive(Copy)
+priv struct Closest<V> { state: DistanceState, point_a: V, point_b: V, normal: V, distance: f32 }
+priv fn deep<V: Vector + std.Copy + std.Storable>(s: Simplex<V>) -> Closest<V> {
+    let (point_a, point_b) = witness(s)
+    Closest { state: .Overlapped, point_a, point_b, normal: Vector.zero<V>(), distance: 0.0 }
+}
+
+// 2D checks duplicate support against the simplex before reduction. 3D
+// keeps the last improving simplex and rejects degenerate reductions.
+priv fn gjk<V: Vector + std.Copy + std.Storable>(a: Hull<V>, b: Hull<V>, radii: bool) -> Closest<V> {
+    let s = Simplex { v: [vertex(a, b, 0, 0); 4], count: 1 }
+    let accepted = s.clone()
+    let previous: Option<V> = .None
+    let normal = Vector.zero<V>()
+    let state = DistanceState.IterationCap
+    let cap = if Vector.axes<V>() == 2 { MAX_GJK_ITERATIONS_2D } else { MAX_GJK_ITERATIONS_3D }
+    for _ in 0..cap {
+        let saved = s.clone()
+        if Vector.axes<V>() == 2 {
+            normal = match s.count {
+                1 => from_vertex(s.v[0].w), 2 => solve_simplex2(mut s), _ => solve_simplex3(mut s),
+            }
+        } else {
+            let valid = match s.count {
+                1 => true, 2 => solve2(mut s), 3 => solve3(mut s), _ => solve4(mut s),
+            }
+            if !valid {
+                state = .Separated
+                break
+            }
+            if s.count == 4 { return deep(s) }
+            let p = blend(s, s.v[0].w, s.v[1].w, s.v[2].w, s.v[3].w)
+            if previous is .Some(last) {
+                let k = unit_scale([p, last])
+                let x = p.times(k)
+                let y = last.times(k)
+                if inner(x, x) >= inner(y, y) {
+                    state = .Separated
+                    break
+                }
+            }
+            previous = .Some(p)
+            normal = search3(s).negated()
+        }
+        if s.count > Vector.axes<V>() || inner(normal, normal) < MIN_DIRECTION_SQUARED { return deep(s) }
+        accepted = s.clone()
+        let i = a.support(normal)
+        let j = b.support(normal.negated())
+        let prior = if Vector.axes<V>() == 2 { saved } else { accepted }
+        for t in 0..prior.count {
+            if prior.v[t].index_a == i && prior.v[t].index_b == j {
+                state = .Separated
+                break
+            }
+        }
+        if state == .Separated { break }
+        s.v[s.count] = vertex(a, b, i, j)
+        s.count += 1
+    }
+    let n = if Vector.axes<V>() == 2 { normal.times(unit_scale([normal])) } else { normal }
+    let sq = inner(n, n)
+    let unit_n = if sq > MIN_DIRECTION_SQUARED { n.times(1.0 / std.f32.sqrt(sq)) } else { Vector.zero<V>() }
+    if Vector.axes<V>() == 3 && !is_unit(unit_n) {
+        return Closest { state: .Overlapped, point_a: Vector.zero<V>(), point_b: Vector.zero<V>(), normal: Vector.zero<V>(), distance: 0.0 }
+    }
+    let (x, y) = witness(accepted)
+    let gap = length(y.minus(x))
+    if radii {
+        return Closest { state, point_a: x.plus(unit_n.times(a.radius)), point_b: y.minus(unit_n.times(b.radius)),
+            normal: unit_n, distance: max(gap - a.radius - b.radius, 0.0) }
+    }
+    Closest { state, point_a: x, point_b: y, normal: unit_n, distance: gap }
+}
+
+@derive(Copy, Eq)
+priv enum CastState { Miss, Hit, InitialOverlap, Failed }
+@derive(Copy)
+priv struct Advancement<V> { state: CastState, fraction: f32, normal: V, point: V }
+priv fn advance<V: Vector + std.Copy + std.Storable>(
+    a: Hull<V>, b: Hull<V>, delta: V, limit: f32, encroach: bool, slop: f32,
+) -> Advancement<V> {
+    let target = max(slop, a.radius + b.radius - slop)
+    let fraction = 0.0f32
+    let moved = b.clone()
+    let normal = Vector.zero<V>()
+    let point = Vector.zero<V>()
+    for i in 0..MAX_CAST_ITERATIONS {
+        let d = gjk(a, moved, false)
+        normal = d.normal
+        point = d.point_a.plus(normal.times(a.radius))
+        if d.distance < target + 0.25 * slop {
+            if i != 0 {
+                let state = if d.state == .Overlapped || !is_unit(normal) { CastState.Failed } else { CastState.Hit }
+                return Advancement { state, fraction, normal, point }
+            }
+            if encroach && d.distance > 2.0 * slop {
+                target = d.distance - slop
+            } else {
+                let other = d.point_b.plus(normal.times(-b.radius))
+                return Advancement { state: .InitialOverlap, fraction, normal, point: point.times(0.5).plus(other.times(0.5)) }
+            }
+        }
+        let denom = inner(delta, normal)
+        if denom >= 0.0 { return Advancement { state: .Miss, fraction: 0.0, normal: Vector.zero<V>(), point: Vector.zero<V>() } }
+        fraction += (target - d.distance) / denom
+        if fraction >= limit { return Advancement { state: .Miss, fraction: 0.0, normal: Vector.zero<V>(), point: Vector.zero<V>() } }
+        moved = translated(b, delta.times(fraction))
+    }
+    Advancement { state: .Failed, fraction, normal, point }
+}

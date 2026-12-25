@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const MAX_SLIDES_2D: u64 = 3
+pub const MAX_SLIDES_3D: u64 = 4
+priv const LEAVING_NUDGES: u64 = 12
+// Four slide stages, each with four impacts and four supporting faces,
+// plus the final ground probe.
+@derive(Copy)
+priv struct Path<V> { contacts: Contacts<V>, normals: [V; 33], count: u64 = 0 }
+priv fn path<V: Vector + std.Copy + std.Storable>(d: V) -> Path<V> { Path { contacts: asked(d), normals: [Vector.zero<V>(); 33] } }
+priv fn add_face<V: Vector + std.Copy + std.Storable>(mut p: Path<V>, n: V) {
+    p.normals[p.count] = n
+    p.count += 1
+}
+
+priv fn join_path<V: Vector + std.Copy + std.Storable>(mut p: Path<V>, q: Path<V>) {
+    absorb(mut p.contacts, q.contacts)
+    for i in 0..q.count { add_face(mut p, q.normals[i]) }
+}
+
+priv fn pushed_falling<V: Vector + std.Copy + std.Storable>(d: V, n: V, up: V) -> bool {
+    dot(d, up) < 0.0 && dot(n, up) > 0.0 && dot(reject(d, up), n) < 0.0
+}
+
+priv fn no_climb<V: Vector + std.Copy + std.Storable>(d: V, n: V, up: V) -> V {
+    let slid = reject(d, n)
+    let gain = dot(slid, up) - max(dot(d, up), 0.0)
+    if dot(n, up) <= 0.0 || gain <= 0.0 { return slid }
+    let level = slid.minus(up.times(gain))
+    let across = reject(n, up)
+    let facing = dot(across, n)
+    if facing <= 0.0 { return Vector.zero<V>() }
+    level.minus(across.times(dot(level, n) / facing))
+}
+
+priv fn along_face<V: Vector + std.Copy + std.Storable>(d: V, n: V, up: V, held: bool) -> V {
+    if !pushed_falling(d, n, up) { return no_climb(d, n, up) }
+    let stopped = no_climb(reject(d, up), n, up)
+    if held { stopped } else { stopped.plus(reject(up.times(dot(d, up)), n)) }
+}
+
+priv fn along_floor<V: Vector + std.Copy + std.Storable>(d: V, n: V, up: V) -> V {
+    let across = reject(d, up)
+    let rise = dot(across, n) / dot(up, n)
+    let out = across.clone()
+    for i in 0..Vector.axes<V>() {
+        if up.at(i) != 0.0 { out.put(i, across.at(i) - up.at(i) * rise) }
+    }
+    out
+}
+
+priv fn crease<V: Vector + std.Copy + std.Storable>(d: V, a: V, b: V) -> V {
+    if Vector.axes<V>() == 2 {
+        if cross2(a, b) == 0.0 { return d }
+        return Vector.zero<V>()
+    }
+    let line = cross3(a, b)
+    let sq = dot(line, line)
+    if sq == 0.0 { return d }
+    line.times(dot(d, line) / sq)
+}
+
+priv fn same_face<V: Vector + std.Copy + std.Storable>(a: V, b: V) -> bool { dot(a, b) > 1.0 - 1e-4 }
+priv fn clear_of<V: Vector + std.Copy + std.Storable>(d: V, latest: V, earlier: [V]) -> V {
+    for n in earlier {
+        if same_face(n, latest) || dot(d, n) >= 0.0 { continue }
+        let line = crease(d, n, latest)
+        for other in earlier {
+            if !same_face(other, n) && !same_face(other, latest) && dot(line, other) < 0.0 { return Vector.zero<V>() }
+        }
+        return line
+    }
+    d
+}
+
+priv fn no_deeper<V: Vector + std.Copy + std.Storable>(d: V, n: V) -> bool {
+    let size = 0.0f32
+    for i in 0..Vector.axes<V>() { size += (d.at(i) * n.at(i)).abs() }
+    dot(d, n) >= 2.0 * EPS * size
+}
+
+priv fn leaving<V: Vector + std.Copy + std.Storable>(d: V, met: Met<V>) -> V {
+    let n = met.hit.normal
+    if !met.inside || no_deeper(d, n) { return d }
+    let axis = 0u64
+    for i in 1..Vector.axes<V>() { if n.at(i).abs() > n.at(axis).abs() { axis = i } }
+    let step = EPS * largest(d)
+    let out = d.clone()
+    for _ in 0..LEAVING_NUDGES {
+        let x = out.at(axis) + (if n.at(axis) > 0.0 { step } else { -step })
+        out.put(axis, x)
+        if no_deeper(out, n) { return out }
+        step *= 2.0
+    }
+    d
+}
+
+priv fn clip_velocity<V: Vector + std.Copy + std.Storable>(velocity: V, path_taken: Path<V>, cfg: MoverConfig<V>) -> V {
+    let faces = path_taken.normals[0..path_taken.count]
+    let held = false
+    for n in faces { if cfg.is_floor(n) { held = true } }
+    let v = velocity.clone()
+    let met = path(Vector.zero<V>())
+    for i in 0..path_taken.count {
+        let n = path_taken.normals[i]
+        let face = if cfg.is_floor(n) { cfg.up } else { n }
+        if cfg.is_floor(n) {
+            if dot(v, face) < 0.0 { v = reject(v, face) }
+        } else if dot(v, n) < 0.0 { v = along_face(v, n, cfg.up, held) }
+        v = clear_of(v, face, met.normals[0..met.count])
+        add_face(mut met, face)
+    }
+    v
+}
+
+@derive(Copy)
+priv struct Mover<V> { body: Shape<V>, origin: V, mask: u32, cfg: MoverConfig<V>, drop: bool = false }
+@derive(Copy)
+priv struct Unsound {}
+priv fn probe_floor<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, probe: V, allow_face: bool,
+) -> Option<Met<V>> fails { Unanswered } {
+    if largest(probe) == 0.0 || !lands(m.body, m.origin, at, probe) { return .None }
+    let floor = first_met(m.body, m.origin, at, probe, w, m.mask, .Some(m.cfg), true, m.drop, [])?
+    if floor is .Some(f) && (allow_face || f.hit.t * dot(probe, f.hit.normal).abs() <= 2.0 * m.cfg.skin()) {
+        return floor
+    }
+    .None
+}
+
+priv fn slide_faces<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, delta: V,
+) -> (V, Path<V>) fails { Unanswered, Unsound } {
+    let p = path(delta)
+    let remaining = delta.clone()
+    let total = Vector.zero<V>()
+    let cfg = m.cfg
+    let up = cfg.up
+    let cap = if Vector.axes<V>() == 2 { MAX_SLIDES_2D } else { MAX_SLIDES_3D }
+    for _ in 0..cap {
+        if largest(remaining) == 0.0 && finite(remaining) { break }
+        let offset = at.plus(total)
+        if !lands(m.body, m.origin, offset, remaining) { fail Unsound {} }
+        let hit = first_met(m.body, m.origin, offset, remaining, w, m.mask, .Some(cfg), false, m.drop, [])?
+        let .Some(met) = hit else {
+            total = total.plus(remaining)
+            break
+        }
+        let n = met.hit.normal
+        let moved = back_off(remaining, met.hit, cfg.skin())
+        total = total.plus(moved)
+        record(mut p.contacts, met.hit, cfg)
+        let unspent = remaining.minus(moved)
+        let held: Option<Met<V>> = .None
+        let slid = if cfg.is_floor(n) {
+            along_floor(unspent, n, up)
+        } else {
+            if pushed_falling(unspent, n, up) {
+                let probe = up.negated().times(2.0 * cfg.skin() / cfg.normal_threshold())
+                held = probe_floor(m, w, at.plus(total), probe, false)?
+            }
+            along_face(unspent, n, up, held is .Some(_))
+        }
+        remaining = leaving(clear_of(slid, n, p.normals[0..p.count]), met)
+        add_face(mut p, n)
+        if held is .Some(f) {
+            record(mut p.contacts, f.hit, cfg)
+            let floor = f.hit.normal
+            let across = along_floor(remaining, floor, up)
+            remaining = leaving(clear_of(across, floor, p.normals[0..p.count]), f)
+            add_face(mut p, floor)
+        }
+    }
+    applied(mut p.contacts, total, cfg)
+    (total, p)
+}
+
+/// Returns the applied displacement and contacts without mutating the body.
+pub fn slide<V: Vector + std.Copy + std.Storable, W: World>(
+    body: Shape<V>, position: V, delta: V, world: W, mask: u32, config: MoverConfig<V>,
+) -> (V, Contacts<V>) fails { Unanswered } {
+    let m = Mover { body, origin: position, mask, cfg: config }
+    try {
+        let (d, p) = slide_faces(m, world, Vector.zero<V>(), delta)?
+        (d, p.contacts)
+    } catch { Unsound {} => (Vector.zero<V>(), asked(delta)), _ => ? }
+}
+
+priv fn ground<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, depth: f32,
+) -> (V, Contacts<V>) fails { Unanswered, Unsound } {
+    let probe = m.cfg.up.negated().times(depth)
+    if !lands(m.body, m.origin, at, probe) { fail Unsound {} }
+    let c = asked(probe)
+    let met = first_met(m.body, m.origin, at, probe, w, m.mask, .Some(m.cfg), false, m.drop, [])?
+    let .Some(x) = met else { return (Vector.zero<V>(), c) }
+    if m.cfg.is_floor(x.hit.normal) {
+        let safe = back_off(probe, x.hit, m.cfg.skin())
+        c.effective = safe
+        record(mut c, x.hit, m.cfg)
+        return (safe, c)
+    }
+    if probe_floor(m, w, at, probe, x.on_floor_face)? is .Some(f) { record(mut c, f.hit, m.cfg) }
+    (Vector.zero<V>(), c)
+}
+
+pub fn snap_to_ground<V: Vector + std.Copy + std.Storable, W: World>(
+    body: Shape<V>, position: V, world: W, mask: u32, config: MoverConfig<V>,
+) -> (V, Contacts<V>) fails { Unanswered } {
+    let m = Mover { body, origin: position, mask, cfg: config }
+    try { ground(m, world, Vector.zero<V>(), config.snap_distance())? }
+    catch { Unsound {} => (Vector.zero<V>(), asked(config.up.negated().times(config.snap_distance()))), _ => ? }
+}

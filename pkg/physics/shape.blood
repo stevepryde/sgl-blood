@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const ALL_LAYERS: u32 = 0xffffffff
+
+@derive(Copy)
+pub enum Shape<V> {
+    Box { half: V }, Ball { radius: f32 }, Capsule { half_axis: V, radius: f32 }, Convex(Convex<V>)
+}
+
+@derive(Copy)
+pub struct Convex<V> { priv vertices: [V; 16], priv count: u64 }
+pub fn Convex.points<V>(c: Convex<V>) -> [V] { c.vertices[0..c.count] }
+
+// Box2D and Box3D simplex products use one exact power of two per simplex.
+// Clamp the top binade so the reciprocal remains normal.
+priv fn unit_scale<V: Vector + std.Copy + std.Storable>(points: [V]) -> f32 {
+    let bits = 0u32
+    for p in points {
+        for i in 0..Vector.axes<V>() { bits = std.num.max(bits, p.at(i).to_bits() & 0x7fffffff) }
+    }
+    std.f32.from_bits(0x7f000000u32 - std.num.min(bits & 0x7f800000, 0x7e800000))
+}
+
+priv fn strictly_convex(points: [math.Vec2]) -> bool {
+    let k = unit_scale(points)
+    for i in 0..points.len() {
+        let next = (i + 1) % points.len()
+        let edge = points[next].sub(points[i]).scale(k)
+        for j in 0..points.len() {
+            if j == i || j == next { continue }
+            let d = points[j].sub(points[i]).scale(k)
+            if !(edge.x * d.y - edge.y * d.x > 0.0) { return false }
+        }
+    }
+    true
+}
+
+/// Three to eight strictly convex counterclockwise vertices and a nonzero rotation.
+pub fn Convex.polygon(points: [math.Vec2], cos: f32, sin: f32) -> Convex<math.Vec2> {
+    assert points.len() >= 3 && points.len() <= 8
+    let q = [cos, sin, 0.0, 0.0]
+    assert normalise(mut q) is .Some(_)
+    let c = Convex { vertices: [math.Vec2.new(0.0, 0.0); 16], count: points.len() }
+    for i in 0..points.len() {
+        let p = points[i]
+        c.vertices[i] = math.Vec2.new((q[0] * p.x - q[1] * p.y) + 0.0, (q[1] * p.x + q[0] * p.y) + 0.0)
+        assert finite(c.vertices[i])
+    }
+    assert strictly_convex(c.points())
+    c
+}
+
+// b3MakeMatrixFromQuat and b3MulMV, Box3D v0.1.0 (LICENSE-box3d.txt).
+/// One to sixteen support points. Three noncollinear points also support exact two-sided rays.
+pub fn Convex.hull(points: [math.Vec3], rotation: math.Quat) -> Convex<math.Vec3> {
+    assert points.len() > 0 && points.len() <= 16
+    let q = [rotation.x, rotation.y, rotation.z, rotation.w]
+    assert normalise(mut q) is .Some(_)
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let cx = math.Vec3.new(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w))
+    let cy = math.Vec3.new(2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w))
+    let cz = math.Vec3.new(2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y))
+    let c = Convex { vertices: [math.Vec3.new(0.0, 0.0, 0.0); 16], count: points.len() }
+    for i in 0..points.len() {
+        let p = points[i]
+        c.vertices[i] = cx.scale(p.x).add(cy.scale(p.y)).add(cz.scale(p.z)).add(math.Vec3.ZERO)
+        assert finite(c.vertices[i])
+    }
+    c
+}
+
+pub fn Convex.half_extents<V: Vector + std.Copy + std.Storable>(c: Convex<V>) -> V {
+    let h = Vector.zero<V>()
+    for p in c.points() {
+        for i in 0..Vector.axes<V>() {
+            let r = max(h.at(i), p.at(i).abs())
+            h.put(i, r)
+        }
+    }
+    h
+}
+
+pub fn Shape.half_extents<V: Vector + std.Copy + std.Storable>(s: Shape<V>) -> V {
+    match s {
+        .Box(half) => half.clone(),
+        .Ball(radius) => splat(radius),
+        .Capsule { half_axis, radius } => {
+            let h = Vector.zero<V>()
+            for i in 0..Vector.axes<V>() { h.put(i, half_axis.at(i).abs() + radius) }
+            h
+        },
+        .Convex(c) => c.half_extents(),
+    }
+}
+
+priv fn shape_radius<V>(s: Shape<V>) -> f32 {
+    match s { .Ball(r) => r, .Capsule { radius, .. } => radius, _ => 0.0 }
+}
+
+priv fn nonnegative(x: f32) -> bool { x.is_finite() && x >= 0.0 }
+priv fn shape_sound<V: Vector + std.Copy + std.Storable>(s: Shape<V>) -> bool {
+    match s {
+        .Box(h) => {
+            for i in 0..Vector.axes<V>() { if !nonnegative(h.at(i)) { return false } }
+            true
+        },
+        .Ball(r) => nonnegative(r),
+        .Capsule { half_axis, radius } => finite(half_axis) && nonnegative(radius),
+        .Convex(_) => true,
+    }
+}
+
+priv fn shape_scaled<V: Vector + std.Copy + std.Storable>(s: Shape<V>, k: f32) -> Shape<V> {
+    match s {
+        .Box(h) => .Box(h.times(k)),
+        .Ball(r) => .Ball(r * k),
+        .Capsule { half_axis, radius } => .Capsule { half_axis: half_axis.times(k), radius: radius * k },
+        .Convex(c) => {
+            let r = c.clone()
+            for i in 0..c.count { r.vertices[i] = c.vertices[i].times(k) }
+            .Convex(r)
+        },
+    }
+}
+
+priv fn Shape.tag<V>(s: Shape<V>) -> u8 {
+    match s { .Box(_) => 0, .Ball(_) => 1, .Capsule { .. } => 2, .Convex(_) => 3 }
+}
+
+priv fn shape_order<V: Vector + std.Copy + std.Storable>(a: Shape<V>, b: Shape<V>) -> Ordering {
+    match (a, b) {
+        (.Box(x), .Box(y)) => compare(x, y),
+        (.Capsule { half_axis: x, .. }, .Capsule { half_axis: y, .. }) => {
+            let c = compare(x, y)
+            if c != .Equal { return c }
+            key(shape_radius(a)).cmp(key(shape_radius(b)))
+        },
+        (.Ball(x), .Ball(y)) => key(x).cmp(key(y)),
+        (.Convex(x), .Convex(y)) => {
+            if x.count != y.count { return x.count.cmp(y.count) }
+            for i in 0..x.count {
+                let c = compare(x.vertices[i], y.vertices[i])
+                if c != .Equal { return c }
+            }
+            .Equal
+        },
+        _ => a.tag().cmp(b.tag()),
+    }
+}
+
+impl<V: Vector + std.Copy + std.Storable> sgl.core.CanonicalWrite for Convex<V> {
+    fn canonical_write(c: Convex<V>, mut out: sgl.core.StateHasher) {
+        out.u8(c.count.to_u8())
+        for p in c.points() { write_vec(mut out, p) }
+    }
+}
+
+impl<V: Vector + std.Copy + std.Storable> sgl.core.CanonicalWrite for Shape<V> {
+    fn canonical_write(s: Shape<V>, mut out: sgl.core.StateHasher) {
+        out.u8(s.tag())
+        match s {
+            .Box(h) => write_vec(mut out, h),
+            .Ball(r) => out.u32(r.to_bits()),
+            .Capsule { half_axis, radius } => {
+                write_vec(mut out, half_axis)
+                out.u32(radius.to_bits())
+            },
+            .Convex(c) => out.write(c),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Cut<V> { priv given: V, priv normal: V, priv offset: f32 }
+/// Keep the part of a box at or below the plane along the unit normal.
+/// In three dimensions the cut must be parallel to at least one axis.
+pub fn Cut.new<V: Vector + std.Copy + std.Storable>(given: V, offset: f32) -> Cut<V> {
+    let d = direction(given)
+    assert d is .Some(_) && offset.is_finite()
+    let n = (d ?? (given, 0.0)).0
+    assert Vector.axes<V>() == 2 || n.at(0) == 0.0 || n.at(1) == 0.0 || n.at(2) == 0.0
+    Cut { given, normal: n, offset }
+}
+
+pub fn Cut.normal<V: std.Copy>(c: Cut<V>) -> V { c.normal }
+pub fn Cut.offset<V>(c: Cut<V>) -> f32 { c.offset }
+impl<V: Vector + std.Copy + std.Storable> sgl.core.CanonicalWrite for Cut<V> {
+    fn canonical_write(c: Cut<V>, mut out: sgl.core.StateHasher) {
+        write_vec(mut out, c.given)
+        out.u32(c.offset.to_bits())
+    }
+}
+
+priv fn cut_order<V: Vector + std.Copy + std.Storable>(a: Option<Cut<V>>, b: Option<Cut<V>>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal, (.None, _) => .Less, (_, .None) => .Greater,
+        (.Some(x), .Some(y)) => {
+            let c = compare(x.given, y.given)
+            if c != .Equal { c } else { key(x.offset).cmp(key(y.offset)) }
+        },
+    }
+}

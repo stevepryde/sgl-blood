@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+// Convert to a local support cloud once per pair. Zero-width axes of
+// whole boxes do not double the point count.
+priv fn corner<V: Vector + std.Copy + std.Storable>(h: V, bits: u64) -> V {
+    let p = Vector.zero<V>()
+    for i in 0..Vector.axes<V>() { p.put(i, if (bits & (1u64 << i)) == 0 { -h.at(i) } else { h.at(i) }) }
+    p
+}
+
+priv fn hull_of<V: Vector + std.Copy + std.Storable>(shape: Shape<V>, cut: Option<Cut<V>>, at: V) -> Hull<V> {
+    let out = Hull { points: [Vector.zero<V>(); 16], count: 0, radius: shape_radius(shape) }
+    match shape {
+        .Ball(_) => hull_push(mut out, at),
+        .Capsule { half_axis, .. } => {
+            hull_push(mut out, at.minus(half_axis))
+            hull_push(mut out, at.plus(half_axis))
+        },
+        .Convex(c) => { for p in c.points() { hull_push(mut out, at.plus(p)) } },
+        .Box(h) => {
+            let count = 1u64 << Vector.axes<V>()
+            if cut is .Some(c) {
+                for j in 0..count {
+                    let p = corner(h, j)
+                    if dot(p, c.normal) <= c.offset { hull_push(mut out, at.plus(p)) }
+                }
+                for j in 0..count {
+                    for i in 0..Vector.axes<V>() {
+                        let bit = 1u64 << i
+                        if (j & bit) != 0 { continue }
+                        let a = corner(h, j)
+                        let b = corner(h, j | bit)
+                        let x = dot(a, c.normal) - c.offset
+                        let y = dot(b, c.normal) - c.offset
+                        if (x < 0.0 && y > 0.0) || (x > 0.0 && y < 0.0) {
+                            let t = a.at(i) + (b.at(i) - a.at(i)) * (x / (x - y))
+                            a.put(i, t)
+                            hull_push(mut out, at.plus(a))
+                        }
+                    }
+                }
+            } else {
+                let mask = 0u64
+                for i in 0..Vector.axes<V>() { if h.at(i) == 0.0 { mask = mask | (1u64 << i) } }
+                for j in 0..count {
+                    if (j & mask) != 0 { continue }
+                    let p = at.clone()
+                    for i in 0..Vector.axes<V>() {
+                        if h.at(i) != 0.0 {
+                            p.put(i, if (j & (1u64 << i)) == 0 { at.at(i) - h.at(i) } else { at.at(i) + h.at(i) })
+                        }
+                    }
+                    hull_push(mut out, p)
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn infinity() -> f32 { std.f32.from_bits(0x7f800000) }
+priv fn shape_slop<V: Vector + std.Copy + std.Storable>(a: Shape<V>, b: Shape<V>) -> f32 {
+    let s = infinity()
+    for shape in [a, b] {
+        let e = largest(shape.half_extents())
+        if e > 0.0 { s = min(s, e * 0.01) }
+        let r = shape_radius(shape)
+        if r > 0.0 { s = min(s, r * 0.25) }
+    }
+    s
+}
+
+priv const SKIN_SLOP: f32 = 0.0625
+priv const BAND: f32 = 1.25
+priv fn rounding_slop(x: f32) -> f32 { 32.0 * EPS * x }
+priv fn resting_gap(skin: f32) -> f32 { skin * (1.0 + SKIN_SLOP * (BAND - 1.0)) }
+priv fn hull_extent<V: Vector + std.Copy + std.Storable>(h: Hull<V>) -> f32 {
+    let m = 0.0f32
+    for i in 0..h.count { m = max(m, largest(h.points[i])) }
+    m
+}
+
+@derive(Copy)
+priv struct Pair<V> { body: Shape<V>, target: Shape<V>, cut: Option<Cut<V>>, rel: V }
+@derive(Copy)
+priv struct Gap<V> { gap: f32, normal: V, point: V }
+priv fn start<V: Vector + std.Copy + std.Storable>(a: Hull<V>, b: Hull<V>) -> Option<Gap<V>> {
+    let d = gjk(a, b, false)
+    if d.state == .Overlapped || !is_unit(d.normal) { return .None }
+    .Some(Gap { gap: d.distance - (a.radius + b.radius), normal: d.normal, point: d.point_a })
+}
+
+priv fn pair_gap<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> Option<Gap<V>> {
+    start(hull_of(p.target, p.cut, p.rel), hull_of(p.body, .None, Vector.zero<V>()))
+}
+
+priv fn substantial<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> bool {
+    largest(p.body.half_extents()) > 0.0 || largest(p.target.half_extents()) > 0.0
+}
+
+@derive(Copy)
+priv struct Contact<V> { t: f32 = 0.0, normal: V, faces: u64 = 0, blind: bool = false }
+priv fn meets<V: Vector + std.Copy + std.Storable>(c: Contact<V>, accept: V -> bool) -> bool {
+    if accept(c.normal) { return true }
+    for f in 0..2 * Vector.axes<V>() {
+        if (c.faces & (1u64 << f)) != 0 && accept(unit<V>(f / 2, f % 2 == 1)) { return true }
+    }
+    false
+}
+
+priv fn contact_at<V: Vector + std.Copy + std.Storable>(p: Pair<V>, t: f32, normal: V, point: V) -> Contact<V> {
+    let faces = 0u64
+    if p.target is .Box(h) && p.cut is .None {
+        for i in 0..Vector.axes<V>() {
+            let tol = 16.0 * EPS * (p.rel.at(i).abs() + h.at(i))
+            if point.at(i) >= p.rel.at(i) + h.at(i) - tol { faces = faces | (1u64 << (2 * i + 1)) }
+            if point.at(i) <= p.rel.at(i) - h.at(i) + tol { faces = faces | (1u64 << (2 * i)) }
+        }
+    }
+    Contact { t, normal, faces }
+}
+
+priv fn goes_into<V: Vector + std.Copy + std.Storable>(delta: V, n: V) -> bool {
+    let .Some((d, _)) = direction(delta) else { return false }
+    dot(d, n) < -1e-5
+}
+
+priv fn presses<V: Vector + std.Copy + std.Storable>(delta: V, n: V, gap: f32) -> bool {
+    let into = -dot(delta, n)
+    into > 0.0 && (into >= gap || goes_into(delta, n))
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Sweep, Embedded, Resting }
+priv fn kernel<V: Vector + std.Copy + std.Storable>(
+    p: Pair<V>, delta: V, mode: Mode, skin: Option<f32>, allowance: V, blocks: V -> bool,
+) -> Option<Contact<V>> {
+    if !substantial(p) || !shape_sound(p.body) || !shape_sound(p.target) { return .None }
+    let .Some((along, _)) = direction(delta) else { return .None }
+    let a = hull_of(p.target, p.cut, p.rel)
+    let b = hull_of(p.body, .None, Vector.zero<V>())
+    let fitted = if (skin ?? 0.0) > 0.0 { (skin ?? 0.0) * SKIN_SLOP } else { shape_slop(p.body, p.target) }
+    let slop = max(fitted, rounding_slop(max(hull_extent(a), hull_extent(b) + largest(delta))))
+    let first = start(a, b)
+    let blocked = Contact { normal: along.negated(), blind: true }
+    if mode == .Resting {
+        if first is .None {
+            let back = max(reach(allowance, along), slop)
+            let .Some(g) = start(a, translated(b, along.times(-back))) else { return .None }
+            if !(g.gap >= 0.0) { return .None }
+            first = .Some(Gap { gap: 0.0, ..g })
+        }
+        let .Some(g) = first else { return .None }
+        let c = contact_at(p, 0.0, g.normal, g.point)
+        if -g.gap <= max(reach(allowance, g.normal), slop) && meets(c, blocks) { return .Some(c) }
+        return .None
+    }
+    if mode == .Embedded && first is .None { first = start(a, translated(b, along.times(-slop))) }
+    let .Some(g) = first else { return .Some(blocked) }
+    if mode == .Embedded || g.gap < BAND * slop {
+        let hit = if mode == .Embedded { dot(delta, g.normal) < 0.0 } else { presses(delta, g.normal, g.gap) }
+        if hit { return .Some(contact_at(p, 0.0, g.normal, g.point)) }
+        return .None
+    }
+    // Advance to a gap of one slop instead of allowing one slop of penetration.
+    b.radius += 2.0 * slop
+    let found = advance(a, b, delta, 1.0, false, slop)
+    let n = found.normal
+    let t = found.fraction
+    let approach = -dot(delta, n)
+    match found.state {
+        .Miss => .None,
+        .Hit => {
+            if !(approach > 0.0) { return .None }
+            if skin is .Some(k) { t = min(1.0, t + min(slop, k) / approach) }
+            .Some(contact_at(p, t, n, found.point))
+        },
+        .Failed => {
+            if is_unit(n) && approach > 0.0 { return .Some(Contact { t, normal: n }) }
+            .Some(Contact { t, ..blocked })
+        },
+        .InitialOverlap => {
+            if !is_unit(n) { return .Some(blocked) }
+            if presses(delta, n, BAND * slop) { return .Some(Contact { normal: n }) }
+            .None
+        },
+    }
+}

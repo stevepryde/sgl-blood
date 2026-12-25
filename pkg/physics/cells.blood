@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const MAX_QUERY_CELLS: u64 = 4096
+priv const GRID_LIMIT: f32 = 2147483648.0
+@derive(Copy, Eq)
+priv struct CellRange { lo: [i32; 3] = [0; 3], hi: [i32; 3] = [0; 3] }
+
+priv fn cell_range<V: Vector + std.Copy + std.Storable>(lo: V, hi: V, size: f32, closed: bool) -> Option<CellRange> {
+    if !finite(lo) || !finite(hi) { return .None }
+    let cells = CellRange {}
+    for i in 0..Vector.axes<V>() {
+        let a = if closed { -std.f32.floor(-lo.at(i) / size) - 1.0 } else { std.f32.floor(lo.at(i) / size) }
+        let b = std.f32.floor(hi.at(i) / size)
+        if closed && !(a.abs() < GRID_LIMIT && b.abs() < GRID_LIMIT) { return .None }
+        cells.lo[i] = a.to_i32()
+        cells.hi[i] = b.to_i32()
+        if cells.lo[i] > cells.hi[i] { return .None }
+    }
+    .Some(cells)
+}
+
+priv fn shared(a: CellRange, b: CellRange) -> CellRange {
+    let c = CellRange {}
+    for i in 0..3 {
+        c.lo[i] = std.num.max(a.lo[i], b.lo[i])
+        c.hi[i] = std.num.min(a.hi[i], b.hi[i])
+    }
+    c
+}
+
+priv fn count(r: CellRange) -> u64 {
+    for i in 0..3 { if r.lo[i] > r.hi[i] { return 0 } }
+    let n = 1u64
+    for i in 0..3 {
+        let span = (r.hi[i].to_i64() - r.lo[i].to_i64() + 1).to_u64()
+        if n > 0xffffffffffffffffu64 / span { return 0xffffffffffffffffu64 }
+        n *= span
+    }
+    n
+}
+
+priv fn cell_at(c: [i32; 3]) -> sgl.core.IVec3 { sgl.core.IVec3.new(c[0], c[1], c[2]) }
+priv fn each_cell(r: CellRange, visit: sgl.core.IVec3 -> ()) {
+    for z in r.lo[2].to_i64()..r.hi[2].to_i64() + 1 {
+        for y in r.lo[1].to_i64()..r.hi[1].to_i64() + 1 {
+            for x in r.lo[0].to_i64()..r.hi[0].to_i64() + 1 {
+                visit(sgl.core.IVec3.new(x.to_i32(), y.to_i32(), z.to_i32()))
+            }
+        }
+    }
+}
+
+priv fn contains(r: CellRange, cell: sgl.core.IVec3) -> bool {
+    let c = [cell.x, cell.y, cell.z]
+    for i in 0..3 { if c[i] < r.lo[i] || c[i] > r.hi[i] { return false } }
+    true
+}
+
+priv fn step_box<V: Vector + std.Copy + std.Storable>(lo: V, hi: V, d: V, i: u64, steps: u64) -> (V, V) {
+    let a = d.times(i.to_f32() / steps.to_f32())
+    let b = d.times((i + 1).to_f32() / steps.to_f32())
+    (min_each(lo.plus(a), lo.plus(b)), max_each(hi.plus(a), hi.plus(b)))
+}
+
+/// Emit colliders in cell-local units. The grid scales lengths and velocities.
+/// For a 2D world use z = 0. A provider is stored by value, never as a closure.
+pub trait CellColliders {
+    fn cell_axes(source: Self) -> u64
+    fn cell_colliders(source: Self, cell: sgl.core.IVec3, visit: Collider<math.Vec3> -> ())
+}
+
+@derive(Copy)
+pub struct CellWorld<V, F> { priv size: f32, priv source: F, priv zero: V }
+pub fn CellWorld.new<V: Vector + std.Copy + std.Storable, F: CellColliders>(size: f32, move source: F) -> CellWorld<V, F> {
+    assert size > 0.0 && size.is_finite()
+    assert source.cell_axes() == Vector.axes<V>()
+    CellWorld { size, source: move source, zero: Vector.zero<V>() }
+}
+
+pub fn CellWorld.cell_size<V, F>(w: CellWorld<V, F>) -> f32 { w.size }
+priv fn to_world(c: Collider<math.Vec3>, cell: sgl.core.IVec3, size: f32) -> Collider<math.Vec3> {
+    let origin = math.Vec3.new(cell.x.to_f32(), cell.y.to_f32(), cell.z.to_f32())
+    let out = Collider { position: origin.add(c.position).scale(size), ..c }
+    out.shape = shape_scaled(c.shape, size)
+    out.velocity = c.velocity.scale(size)
+    if c.cut is .Some(p) { out.cut = .Some(Cut { offset: p.offset * size, ..p }) }
+    if c.push is .Soft(x) { out.push = .Soft(x * size) }
+    out
+}
+
+priv fn walk_cells<V: Vector + std.Copy + std.Storable, F: CellColliders>(w: CellWorld<V, F>, lo: V, hi: V, d: V, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+    let a = min_each(lo, lo.plus(d))
+    let b = max_each(hi, hi.plus(d))
+    let grow = splat<V>(8.0 * EPS * (max(largest(a), largest(b)) + w.size))
+    let steps = -std.f32.floor(-largest(d) / w.size)
+    if !finite(d) || steps > MAX_QUERY_CELLS.to_f32() { fail Unanswered {} }
+    let n = max(steps, 1.0).to_u64()
+    // Count first so even a provider with observable visits sees no partial walk.
+    for pass in 0..2 {
+        let walked = 0u64
+        let before: Option<CellRange> = .None
+        for i in 0..n {
+            let (x, y) = step_box(lo, hi, d, i, n)
+            let .Some(r) = cell_range(x.minus(grow), y.plus(grow), w.size, true) else { fail Unanswered {} }
+            if pass == 0 {
+                let seen = if before is .Some(prev) { count(shared(prev, r)) } else { 0u64 }
+                let total = count(r)
+                if total > MAX_QUERY_CELLS || total - seen > MAX_QUERY_CELLS - walked { fail Unanswered {} }
+                walked += total - seen
+            } else {
+                each_cell(r) { cell =>
+                    if before is .Some(prev) && contains(prev, cell) { return }
+                    w.source.cell_colliders(cell) { c => visit(to_world(c, cell, w.size)) }
+                }
+            }
+            before = .Some(r)
+        }
+    }
+}
+
+impl<V: Vector + std.Copy + std.Storable, F: CellColliders> World for CellWorld<V, F> {
+    fn world_axes(w: CellWorld<V, F>) -> u64 { Vector.axes<V>() }
+    fn colliders_near(w: CellWorld<V, F>, lo: math.Vec3, hi: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        walk_cells(w, native<V>(lo), native<V>(hi), w.zero, visit)?
+    }
+    fn colliders_along(w: CellWorld<V, F>, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        walk_cells(w, native<V>(lo), native<V>(hi), native<V>(delta), visit)?
+    }
+}

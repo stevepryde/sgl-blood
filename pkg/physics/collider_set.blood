@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+priv const MAX_COLLIDER_CELLS: u64 = 1024
+priv const CELL_COST: u64 = 8
+@derive(Copy)
+priv struct Entry<V> { collider: Collider<V>, cells: Option<CellRange> }
+pub struct ColliderSet<V> {
+    priv size: f32, priv entries: Map<u64, Entry<V>>,
+    priv buckets: Map<sgl.core.IVec3, Vec<u64>>, priv oversized: Vec<u64>
+}
+
+pub fn ColliderSet.new<V: Vector + std.Copy + std.Storable>(size: f32) -> ColliderSet<V> {
+    assert size > 0.0 && size.is_finite()
+    ColliderSet { size, entries: Map.new<u64, Entry<V>>(), buckets: Map.new<sgl.core.IVec3, Vec<u64>>(), oversized: [] }
+}
+
+pub fn ColliderSet.cell_size<V>(s: ColliderSet<V>) -> f32 { s.size }
+pub fn ColliderSet.len<V>(s: ColliderSet<V>) -> u64 { s.entries.len() }
+pub fn ColliderSet.is_empty<V>(s: ColliderSet<V>) -> bool { s.len() == 0 }
+pub fn ColliderSet.clear<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>) {
+    s.entries.clear()
+    s.buckets.clear()
+    s.oversized.clear()
+}
+
+pub fn ColliderSet.get<V: Vector + std.Copy + std.Storable>(s: ColliderSet<V>, id: u64) -> Option<Collider<V>> {
+    if s.entries.get_view(id) is .Some(e) { return .Some(owned_collider(e.collider)) }
+    .None
+}
+
+priv fn index_cells<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>, id: u64, range: Option<CellRange>, add: bool) {
+    let .Some(r) = range else { return }
+    if count(r) > MAX_COLLIDER_CELLS {
+        if add { s.oversized.push(id) } else { s.oversized.retain { other => other != id } }
+        return
+    }
+    each_cell(r) { cell =>
+        let ids: Vec<u64> = s.buckets.remove(cell) ?? Vec.new<u64>()
+        if add { ids.push(id) } else { remove_id(mut ids, id) }
+        if !ids.is_empty() { s.buckets.insert(cell, move ids) }
+    }
+}
+
+/// Returns true when the id was already present.
+pub fn ColliderSet.insert<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>, collider: Collider<V>) -> bool {
+    let id = collider.id
+    let h = collider.shape.half_extents().plus(rounding(collider))
+    let cells = cell_range(collider.position.minus(h), collider.position.plus(h), s.size, false)
+    let previous: Option<CellRange> = .None
+    let present = s.entries.contains(id)
+    if s.entries.get_view(id) is .Some(e) { previous = e.cells }
+    if previous != cells {
+        index_cells(mut s, id, previous, false)
+        index_cells(mut s, id, cells, true)
+    }
+    s.entries.insert(id, Entry { collider: owned_collider(collider), cells })
+    present
+}
+
+pub fn ColliderSet.remove<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>, id: u64) -> bool {
+    let .Some(e) = s.entries.remove(id) else { return false }
+    index_cells(mut s, id, e.cells, false)
+    true
+}
+
+pub fn ColliderSet.set_position<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>, id: u64, position: V) -> bool {
+    let .Some(c) = s.get(id) else { return false }
+    s.insert(Collider { position, ..c })
+}
+
+pub fn ColliderSet.set_velocity<V: Vector + std.Copy + std.Storable>(mut s: ColliderSet<V>, id: u64, velocity: V) -> bool {
+    let .Some(c) = s.get(id) else { return false }
+    s.insert(Collider { velocity, ..c })
+}
+
+priv fn offer_bucket<V: Vector + std.Copy + std.Storable>(s: ColliderSet<V>, r: CellRange, before: Option<CellRange>, visit: Collider<math.Vec3> -> ()) {
+    each_cell(r) { cell =>
+        if before is .Some(prev) && contains(prev, cell) { return }
+        if s.buckets.get_view(cell) is .Some(ids) {
+            for id in ids.view_of() {
+                let .Some(e) = s.entries.get_view(id) else { continue }
+                let .Some(cells) = e.cells else { continue }
+                if before is .Some(prev) && count(shared(prev, cells)) > 0 { continue }
+                if cell_at(shared(r, cells).lo) == cell { visit(convert<V, math.Vec3>(e.collider)) }
+            }
+        }
+    }
+}
+
+priv fn scan_set<V: Vector + std.Copy + std.Storable>(s: ColliderSet<V>, r: CellRange, visit: Collider<math.Vec3> -> ()) {
+    s.entries.for_each { _, e =>
+        if e.cells is .Some(cells) && count(shared(r, cells)) > 0 { visit(convert<V, math.Vec3>(e.collider)) }
+    }
+}
+
+priv fn offer_set<V: Vector + std.Copy + std.Storable>(s: ColliderSet<V>, lo: V, hi: V, delta: V, visit: Collider<math.Vec3> -> ()) {
+    let a = min_each(lo, lo.plus(delta))
+    let b = max_each(hi, hi.plus(delta))
+    let .Some(r) = cell_range(a, b, s.size, false) else { return }
+    let budget = s.len() / CELL_COST
+    let n = (-std.f32.floor(-largest(delta) / s.size)).to_u64()
+    if n <= 1 || n > budget || !finite(delta) {
+        if count(r) > budget {
+            scan_set(s, r, visit)
+            return
+        }
+        offer_bucket(s, r, .None, visit)
+    } else {
+        let grow = pad(a, b)
+        for pass in 0..2 {
+            let walked = 0u64
+            let before: Option<CellRange> = .None
+            for i in 0..n {
+                let (x, y) = step_box(lo, hi, delta, i, n)
+                let range = cell_range(max_each(x.minus(grow), a), min_each(y.plus(grow), b), s.size, false)
+                if range is .Some(cells) {
+                    if pass == 0 {
+                        let seen = if before is .Some(prev) { count(shared(prev, cells)) } else { 0u64 }
+                        let extra = count(cells) - seen
+                        if extra > budget - walked {
+                            scan_set(s, r, visit)
+                            return
+                        }
+                        walked += extra
+                    } else { offer_bucket(s, cells, before, visit) }
+                }
+                before = range
+            }
+        }
+    }
+    for id in s.oversized {
+        let .Some(e) = s.entries.get_view(id) else { continue }
+        if e.cells is .Some(cells) && count(shared(r, cells)) > 0 { visit(convert<V, math.Vec3>(e.collider)) }
+    }
+}
+
+impl<V: Vector + std.Copy + std.Storable> World for ColliderSet<V> {
+    fn world_axes(w: ColliderSet<V>) -> u64 { Vector.axes<V>() }
+    fn colliders_near(w: ColliderSet<V>, lo: math.Vec3, hi: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        offer_set(w, native<V>(lo), native<V>(hi), Vector.zero<V>(), visit)
+    }
+    fn colliders_along(w: ColliderSet<V>, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        offer_set(w, native<V>(lo), native<V>(hi), native<V>(delta), visit)
+    }
+}
+
+priv fn remove_id(mut ids: Vec<u64>, id: u64) { ids.retain { x => x != id } }

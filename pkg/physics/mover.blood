@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const LEDGE_SEARCH_STEPS: u64 = 16
+priv fn floor_of<V: Vector + std.Copy + std.Storable>(c: Contacts<V>) -> Option<Floor<V>> {
+    if c.floor && c.last_floor_id is .Some(id) { return .Some(Floor { normal: c.last_floor_normal, id }) }
+    .None
+}
+
+priv fn platform<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, id: u64, dt: f32,
+) -> Option<Collider<V>> fails { Unanswered } {
+    let h = m.body.half_extents()
+    let up = m.cfg.up
+    let lo = m.origin.minus(h)
+    let hi = m.origin.plus(h)
+    let depth = max(m.cfg.snap_distance(), m.cfg.skin())
+    for distance_down in [depth, depth + 2.0 * reach(h, up)] {
+        let d = up.negated().times(distance_down)
+        let grow = pad(min_each(lo, lo.plus(d)), max_each(hi, hi.plus(d)))
+        let a = lo.minus(grow.times(0.5))
+        let b = hi.plus(grow.times(0.5))
+        let found: Option<Collider<V>> = .None
+        along(w, lo.minus(grow), hi.plus(grow), d) { c =>
+            if c.id != id || c.kind == .Sensor || (m.drop && c.kind == .OneWay) { return }
+            if (c.layers & m.mask) == 0 || !occupies(c) || !reaches(a, b, d, c) { return }
+            if found is .Some(prev) && collider_order(c, prev) != .Less { return }
+            found = .Some(owned_collider(c))
+        }?
+        if found is .Some(c) {
+            if largest(motion(c, dt)) > 0.0 { return found }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn facing<V: Vector + std.Copy + std.Storable>(cfg: MoverConfig<V>, n: V, across: V) -> Option<V> {
+    if cfg.is_floor(n) || cfg.is_ceiling(n) { return .None }
+    if direction(reject(n, cfg.up)) is .Some((level, _)) && dot(level, across) < 0.0 { return .Some(level.clone()) }
+    .None
+}
+
+// A round body can catch the nose of a step. Try one inset along the
+// opposing wall normals, retaining the original horizontal displacement.
+priv fn onward<V: Vector + std.Copy + std.Storable>(m: Mover<V>, settle: Path<V>, met: Path<V>, across: V) -> Option<(V, V)> {
+    let toward: Option<V> = .None
+    if settle.count > 0 { toward = facing(m.cfg, settle.normals[0], across) }
+    if toward is .None {
+        for i in 0..met.count {
+            let n = met.normals[i]
+            let duplicate = false
+            for j in 0..i { if largest(n.minus(met.normals[j])) == 0.0 { duplicate = true } }
+            if !duplicate && facing(m.cfg, n, across) is .Some(level) {
+                if toward is .Some(sum) { toward = .Some(sum.plus(level)) } else { toward = .Some(level.clone()) }
+            }
+        }
+    }
+    let .Some(v) = toward else { return .None }
+    let .Some((way, _)) = direction(v.negated()) else { return .None }
+    let t = m.cfg.normal_threshold()
+    let inset = shape_radius(m.body) * (1.0 - std.f32.sqrt(1.0 - t * t))
+    .Some((v.negated().times(inset + 2.0 * m.cfg.skin()), way))
+}
+
+priv fn step_up<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, d: V, plain: V, met: Path<V>, height: f32,
+) -> Option<(V, Path<V>)> fails { Unanswered, Unsound } {
+    let up = m.cfg.up
+    let across = reject(d, up)
+    let len = std.f32.sqrt(dot(across, across))
+    if len <= 0.0 { return .None }
+    let baseline = dot(plain.minus(at), across)
+    let least = m.cfg.block_epsilon()
+    let gap = if shape_radius(m.body) > 0.0 { 2.0 * m.cfg.skin() } else { resting_gap(m.cfg.skin()) }
+    let (lift, climb) = slide_faces(m, w, at, up.times(height))?
+    let lifted = at.plus(lift)
+    let (forward, ahead) = slide_faces(m, w, lifted, across)?
+    join_path(mut climb, ahead)
+    let over = lifted.plus(forward)
+    let settle = up.negated().times(dot(lift, up) + m.cfg.snap_distance())
+    let (down, landing) = slide_faces(m, w, over, settle)?
+    let first = over.plus(down)
+    if landing.contacts.floor && (dot(first.minus(at), across) - baseline) / len > least + gap {
+        join_path(mut climb, landing)
+        return .Some((first, climb))
+    }
+    let .Some((extra, way)) = onward(m, landing, met, across) else { return .None }
+    let (further, beyond) = slide_faces(m, w, over, extra)?
+    let past = over.plus(further)
+    let (descent, last) = slide_faces(m, w, past, settle)?
+    let end = past.plus(descent)
+    if !(last.contacts.floor && (dot(end.minus(at), across) - baseline) / len > least && dot(end.minus(plain), way) > least + gap) { return .None }
+    join_path(mut climb, beyond)
+    join_path(mut climb, last)
+    .Some((end, climb))
+}
+
+// Resolve each horizontal component separately so a guard still allows
+// travel parallel to the edge. Bisect only unsupported components.
+priv fn guarded<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, at: V, d: V, depth: f32,
+) -> (V, Path<V>, bool) fails { Unanswered, Unsound } {
+    let up = m.cfg.up
+    let across = reject(d, up)
+    let here = at.clone()
+    let p = path(Vector.zero<V>())
+    let shorter = false
+    let order = tie_order(m.cfg)
+    for i in order[0..Vector.axes<V>()] {
+        let part = reject(unit<V>(i, true).times(across.at(i)), up)
+        if largest(part) == 0.0 { continue }
+        let (moved, full) = slide_faces(m, w, here, part)?
+        if ground(m, w, here.plus(moved), depth)?.1.floor {
+            here = here.plus(moved)
+            join_path(mut p, full)
+            continue
+        }
+        shorter = true
+        let low = 0.0f32
+        let high = 1.0f32
+        let kept = Vector.zero<V>()
+        let saved = path(Vector.zero<V>())
+        for _ in 0..LEDGE_SEARCH_STEPS {
+            let mid = (low + high) * 0.5
+            let (step, trial) = slide_faces(m, w, here, part.times(mid))?
+            if ground(m, w, here.plus(step), depth)?.1.floor {
+                low = mid
+                kept = step
+                saved = trial
+            } else { high = mid }
+        }
+        here = here.plus(kept)
+        join_path(mut p, saved)
+    }
+    (here, p, shorter)
+}
+
+priv fn mover_step<V: Vector + std.Copy + std.Storable, W: World>(
+    m: Mover<V>, w: W, state: MoverState<V>, dt: f32, options: MoverOptions,
+) -> (MoverState<V>, Contacts<V>) fails { Unanswered, Unsound } {
+    let cfg = m.cfg
+    let d = state.velocity.times(dt)
+    let start = m.origin
+    if !finite(d) || !finite(start) || !finite(m.body.half_extents()) { fail Unsound {} }
+    let c = asked(d)
+    let at = Vector.zero<V>()
+    let ride: Option<Collider<V>> = .None
+    if state.floor is .Some(f) { ride = platform(m, w, f.id, dt)? }
+    let place = start.clone()
+    if ride is .Some(r) {
+        at = press_along(m, w, Vector.zero<V>(), motion(r, dt), [r])?
+        c.carried_by = .Some(r.id)
+        place = start.plus(at)
+    }
+    match push_out(m, w, at, place, dt)? {
+        .Free => {},
+        .Moved { by, pusher } => {
+            at = if ride is .Some(_) { at.plus(by) } else { by.clone() }
+            c.pushed_out = true
+            c.pushed_by = pusher
+        },
+        .Stuck => { c.stuck = true },
+        .Crushed { by, pusher } => {
+            at = at.plus(by)
+            c.crushed = true
+            c.pushed_by = .Some(pusher)
+        },
+    }
+    if c.stuck || c.crushed {
+        applied(mut c, at, cfg)
+        let pos = if largest(at) == 0.0 { start } else { start.plus(at) }
+        if !finite(pos) { fail Unsound {} }
+        return (MoverState { position: pos, ..state }, c)
+    }
+    let walking = state.floor is .Some(_) && dot(state.velocity, cfg.up) <= 0.0
+    let (moved, p) = slide_faces(m, w, at, d)?
+    let end = at.plus(moved)
+    if walking && options.step_height > 0.0 && p.contacts.wall {
+        if step_up(m, w, at, d, end, p, options.step_height)? is .Some((stepped, climb)) {
+            end = stepped.clone()
+            p = climb.clone()
+            c.stepped = true
+        }
+    }
+    if walking && options.ledge_drop is .Some(drop) {
+        let depth = max(drop, cfg.snap_distance()) + cfg.skin()
+        if !ground(m, w, end, depth)?.1.floor {
+            let (stop, kept, shorter) = guarded(m, w, at, d, depth)?
+            end = stop
+            p = kept
+            c.ledge_guarded = shorter
+        }
+    }
+    absorb(mut c, p.contacts)
+    at = end
+    let (nudge, id) = soft(m, w, at)?
+    if largest(nudge) != 0.0 {
+        at = at.plus(nudge)
+        if c.pushed_by is .None { c.pushed_by = id }
+    }
+    let floor = if walking {
+        let (snap, g) = ground(m, w, at, cfg.snap_distance())?
+        at = at.plus(snap)
+        absorb(mut c, g)
+        if g.floor { add_face(mut p, g.last_floor_normal) }
+        floor_of(g)
+    } else { floor_of(p.contacts) }
+    let position = start.plus(at)
+    if !finite(position) { fail Unsound {} }
+    applied(mut c, at, cfg)
+    let velocity = clip_velocity(state.velocity, p, cfg)
+    if ride is .Some(r) && floor is .None && !c.wall { velocity = velocity.plus(r.velocity) }
+    (MoverState { position, velocity, floor }, c)
+}
+
+// State is committed only once all world queries have succeeded.
+pub fn move_and_slide<V: Vector + std.Copy + std.Storable, W: World>(
+    mut state: MoverState<V>, body: Shape<V>, dt: f32, world: W, config: MoverConfig<V>,
+    options: MoverOptions,
+) -> Contacts<V> fails { Unanswered } {
+    assert nonnegative(options.step_height) && nonnegative(options.ledge_drop ?? 0.0)
+    if !nonnegative(dt) { return asked(Vector.zero<V>()) }
+    let m = Mover { body, origin: state.position, mask: options.mask, cfg: config, drop: options.drop_through }
+    try {
+        let (next, c) = mover_step(m, world, state, dt, options)?
+        state = next
+        c
+    } catch { Unsound {} => asked(state.velocity.times(dt)), _ => ? }
+}

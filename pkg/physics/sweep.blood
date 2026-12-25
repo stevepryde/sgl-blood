@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+priv const TIE_ORDER: [u64; 3] = [1, 0, 2]
+@derive(Copy)
+priv struct Bounds<V> { lo: V, hi: V, plane: Option<(V, f32)> }
+priv fn bounds<V: Vector + std.Copy + std.Storable>(h: V, cut: Option<Cut<V>>, rel: V) -> Bounds<V> {
+    let .Some(c) = cut else { return Bounds { lo: rel.minus(h), hi: rel.plus(h), plane: .None } }
+    let lo = Vector.zero<V>()
+    let hi = Vector.zero<V>()
+    let n = c.normal
+    for i in 0..Vector.axes<V>() {
+        let a = -h.at(i)
+        let b = h.at(i)
+        if n.at(i) != 0.0 {
+            let rest = projection(h, n, true, i)
+            let limit = min(b, max(a, (c.offset + rest) / n.at(i).abs()))
+            if n.at(i) > 0.0 { b = limit } else { a = -limit }
+        }
+        lo.put(i, rel.at(i) + a)
+        hi.put(i, rel.at(i) + b)
+    }
+    Bounds { lo, hi, plane: .Some((n, dot(rel, n) + min(reach(h, n), c.offset))) }
+}
+
+priv fn boxes<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> bool { p.body is .Box(_) && p.target is .Box(_) }
+priv fn overlap<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> bool {
+    if boxes(p) {
+        let h = p.body.half_extents()
+        let b = bounds(p.target.half_extents(), p.cut, p.rel)
+        for i in 0..Vector.axes<V>() {
+            if !(h.at(i) > b.lo.at(i) && -h.at(i) < b.hi.at(i)) { return false }
+        }
+        if b.plane is .Some((n, top)) { return -reach(h, n) < top }
+        return true
+    }
+    if ray_target(p) { return ray_inside(p.target, p.rel) }
+    if !substantial(p) || !shape_sound(p.body) || !shape_sound(p.target) { return false }
+    if pair_gap(p) is .Some(g) { return g.gap < 0.0 }
+    true
+}
+
+priv fn way_out<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> Option<(V, f32)> {
+    if !boxes(p) && substantial(p) {
+        if pair_gap(p) is .Some(g) && g.gap < 0.0 { return .Some((g.normal, -g.gap)) }
+    }
+    .None
+}
+
+priv fn box_depths<V: Vector + std.Copy + std.Storable>(p: Pair<V>) -> V {
+    let h = p.body.half_extents().plus(p.target.half_extents())
+    let r = Vector.zero<V>()
+    for i in 0..Vector.axes<V>() { r.put(i, h.at(i) - p.rel.at(i).abs()) }
+    r
+}
+
+priv fn way_apart<V: Vector + std.Copy + std.Storable>(p: Pair<V>, order: [u64; 3]) -> Option<(V, f32)> {
+    if way_out(p) is .Some(w) { return .Some(w.clone()) }
+    let d = box_depths(p)
+    let best = order[0]
+    for i in order[0..Vector.axes<V>()] { if d.at(i) < d.at(best) { best = i } }
+    if d.at(best) > 0.0 { return .Some((unit<V>(best, p.rel.at(best) <= 0.0), d.at(best))) }
+    .None
+}
+
+// Strict parallel slabs for movement, closed slabs for picking. Visit
+// cardinals in priority order and the cut last. Equal entries keep the first.
+@derive(Copy)
+priv struct Interval<V> { enter: f32, exit: f32, first: Option<V> = .None, last: Option<V> = .None }
+priv fn clip_plane<V: Vector + std.Copy + std.Storable>(mut r: Interval<V>, n: V, top: f32, d: f32, closed: bool) -> bool {
+    if d == 0.0 { return if closed { top >= 0.0 } else { top > 0.0 } }
+    let t = top / d
+    if d < 0.0 && t > r.enter {
+        r.enter = t
+        r.first = .Some(n)
+    }
+    if d > 0.0 && t < r.exit {
+        r.exit = t
+        r.last = .Some(n)
+    }
+    r.enter <= r.exit
+}
+priv fn slabs<V: Vector + std.Copy + std.Storable>(
+    h: V, b: Bounds<V>, delta: V, order: [u64; 3], closed: bool,
+) -> Option<Interval<V>> {
+    let r: Interval<V> = Interval { enter: -infinity(), exit: infinity() }
+    for i in order[0..Vector.axes<V>()] {
+        let d = delta.at(i)
+        if d == 0.0 {
+            if closed {
+                if h.at(i) < b.lo.at(i) || -h.at(i) > b.hi.at(i) { return .None }
+            } else if !(h.at(i) > b.lo.at(i) && -h.at(i) < b.hi.at(i)) { return .None }
+            continue
+        }
+        let a = (b.lo.at(i) - h.at(i)) / d
+        let z = (b.hi.at(i) + h.at(i)) / d
+        let (enter, exit) = if d > 0.0 { (a, z) } else { (z, a) }
+        if enter > r.enter {
+            r.enter = enter
+            r.first = .Some(unit<V>(i, d < 0.0))
+        }
+        if exit < r.exit {
+            r.exit = exit
+            r.last = .Some(unit<V>(i, d > 0.0))
+        }
+    }
+    if b.plane is .Some((n, top)) {
+        if !clip_plane(mut r, n.clone(), top + reach(h, n), dot(delta, n), closed) { return .None }
+    }
+    .Some(r)
+}
+priv fn box_contact<V: Vector + std.Copy + std.Storable>(
+    p: Pair<V>, delta: V, mode: Mode, order: [u64; 3], allowance: V, blocks: V -> bool,
+) -> Option<Contact<V>> {
+    let h = p.body.half_extents()
+    let b = bounds(p.target.half_extents(), p.cut, p.rel)
+    if mode == .Sweep {
+        let .Some(r) = slabs(h, b, delta, order, false) else { return .None }
+        if !(r.enter >= 0.0 && r.enter <= 1.0 && r.enter <= r.exit) { return .None }
+        let .Some(n) = r.first else { return .None }
+        return .Some(Contact { t: r.enter + 0.0, normal: n })
+    }
+    let depths = box_depths(p)
+    let best = infinity()
+    let chosen = Vector.zero<V>()
+    for i in order[0..Vector.axes<V>()] {
+        let depth = depths.at(i)
+        let side = -p.rel.at(i)
+        if p.cut is .Some(_) {
+            let up = b.hi.at(i) + h.at(i)
+            let down = h.at(i) - b.lo.at(i)
+            depth = min(up, down)
+            side = if up < down { 1.0 } else if down < up { -1.0 } else { 0.0 }
+        }
+        let n = unit<V>(i, side >= 0.0)
+        if mode == .Resting && depth <= allowance.at(i) && blocks(n) { return .Some(Contact { normal: n }) }
+        if depth < best {
+            best = depth
+            chosen = if side == 0.0 { Vector.zero<V>() } else { n }
+        }
+    }
+    if b.plane is .Some((n, top)) {
+        let depth = top + reach(h, n)
+        if mode == .Resting && depth <= reach(allowance, n) && blocks(n) { return .Some(Contact { normal: n }) }
+        if depth < best { chosen = n.clone() }
+    }
+    if mode == .Embedded && dot(delta, chosen) < 0.0 { return .Some(Contact { normal: chosen }) }
+    .None
+}
+priv fn sweep<V: Vector + std.Copy + std.Storable>(
+    p: Pair<V>, delta: V, mode: Mode, order: [u64; 3], skin: Option<f32>, allowance: V, blocks: V -> bool,
+) -> Option<Contact<V>> {
+    if !finite(delta) || largest(delta) == 0.0 { return .None }
+    if boxes(p) { return box_contact(p, delta, mode, order, allowance, blocks) }
+    if mode != .Embedded && ray_target(p) {
+        return exact_ray(p.target, p.rel, delta, mode, allowance, blocks)
+    }
+    kernel(p, delta, mode, skin, allowance, blocks)
+}
