@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.r3d
+
+// SGTN v2 uses output-major matrices with bias added after each dot product.
+pub struct MotionTransitionModel { priv joints: u64,priv legs: [u64;6],priv data: Vec<f32> }
+pub fn MotionTransitionModel.from_bytes(b: [u8]) -> MotionTransitionModel fails { MotionError } {
+    if b.len < 20 || std.bytes.cmp(b[..4],b"SGTN") != .Equal || motion_word(b,4) != 2 { fail .InvalidDatabase }
+    let joints = motion_word(b,6)
+    let input = 17+15*joints
+    let count = 2*input+(input+1)*16+26*32+33*36
+    if b.len != 20+4*count { fail .InvalidDatabase }
+    let legs = [0u64;6]
+    for i in 0..6 {
+        let j = motion_word(b,8+2*i)
+        if j == 0 || j >= joints { fail .InvalidDatabase }
+        for k in 0..i { if legs[k] == j { fail .InvalidDatabase } }
+        legs[i] = j
+    }
+    let data: Vec<f32> = []
+    for i in 0..count {
+        let x = motion_float(b,20+4*i)
+        if !x.is_finite() || std.f32.abs(x) > 10000.0 || (i >= input && i < 2*input && x <= 0.0) { fail .InvalidDatabase }
+        data.push(x)
+    }
+    MotionTransitionModel { joints,legs,data }
+}
+fn near_axis(v: math.Vec3,reference: math.Vec3) -> math.Vec3 {
+    if v.dot(reference) < 0.0 && v.sub(reference).length_sq() > std.f32.PI*std.f32.PI { return v.sub(v.normalize_or_zero().scale(std.f32.TAU)) }
+    v
+}
+priv fn dense(w: [f32],at: u64,x: [f32],mut y: [f32],activate: bool) -> u64 {
+    let bias = at+x.len*y.len
+    for i in 0..y.len {
+        let sum = 0.0f32
+        for j in 0..x.len { sum += w[at+i*x.len+j]*x[j] }
+        y[i] = w[bias+i]+sum
+        if activate { y[i] = std.f32.tanh(y[i]) }
+    }
+    bias+y.len
+}
+@derive(Copy)
+struct CurveChannel { velocity: math.Vec3 = math.Vec3.ZERO,end: math.Vec3 = math.Vec3.ZERO,exit: math.Vec3 = math.Vec3.ZERO,residual: [math.Vec3;2] = [math.Vec3.ZERO;2] }
+priv fn CurveChannel.infer(mut c: CurveChannel,n: f32,kind: f32,context: [f32;16],w: [f32],at: u64,limit: f32) {
+    let a = c.velocity.scale(n).sub(c.end)
+    let b = c.exit.scale(n).sub(c.end)
+    let scale = std.f32.max(std.f32.sqrt(a.length_sq()+b.length_sq()),0.001)
+    let u = a.div(math.Vec3.splat(scale))
+    let v = b.div(math.Vec3.splat(scale))
+    let d = c.end.div(math.Vec3.splat(scale))
+    let local = [u.dot(u),u.dot(v),v.dot(v),d.dot(u),d.dot(v),d.length(),std.f32.ln(scale)*0.25,kind,n/12.0]
+    let x = [0.0f32;25]
+    for j in 0..9 { x[j] = std.f32.clamp(local[j],-4.0,4.0) }
+    for j in 0..16 { x[9+j] = context[j] }
+    let h = [0.0f32;32]
+    let h2 = [0.0f32;32]
+    let weights = [0.0f32;4]
+    let next = dense(w,at,x,mut h,true)
+    let last = dense(w,next,h,mut h2,true)
+    let _ = dense(w,last,h2,mut weights,false)
+    for k in 0..2 { c.residual[k] = limit_length(a.scale(weights[2*k]).add(b.scale(weights[2*k+1])).scale(0.1),limit) }
+}
+fn CurveChannel.at(c: CurveChannel,t: f32,n: f32) -> math.Vec3 {
+    let a = t-n+1.0
+    let b = t-n
+    let denom = (n-1.0)*(n-2.0)
+    let norm = n*(n-2.0)*0.25
+    let w = t*(t-1.0)*a*b/(norm*norm)
+    c.velocity.scale(t*a*b/denom).sub(c.end.sub(c.exit).scale(t*(t-1.0)*b/denom))
+        .add(c.end.scale(t*(t-1.0)*a/(n*(n-1.0)))).add(c.residual[0].add(c.residual[1].scale(4.0*t/n-2.0)).scale(w))
+}
+struct MotionCurve {
+    model: MotionTransitionModel, input: Vec<f32>,channels: Vec<CurveChannel>,hip: math.Vec3 = math.Vec3.ZERO,anchors: Vec<math.Quat>,ticks: f32 = 0.0
+}
+fn MotionCurve.new(m: MotionTransitionModel,joints: [u64],feet: [MotionFoot;2]) -> MotionCurve fails { MotionError } {
+    if joints.len != m.joints { fail .InvalidRig }
+    for i in 0..2 {
+        let l = feet[i].leg
+        let leg = [l.root,l.mid,l.tip]
+        for j in 0..3 { if joints[m.legs[3*i+j]] != leg[j] { fail .InvalidRig } }
+    }
+    MotionCurve { model: m.clone(),input: Vec.filled(17+15*m.joints,0.0),channels: Vec.filled(m.joints+1,CurveChannel {}),anchors: Vec.filled(m.joints,math.Quat.IDENTITY) }
+}
+fn MotionCurve.rotation(c: MotionCurve,i: u64,t: f32) -> math.Quat {
+    axis_quat(c.channels[i+1].at(t,c.ticks)).mul(c.anchors[i])
+}
+fn MotionCurve.fit(mut c: MotionCurve,s: MotionSample,contacts: [f32;2],older: math.Vec3,out: math.Vec3,prev: [math.Quat],rot: [math.Quat]) {
+    c.ticks = s.ticks.to_f32()
+    c.hip = out
+    put_vector(mut c.input,0,out)
+    c.channels[0].velocity = out.sub(older)
+    c.channels[0].end = s.end_hip.sub(out)
+    c.channels[0].exit = s.end_hip.sub(s.before_hip)
+    for i in 0..rot.len {
+        let q = rot[i]
+        c.anchors[i] = q
+        c.channels[i+1].velocity = motion_axis(q.mul(prev[i].conjugate()))
+        let end = motion_axis(s.end[i].mul(q.conjugate()))
+        c.channels[i+1].end = end
+        c.channels[i+1].exit = end.sub(near_axis(motion_axis(s.before[i].mul(q.conjugate())),end))
+        put_vector(mut c.input,3+6*i,q.mul_vec3(math.Vec3.X))
+        put_vector(mut c.input,6+6*i,q.mul_vec3(math.Vec3.Y))
+    }
+    let start = 3+6*rot.len
+    let width = 3*c.channels.len()
+    for i in 0..c.channels.len() {
+        let ch = c.channels[i]
+        put_vector(mut c.input,start+3*i,ch.velocity)
+        put_vector(mut c.input,start+width+3*i,ch.end)
+        put_vector(mut c.input,start+2*width+3*i,ch.exit)
+    }
+    let tail = [contacts[0],contacts[1],s.after[0],s.after[1],c.ticks]
+    for j in 0..5 { c.input[start+3*width+j] = tail[j] }
+    let n = c.input.len()
+    for i in 0..n { c.input[i] = std.f32.clamp((c.input[i]-c.model.data[i])/c.model.data[n+i],-4.0,4.0) }
+    let context = [0.0f32;16]
+    let at = dense(c.model.data,2*n,c.input,mut context,true)
+    c.channels[0].infer(c.ticks,1.0,context,c.model.data,at,0.05)
+    for i in 0..rot.len {
+        let kind = 0.0f32
+        for leg in c.model.legs { if leg == i { kind = -1.0 } }
+        c.channels[i+1].infer(c.ticks,kind,context,c.model.data,at,0.35)
+    }
+}

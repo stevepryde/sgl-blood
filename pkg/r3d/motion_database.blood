@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.r3d
+
+// SGMM v1. Keep the original image for lossless export and decode only selected rows.
+fn motion_word(b: [u8],i: u64) -> u64 { std.bytes.load_u16_le(b,i).to_u64() }
+fn motion_uint(b: [u8],i: u64) -> u64 { std.bytes.load_u32_le(b,i).to_u64() }
+fn motion_float(b: [u8],i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b,i)) }
+pub struct MotionDatabase {
+    priv bytes: Vec<u8>, priv joints: u64, priv start: u64,
+    priv weights: [f32;30], priv remaining: Vec<u64>,
+    priv rows: Vec<[f32;30]>, priv parents: Vec<SearchBounds>, priv leaves: Vec<SearchBounds>
+}
+pub fn MotionDatabase.to_bytes(d: MotionDatabase) -> Vec<u8> { d.bytes.clone() }
+priv struct SearchBounds { low: [f32;30] = [std.f32.INFINITY;30], high: [f32;30] = [std.f32.NEG_INFINITY;30] }
+priv fn SearchBounds.include(mut box: SearchBounds,x: [f32;30]) {
+    for j in 0..30 { box.low[j] = std.f32.min(box.low[j],x[j]); box.high[j] = std.f32.max(box.high[j],x[j]) }
+}
+priv fn SearchBounds.skip(box: SearchBounds,q: [f32;30],limit: f32) -> bool {
+    if box.low[0] > box.high[0] { return true }
+    let score = 0.0f32
+    for j in 0..30 {
+        let d = std.f32.clamp(q[j],box.low[j],box.high[j])-q[j]
+        score += d*d
+    }
+    score >= limit
+}
+priv fn distance_cost(q: [f32;30],row: [f32;30]) -> f32 {
+    let cost = 0.0f32
+    for j in 0..30 { let d = row[j]-q[j]; cost += d*d }
+    cost
+}
+priv fn prefix(n: u64) -> u64 { (3+4*n)*8 }
+priv fn stride(n: u64) -> u64 { 22+(n+3)/4+6*n }
+@derive(Copy)
+struct PackedRow { ranges: [u8], data: [u8], joints: u64 }
+fn MotionDatabase.row(d: MotionDatabase,i: u64) -> PackedRow {
+    let head = prefix(d.joints)
+    let width = stride(d.joints)
+    let a = d.start+i/256*(head+256*width)
+    let b = a+head+i%256*width
+    PackedRow { ranges: d.bytes[a..a+head],data: d.bytes[b..b+width],joints: d.joints }
+}
+fn PackedRow.root(r: PackedRow) -> MotionRoot {
+    MotionRoot { pos: math.Vec3.new(motion_float(r.data,0),0.0,motion_float(r.data,4)),yaw: motion_float(r.data,8) }
+}
+fn PackedRow.contacts(r: PackedRow) -> [f32;2] {
+    [motion_word(r.data,18).to_f32()/65535.0,motion_word(r.data,20).to_f32()/65535.0]
+}
+priv fn PackedRow.component(r: PackedRow,j: u64,at: u64) -> f32 {
+    let l = motion_float(r.ranges,j*8)
+    let h = motion_float(r.ranges,j*8+4)
+    l+(h-l)*(motion_word(r.data,at).to_f32()/65535.0)
+}
+fn PackedRow.hip(r: PackedRow) -> math.Vec3 { math.Vec3.new(r.component(0,12),r.component(1,14),r.component(2,16)) }
+priv fn PackedRow.omitted(r: PackedRow,j: u64) -> u64 { (r.data[22+j/4].to_u64() >> (2*(j%4))) & 3 }
+priv fn PackedRow.unpack(r: PackedRow,j: u64) -> (math.Quat,f32) {
+    let omit = r.omitted(j)
+    let at = 22+(r.joints+3)/4+6*j
+    let q = [0.0f32;4]
+    let sum = 0.0f32
+    for k in 0..4 {
+        if k == omit { continue }
+        q[k] = r.component(3+4*j+k,at)
+        sum += q[k]*q[k]
+        at += 2
+    }
+    q[omit] = std.f32.sqrt(std.f32.max(1.0-sum,0.0))
+    (quat(q).normalize_or_identity(),sum)
+}
+fn PackedRow.decode(r: PackedRow,mut out: [math.Quat]) {
+    for j in 0..r.joints { out[j] = r.unpack(j).0 }
+}
+priv fn MotionDatabase.validate_blocks(d: MotionDatabase) fails { MotionError } {
+    let used = Vec.filled(d.joints,0u64)
+    let first = 0u64
+    while first < d.rows.len() {
+        let ranges = d.row(first).ranges
+        for j in 0..3+4*d.joints {
+            let l = motion_float(ranges,8*j)
+            let h = motion_float(ranges,8*j+4)
+            if l > h || !(h-l).is_finite() { fail .InvalidDatabase }
+        }
+        for v in mut used { v = 0 }
+        for i in first..std.num.min(first+256,d.rows.len()) {
+            let row = d.row(i)
+            if !row.root().finite() || !row.hip().is_finite() { fail .InvalidDatabase }
+            let tail = d.joints%4
+            if tail != 0 && row.data[22+d.joints/4].to_u64() >> (2*tail) != 0 { fail .InvalidDatabase }
+            for j in 0..d.joints {
+                used[j] |= 15u64 ^ (1u64 << row.omitted(j))
+                if !(row.unpack(j).1 <= 1.0) { fail .InvalidDatabase }
+            }
+        }
+        for j in 0..d.joints {
+            for k in 0..4 {
+                let at = (3+4*j+k)*8
+                if used[j] & (1u64 << k) == 0 && (motion_float(ranges,at) != 0.0 || motion_float(ranges,at+4) != 0.0) { fail .InvalidDatabase }
+            }
+        }
+        first += 256
+    }
+}
+pub fn MotionDatabase.from_bytes(b: [u8],joints: u64) -> MotionDatabase fails { MotionError } {
+    if b.len < 140 || std.bytes.cmp(b[..4],b"SGMM") != .Equal || motion_word(b,4) != 1 ||
+        joints == 0 || motion_word(b,6) != joints || motion_uint(b,16) != 0 { fail .InvalidDatabase }
+    let n = motion_uint(b,8)
+    let t = motion_uint(b,12)
+    let start = 140+4*t+120*n
+    if t == 0 || t > n || start+prefix(joints)*((n+255)/256)+n*stride(joints) != b.len { fail .InvalidDatabase }
+    let weights = [0.0f32;30]
+    for i in 0..30 {
+        weights[i] = motion_float(b,20+4*i)
+        if !weights[i].is_finite() || weights[i] < 0.0 { fail .InvalidDatabase }
+    }
+    let remaining: Vec<u64> = []
+    let searchable = false
+    for i in 0..t {
+        let count = motion_uint(b,140+4*i)
+        if count == 0 || count > n-remaining.len() { fail .InvalidDatabase }
+        if count > 36 { searchable = true }
+        for j in 0..count { remaining.push(count-1-j) }
+    }
+    if !searchable || remaining.len() != n { fail .InvalidDatabase }
+    let rows: Vec<[f32;30]> = []
+    let parents = Vec.filled((n+255)/256,SearchBounds {})
+    let leaves = Vec.filled((n+15)/16,SearchBounds {})
+    for i in 0..n {
+        let row = [0.0f32;30]
+        for j in 0..30 {
+            row[j] = motion_float(b,140+4*t+i*120+j*4)*weights[j]
+            if !row[j].is_finite() { fail .InvalidDatabase }
+        }
+        if remaining[i] >= 36 { parents[i/256].include(row); leaves[i/16].include(row) }
+        rows.push(row)
+    }
+    let db = MotionDatabase { bytes: b.to_vec(),joints,start,weights,remaining,rows,parents,leaves }
+    db.validate_blocks()?
+    move db
+}
+fn trajectory_features(root: MotionRoot,future: [MotionRoot;3],mut x: [f32]) {
+    for i in 0..3 {
+        let g = root.relative(future[i])
+        x[i*4] = g.pos.x
+        x[i*4+1] = g.pos.z
+        x[i*4+2] = std.f32.sin(g.yaw)
+        x[i*4+3] = std.f32.cos(g.yaw)
+    }
+}
+priv fn support_gap(d: f32) -> f32 { let g = std.f32.max(std.f32.abs(d)-0.2,0.0); g*g }
+priv fn MotionDatabase.contact_cost(d: MotionDatabase,i: u64,support: [Option<[f32;2]>;2],walk: f32) -> f32 {
+    if support[0].is_none() && support[1].is_none() { return 0.0 }
+    let now = d.row(i).contacts()
+    let next = d.row(i+3).contacts()
+    let score = 0.0f32
+    for k in 0..2 {
+        if support[k] is .Some(s) { score += support_gap(s[0]-now[k])+support_gap(s[1]-next[k]) }
+    }
+    if walk > 0.0 && support[0].is_some() && support[1].is_some() {
+        let held = std.f32.max(next[0],next[1])
+        for t in [6u64,9,12] {
+            let c = d.row(i+t).contacts()
+            held = std.f32.min(held,std.f32.max(c[0],c[1]))
+        }
+        let gap = std.f32.max(0.65-held,0.0)
+        score += walk*(gap*gap)
+    }
+    48.0*score
+}
+// Ordered two-level AABB pruning adapted from Motion-Matching, see LICENSE-motion-matching.txt.
+fn MotionDatabase.search(d: MotionDatabase,cursor: Option<u64>,root: MotionRoot,path: MotionTrajectory,feedback: [f32;18],support: [Option<[f32;2]>;2]) -> u64 fails { MotionError } {
+    let q = [0.0f32;30]
+    trajectory_features(root,path.future,mut q)
+    for j in 0..18 { q[12+j] = feedback[j] }
+    for j in 0..30 {
+        q[j] *= d.weights[j]
+        if !q[j].is_finite() { fail .InvalidInput }
+    }
+    let speed = planar(path.future[2].pos.sub(path.future[1].pos)).length()/(MOTION_DT*12.0)
+    let walk = std.f32.clamp((1.2-speed)/0.3,0.0,1.0)
+    let best: Option<u64> = .None
+    let limit = std.f32.INFINITY
+    if cursor is .Some(i) && d.remaining[i] >= 8 { best = cursor; limit = distance_cost(q,d.rows[i])*0.83-1.5 }
+    for p in 0..d.parents.len() {
+        if d.parents[p].skip(q,limit) { continue }
+        for leaf in p*16..std.num.min((p+1)*16,d.leaves.len()) {
+            if d.leaves[leaf].skip(q,limit) { continue }
+            for i in leaf*16..std.num.min((leaf+1)*16,d.rows.len()) {
+                if d.remaining[i] < 36 { continue }
+                if cursor is .Some(j) && std.num.max(i,j)-std.num.min(i,j) < 18 { continue }
+                let score = distance_cost(q,d.rows[i])
+                if score >= limit { continue }
+                score += d.contact_cost(i,support,walk)
+                if score < limit { best = .Some(i); limit = score }
+            }
+        }
+    }
+    let .Some(i) = best else { fail .InvalidInput }
+    i
+}

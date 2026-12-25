@@ -129,8 +129,96 @@ springs.step_with_bones(rig,mut pose,world,dt,{ sample => wind_at(sample.chain,s
 Use one stepping method per frame. The first callback runs once per active
 chain per tick in authored order. The second receives a `SpringBoneSample`
 per simulated bone with its index, chain fraction, world tail and velocity.
-The solver adapts [Godot Engine code](LICENSE-godot.txt). Motion matching
-belongs to Milestone 10B-2.
+The solver adapts [Godot Engine code](LICENSE-godot.txt).
+
+## Motion matching and actions
+
+Use a fixed 60 Hz clock. A `MotionRoot` gives world position in metres and
+yaw in radians about +Y, with zero facing +Z. Bind distinct rig nodes in
+database order, hips first. Supply left then right `MotionFoot` bindings.
+Each specifies a leg chain, signed knee axis, shoe-to-ankle rotation, three
+sole points (heel, ball, toe), half width and clearance. Keep ancestors of
+the hips at rest and the leg chains at positive uniform scale.
+
+Build a `MotionTake` from at least two `MotionFrame` samples and frame-major
+unit quaternions. Hip translation and rotation use the moving heading
+frame. Other rotations are parent-local. Each grounded frame supplies
+two support scores in 0..1. Use `.None` for flight to release both feet.
+
+```blood
+let bytes = sgl.r3d.MotionDatabase.bake(rig,joints,feet,takes)?
+let db = sgl.r3d.MotionDatabase.from_bytes(bytes,joints.len())?
+let actor = sgl.r3d.CharacterAnimator.new(db,rig,joints,feet)?
+let hooks = sgl.r3d.FlatFloor {}
+let root = sgl.r3d.MotionRoot {}
+let intent = sgl.r3d.MotionIntent.new(root.yaw)
+
+// Once per simulation tick
+let path = intent.update(root,direction,speed,.None)
+let step = actor.tick(rig,root,path,mut hooks)?
+root = step.root
+actor.pose().joint_matrices(rig,mut palette)?
+```
+
+Bake outside the frame loop. Takes need continuous yaw, root Y of zero,
+support on every frame and no warp window. At least one take must have
+37 frames. `to_bytes()` returns the original padding-free little-endian
+SGMM v1 image. Matching searches every eight ticks using a two-level
+AABB index, predicted targets 12, 24 and 36 ticks ahead and feedback
+from the last solved pose. Blending retains the two poses before IK.
+
+- For direct steering use `MotionTrajectory.from_velocity` or supply
+  `next` and three world-space `future` targets. Pass the resolved root
+  back on the next tick. Use `reset()` on teleport.
+- `set_adaptation` controls terrain reach, stride, orientation and slope.
+  `CharacterHooks` uses mutable generic dispatch. Implement all seven
+  methods for a custom world. Generated gait queries `path_height`,
+  actions query `warp_target`, then `resolve` returns the actual root.
+  Apply pose changes in `layers`, supply `floor_height` per probe and
+  world-space `HandTarget` values in `hands`, then finish in `secondary`.
+  Keep the rig and pose layout fixed. `FlatFloor` supplies a level floor
+  at Y=0 and leaves motion unchanged.
+- `play`, `play_from` and `cancel_action` preserve outgoing velocity.
+  `with_warp_window` selects an action interval by original frame index.
+  `set_locomotion` switches databases with the same joint order.
+  Bind optional SGTN v2 weights with `MotionTransitionModel.from_bytes`
+  and `actor.with_transition_model(model)?` before the first tick.
+- Blood owns copies of database, take and model data at binding or
+  playback selection. Selecting byte-identical SGMM data keeps the
+  cursor. Ordinary warmed ticks reuse actor storage. Planning a new
+  action or footwork sequence allocates its samples.
+
+## Generated bipeds
+
+`sgl.r3d.biped.Model.from_bytes` reads SGBP v2. Its length-delimited
+sections contain a JSON profile, gait and transition weights, then
+optional refinement, gesture, footwork and action networks. The profile
+must match all 22 named joints, their hierarchy and global rest frames.
+
+```blood
+let model = sgl.r3d.biped.Model.from_bytes(bytes)?
+let controller = sgl.r3d.biped.Controller.new(model,rig,root)?
+let terrain = sgl.r3d.FlatFloor {}
+controller.move_towards(direction,speed)
+let step = controller.tick(rig,terrain)?
+controller.pose().joint_matrices(rig,mut palette)?
+```
+
+Use `face` for strafing, `set_crouch` for posture, `steps`, `pivot` and
+`jump` for footwork, and `perform` or `perform_at` for named actions.
+`set_layers` selects natural motion, `set_idle` binds an idle clip,
+`set_gesture` supplies a reach and `equip` enables one- or two-hand carry.
+Implement `Terrain` for custom height, path height, guidance and walkability.
+
+For direct control, `model.bind(rig)?` returns an animator and a `Body`.
+Use `body.joints()`, `body.feet()` and `body.anchors` for the mapped
+geometry. Optional `refiner`, `gestures`, `footwork` and `actions(rig)?`
+provide separate actor state. `Footwork.plan_series` takes a `Request<T>`
+and an inline step selector. `Crouch.update` and `Handoff.finish` take
+`CrouchInput` and `Demand` respectively to name their boolean options.
+
+See the [sgl-tech](LICENSE-sgl-tech.txt) and
+[Motion-Matching](LICENSE-motion-matching.txt) licenses.
 
 Run from the workspace root.
 

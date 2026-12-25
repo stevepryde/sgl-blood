@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.r3d.biped
+
+pub trait Terrain {
+    fn height(t: Self,p: math.Vec3) -> f32
+    fn path_height(t: Self,p: math.Vec3) -> f32
+    fn guide(t: Self,previous: math.Vec3,p: math.Vec3) -> math.Vec3
+    fn walkable(t: Self,p: math.Vec3) -> bool
+}
+impl Terrain for sgl.r3d.FlatFloor {
+    fn height(t: sgl.r3d.FlatFloor,p: math.Vec3) -> f32 { 0.0 }
+    fn path_height(t: sgl.r3d.FlatFloor,p: math.Vec3) -> f32 { 0.0 }
+    fn guide(t: sgl.r3d.FlatFloor,previous: math.Vec3,p: math.Vec3) -> math.Vec3 { p }
+    fn walkable(t: sgl.r3d.FlatFloor,p: math.Vec3) -> bool { true }
+}
+@derive(Copy)
+pub struct Step { jump: bool = false,yaw: f32 = 0.0,prepare_jump: bool = false }
+pub const JUMP_RECOVERY: u64 = 18
+@derive(Copy,Eq)
+pub enum Sequence { Steps(u64), Pivot, Jump, Series(u64) }
+pub struct Footwork { priv weights: Vec<f32> }
+@derive(Copy) pub struct Request<T> {
+    seed: u32,sequence: Sequence,root: sgl.r3d.MotionRoot,ground: view T,support: f32,velocity: math.Vec3,incoming: math.Vec3,
+    body: view Body,entry: Option<[math.Vec3;2]>,rest: (math.Vec3,[math.Quat;22])
+}
+@derive(Copy)
+struct Stance { home: [math.Vec3;2],balls: [math.Vec3;2],yaw: f32 = 0.0 }
+fn Stance.center(s: Stance) -> math.Vec3 {
+    s.balls[0].add(s.balls[1]).scale(0.5).sub(math.Quat.from_rotation_y(s.yaw).mul_vec3(s.home[0].add(s.home[1])).scale(0.5))
+}
+struct Event {
+    start: u64,end: u64,foot: Option<u64>,origin: Stance,to: Stance,
+    knots: [f32;882],floors: [[f32;2];2]
+}
+fn Request.world<T>(r: Request<T>,p: math.Vec3) -> math.Vec3 { r.root.pos.add(r.root.rotation().mul_vec3(p)) }
+priv fn Request.room<T: Terrain>(r: Request<T>,p: math.Vec3) -> bool {
+    let h = Terrain.path_height<T>(r.ground,p)
+    for i in 0..8 {
+        let a = i.to_f32()*std.f32.PI/4.0
+        let v = p.add(math.Vec3.new(std.f32.sin(a),0.0,std.f32.cos(a)).scale(0.43))
+        if !Terrain.walkable<T>(r.ground,v) || !(std.f32.abs(Terrain.height<T>(r.ground,v)-h) < 0.125) { return false }
+    }
+    true
+}
+priv fn Request.fits<T: Terrain>(r: Request<T>,s: Stance) -> bool {
+    let h = Terrain.path_height<T>(r.ground,r.world(s.center()))
+    let rot = math.Quat.from_rotation_y(s.yaw)
+    for i in 0..2 {
+        let foot = r.body.feet[i]
+        for v in foot.sole {
+            for x in [-foot.half_width,foot.half_width] {
+                let p = r.world(s.balls[i].add(rot.mul_vec3(v.sub(foot.sole[1]).add(math.Vec3.X.scale(x)))))
+                if !Terrain.walkable<T>(r.ground,p) || !(std.f32.abs(Terrain.height<T>(r.ground,p)-h) < 0.125) { return false }
+            }
+        }
+    }
+    true
+}
+fn Request.landing<T: Terrain>(r: Request<T>,a: Stance,b: Stance) -> Stance {
+    let last = r.world(a.center())
+    let turning = a.yaw != b.yaw
+    let narrow = turning || !r.room(last)
+    let safe = a
+    for k in 1..17 {
+        let u = k.to_f32()/16.0
+        let point = r.world(sgl.r3d.lerp_exact(a.center(),b.center(),u))
+        if Terrain.guide<T>(r.ground,last,point).distance_sq(point) > 0.00000001 { break }
+        last = point
+        if k == 16 || (!turning && k%4 == 0) {
+            let candidate = Stance { home: a.home,balls: [sgl.r3d.lerp_exact(a.balls[0],b.balls[0],u),sgl.r3d.lerp_exact(a.balls[1],b.balls[1],u)],yaw: b.yaw }
+            if (!narrow && !r.room(point)) || !r.fits(candidate) { break }
+            safe = candidate
+        }
+    }
+    safe
+}
+priv fn Request.heights<T: Terrain>(r: Request<T>,s: Stance) -> [f32;2] {
+    let top = [std.f32.NEG_INFINITY;2]
+    let rot = math.Quat.from_rotation_y(s.yaw)
+    for i in 0..2 {
+        let f = r.body.feet[i]
+        for v in f.sole {
+            for x in [-f.half_width,0.0,f.half_width] {
+                let p = s.balls[i].add(rot.mul_vec3(v.sub(f.sole[1]).add(math.Vec3.X.scale(x))))
+                top[i] = std.f32.max(top[i],Terrain.height<T>(r.ground,r.world(p))-p.y)
+            }
+        }
+    }
+    top
+}
+fn Event.duration(e: Event) -> f32 { (e.end-e.start).to_f32() }
+fn Event.progress(e: Event,t: f32) -> f32 { std.f32.clamp((t-e.start.to_f32())/e.duration(),0.0,1.0) }
+fn Event.mid(e: Event) -> f32 { (e.start+e.end).to_f32()*0.5 }
+fn Event.sample(e: Event,t: f32,col: u64) -> math.Vec3 {
+    curve(e.knots,42,std.f32.clamp(5.0+10.0*(t-e.start.to_f32())/e.duration(),0.0,20.0),col)
+}
+fn Event.support(e: Event) -> math.Vec3 {
+    if e.foot is .Some(i) { return e.origin.balls[1-i] }
+    sgl.r3d.lerp_exact(e.origin.balls[0],e.to.balls[1],0.5)
+}
+fn Footwork.load(b: [u8]) -> Footwork fails { sgl.r3d.MotionError } { Footwork { weights: sgl.r3d.read_network(b,b"KZF2",886*49,56,48)? } }
+priv fn Footwork.predict(f: Footwork,mut noise: Noise,goals: [f32;7],events: [Event]) -> [f32;886] {
+    let plan = [0.0f32;886]
+    let best = std.f32.NEG_INFINITY
+    for _ in 0..5 {
+        let y = [0.0f32;886]
+        draw(f.weights,mut noise,goals,mut y,48)
+        let lo = math.Vec3.splat(std.f32.INFINITY)
+        let hi = lo.neg()
+        for j in 3..18 {
+            let hand = read3(y,42*j)
+            lo = lo.min(hand); hi = hi.max(hand)
+        }
+        let cost = 0.0f32
+        if events.len > 0 {
+            let prev = events[events.len-1]
+            cost = prev.sample(prev.end.to_f32(),0).distance(curve(y[..882],42,5.0,0))
+        }
+        let score = hi.sub(lo).length()+hi.y+hi.z+std.f32.min(lo.z,0.0)-1.6*cost
+        if score > best { best = score; plan = y }
+    }
+    plan
+}
+fn Footwork.events<T: Terrain>(f: Footwork,r: Request<T>,lead: u64,entry: Stance,mut noise: Noise,
+    select: (u64,u64,mut Noise) -> Step from { select }) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let origin = entry
+    let count = match r.sequence { .Steps(n) => n,.Series(n) => n,.Pivot => 2u64,.Jump => 1u64 }
+    let foot = lead
+    let start = if r.sequence == .Jump { 14u64 } else { 20u64 }
+    let sign = if lead == 0 { 1.0f32 } else { -1.0 }
+    let scale = r.body.scale
+    let steering = r.velocity.length() > 0.3
+    for i in 0..count {
+        let free = r.sequence is .Series(_)
+        let custom = if free { select(i,foot,mut noise) } else { Step {} }
+        let jump = r.sequence == .Jump || custom.jump
+        let turn = if r.sequence == .Pivot { sign*std.f32.PI*0.5 } else if jump { 0.0 } else { custom.yaw }
+        let side = if jump { 0.0f32 } else if foot == 0 { 1.0 } else { -1.0 }
+        let angle = if steering { std.f32.atan2(std.f32.abs(r.velocity.x),std.f32.abs(r.velocity.z)) } else if free { noise.uniform()*0.85 } else { noise.uniform()*1.46 }
+        let forward = if r.velocity.z < -0.3 { -1.0f32 } else { 1.0 }
+        let close = i+1 == count && count > 1
+        let home = r.body.home[foot].sub(r.body.home[1-foot])
+        let goal = if r.sequence == .Jump { r.velocity.scale(0.45) } else if jump {
+            if steering { r.velocity.normalize_or_zero().scale(0.46) } else { math.Vec3.new((noise.uniform()-0.5)*0.25,0.0,0.24+noise.uniform()*0.31) }
+        } else if close || turn != 0.0 { home } else {
+            math.Vec3.new(side*(0.198+0.26*std.f32.sin(angle))*scale,0.0,forward*0.37*std.f32.cos(angle)*scale)
+        }
+        let depth = if jump { 1.25f32 } else if free && turn == 0.0 { 0.36+noise.uniform()*1.05 } else { 0.5 }
+        let reach = if jump { 0.64f32 } else { 0.8+noise.uniform()*0.57 }
+        let height = if jump { -0.28+0.28*noise.uniform() } else { -0.16+0.52*noise.uniform() }
+        let y = f.predict(mut noise,[2.0*side,1.6*turn,3.0*goal.x,3.0*goal.z,reach*r.body.arm_scale,depth,height*4.0*r.body.arm_scale],events)
+        let path = [0.0f32;882]
+        for k in 0..21 {
+            for j in 0..42 { path[k*42+j] = 0.25*(y[(std.num.max(k,1)-1)*42+j]+2.0*y[k*42+j]+y[std.num.min(k+1,20)*42+j]) }
+        }
+        let yaw = origin.yaw+(if turn != 0.0 && free { std.f32.clamp(y[883],-1.55,1.55) } else { turn })
+        let rot = math.Quat.from_rotation_y(yaw)
+        let predicted = math.Vec3.new(y[884],0.0,y[885])
+        let to = origin
+        to.yaw = yaw
+        let ticks = if jump {
+            let flight = std.f32.clamp(std.f32.round(y[882]*1.40),22.0,33.0)
+            let displacement = if r.sequence == .Jump { r.velocity.scale((flight+10.0)/60.0) } else { sgl.r3d.limit_length(sgl.r3d.lerp_exact(predicted,goal,0.2),0.58) }
+            let center = origin.center().add(rot.mul_vec3(displacement))
+            for j in 0..2 { to.balls[j] = center.add(rot.mul_vec3(r.body.home[j])) }
+            flight
+        } else {
+            let span = if close || r.sequence == .Pivot { goal } else {
+                let v = sgl.r3d.lerp_exact(predicted,goal,0.22)
+                math.Vec3.new(side*std.f32.clamp(v.x*side,0.17*scale,0.48*scale),0.0,std.f32.clamp(v.z,-0.4*scale,0.46*scale))
+            }
+            to.balls[foot] = origin.balls[1-foot].add(rot.mul_vec3(span))
+            std.f32.clamp(std.f32.round(y[882]+3.0),if turn == 0.0 { 23.0 } else { 25.0 },39.0)
+        }
+        to = r.landing(origin,to)
+        if turn != 0.0 && to.yaw == origin.yaw && free {
+            to.yaw = yaw
+            to.balls[foot] = origin.balls[1-foot].add(rot.mul_vec3(home))
+            to = r.landing(origin,to)
+        }
+        let end = start+ticks.to_u64()
+        events.push(Event { start,end,foot: if jump { .None } else { .Some(foot) },origin,to,knots: path,
+            floors: if jump { [r.heights(origin),r.heights(to)] } else { [[0.0;2];2] } })
+        origin = to
+        if !jump { foot = 1-foot }
+        start = end+(if jump || custom.prepare_jump { 23u64 } else if turn != 0.0 { 5 } else { 8 })
+    }
+    move events
+}

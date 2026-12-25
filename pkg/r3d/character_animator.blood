@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.r3d
+
+@derive(Copy)
+struct MotionCursor { frame: Option<u64> = .None,phase: u64 = 0 }
+struct Playback { take: MotionTake,start: u64 = 0,current: Option<u64> = .None }
+@derive(Copy,Eq)
+enum PlaybackKind { Generated, Action }
+fn Playback.advance(mut p: Playback,first: bool,mut s: MotionSample,mut blend: MotionBlend,kind: PlaybackKind) {
+    let prev = p.current ?? p.start
+    let i = if first { prev } else { prev+1 }
+    let last = p.take.frames.len()-1
+    let frame = p.take.frames[i]
+    s.changed = !first && p.current.is_none()
+    s.source = if kind == .Generated { .Generated } else { .Action { frame: i,last: i == last } }
+    s.hip = frame.hip
+    s.prev_hip = p.take.frames[prev].hip
+    s.delta = p.take.frames[prev].root.relative(frame.root)
+    s.contacts = frame.contacts
+    s.anticipated = p.take.frames[std.num.min(i+3,last)].contacts ?? [0.0f32;2]
+    s.ticks = std.num.min(last-prev,12)
+    let end = prev+s.ticks
+    s.end_hip = p.take.frames[end].hip
+    s.before_hip = p.take.frames[end-1].hip
+    s.after = p.take.frames[end].contacts ?? [0.0f32;2]
+    let n = s.row.len()
+    for j in 0..n {
+        s.row[j] = p.take.rotations[i*n+j]
+        if s.changed {
+            s.alignment[j] = p.take.rotations[prev*n+j]
+            s.before[j] = p.take.rotations[(end-1)*n+j]
+            s.end[j] = p.take.rotations[end*n+j]
+        }
+    }
+    p.current = .Some(i)
+    blend.advance(s,first,p.take.rotations[prev*n..])
+}
+priv fn Playback.retention(p: Playback) -> f32 {
+    let .Some(start) = p.current else { return 1.0 }
+    for i in start..std.num.min(start+7,p.take.frames.len()) {
+        if p.take.frames[i].contacts.is_none() { return (i-start).to_f32()/(i-start+1).to_f32() }
+    }
+    1.0
+}
+priv fn MotionCursor.advance(mut c: MotionCursor,d: MotionDatabase,root: MotionRoot,path: MotionTrajectory,first: bool,feedback: [f32;18],feet: Feet,mut s: MotionSample) fails { MotionError } {
+    let matched = if c.frame is .Some(i) && c.phase != 0 && d.remaining[i] > 0 { i }
+        else { d.search(c.frame,root,path,feedback,feet.support())? }
+    s.changed = !first && c.frame != .Some(matched)
+    let i = if first { matched } else { matched+1 }
+    let row = d.row(i)
+    let prev = d.row(matched)
+    s.delta = prev.root().relative(row.root())
+    s.hip = row.hip()
+    row.decode(mut s.row)
+    s.ticks = 12
+    if s.changed {
+        s.prev_hip = prev.hip()
+        prev.decode(mut s.alignment)
+        let a = d.row(matched+11)
+        let b = d.row(matched+12)
+        s.before_hip = a.hip(); s.end_hip = b.hip(); s.after = b.contacts()
+        a.decode(mut s.before); b.decode(mut s.end)
+    }
+    s.source = .Locomotion(i)
+    s.contacts = .Some(row.contacts())
+    s.anticipated = d.row(i+std.num.min(d.remaining[i],3)).contacts()
+    c.frame = .Some(i)
+    c.phase = (c.phase+1)%8
+}
+pub struct CharacterAnimator {
+    priv db: Option<MotionDatabase> = .None,priv generator: Option<Generator> = .None,
+    priv binding: MotionBinding,priv feet: Feet,priv pose: Pose,priv work: IkWorkspace,
+    priv cursor: MotionCursor = MotionCursor {},priv sample: MotionSample,priv action: Option<Playback> = .None,
+    priv blend: MotionBlend,priv velocity: math.Vec3 = math.Vec3.ZERO,priv turn: f32 = 0.0,
+    priv observed: Option<Observation> = .None,priv feedback: [f32;18] = [0.0;18]
+}
+fn CharacterAnimator.bind(r: Rig,joints: [u64],feet: [MotionFoot;2],move generator: Option<Generator>) -> CharacterAnimator fails { MotionError } {
+    let pose = Pose.rest(r)
+    let work = IkWorkspace.default()
+    let binding = MotionBinding.new(r,joints,feet,pose,mut work)?
+    CharacterAnimator { generator,binding,feet: Feet { binding: feet.clone() },pose,work,sample: MotionSample.new(joints.len),blend: MotionBlend.new(joints.len) }
+}
+pub fn CharacterAnimator.new(db: MotionDatabase,r: Rig,joints: [u64],feet: [MotionFoot;2]) -> CharacterAnimator fails { MotionError } {
+    if db.joints != joints.len { fail .InvalidRig }
+    let a = CharacterAnimator.bind(r,joints,feet,.None)?
+    a.db = .Some(db.clone())
+    move a
+}
+pub fn CharacterAnimator.with_transition_model(move a: CharacterAnimator,m: MotionTransitionModel) -> CharacterAnimator fails { MotionError } {
+    if a.observed.is_some() { fail .InvalidInput }
+    a.blend.curve = .Some(MotionCurve.new(m,a.binding.joints,a.feet.binding)?)
+    move a
+}
+pub fn CharacterAnimator.set_adaptation(mut a: CharacterAnimator,settings: MotionAdaptation) { a.feet.adapt(settings) }
+pub fn CharacterAnimator.reset(mut a: CharacterAnimator) {
+    a.cursor = MotionCursor {}; a.action = .None; a.velocity = math.Vec3.ZERO; a.turn = 0.0
+    a.feet.unplant(); a.feet.twist = [0.0;2]
+    a.observed = .None; a.feedback = [0.0;18]
+    if std.mem.replace(mut a.generator,.None) is .Some(g) { g.resume(.None); a.generator = .Some(move g) }
+}
+pub fn CharacterAnimator.pose(a: CharacterAnimator) -> view Pose { a.pose }
+pub fn CharacterAnimator.set_locomotion(mut a: CharacterAnimator,d: MotionDatabase) fails { MotionError } {
+    if d.joints != a.binding.joints.len() { fail .InvalidRig }
+    if a.db is .Some(old) { if std.bytes.cmp(old.bytes,d.bytes) == .Equal { return } }
+    a.db = .Some(d.clone()); a.generator = .None; a.cursor = MotionCursor {}
+}
+pub fn CharacterAnimator.recover_gait(mut a: CharacterAnimator,v: math.Vec3) {
+    if v.is_finite() && std.mem.replace(mut a.generator,.None) is .Some(g) {
+        g.recover(planar(v)); a.generator = .Some(move g)
+    }
+}
+pub fn CharacterAnimator.relaxed_pose(a: CharacterAnimator) -> Option<(math.Vec3,[math.Quat;22])> {
+    if a.generator is .Some(g) { return .Some(g.relaxed_pose()) }
+    .None
+}
+pub fn CharacterAnimator.play(mut a: CharacterAnimator,t: MotionTake) fails { MotionError } { a.play_from(t,0)? }
+pub fn CharacterAnimator.play_from(mut a: CharacterAnimator,t: MotionTake,alignment: u64) fails { MotionError } {
+    if alignment >= t.frames.len()-1 { fail .InvalidTake }
+    if t.joints() != a.binding.joints.len() { fail .InvalidRig }
+    a.action = .Some(Playback { take: t.clone(),start: alignment })
+}
+pub fn CharacterAnimator.cancel_action(mut a: CharacterAnimator) { a.action = .None }
+priv fn CharacterAnimator.observe(mut a: CharacterAnimator,r: Rig,root: MotionRoot) fails { MotionError } {
+    let obs = a.binding.observe(a.pose,r,a.blend.hip,a.feet.binding,mut a.work)?
+    let yaw = root.rotation()
+    let inv = yaw.conjugate()
+    obs.hip = root.pos.add(yaw.mul_vec3(obs.hip))
+    let x = [0.0f32;18]
+    for j in 0..2 {
+        let ankle = root.pos.add(yaw.mul_vec3(obs.ankles[j]))
+        obs.ankles[j] = ankle
+        put_vector(mut x,6*j,inv.mul_vec3(ankle.sub(root.pos)))
+        if a.observed is .Some(p) { put_vector(mut x,6*j+3,inv.mul_vec3(ankle.sub(p.ankles[j])).div(math.Vec3.splat(MOTION_DT))) }
+    }
+    if a.observed is .Some(p) {
+        put_vector(mut x,12,inv.mul_vec3(obs.hip.sub(p.hip)).div(math.Vec3.splat(MOTION_DT)))
+        put_vector(mut x,15,a.binding.rates(p,obs,a.feet.binding))
+    }
+    for v in x { if !v.is_finite() { fail .InvalidInput } }
+    a.feedback = x; a.observed = .Some(move obs)
+}
+priv fn CharacterAnimator.layout(a: CharacterAnimator,r: Rig) fails { MotionError } {
+    if a.pose.nodes.len() != a.binding.nodes || a.pose.morph_weights.len() != r.morph_weights.len() { fail .InvalidRig }
+}
+priv fn CharacterAnimator.finish<H: CharacterHooks>(mut a: CharacterAnimator,r: Rig,prev: MotionRoot,authored: math.Vec3,s: MotionStep,mut h: H) fails { MotionError } {
+    let root = s.root
+    if !root.finite() { fail .InvalidInput }
+    h.layers(r,mut a.pose,s)
+    a.layout(r)?
+    let travel = a.feet.travel(root.rotation(),authored,root.pos.sub(prev.pos))
+    let retain = if a.action is .Some(p) { p.retention() } else { 1.0f32 }
+    a.feet.solve(mut a.pose,r,a.binding,mut a.work,mut h,s,travel,retain)?
+    for hand in h.hands(s) {
+        let .Some(g) = hand else { continue }
+        if g.weight == 0.0 { continue }
+        let inv = root.rotation().conjugate()
+        let _ = a.pose.solve_two_bone_ik(r,g.arm,inv.mul_vec3(g.position.sub(root.pos)),inv.mul_vec3(g.pole.sub(root.pos)),g.weight,mut a.work)
+    }
+    h.secondary(r,mut a.pose,prev,s)
+    a.layout(r)?
+    a.observe(r,root)?
+}
+pub fn CharacterAnimator.tick<H: CharacterHooks>(mut a: CharacterAnimator,r: Rig,root: MotionRoot,path: MotionTrajectory,mut h: H) -> MotionStep fails { MotionError } {
+    if r.nodes.len() != a.binding.nodes || r.morph_weights.len() != a.pose.morph_weights.len() { fail .InvalidRig }
+    if !root.finite() || !path.next.finite() { fail .InvalidInput }
+    for v in path.future { if !v.finite() { fail .InvalidInput } }
+    let first = a.observed.is_none()
+    let proposed = root
+    if std.mem.replace(mut a.action,.None) is .Some(p) {
+        a.cursor = MotionCursor {}
+        p.advance(first,mut a.sample,mut a.blend,.Action)
+        a.action = .Some(move p)
+    } else if a.db is .Some(db) {
+        a.cursor.advance(db,root,path,first,a.feedback,a.feet,mut a.sample)?
+        a.blend.advance(a.sample,first,[])
+    } else if std.mem.replace(mut a.generator,.None) is .Some(g) {
+        proposed = g.steer(root,path,mut h)
+        let result = try g.advance(root,path,first,mut a.sample,mut a.blend)
+        a.generator = .Some(move g)
+        if result is .Err(e) { fail e }
+    } else { fail .InvalidRig }
+    let hip = a.blend.hip
+    a.binding.write_pose(mut a.pose,r,hip,a.blend.rot)
+    let delta = a.sample.delta
+    let authored = root.rotation().mul_vec3(delta.pos)
+    let action = a.sample.source is .Action { .. }
+    if !first && action { proposed = MotionRoot { pos: root.pos.add(authored),yaw: root.yaw+delta.yaw } }
+    if !first && a.sample.source is .Locomotion(_) {
+        let target = path.next.pos.sub(root.pos).scale(60.0)
+        let turn = signed_angle(path.next.yaw-root.yaw)*60.0
+        let source = root.rotation().mul_vec3(delta.pos.scale(60.0))
+        a.velocity = lerp_exact(a.velocity,lerp_exact(source,target,0.38),0.29)
+        a.turn += (delta.yaw*60.0*0.62+turn*0.38-a.turn)*0.29
+        proposed = MotionRoot { pos: root.pos.add(a.velocity.scale(MOTION_DT)),yaw: root.yaw+a.turn*MOTION_DT }
+    }
+    let step = MotionStep { root: proposed,hip,source: a.sample.source,changed: a.sample.changed,contacts: a.sample.contacts,anticipated: a.sample.anticipated }
+    if step.source is .Action { frame,last } {
+        if !first && a.action is .Some(p) { step.root = p.take.warp(root,frame,proposed,mut h) }
+        if last { a.action = .None }
+    }
+    step.root = h.resolve(root,step)
+    if (try a.finish(r,root,authored,step,mut h)) is .Err(e) { a.reset(); a.pose.set_rest(r); fail e }
+    if action || step.root.pos != proposed.pos || step.root.yaw != proposed.yaw {
+        a.velocity = planar(step.root.pos.sub(root.pos)).div(math.Vec3.splat(MOTION_DT))
+        a.turn = signed_angle(step.root.yaw-root.yaw)/MOTION_DT
+        if std.mem.replace(mut a.generator,.None) is .Some(g) {
+            if action { g.resume(step.contacts) }
+            if action || planar(step.root.pos.sub(proposed.pos)) != math.Vec3.ZERO || step.root.yaw != proposed.yaw { g.resolved(a.velocity,a.turn) }
+            a.generator = .Some(move g)
+        }
+    }
+    move step
+}
