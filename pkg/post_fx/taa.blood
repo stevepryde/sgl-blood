@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+pub const FLAG_RESET: u32 = 1
+pub const FLAG_RIGID_MOTION: u32 = 2
+pub const FLAG_DEPTH_MOTION: u32 = 4
+pub const FLAG_REVERSED_DEPTH: u32 = 8
+pub const FLAG_BACKGROUND_CHANGED: u32 = 16
+pub const FLAG_CAMERA_MOVED: u32 = 32
+
+pub fn jitter(index: u32, width: u32, height: u32) -> [f32; 2] {
+    let directions: [u32; 4] = [8,12,10,15]
+    let x = 0u32
+    let y = 0u32
+    for i in 0..4 {
+        if (index & (1u32 << i.to_u32())) != 0 {
+            x = x ^ (8u32 >> i.to_u32())
+            y = y ^ directions[i]
+        }
+    }
+    [((x.to_f32()+0.5)/8.0-1.0)/width.to_f32(), ((y.to_f32()+0.5)/8.0-1.0)/height.to_f32()]
+}
+
+pub struct TaaInputs {
+    pub color: u64
+    pub depth: u64
+    pub motion: u64
+    // A view handle cannot reveal its source format on WebGPU.
+    pub depth_motion: bool = false
+    pub responsive_masks: Vec<u64> = []
+    pub attribs: TemporalAntiAliasingAttribs = TemporalAntiAliasingAttribs {}
+    pub index: u32 = 0
+}
+
+priv fn projection(c: CameraAttribs) -> [f32; 4] {
+    [c.m_proj[10], c.m_proj[14], c.m_proj[11], c.m_proj[15]]
+}
+
+priv fn taa_params(c: PostFxContext, inputs: TaaInputs, reset: bool) -> Vec<u8> {
+    let a = inputs.attribs
+    let curr = c.cameras.curr
+    let prev = c.cameras.prev
+    let j = curr.f2_jitter
+    let p = prev.f2_jitter
+    let w = c.frame.width.to_f32()
+    let h = c.frame.height.to_f32()
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let flags = 0u32
+    if reset { flags = flags | FLAG_RESET }
+    if a.rigid_object_motion != 0 { flags = flags | FLAG_RIGID_MOTION }
+    if inputs.depth_motion { flags = flags | FLAG_DEPTH_MOTION }
+    if (c.flags.bits & REVERSED_DEPTH) != 0 { flags = flags | FLAG_REVERSED_DEPTH }
+    if a.background_changed { flags = flags | FLAG_BACKGROUND_CHANGED }
+    if curr.m_view != prev.m_view || curr.m_proj[0] != prev.m_proj[0] ||
+       curr.m_proj[5] != prev.m_proj[5] || projection(curr) != projection(prev) {
+        flags = flags | FLAG_CAMERA_MOVED
+    }
+    let out = Vec.with_capacity<u8>(112)
+    floats(mut out, [a.motion_scale[0]*hw, -a.motion_scale[1]*hh, j[0]*hw, -j[1]*hh])
+    floats(mut out, [(p[0]-j[0])*hw, -(p[1]-j[1])*hh, w, h])
+    floats(mut out, projection(curr))
+    floats(mut out, projection(prev))
+    let m = c.cameras.curr_clip_to_prev_clip
+    for i in 2..4 { floats(mut out, [m[i], m[4+i], m[8+i], m[12+i]]) }
+    out.push_u32_le(flags)
+    for _ in 0..3 { out.push_u32_le(0) }
+    move out
+}
+
+@derive(Copy)
+priv struct Continuity { last: Option<u32> = .None, reset: bool = true }
+
+priv fn restart(state: Continuity, frame: u32) -> bool {
+    match state.last {
+        .None => true
+        .Some(i) if i == frame => state.reset
+        .Some(i) => frame != i.wrapping_add(1)
+    }
+}
+
+priv struct History {
+    index: u32, width: u32, height: u32, frame: u32
+    color: [u64; 2], params: u64
+    state: Continuity = Continuity {}
+    saved: Option<Continuity> = .None
+    groups: Vec<KeptBindGroups> = []
+}
+
+pub struct TemporalAntiAliasing {
+    priv device: u64
+    priv point: u64
+    priv histories: Vec<History> = []
+    priv resolve: Vec<PostFxTechnique> = []
+}
+
+pub fn TemporalAntiAliasing.new(device: u64) -> TemporalAntiAliasing needs { sgl.gpu.Driver } {
+    let t = TemporalAntiAliasing { device, point: sgl.gpu.Driver.sampler_filter(device, 0, 0, 0, 1) }
+    for _ in 0..3 { t.resolve.push(PostFxTechnique {}) }
+    move t
+}
+
+priv fn history_index(t: TemporalAntiAliasing, index: u32) -> u64 {
+    for i in 0..t.histories.len() { if t.histories[i].index == index { return i } }
+    t.histories.len()
+}
+
+priv fn drop_history(mut h: History) needs { sgl.gpu.Driver } {
+    for kept in mut h.groups { clear_groups(mut kept) }
+    for id in h.color { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, h.params)
+}
+
+pub fn TemporalAntiAliasing.forget_inputs(mut t: TemporalAntiAliasing) needs { sgl.gpu.Driver } {
+    for h in mut t.histories {
+        for kept in mut h.groups { clear_groups(mut kept) }
+    }
+}
+
+pub fn TemporalAntiAliasing.release(move t: TemporalAntiAliasing) needs { sgl.gpu.Driver } {
+    let TemporalAntiAliasing { resolve, histories, point, .. } = move t
+    for tech in move resolve { PostFxTechnique.release(move tech) }
+    for h in mut histories { drop_history(mut h) }
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER, point)
+}
+
+pub fn TemporalAntiAliasing.prepare_resources(mut t: TemporalAntiAliasing, c: PostFxContext, index: u32) needs { sgl.gpu.Driver } {
+    let i = history_index(t, index)
+    let f = c.frame
+    if i < t.histories.len() {
+        if t.histories[i].width == f.width && t.histories[i].height == f.height {
+            t.histories[i].frame = f.index
+            return
+        }
+        drop_history(mut t.histories[i])
+    }
+    let usage = sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC
+    let h = History { index, width: f.width, height: f.height, frame: f.index,
+        params: uniform(t.device, 112), color: [target(t.device, f.width, f.height, 5, usage),
+                                              target(t.device, f.width, f.height, 5, usage)] }
+    for _ in 0..3 { h.groups.push(KeptBindGroups {}) }
+    if i == t.histories.len() { t.histories.push(move h) } else { t.histories[i] = move h }
+}
+
+pub fn TemporalAntiAliasing.get_jitter_offset(t: TemporalAntiAliasing, index: u32) -> [f32; 2] {
+    for h in t.histories {
+        if h.index == index && !restart(h.state, h.frame) { return jitter(h.frame, h.width, h.height) }
+    }
+    [0.0, 0.0]
+}
+
+pub fn TemporalAntiAliasing.get_jittered_proj_matrix(proj: [f32; 16], offset: [f32; 2]) -> [f32; 16] {
+    let m = proj
+    for i in 0..4 {
+        m[i*4] += offset[0]*m[i*4+3]
+        m[i*4+1] += offset[1]*m[i*4+3]
+    }
+    m
+}
+
+pub fn TemporalAntiAliasing.prepare_responsive_variant(mut t: TemporalAntiAliasing, masks: u64) needs { sgl.gpu.Driver } {
+    assert masks <= 2
+    if t.resolve[masks].pipeline != 0 { return }
+    let resources: [Resource; 9] = [.ConstantBuffer, .Texture, .Texture, .DepthTexture, .DepthTexture,
+        .Texture, .PointSampler, .Texture, .Texture]
+    let source = fullscreen("TemporalAA", [("MASKS", "$masks")])
+    let tech = PostFxTechnique.graphics(t.device, source, "FullScreenTriangleVS", "resolve", resources[..7+masks], [5,0,0])
+    let old = std.mem.replace(mut t.resolve[masks], move tech)
+    PostFxTechnique.release(move old)
+}
+
+pub fn TemporalAntiAliasing.settle(mut t: TemporalAntiAliasing, finished: bool) {
+    for history in mut t.histories {
+        if history.saved is .Some(saved) && !finished { history.state = saved }
+        history.saved = .None
+    }
+}
+
+pub fn TemporalAntiAliasing.execute(mut t: TemporalAntiAliasing, c: PostFxContext, encoder: u64,
+                                    inputs: TaaInputs) -> PostFxExecutionStatus needs { sgl.gpu.Driver } {
+    let masks = inputs.responsive_masks.len()
+    t.prepare_responsive_variant(masks)
+    if t.resolve[masks].pipeline == 0 || c.previous_depth == 0 { return .Pending }
+    let i = history_index(t, inputs.index)
+    let old = t.histories[i].state
+    if t.histories[i].saved.is_none() { t.histories[i].saved = .Some(old) }
+    let frame = t.histories[i].frame
+    let reset = restart(old, frame) || inputs.attribs.reset_accumulation != 0
+    t.histories[i].state = Continuity { last: .Some(frame), reset }
+    let params = t.histories[i].params
+    sgl.gpu.Driver.write(c.queue, params, taa_params(c, inputs, reset))
+    let color = t.histories[i].color
+    let n = (frame & 1).to_u64()
+    let bindings = [params, inputs.color, inputs.motion, inputs.depth, c.previous_depth, color[1-n], t.point, 0u64, 0u64]
+    for j in 0..masks { bindings[7+j] = inputs.responsive_masks[j] }
+    let tech = t.resolve[masks]
+    let group = cached_group(t.device, tech.layout, tech.kinds, mut t.histories[i].groups[masks], bindings[..7+masks], 8)
+    draw_group(tech.pipeline, encoder, group, [color[n]], 0)
+    .Ready
+}
+
+pub fn TemporalAntiAliasing.get_accumulated_frame_srv(t: TemporalAntiAliasing, previous: bool, index: u32) -> u64 {
+    let i = history_index(t, index)
+    let n = (t.histories[i].frame & 1).to_u64()
+    t.histories[i].color[if previous { 1-n } else { n }]
+}

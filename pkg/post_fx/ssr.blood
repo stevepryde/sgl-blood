@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+pub const SSR_DEPTH_HIERARCHY_MAX_MIP: u32 = 6
+pub const PREVIOUS_FRAME: u32 = 1
+pub const HALF_RESOLUTION: u32 = 2
+
+pub struct SsrInputs {
+    pub color: u64
+    pub depth: u64
+    pub normal: u64
+    pub material: u64
+    /// Four channels, including the two depth-motion components.
+    pub motion: u64
+    pub attribs: ScreenSpaceReflectionAttribs = ScreenSpaceReflectionAttribs {}
+    pub reset_accumulation: bool = false
+    pub frame_time: f32 = 0.0
+}
+
+priv fn previous_far(c: PostFxContext, far: f32, reversed: bool) -> f32 {
+    if far <= 0.0 { return 0.0 }
+    let depth = if reversed { far.to_f64() } else { 1.0 - far.to_f64() }
+    let a = c.cameras.curr.m_proj
+    let b = c.cameras.prev.m_proj
+    let z = (a[14].to_f64() - depth*a[15].to_f64()) / (depth*a[11].to_f64() - a[10].to_f64())
+    let prev = (b[10].to_f64()*z + b[14].to_f64()) / (b[11].to_f64()*z + b[15].to_f64())
+    let distance = if reversed { prev } else { 1.0 - prev }
+    if distance > 0.0 { distance.to_f32() } else { 0.0 }
+}
+
+priv fn mip_side(side: u32, level: u32) -> u32 { std.num.max(side >> level, 1) }
+priv fn tiles(side: u32) -> u32 { (side + 7) / 8 }
+
+priv fn ssr_constants(c: PostFxContext, attribs: ScreenSpaceReflectionAttribs, top: u32, elapsed: f32) -> Vec<u8> {
+    let a = attribs
+    a.alpha_interpolation = c.get_transition_alpha(elapsed)
+    a.most_detailed_mip = std.num.min(a.most_detailed_mip, top)
+    a.max_traversal_intersections = std.num.min(a.max_traversal_intersections, 256)
+    let out = Vec.with_capacity<u8>(224)
+    ScreenSpaceReflectionAttribs.pack_uniform(a, mut out)
+    for i in 0..7 {
+        if i.to_u32() <= top {
+            let w = mip_side(c.frame.width, i.to_u32()).to_f32()
+            let h = mip_side(c.frame.height, i.to_u32()).to_f32()
+            floats(mut out, [w,h,1.0/w,1.0/h])
+        } else { floats(mut out, [0.0f32;4]) }
+    }
+    let sigma = a.bilateral_cleanup_spatial_sigma_factor.to_f64()
+    for d in [0.0f64, 1.0f64, 2.0f64, 4.0f64, 5.0f64, 8.0f64] {
+        out.push_u32_le(std.f64.exp(-0.5*d/(sigma*sigma)).to_f32().to_bits())
+    }
+    out.push_u64_le(0)
+    out.push_u32_le(top)
+    out.push_u32_le(previous_far(c, a.far_plane_depth, (c.flags.bits & REVERSED_DEPTH) != 0).to_bits())
+    out.push_u64_le(0)
+    move out
+}
+
+priv const STORAGE: u32 = sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_COPY_SRC
+priv const CLEARED: u32 = STORAGE | sgl.gpu.TEX_RENDER_ATTACHMENT
+priv const TILE_BUFFER: u32 = sgl.gpu.BUF_STORAGE | sgl.gpu.BUF_COPY_DST | sgl.gpu.BUF_COPY_SRC
+
+@derive(Copy)
+priv struct TileList { list: u64, dispatch: u64, held: u64 }
+
+priv fn tile_list(device: u64, count: u64) -> TileList needs { sgl.gpu.Driver } {
+    TileList {
+        list: sgl.gpu.Driver.buffer(device, 4*(1+count), TILE_BUFFER)
+        dispatch: sgl.gpu.Driver.buffer(device, 12, TILE_BUFFER | sgl.gpu.BUF_INDIRECT)
+        held: sgl.gpu.Driver.buffer(device, 4*count, TILE_BUFFER)
+    }
+}
+
+priv struct SsrTargets {
+    width: u32, height: u32, trace_width: u32, trace_height: u32
+    hierarchy: u64, top: u32, mips: [u64; 6]
+    mask: u64, radiance: u64, direction: u64, disagreement: u64
+    rays: TileList, denoiser: TileList, hits: u64, tile_params: [u64; 2]
+    resolved: u64, variance_depth: u64, history: [u64; 2], variance: [u64; 2], output: u64
+}
+
+priv fn clear_history(r: SsrTargets, encoder: u64) needs { sgl.gpu.Driver } {
+    for id in r.history { clear_render_target(encoder, id, [0.0;4]) }
+    for id in r.variance { clear_render_target(encoder, id, [1.0;4]) }
+}
+
+priv fn drop_targets(r: SsrTargets) needs { sgl.gpu.Driver } {
+    for id in r.mips { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
+    for id in [r.hierarchy, r.mask, r.radiance, r.direction, r.disagreement, r.resolved,
+               r.variance_depth, r.history[0], r.history[1], r.variance[0], r.variance[1], r.output] {
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, id)
+    }
+    for id in [r.rays.list, r.rays.dispatch, r.rays.held, r.denoiser.list, r.denoiser.dispatch,
+               r.denoiser.held, r.hits, r.tile_params[0], r.tile_params[1]] {
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER, id)
+    }
+}
+
+@derive(Copy)
+priv struct Formats { mask: u32, disagreement: u32, variance: u32, variance_depth: u32 }
+
+priv fn formats(compact: bool, reversed: bool) -> Formats {
+    Formats { mask: if compact { 15 } else { 1 }, disagreement: if compact { 7 } else { 10 },
+        variance: if compact { 9 } else { 10 }, variance_depth: if reversed { 5 } else { 13 } }
+}
+
+priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> SsrTargets needs { sgl.gpu.Driver } {
+    let d = c.device
+    let w = c.frame.width
+    let h = c.frame.height
+    let tw = if half { mip_side(w,1) } else { w }
+    let th = if half { mip_side(h,1) } else { h }
+    let top = 0u32
+    while top < SSR_DEPTH_HIERARCHY_MAX_MIP && (std.num.max(w,h) >> top) > 1 { top += 1 }
+    // Level zero is the caller's depth. The two kernels each bind three outputs.
+    let tex = sgl.gpu.Driver.texture_ex(d, mip_side(w,1), mip_side(h,1), 1, std.num.max(top,1),
+                                        10, 1, STORAGE | sgl.gpu.TEX_SAMPLED)
+    let hierarchy = sgl.gpu.Driver.view(tex, 0, 1)
+    let mips: [u64; 6] = [0;6]
+    for i in 0..6 {
+        mips[i] = if i.to_u32() < top { sgl.gpu.Driver.view_mip(tex,0,1,i.to_u32(),1,0) }
+                  else { target(d,1,1,10,STORAGE) }
+    }
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+    let count = tiles(w).to_u64() * tiles(h).to_u64()
+    let params = [uniform(d,16), uniform(d,16)]
+    for i in 0..2 {
+        let bytes = Vec.new<u8>()
+        for v in [tiles(w),tiles(h),i.to_u32(),0u32] { bytes.push_u32_le(v) }
+        sgl.gpu.Driver.write(c.queue, params[i], bytes)
+    }
+    SsrTargets {
+        width: w, height: h, trace_width: tw, trace_height: th, hierarchy, top, mips
+        mask: target(d,w,h,fmt.mask,STORAGE)
+        radiance: target(d,tw,th,5,STORAGE)
+        direction: target(d,tw,th,5,STORAGE)
+        disagreement: target(d,tw,th,fmt.disagreement,STORAGE)
+        rays: tile_list(d,tiles(tw).to_u64()*tiles(th).to_u64())
+        denoiser: tile_list(d,count)
+        hits: sgl.gpu.Driver.buffer(d, count*4, TILE_BUFFER)
+        tile_params: params
+        resolved: target(d,w,h,5,STORAGE)
+        variance_depth: target(d,w,h,fmt.variance_depth,STORAGE)
+        history: [target(d,w,h,5,CLEARED),target(d,w,h,5,CLEARED)]
+        variance: [target(d,w,h,fmt.variance,CLEARED),target(d,w,h,fmt.variance,CLEARED)]
+        output: target(d,w,h,5,CLEARED)
+    }
+}
+
+pub struct ScreenSpaceReflection {
+    priv device: u64
+    priv sampler: u64
+    priv constants: u64
+    priv reset_buffer: u64
+    priv compact: bool
+    priv reversed: bool = false
+    priv flags: u32 = 0
+    priv timer: Option<f32> = .None
+    priv continuity: Continuity = Continuity {}
+    priv targets: Option<SsrTargets> = .None
+    priv passes: Vec<PostFxTechnique> = []
+}
+
+pub fn ScreenSpaceReflection.new(device: u64) -> ScreenSpaceReflection needs { sgl.gpu.Driver } {
+    ScreenSpaceReflection { device, sampler: sgl.gpu.Driver.sampler_filter(device,1,0,0,1),
+        constants: uniform(device,224), reset_buffer: uniform(device,16),
+        compact: sgl.gpu.Driver.limit(device,3) != 0 }
+}
+
+pub fn ScreenSpaceReflection.forget_inputs(mut s: ScreenSpaceReflection) needs { sgl.gpu.Driver } {
+    for t in mut s.passes { t.forget_inputs() }
+}
+
+priv fn drop_passes(move passes: Vec<PostFxTechnique>) needs { sgl.gpu.Driver } {
+    for t in move passes { PostFxTechnique.release(move t) }
+}
+
+pub fn ScreenSpaceReflection.release(move s: ScreenSpaceReflection) needs { sgl.gpu.Driver } {
+    if s.targets is .Some(r) { drop_targets(r) }
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.constants)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.reset_buffer)
+    let ScreenSpaceReflection { passes, .. } = move s
+    drop_passes(move passes)
+}
+
+pub fn ScreenSpaceReflection.prepare_resources(mut s: ScreenSpaceReflection, c: PostFxContext, encoder: u64,
+                                               flags: u32) needs { sgl.gpu.Driver } {
+    let reversed = (c.flags.bits & REVERSED_DEPTH) != 0
+    let resize = s.reversed != reversed || ((flags ^ s.flags) & HALF_RESOLUTION) != 0
+    if s.flags != flags || s.reversed != reversed {
+        drop_passes(std.mem.replace(mut s.passes, []))
+        s.flags = flags
+        s.reversed = reversed
+    }
+    if s.targets is .Some(r) {
+        if !resize && r.width == c.frame.width && r.height == c.frame.height { return }
+        drop_targets(r)
+    }
+    s.forget_inputs()
+    s.continuity = Continuity {}
+    let r = make_targets(c, (flags & HALF_RESOLUTION) != 0, formats(s.compact,reversed))
+    clear_history(r,encoder)
+    clear_render_target(encoder,r.output,[0.0;4])
+    s.targets = .Some(move r)
+}
+
+pub fn ScreenSpaceReflection.get_ssr_radiance_srv(s: ScreenSpaceReflection) -> u64 {
+    if s.targets is .Some(r) { return r.output }
+    0
+}
+
+pub fn ScreenSpaceReflection.clear_ssr_radiance(s: ScreenSpaceReflection, encoder: u64) needs { sgl.gpu.Driver } {
+    clear_render_target(encoder, s.get_ssr_radiance_srv(), [0.0;4])
+}
+
+priv fn bit(value: bool) -> str { if value { "1" } else { "0" } }
+
+priv fn make_passes(d: u64, flags: u32, reversed: bool, compact: bool) -> Vec<PostFxTechnique> needs { sgl.gpu.Driver } {
+    let half = (flags & HALF_RESOLUTION) != 0
+    let fmt = formats(compact,reversed)
+    let macros: Vec<(str,str)> = [
+        ("SUPPORTED_SHADER_SRV","1"), ("SSR_OPTION_INVERTED_DEPTH",bit(reversed)),
+        ("SSR_OPTION_PREVIOUS_FRAME",bit((flags & PREVIOUS_FRAME) != 0)),
+        ("SSR_OPTION_HALF_RESOLUTION",bit(half)), ("SSR_OPTION_COMPACT_FORMATS",bit(compact)),
+        ("SSR_TILE_SIZE","8")
+    ]
+    let passes = Vec.new<PostFxTechnique>()
+    let hierarchy = "SSR_ComputeHierarchicalDepthBuffer"
+    let depth_entry = "ComputeHierarchicalDepthBufferCS"
+    let mask = "SSR_ComputeStencilMaskAndExtractRoughness"
+    let mip = Resource.StorageTexture(10)
+    let hdr = Resource.StorageTexture(5)
+    macros.push(("SSR_HIERARCHY_FIRST","1"))
+    passes.push(PostFxTechnique.kernel(d, shader_source(hierarchy, macros), depth_entry,
+        [.ConstantBuffer,.DepthTexture,.Unused,mip,mip,mip]))
+    macros.truncate(6)
+    passes.push(PostFxTechnique.kernel(d, shader_source(hierarchy, macros), depth_entry,
+        [.ConstantBuffer,.Texture,.Unused,mip,mip,mip]))
+    let layout: [Resource;9] = [.ConstantBuffer,.Texture,.DepthTexture,.StorageTexture(fmt.mask),
+        .ReadWriteStorage,.ReadWriteStorage,.ReadWriteStorage,hdr,hdr]
+    let count: u64 = if half { 4 } else { 9 }
+    passes.push(PostFxTechnique.kernel(d, shader_source(mask, macros), "ComputeStencilMaskAndExtractRoughnessCS",
+        layout[..count]))
+    if half {
+        macros.push(("SSR_LISTS_HALF_RESOLUTION","1"))
+        passes.push(PostFxTechnique.kernel(d, shader_source(mask, macros), "ListHalfResolutionRayTilesCS",
+            [.FilterableTexture,.FilteringSampler,.Unused,.Unused,.ReadWriteStorage,.ReadWriteStorage,.ReadWriteStorage,hdr,hdr]))
+        macros.truncate(6)
+    } else { passes.push(PostFxTechnique {}) }
+    passes.push(PostFxTechnique.kernel(d, shader_source("SSR_ComputeIntersection",macros), "ComputeIntersectionCS", [
+        .ConstantBuffer,.ConstantBuffer,.Texture,.Texture,.Texture,.Texture,.Texture,.Texture,
+        .ReadOnlyStorage,.DepthTexture,hdr,hdr,.StorageTexture(fmt.disagreement),.DepthTexture,.ReadWriteStorage]))
+    passes.push(PostFxTechnique.kernel(d, shader_source("SSR_ComputeDenoiserTiles",macros), "DilateDenoiserTilesCS", [
+        .ConstantBuffer,.ConstantBuffer,.ReadOnlyStorage,.ReadWriteStorage,.ReadWriteStorage,.ReadWriteStorage]))
+    passes.push(PostFxTechnique.kernel(d, shader_source("SSR_ComputeSpatialReconstruction",macros), "ComputeSpatialReconstructionCS", [
+        .ConstantBuffer,.ConstantBuffer,.Texture,.Texture,.DepthTexture,.Texture,.Texture,
+        .ReadOnlyStorage,.Texture,hdr,.StorageTexture(fmt.variance_depth)]))
+    let variance: Resource = if compact { .FilterableTexture } else { .Texture }
+    passes.push(PostFxTechnique.kernel(d, shader_source("SSR_ComputeTemporalAccumulation",macros), "ComputeTemporalAccumulationCS", [
+        .ConstantBuffer,.ConstantBuffer,.Texture,.Texture,.Texture,.Texture,.Unused,.DepthTexture,
+        .FilterableTexture,variance,.FilteringSampler,.Unused,.ReadOnlyStorage,.ConstantBuffer,
+        .DepthTexture,.Texture,hdr,.StorageTexture(fmt.variance)]))
+    passes.push(PostFxTechnique.kernel(d, shader_source("SSR_ComputeBilateralCleanup",macros), "ComputeBilateralCleanupCS", [
+        .ConstantBuffer,.ConstantBuffer,.DepthTexture,.Texture,.Texture,.Texture,.Texture,.ReadOnlyStorage,hdr]))
+    move passes
+}
+
+@derive(Copy)
+priv enum Workgroups { Direct(u32,u32), Indirect(u64) }
+
+priv fn dispatch(pass: u64, mut tech: PostFxTechnique, bindings: [u64], groups: Workgroups) needs { sgl.gpu.Driver } {
+    let group = tech.bind_group(bindings)
+    sgl.gpu.Driver.set_compute_pipeline(pass, tech.pipeline)
+    sgl.gpu.Driver.set_compute_group(pass,0,group)
+    match groups {
+        .Direct(x,y) => sgl.gpu.Driver.dispatch(pass,x,y,1)
+        .Indirect(args) => sgl.gpu.Driver.dispatch_indirect(pass,args,0)
+    }
+}
+
+priv fn run_ssr(encoder: u64, mut passes: Vec<PostFxTechnique>, r: SsrTargets, c: PostFxContext,
+                inputs: SsrInputs, constants: u64, reset: u64, sampler: u64, half: bool) needs { sgl.gpu.Driver } {
+    let w = r.width
+    let h = r.height
+    let frame = (c.frame.index & 1).to_u64()
+    let prev = 1 - frame
+    let camera = c.camera_buffer
+    let m = r.mips
+    let rays = r.rays
+    let denoise = r.denoiser
+    for list in [rays, denoise] {
+        sgl.gpu.Driver.clear_buffer(encoder, list.list, 0, 4)
+        sgl.gpu.Driver.clear_buffer(encoder, list.dispatch, 0, 12)
+    }
+    sgl.gpu.Driver.clear_buffer(encoder, r.hits, 0, 4*tiles(w).to_u64()*tiles(h).to_u64())
+    let pass = sgl.gpu.Driver.begin_compute(encoder,0,0,0)
+    if r.top > 0 {
+        dispatch(pass, mut passes[0], [constants,inputs.depth,0,m[0],m[1],m[2]],
+            .Direct(tiles(mip_side(w,1)),tiles(mip_side(h,1))))
+    }
+    if r.top > 3 {
+        dispatch(pass, mut passes[1], [constants,m[2],0,m[3],m[4],m[5]],
+            .Direct(tiles(mip_side(w,4)),tiles(mip_side(h,4))))
+    }
+    let mask = [constants,inputs.material,inputs.depth,r.mask,rays.list,rays.dispatch,rays.held,r.radiance,r.direction]
+    let count: u64 = if half { 4 } else { 9 }
+    dispatch(pass, mut passes[2], mask[..count], .Direct(tiles(w),tiles(h)))
+    if half {
+        dispatch(pass, mut passes[3], [r.mask,sampler,0,0,rays.list,rays.dispatch,rays.held,r.radiance,r.direction],
+            .Direct(tiles(r.trace_width),tiles(r.trace_height)))
+    }
+    dispatch(pass, mut passes[4], [camera,constants,inputs.color,inputs.normal,r.mask,inputs.motion,c.noise[0],
+        r.hierarchy,rays.list,c.previous_depth,r.radiance,r.direction,r.disagreement,inputs.depth,r.hits],
+        .Indirect(rays.dispatch))
+    dispatch(pass, mut passes[5], [r.tile_params[frame],constants,r.hits,denoise.list,denoise.dispatch,denoise.held],
+        .Direct(tiles(tiles(w)),tiles(tiles(h))))
+    let indirect = Workgroups.Indirect(denoise.dispatch)
+    dispatch(pass, mut passes[6], [camera,constants,r.mask,inputs.normal,inputs.depth,r.direction,r.radiance,
+        denoise.list,r.disagreement,r.resolved,r.variance_depth], indirect)
+    dispatch(pass, mut passes[7], [camera,constants,inputs.motion,r.variance_depth,r.mask,r.resolved,0,
+        c.previous_depth,r.history[prev],r.variance[prev],sampler,0,denoise.list,reset,inputs.depth,inputs.normal,
+        r.history[frame],r.variance[frame]], indirect)
+    dispatch(pass, mut passes[8], [camera,constants,inputs.depth,inputs.normal,r.mask,r.history[frame],
+        r.variance[frame],denoise.list,r.output], indirect)
+    sgl.gpu.Driver.end_compute(pass)
+}
+
+pub fn ScreenSpaceReflection.execute(mut s: ScreenSpaceReflection, mut c: PostFxContext, encoder: u64,
+                                      inputs: SsrInputs) -> PostFxExecutionStatus needs { sgl.gpu.Driver } {
+    let .Some(r) = s.targets else { return .Pending }
+    if s.passes.is_empty() { s.passes = make_passes(s.device,s.flags,s.reversed,s.compact) }
+    let ready = c.is_psos_ready()
+    for tech in s.passes { if tech.compute && tech.pipeline == 0 { ready = false } }
+    let elapsed = 0.0f32
+    if s.timer is .Some(time) && ready { elapsed = time + inputs.frame_time }
+    s.timer = .Some(elapsed)
+    sgl.gpu.Driver.write(c.queue,s.constants,ssr_constants(c,inputs.attribs,r.top,elapsed))
+    let reset = restart(s.continuity,c.frame.index) || inputs.reset_accumulation
+    s.continuity = Continuity { last: .Some(c.frame.index), reset }
+    let flag: u8 = if reset { 1 } else { 0 }
+    sgl.gpu.Driver.write(c.queue,s.reset_buffer,[flag,0,0,0])
+    if reset { clear_history(r,encoder) }
+    if !ready {
+        clear_render_target(encoder,r.output,[0.0;4])
+        drop_passes(std.mem.replace(mut s.passes, []))
+        return .Pending
+    }
+    if inputs.attribs.ggx_importance_sample_bias < 1.0 { c.compute_blue_noise_texture(encoder) }
+    run_ssr(encoder,mut s.passes,r,c,inputs,s.constants,s.reset_buffer,s.sampler,(s.flags & HALF_RESOLUTION) != 0)
+    .Ready
+}

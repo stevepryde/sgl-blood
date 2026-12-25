@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
 
 #define GPU(type, h) ((WGPU##type)(uintptr_t)(h))
 #define HANDLE(ptr) ((SglHandle)(uintptr_t)(ptr))
@@ -17,11 +17,23 @@ static WGPUTextureFormat texture_format(uint32_t code) {
     case 4: return WGPUTextureFormat_BGRA8UnormSrgb;
     case 5: return WGPUTextureFormat_RGBA16Float;
     case 6: return WGPUTextureFormat_Depth32Float;
+    case 7: return WGPUTextureFormat_R8Unorm;
+    case 8: return WGPUTextureFormat_RG8Uint;
+    case 9: return WGPUTextureFormat_R16Float;
+    case 10: return WGPUTextureFormat_R32Float;
+    case 11: return WGPUTextureFormat_RG16Float;
+    case 12: return WGPUTextureFormat_RG32Float;
+    case 13: return WGPUTextureFormat_RGBA32Float;
+    case 14: return WGPUTextureFormat_R32Uint;
+    case 15: return WGPUTextureFormat_RG8Unorm;
+    case 16: return WGPUTextureFormat_R16Uint;
+    case 17: return WGPUTextureFormat_R8Uint;
     default: return WGPUTextureFormat_Undefined;
     }
 }
 
 uint64_t sgl_limit(SglHandle device, uint32_t which) {
+    if (which == 3) return wgpuDeviceHasFeature(GPU(Device, device), (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures);
     WGPULimits limits = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(GPU(Device, device), &limits) != WGPUStatus_Success) return 0;
     switch (which) {
@@ -49,7 +61,20 @@ void sgl_rows(SglHandle queue, SglHandle buffer, const float (*data)[4], size_t 
 
 SglHandle sgl_texture(SglHandle device, uint32_t w, uint32_t h, uint32_t layers,
                       uint32_t format, uint32_t samples, uint32_t usage) {
+    return sgl_texture_ex(device, w, h, layers, 1, format, samples, usage);
+}
+
+SglHandle sgl_texture_ex(SglHandle device, uint32_t w, uint32_t h, uint32_t layers,
+                         uint32_t mips, uint32_t format, uint32_t samples, uint32_t usage) {
+    if (!mips || !texture_format(format)) return 0;
     WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    d.mipLevelCount = mips;
+    WGPUTextureFormat alternate;
+    if (format <= 4) {
+        alternate = texture_format(((format - 1) ^ 1) + 1);
+        d.viewFormatCount = 1;
+        d.viewFormats = &alternate;
+    }
     d.size = (WGPUExtent3D){w, h, layers};
     d.format = texture_format(format);
     d.sampleCount = samples;
@@ -58,11 +83,28 @@ SglHandle sgl_texture(SglHandle device, uint32_t w, uint32_t h, uint32_t layers,
 }
 
 SglHandle sgl_view(SglHandle texture, uint32_t base, uint32_t layers) {
+    return sgl_view_mip(texture, base, layers, 0, wgpuTextureGetMipLevelCount(GPU(Texture, texture)), 0);
+}
+
+SglHandle sgl_view_mip(SglHandle texture, uint32_t base, uint32_t layers, uint32_t mip, uint32_t mips, uint32_t format) {
+    if (!mips || (format && !texture_format(format))) return 0;
     WGPUTextureViewDescriptor d = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    d.baseMipLevel = mip;
+    d.mipLevelCount = mips;
+    d.format = texture_format(format);
     d.dimension = layers == 1 ? WGPUTextureViewDimension_2D : WGPUTextureViewDimension_2DArray;
     d.baseArrayLayer = base;
     d.arrayLayerCount = layers ? layers : 1;
     return HANDLE(wgpuTextureCreateView(GPU(Texture, texture), &d));
+}
+
+void sgl_retain(uint32_t kind, SglHandle handle) {
+    if (!handle) return;
+    switch (kind) {
+    case 1: wgpuBufferAddRef(GPU(Buffer, handle)); break;
+    case 2: wgpuSamplerAddRef(GPU(Sampler, handle)); break;
+    case 3: wgpuTextureViewAddRef(GPU(TextureView, handle)); break;
+    }
 }
 
 void sgl_retain_view(SglHandle view) {
@@ -79,7 +121,15 @@ void sgl_write_texture(SglHandle queue, SglHandle texture, uint32_t x, uint32_t 
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = GPU(Texture, texture);
     dst.origin = (WGPUOrigin3D){x, y, layer};
-    uint64_t row = (uint64_t)w * (wgpuTextureGetFormat(dst.texture) == WGPUTextureFormat_RGBA16Float ? 8 : 4);
+    uint64_t row = w;
+    switch (wgpuTextureGetFormat(dst.texture)) {
+    case WGPUTextureFormat_R8Unorm: case WGPUTextureFormat_R8Uint: break;
+    case WGPUTextureFormat_RG8Unorm: case WGPUTextureFormat_RG8Uint:
+    case WGPUTextureFormat_R16Float: case WGPUTextureFormat_R16Uint: row *= 2; break;
+    case WGPUTextureFormat_RGBA16Float: case WGPUTextureFormat_RG32Float: row *= 8; break;
+    case WGPUTextureFormat_RGBA32Float: row *= 16; break;
+    default: row *= 4;
+    }
     if (pitch < row || length < (uint64_t)(h - 1) * pitch + row) return;
     WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
     layout.bytesPerRow = pitch;
@@ -110,13 +160,17 @@ SglHandle sgl_shader(SglHandle device, const uint8_t *source, size_t len) {
 // Counts are slice lengths in elements. Layouts and groups use triples.
 enum { MAX_BINDINGS = 32, MAX_ATTRIBUTES = 16, MAX_SLOTS = 8 };
 
-SglHandle sgl_layout(SglHandle device, const uint32_t *words, size_t count) {
-    if (count % 3 || count / 3 > MAX_BINDINGS) return 0;
+static SglHandle layout_entries(SglHandle device, const uint32_t *words, size_t count, size_t stride) {
+    if (count % stride || count / stride > MAX_BINDINGS) return 0;
     WGPUBindGroupLayoutEntry entries[MAX_BINDINGS];
-    for (size_t i = 0; i < count / 3; ++i, words += 3) {
+    for (size_t i = 0; i < count / stride; ++i, words += stride) {
         WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e.binding = words[0];
         e.visibility = words[1];
+        if (stride == 4) {
+            if (!words[1] || words[1] > 7 || (words[2] != 13 && words[3])) return 0;
+            for (size_t j = 0; j < i; ++j) if (entries[j].binding == e.binding) return 0;
+        } else if (words[2] > 7) return 0;
         switch (words[2]) {
         case 1: e.buffer.type = WGPUBufferBindingType_Uniform; break;
         case 2: e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage; break;
@@ -126,14 +180,35 @@ SglHandle sgl_layout(SglHandle device, const uint32_t *words, size_t count) {
             e.texture.sampleType = words[2] == 7 ? WGPUTextureSampleType_Depth : WGPUTextureSampleType_Float;
             e.texture.viewDimension = words[2] == 5 ? WGPUTextureViewDimension_2D : WGPUTextureViewDimension_2DArray;
             break;
+        case 8: e.buffer.type = WGPUBufferBindingType_Storage; break;
+        case 9: e.sampler.type = WGPUSamplerBindingType_NonFiltering; break;
+        case 10: case 11: case 12:
+            e.texture.sampleType = words[2] == 10 ? WGPUTextureSampleType_UnfilterableFloat :
+                                   words[2] == 11 ? WGPUTextureSampleType_Depth : WGPUTextureSampleType_Uint;
+            e.texture.viewDimension = WGPUTextureViewDimension_2D;
+            break;
+        case 13:
+            if (!words[3] || words[3] == 2 || words[3] == 4 || words[3] == 6 || !texture_format(words[3])) return 0;
+            e.storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
+            e.storageTexture.format = texture_format(words[3]);
+            e.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
+            break;
         default: return 0;
         }
         entries[i] = e;
     }
     WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    d.entryCount = count / 3;
+    d.entryCount = count / stride;
     d.entries = entries;
     return HANDLE(wgpuDeviceCreateBindGroupLayout(GPU(Device, device), &d));
+}
+
+SglHandle sgl_layout(SglHandle device, const uint32_t *words, size_t count) {
+    return layout_entries(device, words, count, 3);
+}
+
+SglHandle sgl_layout_ex(SglHandle device, const uint32_t *words, size_t count) {
+    return layout_entries(device, words, count, 4);
 }
 
 SglHandle sgl_group(SglHandle device, SglHandle layout, const uint64_t *words, size_t count) {
@@ -275,12 +350,7 @@ static int valid_decimal(const char *s, size_t len) {
     return i == len;
 }
 
-SglHandle sgl_pipeline_ex(SglHandle device, SglHandle shader, SglHandle layout0, SglHandle layout1,
-                          const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
-                          const uint32_t *targets, size_t words, uint32_t samples, uint32_t depth,
-                          const uint8_t *data, size_t length, const uint32_t *attribs, size_t count) {
-    if (!words || words % 3 || words > 12) return 0;
-    WGPUConstantEntry entries[32];
+static int overrides(const uint8_t *data, size_t length, WGPUConstantEntry *entries, size_t *count) {
     size_t n = 0;
     while (length) {
         const uint8_t *nl = memchr(data, '\n', length);
@@ -302,6 +372,18 @@ SglHandle sgl_pipeline_ex(SglHandle device, SglHandle shader, SglHandle layout0,
         data = nl + 1;
         length -= line + 1;
     }
+    *count = n;
+    return 1;
+}
+
+SglHandle sgl_pipeline_ex(SglHandle device, SglHandle shader, SglHandle layout0, SglHandle layout1,
+                          const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                          const uint32_t *targets, size_t words, uint32_t samples, uint32_t depth,
+                          const uint8_t *data, size_t length, const uint32_t *attribs, size_t count) {
+    if (!words || words % 3 || words > 12) return 0;
+    WGPUConstantEntry entries[32];
+    size_t n;
+    if (!overrides(data, length, entries, &n)) return 0;
     return pipeline(device, shader, layout0, layout1, vs, vs_len, fs, fs_len, targets, words / 3,
                     samples, depth, entries, n, attribs, count);
 }
@@ -406,6 +488,71 @@ void sgl_release(uint32_t kind, SglHandle handle) {
     case 5: wgpuShaderModuleRelease(GPU(ShaderModule, handle)); break;
     case 6: wgpuBindGroupLayoutRelease(GPU(BindGroupLayout, handle)); break;
     case 7: wgpuBindGroupRelease(GPU(BindGroup, handle)); break;
+    case 9: wgpuComputePipelineRelease(GPU(ComputePipeline, handle)); break;
     case 8: wgpuRenderPipelineRelease(GPU(RenderPipeline, handle)); break;
     }
+}
+
+SglHandle sgl_compute_pipeline(SglHandle device, SglHandle shader, SglHandle l0, SglHandle l1,
+                               const uint8_t *entry, size_t len, const uint8_t *data, size_t length) {
+    WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    WGPUConstantEntry constants[32];
+    if (!len || !overrides(data, length, constants, &d.compute.constantCount)) return 0;
+    WGPUBindGroupLayout groups[] = {GPU(BindGroupLayout, l0), GPU(BindGroupLayout, l1)};
+    WGPUPipelineLayoutDescriptor layout = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    layout.bindGroupLayoutCount = l1 ? 2 : 1;
+    layout.bindGroupLayouts = groups;
+    d.layout = wgpuDeviceCreatePipelineLayout(GPU(Device, device), &layout);
+    d.compute.module = GPU(ShaderModule, shader);
+    d.label = d.compute.entryPoint = (WGPUStringView){(const char *)entry, len};
+    d.compute.constants = constants;
+    WGPUComputePipeline result = wgpuDeviceCreateComputePipeline(GPU(Device, device), &d);
+    wgpuPipelineLayoutRelease(d.layout);
+    return HANDLE(result);
+}
+
+SglHandle sgl_begin_compute(SglHandle encoder, SglHandle query, uint32_t start, uint32_t end) {
+    WGPUPassTimestampWrites timestamps = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    timestamps.querySet = GPU(QuerySet, query);
+    timestamps.beginningOfPassWriteIndex = start;
+    timestamps.endOfPassWriteIndex = end;
+    WGPUComputePassDescriptor d = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    d.timestampWrites = query ? &timestamps : NULL;
+    return HANDLE(wgpuCommandEncoderBeginComputePass(GPU(CommandEncoder, encoder), &d));
+}
+
+void sgl_set_compute_pipeline(SglHandle pass, SglHandle pipeline) {
+    wgpuComputePassEncoderSetPipeline(GPU(ComputePassEncoder, pass), GPU(ComputePipeline, pipeline));
+}
+void sgl_set_compute_group(SglHandle pass, uint32_t slot, SglHandle group) {
+    wgpuComputePassEncoderSetBindGroup(GPU(ComputePassEncoder, pass), slot, GPU(BindGroup, group), 0, NULL);
+}
+void sgl_dispatch(SglHandle pass, uint32_t x, uint32_t y, uint32_t z) {
+    wgpuComputePassEncoderDispatchWorkgroups(GPU(ComputePassEncoder, pass), x, y, z);
+}
+void sgl_dispatch_indirect(SglHandle pass, SglHandle buffer, uint64_t offset) {
+    wgpuComputePassEncoderDispatchWorkgroupsIndirect(GPU(ComputePassEncoder, pass), GPU(Buffer, buffer), offset);
+}
+void sgl_end_compute(SglHandle pass) {
+    wgpuComputePassEncoderEnd(GPU(ComputePassEncoder, pass));
+    wgpuComputePassEncoderRelease(GPU(ComputePassEncoder, pass));
+}
+void sgl_copy_texture(SglHandle encoder, SglHandle src, uint32_t sm, uint32_t sl, SglHandle dst,
+                      uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+    if (!w || !h || !layers) return;
+    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    from.texture = GPU(Texture, src);
+    from.mipLevel = sm;
+    from.origin.z = sl;
+    to.texture = GPU(Texture, dst);
+    to.mipLevel = dm;
+    to.origin.z = dl;
+    WGPUExtent3D size = {w, h, layers};
+    wgpuCommandEncoderCopyTextureToTexture(GPU(CommandEncoder, encoder), &from, &to, &size);
+}
+void sgl_clear_buffer(SglHandle encoder, SglHandle buffer, uint64_t offset, uint64_t size) {
+    if (!size) return;
+    wgpuCommandEncoderClearBuffer(GPU(CommandEncoder, encoder), GPU(Buffer, buffer), offset,
+                                  size == UINT64_MAX ? WGPU_WHOLE_SIZE : size);
 }

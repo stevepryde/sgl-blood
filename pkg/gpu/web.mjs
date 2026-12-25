@@ -4,7 +4,9 @@
 // The host uses hold(object) to lend a WebGPU object to Blood and release(id)
 // when the loan ends. The host owns submission, error scopes and presentation.
 const formats = [null, "rgba8unorm", "rgba8unorm-srgb", "bgra8unorm", "bgra8unorm-srgb",
-  "rgba16float", "depth32float"];
+  "rgba16float", "depth32float", "r8unorm", "rg8uint", "r16float", "r32float",
+  "rg16float", "rg32float", "rgba32float", "r32uint", "rg8unorm", "r16uint", "r8uint"];
+const texelBytes = [0, 4, 4, 4, 4, 8, 4, 1, 2, 2, 4, 4, 8, 16, 4, 2, 2, 1];
 const limits = ["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindingSize"];
 const attributes = [null, "float32x2", "float32x3", "float32x4", "unorm16x4"];
 const bindings = [
@@ -16,6 +18,11 @@ const bindings = [
   { texture: { sampleType: "float" } },
   { texture: { sampleType: "float", viewDimension: "2d-array" } },
   { texture: { sampleType: "depth", viewDimension: "2d-array" } },
+  { buffer: { type: "storage" } },
+  { sampler: { type: "non-filtering" } },
+  { texture: { sampleType: "unfilterable-float" } },
+  { texture: { sampleType: "depth" } },
+  { texture: { sampleType: "uint" } },
 ];
 const add = { srcFactor: "one", dstFactor: "one" };
 const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
@@ -106,8 +113,24 @@ export function webGPU(memory) {
     }));
   }
 
+  function parseOverrides(overrides, length) {
+    const constants = Object.create(null);
+    if (length) {
+      const lines = text(overrides, length).replace(/\n$/, "").split("\n");
+      if (lines.length > 32) return null;
+      for (const line of lines) {
+        const [name, number, extra] = line.split("=");
+        if (!name || !number || extra !== undefined || number.length > 63 ||
+            !decimalNumber.test(number) || !Number.isFinite(Number(number))) return null;
+        constants[name] = Number(number);
+      }
+    }
+    return constants;
+  }
+
   const env = {
     sgl_limit(device, which) {
+      if (which === 3) return 0n;
       return BigInt(get(device).limits[limits[which]]);
     },
     sgl_buffer(device, size, usage) {
@@ -121,13 +144,32 @@ export function webGPU(memory) {
       env.sgl_write(queue, buffer, ptr, rows * 16);
     },
     sgl_texture(device, width, height, layers, format, sampleCount, usage) {
+      return env.sgl_texture_ex(device, width, height, layers, 1, format, sampleCount, usage);
+    },
+    sgl_texture_ex(device, width, height, layers, mipLevelCount, format, sampleCount, usage) {
+      const mips = mipLevelCount >>> 0;
+      if (!mips || !formats[format]) return 0n;
       return hold(get(device).createTexture({
-        size: [width, height, layers], format: formats[format], sampleCount, usage,
+        mipLevelCount: mips, viewFormats: format <= 4 ? [formats[((format - 1) ^ 1) + 1]] : [],
+        size: [width >>> 0, height >>> 0, layers >>> 0], format: formats[format],
+        sampleCount: sampleCount >>> 0, usage: usage >>> 0,
       }));
     },
     sgl_view(texture, baseArrayLayer, arrayLayerCount) {
+      const layers = arrayLayerCount >>> 0;
       return hold(get(texture).createView({
-        baseArrayLayer, arrayLayerCount: arrayLayerCount || 1, dimension: arrayLayerCount === 1 ? "2d" : "2d-array",
+        baseArrayLayer: baseArrayLayer >>> 0, arrayLayerCount: layers || 1,
+        dimension: layers === 1 ? "2d" : "2d-array",
+      }));
+    },
+    sgl_view_mip(texture, baseArrayLayer, layers, baseMipLevel, mipLevelCount, format) {
+      const mips = mipLevelCount >>> 0;
+      const count = layers >>> 0;
+      if (!mips || (format && !formats[format])) return 0n;
+      return hold(get(texture).createView({
+        baseArrayLayer: baseArrayLayer >>> 0, arrayLayerCount: count || 1,
+        dimension: count === 1 ? "2d" : "2d-array",
+        baseMipLevel: baseMipLevel >>> 0, mipLevelCount: mips, format: formats[format] || undefined,
       }));
     },
     sgl_sampler(device, compare, repeat, maxAnisotropy) {
@@ -136,7 +178,7 @@ export function webGPU(memory) {
     sgl_write_texture(queue, texture, x, y, layer, w, h, pitch, ptr, length) {
       if (!w || !h) return;
       const dst = get(texture);
-      const row = (w >>> 0) * (dst.format === "rgba16float" ? 8 : 4);
+      const row = (w >>> 0) * (texelBytes[formats.indexOf(dst.format)] ?? 4);
       if ((pitch >>> 0) < row || (length >>> 0) < ((h >>> 0) - 1) * (pitch >>> 0) + row) return;
       get(queue).writeTexture({ texture: dst, origin: [x, y, layer] },
         new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0), { bytesPerRow: pitch >>> 0 }, [w, h, 1]);
@@ -158,6 +200,23 @@ export function webGPU(memory) {
       const entries = [];
       for (let i = 0; i < count; i += 3) {
         entries.push({ binding: data[i], visibility: data[i + 1], ...bindings[data[i + 2]] });
+      }
+      return hold(get(device).createBindGroupLayout({ entries }));
+    },
+    sgl_layout_ex(device, ptr, count) {
+      if (count % 4 || count > 128) return 0n;
+      const data = words(ptr, count);
+      const entries = [];
+      for (let i = 0; i < count; i += 4) {
+        const [binding, visibility, kind, format] = data.subarray(i, i + 4);
+        if (!visibility || visibility > 7 || entries.some(e => e.binding === binding)) return 0n;
+        if (kind === 13) {
+          if (!formats[format] || [2, 4, 6].includes(format)) return 0n;
+          entries.push({ binding, visibility, storageTexture: { access: "write-only", format: formats[format] } });
+        } else {
+          if (!bindings[kind] || format) return 0n;
+          entries.push({ binding, visibility, ...bindings[kind] });
+        }
       }
       return hold(get(device).createBindGroupLayout({ entries }));
     },
@@ -186,17 +245,8 @@ export function webGPU(memory) {
         if (!formats[data[i]] || data[i + 1] > 3 || data[i + 2] > 15) return 0n;
         targets.push({ format: formats[data[i]], blend: blends[data[i + 1]], writeMask: data[i + 2] || 15 });
       }
-      const constants = Object.create(null);
-      if (length) {
-        const lines = text(overrides, length).replace(/\n$/, "").split("\n");
-        if (lines.length > 32) return 0n;
-        for (const line of lines) {
-          const [name, number, extra] = line.split("=");
-          if (!name || !number || extra !== undefined || number.length > 63 ||
-              !decimalNumber.test(number) || !Number.isFinite(Number(number))) return 0n;
-          constants[name] = Number(number);
-        }
-      }
+      const constants = parseOverrides(overrides, length);
+      if (!constants) return 0n;
       return pipeline(device, shader, layout0, layout1, vs, vsLen, fs, fsLen, targets,
         count, z, constants, ptr, wordCount);
     },
@@ -258,7 +308,46 @@ export function webGPU(memory) {
       get(pass).end();
       release(pass);
     },
+    sgl_compute_pipeline(device, shader, layout0, layout1, entry, len, overrides, length) {
+      const constants = parseOverrides(overrides, length);
+      if (!len || !constants) return 0n;
+      const gpu = get(device);
+      const bindGroupLayouts = [get(layout0)];
+      if (layout1) bindGroupLayouts.push(get(layout1));
+      const entryPoint = text(entry, len);
+      return hold(gpu.createComputePipeline({
+        label: entryPoint, layout: gpu.createPipelineLayout({ bindGroupLayouts }),
+        compute: { module: get(shader), entryPoint, constants },
+      }));
+    },
+    sgl_begin_compute(encoder, query, start, end) {
+      return hold(get(encoder).beginComputePass({
+        timestampWrites: query ? {
+          querySet: get(query),
+          beginningOfPassWriteIndex: start === -1 ? undefined : start >>> 0,
+          endOfPassWriteIndex: end === -1 ? undefined : end >>> 0,
+        } : undefined,
+      }));
+    },
+    sgl_set_compute_pipeline(pass, pipeline) { get(pass).setPipeline(get(pipeline)); },
+    sgl_set_compute_group(pass, slot, group) { get(pass).setBindGroup(slot >>> 0, get(group)); },
+    sgl_dispatch(pass, x, y, z) { get(pass).dispatchWorkgroups(x >>> 0, y >>> 0, z >>> 0); },
+    sgl_dispatch_indirect(pass, buffer, offset) { get(pass).dispatchWorkgroupsIndirect(get(buffer), Number(offset)); },
+    sgl_end_compute(pass) { env.sgl_end(pass); },
+    sgl_copy_texture(encoder, src, sm, sl, dst, dm, dl, w, h, layers) {
+      const ew = w >>> 0, eh = h >>> 0, el = layers >>> 0;
+      if (!ew || !eh || !el) return;
+      get(encoder).copyTextureToTexture({ texture: get(src), mipLevel: sm >>> 0, origin: [0, 0, sl >>> 0] },
+        { texture: get(dst), mipLevel: dm >>> 0, origin: [0, 0, dl >>> 0] }, [ew, eh, el]);
+    },
+    sgl_clear_buffer(encoder, buffer, offset, size) {
+      const len = BigInt.asUintN(64, size);
+      if (len === 0n) return;
+      if (len === 0xffffffffffffffffn) get(encoder).clearBuffer(get(buffer), Number(offset));
+      else get(encoder).clearBuffer(get(buffer), Number(offset), Number(len));
+    },
     sgl_release(_kind, handle) { release(handle); },
+    sgl_retain(_kind, handle) { if (handle) slots[Number(handle)].refs++; },
     sgl_retain_view(view) { slots[Number(view)].refs++; },
   };
   return { env, hold, release };

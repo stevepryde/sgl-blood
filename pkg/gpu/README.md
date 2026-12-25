@@ -50,3 +50,30 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
   `set_scissor` takes integer pixel bounds. `draw_vertices` draws a range
   of a shared vertex stream, starting at the supplied first vertex.
   Finish each pass with `end`, which releases its handle.
+
+## Compute, mip views and copies
+
+Use `TextureFormat.code()` for the numeric format in host descriptors.
+`texture_ex` takes a mip count after the layer count. `view` exposes the
+whole chain. `view_mip` selects a base and count for both layers and mips.
+A zero format inherits the texture format. RGBA8 and BGRA8 textures also
+allow their matching linear or sRGB view. Use one mip per storage binding.
+
+`layout_ex` takes up to 32 groups of four u32 words. Each gives a binding
+number, stage mask (vertex 1, fragment 2, compute 4), kind and format.
+[driver.h](driver.h) lists the kinds. Write-only storage textures require
+a format and all other kinds require zero. Malformed descriptors return
+zero. Device-specific support and pipeline compatibility are checked by
+WebGPU. Limit selector 3 reports the native adapter-specific texture format
+feature and returns zero in the browser.
+
+Create a `compute_pipeline` with one or two layouts, an entry point and the
+same override encoding as `pipeline_ex`. Between `begin_compute` and
+`end_compute`, bind the pipeline and groups, then call `dispatch` with
+workgroup counts or `dispatch_indirect` with a byte offset into a
+`BUF_INDIRECT` buffer holding three u32 counts. Timestamp arguments follow
+`begin`. Ending consumes the pass. Release the pipeline as `COMPUTE_PIPELINE`.
+
+Outside a pass, `clear_buffer` zeros a byte range in a copy destination.
+`copy_texture` copies an extent from one mip and array layer to another,
+starting at XY zero. Both textures need their corresponding copy usage.

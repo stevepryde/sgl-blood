@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+@derive(Copy, Eq)
+pub enum PostFxExecutionStatus { Ready, Pending }
+
+@derive(Copy)
+pub enum Resource {
+    Unused, ConstantBuffer, ReadOnlyStorage, ReadWriteStorage
+    FilteringSampler, PointSampler, FilterableTexture, Texture, DepthTexture, UintTexture
+    StorageTexture(u32)
+}
+
+priv fn Resource.kind(r: Resource) -> u32 {
+    match r {
+        .Unused => 0
+        .ConstantBuffer => 1
+        .ReadOnlyStorage => 2
+        .FilteringSampler => 3
+        .FilterableTexture => 5
+        .ReadWriteStorage => 8
+        .PointSampler => 9
+        .Texture => 10
+        .DepthTexture => 11
+        .UintTexture => 12
+        .StorageTexture(_) => 13
+    }
+}
+
+priv struct KeptGroup { handle: u64, bindings: Vec<u64> }
+pub struct KeptBindGroups { priv groups: Vec<KeptGroup> = [], priv next: u64 = 0 }
+
+priv fn drop_group(g: KeptGroup) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.GROUP, g.handle)
+    // Release every retained binding (buffer, sampler, view) held by this cached group.
+    let i = 0u64
+    while i < g.bindings.len() {
+        sgl.gpu.Driver.release(g.bindings[i+1].to_u32(), g.bindings[i+2])
+        i += 3
+    }
+}
+
+pub struct PostFxTechnique {
+    priv device: u64 = 0
+    priv layout: u64 = 0
+    priv pipeline: u64 = 0
+    priv compute: bool = false
+    priv kinds: Vec<u64> = []
+    priv kept: KeptBindGroups = KeptBindGroups {}
+}
+
+priv fn clear_groups(mut kept: KeptBindGroups) needs { sgl.gpu.Driver } {
+    for g in kept.groups { drop_group(g) }
+    kept.groups.clear()
+    kept.next = 0
+}
+
+pub fn PostFxTechnique.pipeline_handle(t: PostFxTechnique) -> u64 { t.pipeline }
+
+pub fn PostFxTechnique.forget_inputs(mut t: PostFxTechnique) needs { sgl.gpu.Driver } {
+    clear_groups(mut t.kept)
+}
+
+pub fn PostFxTechnique.release(move t: PostFxTechnique) needs { sgl.gpu.Driver } {
+    t.forget_inputs()
+    if t.pipeline != 0 {
+        let kind = if t.compute { sgl.gpu.COMPUTE_PIPELINE } else { sgl.gpu.PIPELINE }
+        sgl.gpu.Driver.release(kind, t.pipeline)
+    }
+    if t.layout != 0 { sgl.gpu.Driver.release(sgl.gpu.LAYOUT, t.layout) }
+}
+
+priv fn technique(device: u64, resources: [Resource], compute: bool) -> PostFxTechnique needs { sgl.gpu.Driver } {
+    let words = Vec.new<u32>()
+    let kinds = Vec.new<u64>()
+    for i in 0..resources.len() {
+        let r = resources[i]
+        kinds.push(match r {
+            .Unused => 0
+            .ConstantBuffer | .ReadOnlyStorage | .ReadWriteStorage => 1
+            .FilteringSampler | .PointSampler => 2
+            _ => 3
+        })
+        if r is .Unused { continue }
+        words.push(i.to_u32())
+        words.push(if compute { 4 } else { 2 })
+        words.push(r.kind())
+        words.push(if r is .StorageTexture(f) { f } else { 0 })
+    }
+    let layout = sgl.gpu.Driver.layout_ex(device, words)
+    PostFxTechnique { device, layout, compute, kinds: move kinds }
+}
+
+pub fn PostFxTechnique.graphics(device: u64, source: str, vs: str, fs: str, resources: [Resource],
+                                targets: [u32]) -> PostFxTechnique needs { sgl.gpu.Driver } {
+    let t = technique(device, resources, false)
+    let shader = sgl.gpu.Driver.shader(device, source)
+    t.pipeline = sgl.gpu.Driver.pipeline_ex(device, shader, t.layout, 0, vs, fs, targets, 1, 0, "", [])
+    sgl.gpu.Driver.release(sgl.gpu.SHADER, shader)
+    move t
+}
+
+pub fn PostFxTechnique.kernel(device: u64, source: str, entry: str, resources: [Resource]) -> PostFxTechnique needs { sgl.gpu.Driver } {
+    let t = technique(device, resources, true)
+    let shader = sgl.gpu.Driver.shader(device, source)
+    t.pipeline = sgl.gpu.Driver.compute_pipeline(device, shader, t.layout, 0, entry, "")
+    sgl.gpu.Driver.release(sgl.gpu.SHADER, shader)
+    move t
+}
+
+pub fn PostFxTechnique.bind_group(mut t: PostFxTechnique, handles: [u64]) -> u64 needs { sgl.gpu.Driver } {
+    cached_group(t.device, t.layout, t.kinds, mut t.kept, handles, 2)
+}
+
+priv fn cached_group(device: u64, layout: u64, kinds: [u64], mut kept: KeptBindGroups,
+                     handles: [u64], capacity: u64) -> u64 needs { sgl.gpu.Driver } {
+    assert handles.len() == kinds.len()
+    for slot in 0..kept.groups.len() {
+        let g = kept.groups[slot]
+        let i = 0u64
+        while i < g.bindings.len() && handles[g.bindings[i]] == g.bindings[i+2] { i += 3 }
+        if i == g.bindings.len() { kept.next = (slot+1) % capacity; return g.handle }
+    }
+    let bindings = Vec.new<u64>()
+    for i in 0..handles.len() {
+        if kinds[i] == 0 { continue }
+        sgl.gpu.Driver.retain(kinds[i].to_u32(), handles[i])
+        bindings.push(i)
+        bindings.push(kinds[i])
+        bindings.push(handles[i])
+    }
+    let handle = sgl.gpu.Driver.group(device, layout, bindings)
+    let g = KeptGroup { handle, bindings: move bindings }
+    if kept.groups.len() < capacity {
+        kept.groups.push(move g)
+        kept.next = kept.groups.len() % capacity
+    } else {
+        drop_group(kept.groups[kept.next])
+        kept.groups[kept.next] = move g
+        kept.next = (kept.next+1) % capacity
+    }
+    handle
+}
+
+// Both fragment modules already include the shared triangle output structure.
+priv fn fullscreen(fragment: str, macros: [(str, str)]) -> str {
+    let source = shader_source(fragment, macros)
+    source.push(WGSL_FULL_SCREEN_TRIANGLE_VS.replace("#include \"FullScreenTriangleVSOutput.fxh\"", ""))
+    move source
+}
+
+priv fn draw(mut t: PostFxTechnique, encoder: u64, handles: [u64], views: [u64], first: u32) needs { sgl.gpu.Driver } {
+    let group = t.bind_group(handles)
+    draw_group(t.pipeline, encoder, group, views, first)
+}
+
+priv fn draw_group(pipeline: u64, encoder: u64, group: u64, views: [u64], first: u32) needs { sgl.gpu.Driver } {
+    let ops: [u32; 4] = [0,1,0,1]
+    let clear: [f32; 8] = [0.0; 8]
+    let pass = sgl.gpu.Driver.begin_mrt(encoder, views, ops[..2*views.len()], clear[..4*views.len()], 0, 0, 0)
+    sgl.gpu.Driver.set_pipeline(pass, pipeline)
+    sgl.gpu.Driver.set_group(pass, 0, group)
+    sgl.gpu.Driver.draw_vertices(pass, first, 3)
+    sgl.gpu.Driver.end(pass)
+}
+
+priv fn uniform(device: u64, size: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.buffer(device, size, sgl.gpu.BUF_UNIFORM | sgl.gpu.BUF_COPY_DST)
+}
+
+priv fn target(device: u64, width: u32, height: u32, format: u32, usage: u32) -> u64 needs { sgl.gpu.Driver } {
+    let tex = sgl.gpu.Driver.texture(device, width, height, 1, format, 1, usage | sgl.gpu.TEX_SAMPLED)
+    let id = sgl.gpu.Driver.view(tex, 0, 1)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+    id
+}

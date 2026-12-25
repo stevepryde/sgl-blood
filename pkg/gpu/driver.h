@@ -5,8 +5,11 @@
 // Handles are borrowed wgpu-native object pointers on 64-bit hosts and table
 // indices on WebGPU. Zero means absent. Release created handles once.
 typedef uint64_t SglHandle;
-// Format codes: 1 RGBA8, 2 RGBA8 sRGB, 3 BGRA8, 4 BGRA8 sRGB, 5 RGBA16Float, 6 Depth32Float.
+// Format codes: 1 RGBA8, 2 RGBA8 sRGB, 3 BGRA8, 4 BGRA8 sRGB, 5 RGBA16Float, 6 Depth32Float,
+// 7 R8Unorm, 8 RG8Uint, 9 R16Float, 10 R32Float, 11 RG16Float, 12 RG32Float,
+// 13 RGBA32Float, 14 R32Uint, 15 RG8Unorm, 16 R16Uint, 17 R8Uint.
 // limit 0 maxTextureDimension2D, 1 maxBufferSize, 2 maxStorageBufferBindingSize
+// 3 adapter-specific texture format features enabled (native only).
 uint64_t sgl_limit(SglHandle device, uint32_t which);
 SglHandle sgl_buffer(SglHandle device, uint64_t size, uint32_t usage); // WebGPU usage flags
 void sgl_write(SglHandle queue, SglHandle buffer, const uint8_t *bytes, size_t length);
@@ -53,6 +56,25 @@ void sgl_vertex(SglHandle pass, uint32_t slot, SglHandle buffer);
 void sgl_index(SglHandle pass, SglHandle buffer);
 void sgl_draw(SglHandle pass, uint32_t indexed, uint32_t count, uint32_t instances, uint32_t first_instance);
 void sgl_end(SglHandle pass); // consumes pass
-// Kind 1 buffer 2 sampler 3 view 4 texture 5 shader 6 layout 7 group 8 pipeline
+// Kind 1 buffer 2 sampler 3 view 4 texture 5 shader 6 layout 7 group 8 pipeline 9 compute pipeline
 void sgl_release(uint32_t kind, SglHandle handle);
+void sgl_retain(uint32_t kind, SglHandle handle);
 void sgl_retain_view(SglHandle view);
+
+// Extended layouts use [binding, visibility (add 4 compute), type, format].
+// Types 1..7 as above, 8 read/write storage, 9 non-filtering sampler,
+// 10 unfilterable float2d, 11 depth2d, 12 uint2d, 13 write-only storage2d.
+// Only 13 takes a format. View format 0 inherits the texture format.
+// Compute overrides and timestamps follow pipeline_ex and begin respectively.
+SglHandle sgl_texture_ex(uint64_t device, uint32_t w, uint32_t h, uint32_t layers, uint32_t mips, uint32_t format, uint32_t samples, uint32_t usage);
+SglHandle sgl_view_mip(uint64_t texture, uint32_t base_layer, uint32_t layers, uint32_t base_mip, uint32_t mips, uint32_t format);
+SglHandle sgl_layout_ex(uint64_t device, const uint32_t *words, size_t words_len);
+SglHandle sgl_compute_pipeline(uint64_t device, uint64_t shader, uint64_t layout0, uint64_t layout1, const uint8_t *entry, size_t entry_len, const uint8_t *overrides, size_t overrides_len);
+SglHandle sgl_begin_compute(uint64_t encoder, uint64_t query, uint32_t start, uint32_t end);
+void sgl_set_compute_pipeline(uint64_t pass, uint64_t pipeline);
+void sgl_set_compute_group(uint64_t pass, uint32_t slot, uint64_t group);
+void sgl_dispatch(uint64_t pass, uint32_t x, uint32_t y, uint32_t z);
+void sgl_dispatch_indirect(uint64_t pass, uint64_t buffer, uint64_t offset);
+void sgl_end_compute(uint64_t pass);
+void sgl_copy_texture(uint64_t encoder, uint64_t src_tex, uint32_t src_mip, uint32_t src_layer, uint64_t dst_tex, uint32_t dst_mip, uint32_t dst_layer, uint32_t w, uint32_t h, uint32_t layers);
+void sgl_clear_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64_t size);

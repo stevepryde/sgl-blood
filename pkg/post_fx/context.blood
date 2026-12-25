@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+@derive(Copy)
+pub struct FeatureFlags { pub bits: u32 = 0 }
+pub const NONE: u32 = 0
+pub const REVERSED_DEPTH: u32 = 1
+pub const TEMPORAL_UPSCALING: u32 = 4
+
+@derive(Copy)
+pub struct FrameDesc {
+    pub index: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub output_width: u32 = 0
+    pub output_height: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum BlueNoiseDimension { Xy, Zw }
+@derive(Copy)
+pub struct CreateInfo { pub transition_duration: f32 = 1.0 }
+
+priv struct CopyPass { format: u32, tech: PostFxTechnique }
+pub struct PostFxContext {
+    priv device: u64
+    priv queue: u64
+    priv settings: CreateInfo
+    priv frame: FrameDesc = FrameDesc {}
+    priv flags: FeatureFlags = FeatureFlags {}
+    priv cameras: FrameCameraAttribs = FrameCameraAttribs {}
+    priv camera_buffer: u64
+    priv previous_depth: u64 = 0
+    priv sampler: u64
+    priv tables: [u64; 2]
+    priv noise: [u64; 2]
+    priv computed: bool = false
+    priv blue: PostFxTechnique
+    priv copies: Vec<CopyPass> = []
+}
+
+priv fn table(device: u64, queue: u64, w: u32, h: u32, data: [u8]) -> u64 needs { sgl.gpu.Driver } {
+    let tex = sgl.gpu.Driver.texture(device, w, h, 1, 17, 1, sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_COPY_DST)
+    sgl.gpu.Driver.write_texture(queue, tex, 0, 0, 0, w, h, w, data)
+    let id = sgl.gpu.Driver.view(tex, 0, 1)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+    id
+}
+
+pub fn PostFxContext.new(device: u64, queue: u64, settings: CreateInfo) -> PostFxContext needs { sgl.gpu.Driver } {
+    PostFxContext {
+        device, queue, settings
+        camera_buffer: uniform(device, 1216)
+        sampler: sgl.gpu.Driver.sampler_filter(device, 1, 0, 0, 1)
+        tables: [table(device, queue, 256, 1, SOBOL_256D), table(device, queue, 512, 256, SCRAMBLING_TILE)]
+        noise: [target(device, 128, 128, 15, sgl.gpu.TEX_RENDER_ATTACHMENT),
+                target(device, 128, 128, 15, sgl.gpu.TEX_RENDER_ATTACHMENT)]
+        blue: PostFxTechnique.graphics(device, fullscreen("ComputeBlueNoiseTexture", []),
+            "FullScreenTriangleVS", "ComputeBlueNoiseTexturePS", [.UintTexture, .UintTexture], [15,0,0, 15,0,0])
+    }
+}
+
+pub fn PostFxContext.forget_inputs(mut c: PostFxContext) needs { sgl.gpu.Driver } {
+    if c.previous_depth != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, c.previous_depth); c.previous_depth = 0 }
+    for item in mut c.copies { item.tech.forget_inputs() }
+}
+
+pub fn PostFxContext.release(move c: PostFxContext) needs { sgl.gpu.Driver } {
+    c.forget_inputs()
+    for id in c.tables { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
+    for id in c.noise { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, c.camera_buffer)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER, c.sampler)
+    let PostFxContext { blue, copies, .. } = move c
+    PostFxTechnique.release(move blue)
+    for item in move copies {
+        let CopyPass { tech, .. } = move item
+        PostFxTechnique.release(move tech)
+    }
+}
+
+pub fn PostFxContext.prepare_resources(mut c: PostFxContext, frame: FrameDesc, flags: u32) needs { sgl.gpu.Driver } {
+    assert frame.width > 0 && frame.height > 0
+    if frame.width != c.frame.width || frame.height != c.frame.height { c.forget_inputs() }
+    c.frame = frame
+    c.flags = FeatureFlags { bits: flags }
+}
+
+pub fn PostFxContext.execute(mut c: PostFxContext, previous_depth: u64, curr: CameraAttribs, prev: CameraAttribs) needs { sgl.gpu.Driver } {
+    c.cameras = FrameCameraAttribs.new(curr, prev)
+    sgl.gpu.Driver.write(c.queue, c.camera_buffer, c.cameras.bytes())
+    sgl.gpu.Driver.retain_view(previous_depth)
+    if c.previous_depth != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, c.previous_depth) }
+    c.previous_depth = previous_depth
+    c.computed = false
+}
+
+pub fn PostFxContext.get_transition_alpha(c: PostFxContext, elapsed: f32) -> f32 {
+    if c.settings.transition_duration <= 0.0 { return 1.0 }
+    std.num.clamp(elapsed / c.settings.transition_duration, 0.0, 1.0)
+}
+pub fn PostFxContext.get_frame_desc(c: PostFxContext) -> FrameDesc { c.frame }
+pub fn PostFxContext.get_feature_flags(c: PostFxContext) -> u32 { c.flags.bits }
+pub fn PostFxContext.get_previous_depth(c: PostFxContext) -> u64 { c.previous_depth }
+pub fn PostFxContext.get_camera_attribs_cb(c: PostFxContext) -> u64 { c.camera_buffer }
+pub fn PostFxContext.get_curr_camera(c: PostFxContext) -> view CameraAttribs { c.cameras.curr }
+pub fn PostFxContext.get_prev_camera(c: PostFxContext) -> view CameraAttribs { c.cameras.prev }
+pub fn PostFxContext.is_psos_ready(c: PostFxContext) -> bool { c.blue.pipeline != 0 && c.previous_depth != 0 }
+
+pub fn PostFxContext.get_2d_blue_noise_srv(c: PostFxContext, dim: BlueNoiseDimension) -> u64 {
+    if dim == .Xy { c.noise[0] } else { c.noise[1] }
+}
+
+pub fn PostFxContext.compute_blue_noise_texture(mut c: PostFxContext, encoder: u64) needs { sgl.gpu.Driver } {
+    if !c.computed && c.is_psos_ready() {
+        draw(mut c.blue, encoder, c.tables, c.noise, 3 * (c.frame.index % 256))
+        c.computed = true
+    }
+}
+
+pub fn clear_render_target(encoder: u64, id: u64, color: [f32; 4]) needs { sgl.gpu.Driver } {
+    let pass = sgl.gpu.Driver.begin_mrt(encoder, [id], [0,1], color, 0, 0, 0)
+    sgl.gpu.Driver.end(pass)
+}
+
+pub fn PostFxContext.copy_texture_color(mut c: PostFxContext, encoder: u64, src: u64, dst: u64,
+                                       format: sgl.gpu.TextureFormat) needs { sgl.gpu.Driver } {
+    let i = 0u64
+    while i < c.copies.len() && c.copies[i].format != format.code() { i += 1 }
+    if i == c.copies.len() {
+        // The driver takes both stages in one module. Give the vertex entry a distinct name.
+        let source = shader_source("PostFXContext_CopyTexturePS", [])
+        source.push(WGSL_POST_FXCONTEXT_SCREEN_TRIANGLE_VS.replace("fn main(", "fn screen("))
+        let tech = PostFxTechnique.graphics(c.device,
+            source, "screen", "main", [.FilterableTexture, .FilteringSampler], [format.code(),0,0])
+        if tech.pipeline_handle() == 0 { tech.release(); return }
+        c.copies.push(CopyPass { format: format.code(), tech: move tech })
+    }
+    draw(mut c.copies[i].tech, encoder, [src,c.sampler], [dst], 0)
+}

@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+test "camera uniforms preserve clip orientation, offsets and f64 cancellation" {
+    let curr = CameraAttribs { ui_frame_index: 0x12345678, f2_jitter: [0.5,-1.0] }
+    curr.set_clip_planes(100.0,0.25)
+    let prev = CameraAttribs {}
+    prev.set_clip_planes(0.25,100.0)
+    assert curr.f_near_plane_z == 0.25 && curr.f_scene_far_z == 100.0
+    assert curr.f_scene_near_depth == 1.0 && curr.f_far_plane_depth == 0.0
+    assert prev.f_near_plane_depth == 0.0 && prev.f_scene_far_depth == 1.0
+    // Single-precision accumulation loses the middle term in row 1, column 2.
+    curr.m_view_proj_inv = [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 1.0,1.0,1.0,0.0, 0.0,0.0,0.0,2.0]
+    prev.m_view_proj = [0.0,16777216.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,-16777216.0,0.0,0.0, 3.0,0.0,0.0,0.0]
+    let frame = FrameCameraAttribs.new(curr,prev)
+    let bytes = frame.bytes()
+    assert curr.bytes().len() == 576 && bytes.len() == 1216
+    assert bytes[68] == 0x78 && bytes[71] == 0x12
+    assert std.bytes.load_u32_le(bytes,108) == 0xbf800000
+    assert std.bytes.load_u32_le(bytes,576+44) == 0x3f800000
+    assert std.bytes.load_u32_le(bytes,1152+36) == 0x3f800000
+    assert std.bytes.load_u32_le(bytes,1152+48) == 0x40c00000
+    let ssr = ScreenSpaceReflectionAttribs { roughness_channel: 3, motion_scale: [2.0,-2.0] }.bytes()
+    assert ssr.len() == 64 && std.bytes.load_u32_le(ssr,16) == 3
+    assert std.bytes.load_u32_le(ssr,60) == 0xc0000000
+}
+
+test "jitter covers sixteen strata on each axis and a four by four grid" {
+    let xs: [bool;16] = [false;16]
+    let ys: [bool;16] = [false;16]
+    let grid: [bool;16] = [false;16]
+    let sum: [f32;2] = [0.0;2]
+    for i in 0..16 {
+        let j = jitter(i.to_u32(),256,128)
+        assert j == jitter(i.to_u32()+16,256,128)
+        let x = ((j[0]*256.0+1.0)*8.0).to_u64()
+        let y = ((j[1]*128.0+1.0)*8.0).to_u64()
+        let cell = x/4 + 4*(y/4)
+        assert !xs[x] && !ys[y] && !grid[cell]
+        xs[x] = true
+        ys[y] = true
+        grid[cell] = true
+        sum[0] += j[0]
+        sum[1] += j[1]
+    }
+    assert sum[0] == 0.0 && sum[1] == 0.0
+    let proj: [f32;16] = [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,1.0,-1.0, 0.0,0.0,1.0,0.0]
+    let moved = TemporalAntiAliasing.get_jittered_proj_matrix(proj,[0.25,-0.5])
+    assert moved[8] == -0.25 && moved[9] == 0.5 && moved[11] == -1.0
+}
+
+test "context generates one pair of blue noise targets per frame and reuses copy groups" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let c = PostFxContext.new(1,2,CreateInfo {})
+        let camera = CameraAttribs {}
+        let depth = target(1,64,48,6,0)
+        let color = target(1,64,48,5,0)
+        let dst = target(1,64,48,1,sgl.gpu.TEX_RENDER_ATTACHMENT)
+        c.prepare_resources(FrameDesc { index: 257,width:64,height:48 },TEMPORAL_UPSCALING)
+        c.execute(depth,camera,camera)
+        let upload = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert sgl.gpu_mock.Record.uploads() == 2 && upload.pitch == 512 && upload.h == 256 && upload.format == 17
+        assert sgl.gpu_mock.Record.passes() == 0
+        c.compute_blue_noise_texture(3)
+        c.compute_blue_noise_texture(3)
+        assert sgl.gpu_mock.Record.passes() == 1
+        let pass = sgl.gpu_mock.Pass {}
+        let call = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.pass(0,mut pass)
+        sgl.gpu_mock.Record.draw(0,0,mut call)
+        assert pass.targets == 2 && pass.view_id == c.get_2d_blue_noise_srv(.Xy)
+        assert call.first == 3 && call.count == 3
+        c.copy_texture_color(3,color,dst,.Rgba8Unorm)
+        c.copy_texture_color(3,color,dst,.Rgba8Unorm)
+        let group = sgl.gpu_mock.Record.render_group(1)
+        assert group == sgl.gpu_mock.Record.render_group(2) && sgl.gpu_mock.Record.bound(group,0) == color
+        sgl.gpu_mock.Record.pass(2,mut pass)
+        assert pass.view_id == dst && pass.draws == 1
+        c.prepare_resources(FrameDesc { index: 258,width:64,height:48 },NONE)
+        c.execute(depth,camera,camera)
+        c.compute_blue_noise_texture(3)
+        sgl.gpu_mock.Record.draw(3,0,mut call)
+        assert call.first == 6
+        for id in [depth,color,dst] { sgl.gpu.Driver.release(3,id) }
+        PostFxContext.release(move c)
+        assert sgl.gpu_mock.Record.released() == sgl.gpu_mock.Record.created()
+    }
+}
+
+test "TAA switches masks and ping pong history, restores abandoned frames and resets gaps" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let c = PostFxContext.new(1,2,CreateInfo {})
+        let t = TemporalAntiAliasing.new(1)
+        let camera = CameraAttribs { f2_jitter:[0.25,0.0] }
+        camera.m_view[12] = 1.0
+        let depth = target(1,64,48,6,0)
+        let color = target(1,64,48,5,0)
+        let motion = target(1,64,48,5,0)
+        let mask = target(1,64,48,7,0)
+        let inputs = TaaInputs { color,depth,motion,depth_motion:true,
+            attribs: TemporalAntiAliasingAttribs { rigid_object_motion:1, background_changed:true, motion_scale:[2.0,-2.0] } }
+        let frames: [u32;5] = [0,1,1,2,5]
+        let last = 0u64
+        for i in 0..frames.len() {
+            c.prepare_resources(FrameDesc { index:frames[i],width:64,height:48 },REVERSED_DEPTH)
+            c.execute(depth,camera,CameraAttribs {})
+            t.prepare_resources(c,0)
+            let j = t.get_jitter_offset(0)
+            assert (j[0] == 0.0) == (i == 0 || i == 4)
+            inputs.attribs.reset_accumulation = if i == 1 { 1 } else { 0 }
+            if i == 1 { inputs.responsive_masks.push(mask) }
+            if i == 2 { inputs.responsive_masks.push(color) }
+            assert t.execute(c,3,inputs) == .Ready
+            let group = sgl.gpu_mock.Record.render_group(i.to_u32())
+            let buffer = sgl.gpu_mock.Record.bound(group,0)
+            assert taa_params(c,inputs,false).len() == 112
+            assert sgl.gpu_mock.Record.word(buffer,24) == (if i <= 1 || i == 4 { 63u32 } else { 62u32 })
+            assert sgl.gpu_mock.Record.word(buffer,1) == 48.0f32.to_bits()
+            assert sgl.gpu_mock.Record.word(buffer,4) == (-8.0f32).to_bits()
+            if i > 0 { assert sgl.gpu_mock.Record.bound(group,7) == mask }
+            if i >= 2 { assert sgl.gpu_mock.Record.bound(group,8) == color }
+            let pass = sgl.gpu_mock.Pass {}
+            sgl.gpu_mock.Record.pass(i.to_u32(),mut pass)
+            assert pass.view_id == t.get_accumulated_frame_srv(false,0)
+            assert sgl.gpu_mock.Record.bound(group,5) == t.get_accumulated_frame_srv(true,0)
+            if i > 0 { assert sgl.gpu_mock.Record.bound(group,5) == last }
+            if i != 1 { last = pass.view_id }
+            t.settle(i != 1)
+        }
+        TemporalAntiAliasing.release(move t)
+        PostFxContext.release(move c)
+        for id in [depth,color,motion,mask] { sgl.gpu.Driver.release(3,id) }
+        assert sgl.gpu_mock.Record.released() == sgl.gpu_mock.Record.created()
+    }
+}
+
+test "resize replaces one TAA sequence without disturbing a second history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let c = PostFxContext.new(1,2,CreateInfo {})
+        let t = TemporalAntiAliasing.new(1)
+        let depth = target(1,64,48,6,0)
+        let color = target(1,64,48,5,0)
+        let camera = CameraAttribs {}
+        let inputs = TaaInputs { color,depth,motion:color }
+        c.prepare_resources(FrameDesc { width:64,height:48 },NONE)
+        c.execute(depth,camera,camera)
+        for index in 0..2 {
+            inputs.index = index.to_u32()
+            t.prepare_resources(c,inputs.index)
+            assert t.execute(c,3,inputs) == .Ready
+        }
+        let first = t.get_accumulated_frame_srv(false,0)
+        let second = t.get_accumulated_frame_srv(false,1)
+        assert first != second
+        t.settle(true)
+        c.prepare_resources(FrameDesc { width:32,height:24,index:1 },NONE)
+        t.prepare_resources(c,0)
+        assert t.get_accumulated_frame_srv(true,0) != first
+        assert t.get_accumulated_frame_srv(false,1) == second
+        t.forget_inputs()
+        TemporalAntiAliasing.release(move t)
+        PostFxContext.release(move c)
+        sgl.gpu.Driver.release(3,color)
+        sgl.gpu.Driver.release(3,depth)
+        assert sgl.gpu_mock.Record.released() == sgl.gpu_mock.Record.created()
+    }
+}

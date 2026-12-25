@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+priv fn recorded(index: u32) -> sgl.gpu_mock.Dispatch needs { sgl.gpu_mock.Record } {
+    let d = sgl.gpu_mock.Dispatch {}
+    sgl.gpu_mock.Record.dispatch(index,mut d)
+    d
+}
+
+test "SSR binds the mip chain, writes histories and consumes indirect lists in every variant" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for variant in 0..16 {
+            sgl.gpu_mock.Record.reset(65536)
+            let compact = variant >= 8
+            let reversed = (variant & 4) != 0
+            let half = (variant & 2) != 0
+            if compact { sgl.gpu_mock.Record.compact(1) }
+            let c = PostFxContext.new(1,2,CreateInfo {})
+            let s = ScreenSpaceReflection.new(1)
+            let depth = target(1,65,49,6,0)
+            let color = target(1,65,49,5,0)
+            let inputs = SsrInputs { color,depth,normal:color,material:color,motion:color,
+                attribs:ScreenSpaceReflectionAttribs { most_detailed_mip:10, max_traversal_intersections:4096 } }
+            let camera = CameraAttribs {}
+            c.prepare_resources(FrameDesc { width:65,height:49 },if reversed { REVERSED_DEPTH } else { NONE })
+            c.execute(depth,camera,camera)
+            s.prepare_resources(c,3,variant.to_u32() & 3)
+            assert s.execute(mut c,3,inputs) == .Ready
+            let count = sgl.gpu_mock.Record.dispatches()
+            assert count == (if half { 9u32 } else { 8u32 })
+            assert sgl.gpu_mock.Record.clears() == 5
+            let clear = sgl.gpu_mock.Clear {}
+            sgl.gpu_mock.Record.clear(4,mut clear)
+            assert clear.size == 252
+            let first = recorded(0)
+            let tail = recorded(1)
+            let stencil = recorded(2)
+            assert first.x == 4 && first.y == 3 && tail.x == 1 && tail.y == 1
+            let middle = sgl.gpu_mock.Record.bound(first.group,5)
+            assert middle == sgl.gpu_mock.Record.bound(tail.group,1) && sgl.gpu_mock.Record.mip(middle) == 2
+            assert sgl.gpu_mock.Record.mip(sgl.gpu_mock.Record.bound(tail.group,5)) == 5
+            assert stencil.x == 9 && stencil.y == 7
+            let args = sgl.gpu_mock.Record.bound(first.group,0)
+            assert sgl.gpu_mock.Record.word(args,2) == 6 && sgl.gpu_mock.Record.word(args,5) == 256
+            let listed = recorded(count-6)
+            if half { assert listed.x == 4 && listed.y == 3 }
+            let trace = recorded(count-5)
+            assert trace.indirect == sgl.gpu_mock.Record.bound(listed.group,5)
+            assert sgl.gpu_mock.Record.mip_count(sgl.gpu_mock.Record.bound(trace.group,7)) == 6
+            assert sgl.gpu_mock.Record.bound(trace.group,14) == clear.buffer
+            let dilate = recorded(count-4)
+            assert dilate.x == 2 && dilate.y == 1
+            let denoiser = sgl.gpu_mock.Record.bound(dilate.group,4)
+            let spatial = recorded(count-3)
+            let temporal = recorded(count-2)
+            let cleanup = recorded(count-1)
+            assert spatial.indirect == denoiser && temporal.indirect == denoiser && cleanup.indirect == denoiser
+            let variance = sgl.gpu_mock.Record.bound(spatial.group,10)
+            assert sgl.gpu_mock.Record.format(variance) == (if reversed { 5u32 } else { 13u32 })
+            let history = sgl.gpu_mock.Record.bound(temporal.group,17)
+            assert sgl.gpu_mock.Record.format(history) == (if compact { 9u32 } else { 10u32 })
+            assert sgl.gpu_mock.Record.bound(cleanup.group,6) == history
+            assert sgl.gpu_mock.Record.bound(cleanup.group,8) == s.get_ssr_radiance_srv()
+            ScreenSpaceReflection.release(move s)
+            PostFxContext.release(move c)
+            sgl.gpu.Driver.release(3,color)
+            sgl.gpu.Driver.release(3,depth)
+            assert sgl.gpu_mock.Record.released() == sgl.gpu_mock.Record.created()
+        }
+    }
+}
+
+test "SSR advances transition time, resets accumulation and rebuilds for a tiny viewport" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let c = PostFxContext.new(1,2,CreateInfo { transition_duration: 2.0 })
+        let s = ScreenSpaceReflection.new(1)
+        let depth = target(1,64,64,6,0)
+        let color = target(1,64,64,5,0)
+        let camera = CameraAttribs {}
+        let inputs = SsrInputs { color,depth,normal:color,material:color,motion:color,frame_time:0.5,
+            attribs:ScreenSpaceReflectionAttribs { most_detailed_mip:6,ggx_importance_sample_bias:1.0 } }
+        let old_output = 0u64
+        let last_radiance = 0u64
+        for i in 0..4 {
+            let size: u32 = if i < 3 { 64 } else { 5 }
+            c.prepare_resources(FrameDesc { index:i.to_u32(),width:size,height:size },NONE)
+            c.execute(depth,camera,camera)
+            s.prepare_resources(c,3,NONE)
+            inputs.reset_accumulation = i == 2
+            let before = sgl.gpu_mock.Record.passes()
+            assert s.execute(mut c,3,inputs) == .Ready
+            let count = sgl.gpu_mock.Record.dispatches()
+            let temporal = recorded(count-2)
+            let reset = sgl.gpu_mock.Record.bound(temporal.group,13)
+            let params = sgl.gpu_mock.Record.bound(temporal.group,1)
+            if i == 1 {
+                assert sgl.gpu_mock.Record.word(reset,0) == 0 && sgl.gpu_mock.Record.passes() == before
+                assert sgl.gpu_mock.Record.word(params,11) == 0.25f32.to_bits()
+                assert sgl.gpu_mock.Record.bound(temporal.group,8) == last_radiance
+            } else {
+                assert sgl.gpu_mock.Record.word(reset,0) == 1 && sgl.gpu_mock.Record.passes() == before + 4
+            }
+            last_radiance = sgl.gpu_mock.Record.bound(temporal.group,16)
+            if i == 0 { old_output = s.get_ssr_radiance_srv() }
+            if i == 3 {
+                assert old_output != s.get_ssr_radiance_srv() && count == 31
+                assert sgl.gpu_mock.Record.word(params,2) == 2
+            } else { assert old_output == s.get_ssr_radiance_srv() }
+        }
+        ScreenSpaceReflection.release(move s)
+        PostFxContext.release(move c)
+        sgl.gpu.Driver.release(3,color)
+        sgl.gpu.Driver.release(3,depth)
+        assert sgl.gpu_mock.Record.released() == sgl.gpu_mock.Record.created()
+    }
+}
