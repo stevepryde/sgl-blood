@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Byte offsets in WorldRayCount and WorldParams. The copy keeps the
+// portable hit shader within WebGPU's eight storage buffer budget.
+priv const RAY_GROUPS: u64 = 4
+priv const TILE_GROUPS: u64 = 20
+priv const UPSAMPLE_GROUPS: u64 = 32
+priv const PARAM_RAYS: u64 = 180
+struct WorldTargets {
+    owned: Handles = Handles {}, full: [u32;2], size: [u32;2], grid: [u32;2], rows: u32,
+    count: u64, state: u64, tiles: u64, rays: u64, params: u64,
+    radiance: u64, direction: u64, length: u64, resolved: u64, variance: u64, reprojection: u64,
+    temporal: [u64;2] = [0;2], variances: [u64;2] = [0;2], depth: [u64;2] = [0;2], output: u64
+}
+fn WorldTargets.new(gpu: UploadContext, full: [u32;2]) -> WorldTargets needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = gpu.device
+    reflection_size(d,full)?
+    // The ray list packs both full-resolution coordinates into one word.
+    if std.num.max(full[0],full[1]) > 65536 { fail .DeviceLimit }
+    let size = reflection_half(full)
+    let grid = view_grid(full,16)
+    let n = grid[0].to_u64()*grid[1].to_u64()
+    let rows = (size[0].to_u64()*size[1].to_u64()+4095)/4096
+    let limit = sgl.gpu.Driver.limit(d,8)
+    if (n+15)/16 > limit || rows > limit || std.num.max(grid[0],grid[1]).to_u64() > limit || limit < 64 ||
+        (n+64)*24 > storage_limit(d) || sgl.gpu.Driver.limit(d,4) < 4 || sgl.gpu.Driver.limit(d,7) < 4 { fail .DeviceLimit }
+    let h = Handles {}
+    errdefer h.release()
+    let t = WorldTargets {full,size,grid,rows:rows.to_u32(),
+        count:h.stage_buffer(d,44,396)?,state:h.stage_buffer(d,n*4,128)?,tiles:h.stage_buffer(d,(n+64)*24,128)?,
+        rays:h.stage_image(gpu,size,1,14)?,params:h.stage_buffer(d,240,72)?,
+        radiance:h.reflection_target(gpu,size,5,9)?,direction:h.reflection_target(gpu,size,5,9)?,length:h.stage_image(gpu,size,1,10)?,
+        resolved:h.stage_image(gpu,size,1,5)?,variance:h.stage_image(gpu,size,1,10)?,reprojection:h.stage_image(gpu,size,1,10)?,
+        output:h.reflection_target(gpu,full,5,9)?}
+    for i in 0..2 {
+        t.temporal[i] = h.stage_image(gpu,size,1,5)?
+        t.variances[i] = h.stage_image(gpu,size,1,5)?
+        t.depth[i] = h.stage_image(gpu,size,1,10)?
+    }
+    t.owned = move h
+    move t
+}
+@derive(Copy, Eq)
+struct WorldMode { reach: WorldSpaceReflections, direct: bool }
+struct WorldReflections {
+    targets: WorldTargets, paths: TracePaths, passes: ReflectionPasses = ReflectionPasses {},
+    history: StageHistory = StageHistory {}, last: Option<WorldMode> = .None, pending: Option<WorldMode> = .None
+}
+fn WorldReflections.new(scene: Scene, size: [u32;2]) -> WorldReflections needs { sgl.gpu.Driver } fails { SceneError } {
+    let t = WorldTargets.new(scene.gpu,size)?
+    errdefer t.owned.release()
+    let paths = TracePaths.composed(scene.gpu.device,scene.layouts,compose_trace([.SceneRaysPortable,.WorldTrace],false),
+        [0,4,11,0,1,4,10,0,2,4,10,0,4,4,1,0,6,4,12,0,8,4,10,0,9,4,12,0,10,4,13,5,11,4,13,5,12,4,13,10])?
+    WorldReflections {targets:move t,paths:move paths}
+}
+fn WorldReflections.forget(mut w: WorldReflections) needs { sgl.gpu.Driver } { w.paths.forget_inputs(); w.passes.forget() }
+fn WorldReflections.release(move w: WorldReflections) needs { sgl.gpu.Driver } {
+    w.passes.release()
+    w.targets.owned.release()
+    let WorldReflections {paths,..} = move w
+    TracePaths.release(move paths)
+}
+fn world_constants(scene: Scene, reach: WorldSpaceReflections) -> str {
+    let c = scene.materials.counts
+    let rect = false
+    let spot = false
+    let cookies = false
+    for l in scene.lights.slots.values {
+        if l.shape is .Rect {..} { rect = true }
+        if l.shape is .Spot {..} { spot = true }
+        if l.cookie.is_some() { cookies = true }
+    }
+    let hdr = scene.ray_emission.reflects(reach)
+    let constants = "soft_shadows_enabled=0\n"
+    for (key,on) in [("local_lights_enabled",scene.lights.slots.len()>0),("clearcoat_enabled",c.coated>0),
+        ("anisotropy_enabled",c.anisotropic>0),("rect_lights_enabled",rect),("spot_lights_enabled",spot),
+        ("decals_enabled",scene.decals.slots.len()>0),("films_enabled",c.films>0),("sheens_enabled",c.sheens>0),
+        ("diffuse_transmission_enabled",c.diffuse_transmission>0),("light_cookies_enabled",cookies),
+        ("occlusion_specular_maps_enabled",c.occlusion_specular>0),("ray_hdr_enabled",hdr),("ray_toon_enabled",c.toon>0),
+        ("world_reach_all",reach == .All)] {
+        let value = flag(on,1)
+        constants.push("$key=$value\n")
+    }
+    move constants
+}
+fn WorldTargets.uniform(t: WorldTargets, frame: FrameContext, run: StageRun, mode: WorldMode, seed: u32) -> Vec<u8> {
+    let v = frame.view.uniform
+    let r = frame.history.reprojection(run.count > 0)
+    let data = Vec.new<u8>()
+    for col in v.inverse_view_projection { write_floats(mut data,col) }
+    write_floats(mut data,fx_matrix(r.clip))
+    write_floats(mut data,[v.eye[0],v.eye[1],v.eye[2],r.near])
+    reflection_extent(mut data,t.full)
+    reflection_extent(mut data,t.size)
+    data.push_u32_le(run.count)
+    data.push_u32_le(0)
+    let trace = reflection_cutoff(frame.effective,true)
+    write_floats(mut data,[trace[0]*trace[0],1000.0,r.previous_near,trace[1]])
+    write_floats(mut data,if run.count > 0 { history_jitter(frame.history) } else { [0.0f32;2] })
+    for x in sobol2(seed) { data.push_u32_le(x>>31) }
+    for offset in [1u64,7] { for x in sobol2(((seed.to_u64()+offset)&0xffffffff).to_u32()) { data.push_u32_le(x) } }
+    data.push_u32_le(run.current)
+    data.push_u32_le(flag(mode.direct,1))
+    move data
+}
+fn WorldReflections.classify(mut w: WorldReflections, d: u64, encoder: u64, v: ViewTargets, surface: u64, screen: u64)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    let t = w.targets
+    sgl.gpu.Driver.clear_buffer(encoder,t.count,0,44)
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let count = input_binding(14,8,t.count)
+    let tiles = input_binding(17,8,t.tiles)
+    let params = input_binding(4,1,t.params)
+    w.passes.bind(d,pass,.WorldClassify,"world_classify",[],"",[output_binding(10,13,5,t.radiance),output_binding(11,13,5,t.direction),
+        output_binding(12,13,10,t.length),output_binding(13,13,14,t.rays),count,tiles],[input_binding(0,11,v.depth.view_id),
+        input_binding(2,10,v.material.view_id),input_binding(3,10,v.f0.view_id),params,input_binding(5,10,screen),input_binding(7,11,surface)])?
+    sgl.gpu.Driver.dispatch(pass,t.grid[0],t.grid[1],1)
+    w.passes.bind(d,pass,.WorldClassify,"world_prepare_tiles",[],"",[count,input_binding(16,8,t.state),tiles],[params])?
+    sgl.gpu.Driver.dispatch(pass,((t.grid[0].to_u64()*t.grid[1].to_u64()+63)/64).to_u32(),1,1)
+    w.passes.bind(d,pass,.WorldClassify,"world_prepare_rays",[],"",[count,tiles],[params])?
+    sgl.gpu.Driver.dispatch(pass,1,1,1)
+}
+fn WorldReflections.encode(mut w: WorldReflections, scene: Scene, encoder: u64, frame: FrameContext, v: ViewTargets,
+    screen: u64, o: ReflectionOptions, mut observation: RayObservation) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = scene.gpu.device
+    let mode = WorldMode {reach:frame.effective.world_space,direct:frame.effective.screen_space == .Off}
+    let run = w.history.begin(frame.history,w.last != .Some(mode) || frame.history.origin_delta != [0.0;3])
+    w.pending = .Some(mode)
+    let surface = v.surface(o.receivers).0
+    sgl.gpu.Driver.write(scene.gpu.queue,w.targets.params,w.targets.uniform(frame,run,mode,o.capture_seed.unwrap_or(run.count)))
+    w.classify(d,encoder,v,surface,screen)?
+    let t = w.targets
+    sgl.gpu.Driver.copy_buffer(encoder,t.count,0,t.params,PARAM_RAYS,4)
+    let costs = if o.observe { observation.prepare(d,[64,t.rows])? } else { 0u64 }
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let entry = if o.observe { "world_trace_observed" } else { "world_trace" }
+    let receivers = [input_binding(0,11,v.depth.view_id),input_binding(1,10,v.normal.view_id),input_binding(2,10,v.material.view_id),
+        input_binding(3,10,v.f0.view_id),input_binding(4,1,t.params),input_binding(7,11,surface)]
+    let resources = reflection_entries([receivers[0],receivers[1],receivers[2],receivers[4],input_binding(6,12,v.source_id.view_id),
+        input_binding(8,10,v.anisotropy.view_id),input_binding(9,12,t.rays),output_binding(10,13,5,t.radiance),
+        output_binding(11,13,5,t.direction),output_binding(12,13,10,t.length)])
+    w.paths.bind(pass,TraceDispatch {entry:entry.clone(),constants:world_constants(scene,mode.reach),lit:o.ray_lit,
+        scene:scene.instances.objects.group,costs,resources:move resources,grid:[0;2]},true)?
+    sgl.gpu.Driver.dispatch_indirect(pass,t.count,RAY_GROUPS)
+    let tiles = input_binding(60,2,t.tiles)
+    let sampler = input_binding(8,3,scene.samplers.linear)
+    let cur = run.current.to_u64()
+    w.passes.bind(d,pass,.WorldDenoise,"world_resolve",[],"",[input_binding(10,10,t.radiance),input_binding(11,10,t.direction),
+        input_binding(12,10,t.length),output_binding(20,13,5,t.resolved),output_binding(21,13,10,t.variance),
+        output_binding(22,13,10,t.reprojection),tiles],receivers[0..5])?
+    sgl.gpu.Driver.dispatch_indirect(pass,t.count,TILE_GROUPS)
+    w.passes.bind(d,pass,.WorldDenoise,"world_temporal",[],"",[sampler,input_binding(30,10,t.resolved),input_binding(31,5,t.temporal[1-cur]),
+        input_binding(32,10,t.variance),input_binding(33,5,t.variances[1-cur]),input_binding(34,10,t.reprojection),input_binding(35,10,v.motion.view_id),
+        input_binding(36,10,t.depth[1-cur]),output_binding(40,13,5,t.temporal[cur]),output_binding(41,13,5,t.variances[cur]),
+        output_binding(42,13,10,t.depth[cur]),tiles],receivers)?
+    sgl.gpu.Driver.dispatch_indirect(pass,t.count,TILE_GROUPS)
+    w.passes.bind(d,pass,.WorldDenoise,"world_upsample",[],"",[sampler,input_binding(50,5,t.temporal[cur]),
+        input_binding(51,5,t.variances[cur]),output_binding(52,13,5,t.output),tiles],receivers)?
+    sgl.gpu.Driver.dispatch_indirect(pass,t.count,UPSAMPLE_GROUPS)
+    passes.finish()
+    if o.observe { observation.reduce_groups(d,encoder,t.count,RAY_GROUPS)? }
+    t.output
+}

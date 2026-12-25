@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct ReflectionOptions {
+    receivers: bool = false, defer_fog: bool = false, capture_light: bool = false,
+    visibility: u64 = 0, ray_lit: u64 = 0, observe: bool = false, capture_seed: Option<u32> = .None
+}
+fn reflection_cutoff(e: EffectiveConfig, active: bool) -> [f32;2] {
+    if !active { return [0.0;2] }
+    if e.reflection_method == .Velvet { [0.4,0.1] } else { [sgl.post_fx.ScreenSpaceReflectionAttribs {}.roughness_threshold,0.05] }
+}
+
+// mark precedes PostFx.begin. complete leaves incident available for
+// transparency. resolve returns the receiver result, not the composite.
+pub struct ReflectionsStage {
+    priv owned: Handles = Handles {}, priv full_visibility: u64, priv uncovered: u64, priv empty: u64,
+    priv source: Option<ReflectionSource> = .None, priv planar: PlanarPictures = PlanarPictures {},
+    priv velvet: Option<Velvet> = .None, priv world: Option<WorldReflections> = .None,
+    priv previous_velvet: Option<Velvet> = .None, priv previous_world: Option<WorldReflections> = .None,
+    priv completed: bool = false, priv options: ReflectionOptions = ReflectionOptions {},
+    observation: RayObservation = RayObservation {}
+}
+pub fn ReflectionsStage.new(gpu: UploadContext) -> ReflectionsStage needs { sgl.gpu.Driver } fails { SceneError } {
+    let h = Handles {}
+    errdefer h.release()
+    let visibility = h.image(gpu,1,1,1,1,14,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,visibility,0,0,0,1,1,4,[255,255,128,0])
+    let full_visibility = h.sampled(visibility,1,1,1,0)?
+    let uncovered = h.reflection_target(gpu,[1;2],7,16)?
+    let empty = h.reflection_target(gpu,[1;2],5,17)?
+    ReflectionsStage {owned:move h,full_visibility,uncovered,empty}
+}
+pub fn ReflectionsStage.forget_inputs(mut s: ReflectionsStage) needs { sgl.gpu.Driver } {
+    if s.source.take() is .Some(a) { a.forget(); s.source = .Some(move a) }
+    if s.world.take() is .Some(w) { w.forget(); s.world = .Some(move w) }
+    if s.velvet.take() is .Some(v) { v.programs.forget(); s.velvet = .Some(move v) }
+    if s.previous_velvet.take() is .Some(v) { v.programs.forget(); s.previous_velvet = .Some(move v) }
+    if s.previous_world.take() is .Some(w) { w.forget(); s.previous_world = .Some(move w) }
+    s.planar.passes.forget()
+}
+pub fn ReflectionsStage.idle_planar(mut s: ReflectionsStage, keep: bool) needs { sgl.gpu.Driver } {
+    if s.planar.targets.coverage != 0 { s.forget_inputs() }
+    s.planar.idle(keep)
+}
+pub fn ReflectionsStage.mark(mut s: ReflectionsStage, scene: Scene, encoder: u64, frame: FrameContext, views: FrameViews,
+    mut pipelines: GeometryPipelines, lit: u64, t: ViewTargets, pictures: [PlanarPicture], o: ReflectionOptions)
+    -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if pictures.is_empty() { s.idle_planar(false); return s.uncovered }
+    s.planar.fit(scene.gpu,t.sizes.render,frame,pictures)?
+    s.planar.mark(scene,encoder,views,mut pipelines,lit,t,pictures,o.receivers)?
+}
+pub fn ReflectionsStage.incident(s: ReflectionsStage) -> Option<u64> {
+    if s.completed && s.source is .Some(a) && a.incident != 0 { return .Some(a.incident) }
+    .None
+}
+pub fn ReflectionsStage.deferred_light(s: ReflectionsStage) -> Option<u64> {
+    if s.completed && s.source is .Some(a) && a.variant.capture { return .Some(a.light) }
+    .None
+}
+pub fn ReflectionsStage.complete(mut s: ReflectionsStage, scene: Scene, encoder: u64, frame: FrameContext, input: FrameInput,
+    t: ViewTargets, f: FrameBindings, o: ReflectionOptions) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.completed = false
+    let e = frame.effective
+    let screen = e.screen_space != .Off
+    let variant = SourceVariant {incident:screen,composition:screen || e.world_space != .Off || s.planar.opaque,
+        deferred:e.deferred_gi,capture:e.deferred_gi && o.capture_light}
+    let size = t.sizes.render
+    if s.source.is_none() || (s.source is .Some(old) && (old.size != size || old.variant != variant)) {
+        let next = ReflectionSource.new(scene.gpu,size,variant)?
+        if s.source.take() is .Some(old) { old.release() }
+        s.source = .Some(move next)
+    }
+    let .Some(a) = s.source.take() else { fail .InvalidFrame }
+    defer s.source = .Some(move a)
+    a.prepare(scene.gpu.queue,frame,input,o)
+    a.complete(scene,encoder,frame,t,f,if o.visibility == 0 {s.full_visibility} else {o.visibility})?
+    s.options = o
+    s.completed = true
+}
+pub fn ReflectionsStage.resolve(mut s: ReflectionsStage, scene: Scene, encoder: u64, frame: FrameContext, input: FrameInput,
+    t: ViewTargets, f: FrameBindings, mut post: Option<PostFx>, pictures: [PlanarPicture], covered: u64)
+    -> Option<u64> needs { sgl.gpu.Driver } fails { SceneError } {
+    if !s.completed || pictures.len() != s.planar.targets.parameters.len() { fail .InvalidFrame }
+    let .Some(a) = s.source.take() else { fail .InvalidFrame }
+    defer s.source = .Some(move a)
+    let o = s.options
+    let e = frame.effective
+    let screen = e.screen_space != .Off
+    let crystal = screen && e.reflection_method == .Crystal
+    if e.world_space != .Off && !t.options.layout.source_id { fail .MissingSourceId }
+    let result = 0u64
+    if crystal {
+        let .Some(fx) = post.take() else { fail .InvalidFrame }
+        defer post = .Some(move fx)
+        result = fx.screen_space_reflections(encoder,t,a.incident,ReflectionFrame {half:e.screen_space == .Half,
+            seconds:input.frame_time_ms/1000.0,drawn_over:!pictures.is_empty()})?
+    } else {
+        if post.take() is .Some(fx) { fx.release_screen_space_reflections(); post = .Some(move fx) }
+        if screen {
+            let half = e.screen_space == .Half
+            if s.velvet.is_none() || (s.velvet is .Some(v) && (v.targets.full != t.sizes.render || v.targets.half != half)) {
+                let targets = VelvetTargets.new(scene.gpu,t.sizes.render,half)?
+                s.previous_velvet = s.velvet.take()
+                s.velvet = .Some(Velvet {targets:move targets})
+            }
+            let .Some(v) = s.velvet.take() else { fail .InvalidFrame }
+            defer s.velvet = .Some(move v)
+            result = v.encode(scene,encoder,frame,t,o.receivers,covered,a.incident)?
+        }
+    }
+    if !pictures.is_empty() { result = s.planar.overlay(scene,encoder,t,pictures,o.receivers,result)? }
+    let reflected = if result == 0 { s.empty } else { result }
+    let world = s.empty
+    s.observation.begin()
+    if e.world_space != .Off {
+        if o.ray_lit == 0 || scene.ray_data() == .Disabled { fail .InvalidFrame }
+        if s.world.is_none() || (s.world is .Some(old) && old.targets.full != t.sizes.render) {
+            let next = WorldReflections.new(scene,t.sizes.render)?
+            s.previous_world = s.world.take()
+            s.world = .Some(move next)
+        }
+        let .Some(w) = s.world.take() else { fail .InvalidFrame }
+        defer s.world = .Some(move w)
+        world = w.encode(scene,encoder,frame,t,reflected,o,mut s.observation)?
+    }
+    if a.variant.composition { a.compose_result(scene,encoder,t,f,t.surface(o.receivers).0,reflected,world)? }
+    if result == 0 { .None } else { .Some(result) }
+}
+pub fn ReflectionsStage.settle(mut s: ReflectionsStage, submitted: bool) needs { sgl.gpu.Driver } {
+    s.completed = false
+    // No pending run means disabled on submit. No committed run means
+    // newly allocated on discard. Retire only the losing owner.
+    if s.velvet.take() is .Some(v) {
+        v.history.settle(submitted)
+        if v.history.committed.is_none() { v.release() }
+        else { s.velvet = .Some(move v) }
+    }
+    if s.world.take() is .Some(w) {
+        w.history.settle(submitted)
+        if submitted { w.last = w.pending }
+        w.pending = .None
+        if w.history.committed.is_none() { WorldReflections.release(move w) }
+        else { s.world = .Some(move w) }
+    }
+    if s.previous_velvet.take() is .Some(v) {
+        if submitted { v.release() } else { s.velvet = .Some(move v) }
+    }
+    if s.previous_world.take() is .Some(w) {
+        if submitted { WorldReflections.release(move w) } else { s.world = .Some(move w) }
+    }
+    if !submitted { s.observation.begin() }
+}
+pub fn ReflectionsStage.release(mut s: ReflectionsStage) needs { sgl.gpu.Driver } {
+    if s.source.take() is .Some(a) { a.release() }
+    if s.world.take() is .Some(w) { WorldReflections.release(move w) }
+    if s.velvet.take() is .Some(v) { v.release() }
+    if s.previous_velvet.take() is .Some(v) { v.release() }
+    if s.previous_world.take() is .Some(w) { WorldReflections.release(move w) }
+    s.planar.idle(false)
+    s.observation.release()
+    s.owned.release()
+    s.completed = false
+}

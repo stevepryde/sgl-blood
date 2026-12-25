@@ -677,10 +677,49 @@ Call `settle` on stages and view history with the submission outcome.
 attempt. A failed attempt leaves the previous particle state, temporal
 history and GI atlas available for retry. Release each owner when done.
 
-The five `shaders/stage_*.blood` files embed 44 upstream WGSL sources.
+The Layer 5a shaders embed 44 upstream WGSL sources.
 The composer resolves their dependencies, precision and portable trace
 providers. The stage tests use `sgl.gpu_mock` to inspect recorded commands,
 resource bindings, retries, allocation failures and handle lifetimes.
+
+## Ray producers and reflections (Layer 5b)
+
+After scene preparation, call `RayProducersStage.encode` before tracing.
+Pass its bake views to `MipChainsStage.refresh_from` on the same encoder
+and scene attempt, before releasing or reusing the producer. The scene
+owns shader programs and the portable BVH. The producer dispatches
+emission bakes, displaced vertices and leaf updates. Scene settlement
+keeps abandoned emission updates dirty. `Scene.encode_ray_updates`
+records both operations for callers outside the stage sequence.
+
+Create one `ReflectionsStage` per view. The stage fits its targets to the
+render size and active methods as it records the frame.
+
+1. After drawing receivers, call `mark` with the visible `PlanarPicture`
+   list, including an empty list when none are visible. Pass the returned
+   coverage mask to `PostFx.begin` for Crystal and to `resolve` for either
+   screen-space method.
+2. Call `complete` with the frame bindings and `ReflectionOptions`. Supply
+   ambient visibility when available and set `receivers` when the surface
+   layer was drawn. This culls probes, resolves deferred GI and writes
+   the composite. Screen tracing reads this frame's `incident()` radiance.
+   Draw transparency that contributes to it before resolving reflections.
+   For a deferred GI capture, request `capture_light` and use `deferred_light()`.
+3. Call `resolve` with the same pictures and the optional post-effect
+   context. Crystal uses that context. Velvet builds its own depth pyramid
+   and filtered history. Planar pictures overlay the result in place.
+   World reflections need a source-ID attachment and the `ray_lit` group.
+   They classify tiles, trace the portable BVH and denoise the hits before
+   opaque composition. With `observe`, copy the stage's `observation`
+   totals after resolving. The returned view feeds transparent receivers.
+4. Call `settle(submitted)` on the stage, post effects and view history.
+   Velvet and World keep the last submitted history on discard. Crystal
+   resets accumulation and clears any overlaid result on retry. Use
+   `forget_inputs` when retiring bindings and `release` when done.
+
+Of the 22 upstream reflection WGSL files, `shaders/stage_reflections.blood`
+embeds 19 and `shaders/lighting.blood` already supplies the three source
+completion modules. Hardware ray queries remain tracked in issue #7.
 
 ## Checks
 

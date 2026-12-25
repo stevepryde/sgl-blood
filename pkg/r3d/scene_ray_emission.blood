@@ -6,7 +6,10 @@ pub struct RayEmissionId { priv index: u32, priv generation: u64 }
 @derive(Copy, Eq)
 enum EmissionSource { Managed(RayEmissionId), External(ShaderResourceId) }
 struct RayBake { program: RayProgram = RayProgram {}, validated: ValidatedShader, size: [u32;2], params: Vec<u8>, revision: u64 = 0 }
+@derive(Copy)
+struct EmissionConsumers { gi: bool = false, moving: bool = false, all: bool = false }
 struct RayImage {
+    wanted: EmissionConsumers = EmissionConsumers {}
     source: EmissionSource, size: [u32;2], users: Vec<MaterialId> = []
     chain: UploadSpan = UploadSpan {}, dirty: bool = true, revision: u64 = 0
     encoded: bool = false, buffer_revision: u64 = 0
@@ -126,7 +129,16 @@ pub fn Scene.set_ray_time(mut s: Scene, seconds: f64) fails { SceneError } {
         s.ray_emission.clock = clock
     }
 }
-fn Scene.emission_wanted(s: Scene, users: [MaterialId]) -> bool fails { SceneError } {
+// Residency includes GI-only emitters. Specialize the hit shader only
+// for images reachable by the current world reflection mode.
+fn RayEmission.reflects(e: RayEmission, reach: WorldSpaceReflections) -> bool {
+    for img in e.images {
+        if img.chain.len() != 0 && match reach { .Moving => img.wanted.moving, .All => img.wanted.all, .Off => false } { return true }
+    }
+    false
+}
+fn Scene.emission_wanted(s: Scene, users: [MaterialId]) -> EmissionConsumers fails { SceneError } {
+    let wanted = EmissionConsumers {}
     let mask = s.models.geometry.rays.header.visibility_mask
     for item in s.instances.slots.values {
         if !item.placement.capture_visible { continue }
@@ -140,12 +152,14 @@ fn Scene.emission_wanted(s: Scene, users: [MaterialId]) -> bool fails { SceneErr
             for id in users {
                 if mesh.material != id { continue }
                 let v = s.material(id)?.values
-                if (mask & v.visibility_group) == v.visibility_group && (trace || v.emits_into_gi) &&
-                    (!item.placement.blends(v) || v.blend_ray_mask().is_some()) { return true }
+                if (mask & v.visibility_group) != v.visibility_group || (item.placement.blends(v) && v.blend_ray_mask().is_none()) { continue }
+                if gi && v.emits_into_gi { wanted.gi = true }
+                if trace && item.mobility.is_moving() { wanted.moving = true }
+                if trace && s.ray_emission.reflections == .All { wanted.all = true }
             }
         }
     }
-    false
+    wanted
 }
 fn PoolBuffer.hdr_chain(mut source: PoolBuffer, size: [u32;2], limit: u64) -> UploadSpan fails { SceneError } {
     let w = size[0]
@@ -166,11 +180,10 @@ fn PoolBuffer.hdr_chain(mut source: PoolBuffer, size: [u32;2], limit: u64) -> Up
 }
 fn Scene.prepare_emission(mut s: Scene) needs { sgl.gpu.Driver } fails { SceneError } {
     if s.ray_emission.images.is_empty() { return }
-    let wanted = Vec.new<bool>()
     for i in 0..s.ray_emission.images.len() {
-        let active = s.emission_wanted(s.ray_emission.images[i].users)?
-        wanted.push(active)
-        if !active && s.ray_emission.images[i].chain.len() != 0 {
+        let wanted = s.emission_wanted(s.ray_emission.images[i].users)?
+        s.ray_emission.images[i].wanted = wanted
+        if !(wanted.gi || wanted.moving || wanted.all) && s.ray_emission.images[i].chain.len() != 0 {
             for id in s.ray_emission.images[i].users {
                 s.materials.get_view(id)?.sync_ray_emission(mut s.models.geometry.source,0)
                 s.instances.mark_emission(s.models,id)
@@ -180,9 +193,9 @@ fn Scene.prepare_emission(mut s: Scene) needs { sgl.gpu.Driver } fails { SceneEr
         }
     }
     let limit = storage_limit(s.gpu.device)
-    for i in 0..wanted.len() {
-        if !wanted[i] { continue }
+    for i in 0..s.ray_emission.images.len() {
         let img = s.ray_emission.images[i]
+        if !(img.wanted.gi || img.wanted.moving || img.wanted.all) { continue }
         let revision = match img.source {
             .Managed(id) => s.ray_emission.bakes.values[s.ray_emission.resolve(id)?].revision
             .External(id) => s.resources.get_view(id)?.revision

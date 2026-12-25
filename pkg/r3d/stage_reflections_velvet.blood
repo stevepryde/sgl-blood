@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct VelvetTargets {
+    owned: Handles = Handles {}, full: [u32;2] = [0;2], size: [u32;2] = [0;2], half: bool = false,
+    normal: u64 = 0, reduced: u64 = 0, motion: u64 = 0, depth: u64 = 0,
+    hiz: u64 = 0, levels: Vec<u64> = [], traced: u64 = 0, mip: u64 = 0, reprojection: u64 = 0,
+    history: [u64;2] = [0;2], depths: [u64;2] = [0;2], chains: Vec<Vec<u64>> = [], filters: Vec<u64> = [],
+    output: u64 = 0, view_buffer: u64 = 0, scene_data: u64 = 0, trace: u64 = 0, temporal: u64 = 0
+}
+struct Velvet {
+    targets: VelvetTargets = VelvetTargets {}, programs: StagePrograms = StagePrograms {}, history: StageHistory = StageHistory {}
+}
+// Bound the filter pyramid by the longest visible rough ray after fade.
+fn velvet_mips(size: [u32;2]) -> u32 {
+    let opposite = 2.0*std.f32.tan(0.4*std.f32.PI*0.5)
+    let radius = opposite*(std.f32.sqrt(opposite*opposite+4.0)-opposite)*0.25
+    let side = std.num.max(size[0],size[1]).to_f32()
+    let greatest = 0.0f32
+    for step in 0..4097 {
+        let length = 1.25*step.to_f32()/4096.0
+        let fade = std.f32.pow(std.f32.clamp(1.25-length,0.0,1.0),0.2)
+        greatest = std.f32.max(greatest,std.f32.log2(radius*length*side/16.0+1.0)*fade)
+    }
+    std.f32.ceil(greatest+0.01).to_u32()+1
+}
+fn velvet_level(size: [u32;2], m: u32) -> [u32;2] { [std.num.max(1u32,size[0]>>m),std.num.max(1u32,size[1]>>m)] }
+fn VelvetTargets.new(gpu: UploadContext, full: [u32;2], half: bool) -> VelvetTargets needs { sgl.gpu.Driver } fails { SceneError } {
+    reflection_size(gpu.device,full)?
+    let groups = (std.num.max(full[0],full[1])-1)/8+1
+    if groups.to_u64() > sgl.gpu.Driver.limit(gpu.device,8) || sgl.gpu.Driver.limit(gpu.device,4) < (if half {4} else {3}) { fail .DeviceLimit }
+    let size = if half { reflection_half(full) } else { full }
+    let levels = stage_levels(std.num.min(size[0],size[1]))
+    let mips = std.num.min(levels,velvet_mips(size))
+    let t = VelvetTargets {full,size,half}
+    errdefer t.owned.release()
+    let hiz = t.owned.image(gpu,size[0],size[1],1,levels,10,12)?
+    t.hiz = t.owned.sampled(hiz,1,1,levels,0)?
+    for i in 0..levels.to_u64() { t.levels.push(t.owned.stage_view(hiz,1,1,i.to_u32(),1)?) }
+    t.normal = t.owned.stage_image(gpu,full,1,5)?
+    t.depth = t.levels[0]
+    if half {
+        t.reduced = t.owned.stage_image(gpu,size,1,5)?
+        t.motion = t.owned.stage_image(gpu,size,1,5)?
+        t.depth = t.owned.stage_image(gpu,size,1,10)?
+    }
+    for i in 0..2 {
+        let texture = t.owned.image(gpu,size[0],size[1],1,mips,5,12)?
+        t.history[i] = t.owned.sampled(texture,1,1,mips,0)?
+        t.depths[i] = t.owned.stage_image(gpu,size,1,10)?
+        let chain = Vec.new<u64>()
+        for m in 0..mips.to_u64() { chain.push(t.owned.stage_view(texture,1,1,m.to_u32(),1)?) }
+        t.chains.push(move chain)
+    }
+    for i in 1..mips.to_u64() {
+        let m = i.to_u32()
+        let level = velvet_level(size,m)
+        let data = Vec.new<u8>()
+        for x in [level[0],level[1],m,0] { data.push_u32_le(x) }
+        t.filters.push(t.owned.buffer(gpu,data,64)?)
+    }
+    t.traced = t.owned.stage_image(gpu,size,1,5)?
+    t.mip = t.owned.stage_image(gpu,size,1,10)?
+    t.reprojection = t.owned.stage_image(gpu,size,1,10)?
+    t.output = t.owned.reflection_target(gpu,full,5,24)?
+    t.view_buffer = t.owned.stage_buffer(gpu.device,64,72)?
+    t.scene_data = t.owned.stage_buffer(gpu.device,208,72)?
+    t.trace = t.owned.stage_buffer(gpu.device,32,72)?
+    t.temporal = t.owned.stage_buffer(gpu.device,112,72)?
+    move t
+}
+fn VelvetTargets.prepare(t: VelvetTargets, queue: u64, frame: HistoryFrame, continues: bool) needs { sgl.gpu.Driver } fails { SceneError } {
+    let camera = frame.camera
+    let v = Vec.new<u8>()
+    write_floats(mut v,fx_matrix(camera.view))
+    sgl.gpu.Driver.write(queue,t.view_buffer,v)
+    let flip = math.Mat4.from_scale(math.Vec3.new(1.0,-1.0,1.0))
+    let projection = flip.mul(camera.jittered_projection())
+    let .Some(inverse) = projection.try_inverse() else { fail .InvalidFrame }
+    let scene = Vec.new<u8>()
+    for m in [projection,inverse,math.Mat4.IDENTITY] { write_floats(mut scene,fx_matrix(m)) }
+    write_floats(mut scene,[0.0f32;4])
+    sgl.gpu.Driver.write(queue,t.scene_data,scene)
+    let trace = Vec.new<u8>()
+    for x in [t.size[0],t.size[1],t.chains[0].len().to_u32(),64] { trace.push_u32_le(x) }
+    write_floats(mut trace,[2.0f32,0.15,0.5,0.0])
+    sgl.gpu.Driver.write(queue,t.trace,trace)
+    let r = frame.reprojection(continues)
+    let data = Vec.new<u8>()
+    write_floats(mut data,fx_matrix(r.clip))
+    reflection_extent(mut data,t.size)
+    write_floats(mut data,[r.previous_near,r.near])
+    data.push_u32_le(flag(continues,1))
+    data.push_u32_le(0)
+    write_floats(mut data,if continues { history_jitter(frame) } else { [0.0f32;2] })
+    write_floats(mut data,[0.0f32;2])
+    sgl.gpu.Driver.write(queue,t.temporal,data)
+}
+fn Velvet.release(mut v: Velvet) needs { sgl.gpu.Driver } {
+    v.programs.release()
+    v.targets.owned.release()
+    v = Velvet {}
+}
+fn Velvet.encode(mut v: Velvet, scene: Scene, encoder: u64, frame: FrameContext, targets: ViewTargets,
+    receivers: bool, covered: u64, radiance: u64) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = scene.gpu.device
+    let half = frame.effective.screen_space == .Half
+    let full = targets.sizes.render
+    let run = v.history.begin(frame.history,frame.history.origin_delta != [0.0;3])
+    let cur = run.current.to_u64()
+    let t = v.targets
+    t.prepare(scene.gpu.queue,frame.history,run.count > 0)?
+    let (depth,_,layer) = targets.surface(receivers)
+    let sampler = scene.samplers.trilinear
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let grid = view_grid(t.size,8)
+    let inputs = [input_binding(0,10,targets.normal.view_id),input_binding(1,10,targets.material.view_id),input_binding(2,10,targets.f0.view_id),
+        input_binding(3,11,depth),input_binding(4,1,t.view_buffer),output_binding(5,13,5,t.normal),input_binding(7,11,targets.depth.view_id),
+        input_binding(8,10,layer),input_binding(9,10,covered)].to_vec()
+    if !half { inputs.push(output_binding(6,13,10,t.depth)) }
+    v.programs.run(d,pass,.VelvetInputs,if half {"inputs_half"} else {"inputs_full"},inputs,view_grid(full,8))?
+    if half {
+        v.programs.run(d,pass,.VelvetDownsample,"main",[input_binding(0,11,depth),input_binding(1,10,t.normal),
+            output_binding(2,13,10,t.levels[0]),output_binding(3,13,5,t.reduced),input_binding(4,10,targets.motion.view_id),
+            output_binding(5,13,5,t.motion),output_binding(6,13,10,t.depth)],grid)?
+    }
+    for i in 1..t.levels.len() {
+        v.programs.run(d,pass,.VelvetHiz,"main",[input_binding(0,10,t.levels[i-1]),output_binding(1,13,10,t.levels[i])],
+            view_grid(velvet_level(t.size,i.to_u32()),8))?
+    }
+    let normal = if half { t.reduced } else { t.normal }
+    let motion = if half { t.motion } else { targets.motion.view_id }
+    v.programs.run(d,pass,.VelvetTrace,"main",[input_binding(0,5,radiance),input_binding(1,10,t.hiz),input_binding(2,10,normal),
+        output_binding(3,13,5,t.traced),output_binding(4,13,10,t.mip),input_binding(5,1,t.scene_data),input_binding(6,1,t.trace),
+        input_binding(7,3,sampler),output_binding(8,13,10,t.reprojection),input_binding(9,10,t.depth)],grid)?
+    let mips = t.chains[cur]
+    v.programs.run(d,pass,.VelvetTemporal,"main",[input_binding(0,10,t.traced),input_binding(1,5,t.chains[1-cur][0]),
+        input_binding(2,10,t.reprojection),input_binding(3,10,motion),input_binding(4,10,t.depth),input_binding(5,10,t.depths[1-cur]),
+        input_binding(6,10,normal),input_binding(7,3,sampler),input_binding(8,1,t.temporal),output_binding(9,13,5,mips[0]),
+        output_binding(10,13,10,t.depths[cur])],grid)?
+    for i in 1..mips.len() {
+        v.programs.run(d,pass,.VelvetFilter,"main",[input_binding(0,5,mips[i-1]),output_binding(1,13,5,mips[i]),
+            input_binding(2,1,t.filters[i-1]),input_binding(3,3,sampler)],view_grid(velvet_level(t.size,i.to_u32()),8))?
+    }
+    let resolve = [input_binding(0,11,depth),input_binding(1,10,t.normal),input_binding(2,10,t.depth),input_binding(3,10,normal),
+        input_binding(4,5,t.history[cur]),input_binding(5,10,t.mip),output_binding(6,13,5,t.output),input_binding(7,3,sampler)]
+    let first = if half {0u64} else {4u64}
+    v.programs.bind(d,pass,.VelvetResolve,if half {"resolve_half"} else {"resolve_full"},resolve[first..8],
+        KernelOptions {half:sgl.gpu.Driver.limit(d,9) != 0})?
+    let output = view_grid(full,8)
+    sgl.gpu.Driver.dispatch(pass,output[0],output[1],1)
+    t.output
+}

@@ -1,0 +1,3329 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// stages/reflections/planar.wgsl
+priv const STAGE_PLANAR_REFLECTIONS: str = r#"// Planar reflections (stages/reflections/planar.rs; the architecture's
+// Reflections): where the surface at a pixel is a planar reflector's, its
+// traced lobe's reflected radiance is the reflector's picture, the scene as
+// the view's mirrored camera rendered it this frame, in the form every
+// method returns (premultiplied radiance, confidence): confidence 1 where
+// the surface's reflected ray stays in the picture, falling to 0 where it
+// leaves it. Composition takes it by the one formula (specular_lobes.wgsl).
+// Vertex entry fullscreen_vs.
+struct PlanarParameters {
+ // The viewer's raster clip space, with its device depth, to world.
+ world_from_clip:mat4x4<f32>,
+ // World to the picture's clip space: the reflected view's unclipped
+ // projection times its view, whose x, y and w place a point in the picture.
+ picture_from_world:mat4x4<f32>,
+ // The picture's clip space, with its device depth, to world.
+ world_from_picture:mat4x4<f32>,
+ // The reflector's plane (unit normal, d), positive on the reflecting side.
+ plane:vec4<f32>,
+ // The viewer's eye.
+ eye:vec3<f32>,
+ opaque:u32,
+ // The width, as a share of each of the picture's sides, of the border a
+ // lookup fades across (view::reflected_camera::Crop).
+ fade:vec2<f32>,
+ // The reflector's place in the coverage mask.
+ place:u32,
+ first:u32,
+ trace:vec2f,
+}
+@group(0) @binding(0) var<uniform> planar:PlanarParameters;
+// The planar coverage mask (planar_coverage.wgsl): the reflector's place
+// where its surface is nearest, including a transmitting receiver.
+@group(0) @binding(1) var planar_coverage:texture_2d<f32>;
+@group(0) @binding(2) var planar_depth:texture_depth_2d;
+@group(0) @binding(3) var planar_normal:texture_2d<f32>;
+@group(0) @binding(4) var planar_material:texture_2d<f32>;
+@group(0) @binding(5) var planar_picture:texture_2d<f32>;
+@group(0) @binding(6) var planar_picture_depth:texture_depth_2d;
+@group(0) @binding(7) var planar_sampler:sampler;
+
+// Where `clip`, in the picture's clip space, lies in the picture, with its
+// clip w, positive in front of the reflected camera.
+fn planar_uv(clip:vec4<f32>)->vec3<f32> {
+ return vec3(clip.xy/clip.w*vec2(.5,-.5)+vec2(.5),clip.w);
+}
+// How far inside the picture `uv` lies: 1 in its interior, falling smoothly
+// to 0 at its edges over `planar.fade` of each side, 0 outside it.
+fn planar_inside(uv:vec2<f32>)->f32 {
+ let edge=smoothstep(vec2(0.),planar.fade,min(uv,vec2(1.)-uv));
+ return edge.x*edge.y;
+}
+// The confidence in the picture read at `uv` for a surface point whose own
+// texel is at `own`: 1 where the lookup stays at its own texel or inside
+// the picture's border, falling smoothly to 0 as it nears the picture's
+// edge, which no texel lies beyond, so the border's texels are never
+// stretched over what the picture does not hold and composition fills the
+// rest from the surface's fallback (D-128). It is measured against the
+// point's own place in the border: a reflector that runs off the screen's
+// edge, where its picture has no guard band, keeps its picture whole to the
+// edge wherever its reflected ray stays at its own texel. The fade is the
+// screen-edge fade of a screen-space method (Godot ed1daf0's
+// `margin_blend`, a smoothstep over its margin; velvet's trace), over the
+// picture's own border.
+fn planar_confidence(own:vec2<f32>,uv:vec2<f32>)->f32 {
+ // Both axes fade at a corner. Even a tiny positive product is the
+ // full reference weight for a lookup that stays at its own texel.
+ let reference=planar_inside(own);
+ let inside=planar_inside(uv);
+ if reference==0. {return sign(inside);}
+ return saturate(inside/reference);
+}
+// The picture's radiance, premultiplied by the confidence in it, and that
+// confidence, for a surface point `world` of the reflector whose traced
+// lobe's normal is `normal`, seen from the viewer's eye. The picture
+// holds, at the point's own texel, what the mirror direction reaches and,
+// in its depth, how far that is: the texel sampled is where the surface's
+// own reflected ray reaches that distance, so a surface in the plane with
+// the plane's normal reads its own texel and a mapped normal bends the
+// picture by the angle it turns the ray, less for what is near (D-77). A
+// ray the normal turns into the plane is mirrored back out of it; one that
+// leaves behind the reflected camera reaches nothing the picture holds.
+fn planar_lookup(world:vec3<f32>,normal:vec3<f32>)->vec3<f32> {
+ let own=planar_uv(planar.picture_from_world*vec4(world,1.));
+ var direction=reflect(normalize(world-planar.eye),normal);
+ let away=dot(direction,planar.plane.xyz);
+ if away<0. {
+  direction-=2.*away*planar.plane.xyz;
+ }
+ let size=vec2<f32>(textureDimensions(planar_picture_depth));
+ let texel=clamp(vec2<i32>(own.xy*size),vec2(0),vec2<i32>(size)-vec2(1));
+ let depth=textureLoad(planar_picture_depth,texel,0);
+ // Nothing drawn (the sky): the ray's direction alone places it.
+ var aim=planar.picture_from_world*vec4(direction,0.);
+ if depth>0. {
+  let hit=planar.world_from_picture*vec4(own.x*2.-1.,1.-own.y*2.,depth,1.);
+  aim=planar.picture_from_world*vec4(world+direction*distance(hit.xyz/hit.w,world),1.);
+ }
+ if aim.w<=0. {
+  return vec3(0.);
+ }
+ let uv=planar_uv(aim).xy;
+ return vec3(uv,planar_confidence(own.xy,uv));
+}
+fn planar_radiance(world:vec3<f32>,normal:vec3<f32>)->vec4<f32> {
+ let lookup=planar_lookup(world,normal);
+ let uv=lookup.xy;
+ let confidence=lookup.z;
+ return vec4(max(textureSampleLevel(planar_picture,planar_sampler,uv,0.).rgb,vec3(0.))*confidence,confidence);
+}
+@fragment fn planar_fs(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {
+ let p=vec2<i32>(position.xy);
+ if planar_coverage_place(planar_coverage,p)!=planar.place {
+  discard;
+ }
+ let size=vec2<f32>(textureDimensions(planar_depth));
+ let ndc=vec2(position.x/size.x*2.-1.,1.-position.y/size.y*2.);
+ let world=planar.world_from_clip*vec4(ndc,textureLoad(planar_depth,p,0),1.);
+ let material=gbuffer_material(textureLoad(planar_material,p,0));
+ let normal=gbuffer_reflection_normal(textureLoad(planar_normal,p,0),material.coat);
+ return planar_radiance(world.xyz/world.w,normal);
+}
+"#
+
+// stages/reflections/planar_receiver.wgsl
+priv const STAGE_PLANAR_RECEIVER: str = r#"// Water2 (three.js r187, MIT) hides its surface from its reflection and
+// divides light at the interface. Here the ordinary blended BRDF already
+// does the latter. Return incident radiance only, with no second Fresnel.
+@group(0) @binding(8) var surface_depth:texture_depth_2d;
+@group(0) @binding(9) var receivers:texture_2d<f32>;
+
+struct ShorelineSample {
+ light:vec4f,
+ weight:f32,
+}
+// A relaxed near plane admits walls down to the lowest trough. Test each
+// bilinear contributor against the actual receiver height before filtering.
+// A rejected sample means missing coverage, not black reflected light.
+fn shoreline(uv:vec2f,world:vec3f)->ShorelineSample {
+ let size=vec2f(textureDimensions(planar_picture_depth));
+ let pos=uv*size-.5;
+ let base=vec2i(floor(pos));
+ let f=fract(pos);
+ var sum=vec4f(0.);
+ var footprint=0.;
+ // Four corners of exactly one bilinear footprint.
+ const CORNERS=4u;
+ for(var i=0u;i<CORNERS;i++) {
+  let offset=vec2u(i&1u,i>>1u);
+  let p=base+vec2i(offset);
+  if any(p<vec2i(0)) || any(p>=vec2i(size)) {continue;}
+  let weight=select(1.-f,f,offset==vec2u(1));
+  footprint+=weight.x*weight.y;
+  let z=textureLoad(planar_picture_depth,p,0);
+  if z>0. {
+   let ndc=(vec2f(p)+.5)/size*vec2f(2.,-2.)+vec2f(-1.,1.);
+   let hit=planar.world_from_picture*vec4f(ndc,z,1.);
+   if dot(hit.xyz-world*hit.w,planar.plane.xyz)<0. {continue;}
+  }
+  sum+=vec4f(max(textureLoad(planar_picture,p,0).rgb,vec3f(0.)),1.)*(weight.x*weight.y);
+ }
+ // Only geometry outside the texture is absent from the footprint.
+ // Rejected submerged light still leaves its share for fallback.
+ return ShorelineSample(sum,footprint);
+}
+
+fn receiver_picture(position:vec4f)->vec4f {
+ let p=vec2i(position.xy);
+ let d=textureLoad(surface_depth,p,0);
+ let size=vec2f(textureDimensions(surface_depth));
+ let ndc=position.xy/size*vec2f(2.,-2.)+vec2f(-1.,1.);
+ let point=planar.world_from_clip*vec4f(ndc,d,1.);
+ let world=point.xyz/point.w;
+ if !gbuffer_under_receiver(d,textureLoad(planar_depth,p,0)) {
+  // An opaque surface sharing this plane. The strict receiver test
+  // leaves an exactly coplanar blocker in front.
+  if planar.opaque==0u {return vec4f(0.);}
+  let m=gbuffer_material(textureLoad(planar_material,p,0));
+  return planar_radiance(world,gbuffer_reflection_normal(textureLoad(planar_normal,p,0),m.coat));
+ }
+ let lobe=gbuffer_receiver_lobe(textureLoad(receivers,p,0));
+ // A packed tangent frame can turn a flat normal by up to 0.01 degrees
+ // (Vertex encoding). At the screen edge even that encoding error would
+ // fade a lookup that should stay at its own texel.
+ let flat=distance(lobe.normal,planar.plane.xyz)<=radians(.01);
+ let lookup=planar_lookup(world,select(lobe.normal,planar.plane.xyz,flat));
+ if lookup.z<=0. {return vec4f(0.);}
+ let center=shoreline(lookup.xy,world);
+ if center.weight<=0. {return vec4f(0.);}
+ let base=center.light/center.weight;
+ // Project the GGX half-width (slope alpha, twice the angle
+ // after reflection) through the cropped reflected projection. The
+ // material floor is the sharp case. Integrate a separable tent at
+ // its centre and the four axial neighbours, no mip chain or history.
+ let alpha=max(0.,lobe.roughness*lobe.roughness-PBR_MIN_PERCEPTUAL_ROUGHNESS*PBR_MIN_PERCEPTUAL_ROUGHNESS);
+ let rows=transpose(planar.picture_from_world);
+ let radius=alpha*vec2f(length(rows[0].xyz),length(rows[1].xyz));
+ let texels=radius*vec2f(textureDimensions(planar_picture));
+ let spread=smoothstep(.5,1.,max(texels.x,texels.y));
+ if spread==0. {
+  return base*lookup.z;
+ }
+ let x=vec2f(radius.x,0.);
+ let y=vec2f(0.,radius.y);
+ let s0=shoreline(lookup.xy-x,world);
+ let s1=shoreline(lookup.xy+x,world);
+ let s2=shoreline(lookup.xy-y,world);
+ let s3=shoreline(lookup.xy+y,world);
+ let edge_weight=s0.weight+s1.weight+s2.weight+s3.weight;
+ if edge_weight<=0. {
+  return base*lookup.z;
+ }
+ let edges=(s0.light+s1.light+s2.light+s3.light)/edge_weight;
+ return mix(base,edges,spread*.5)*lookup.z;
+}
+
+// Strip transmitting marks that matched a coplanar opaque surface rather
+// than winning the strictly nearer receiver pass.
+@fragment fn receiver_mask_clear_fs(@builtin(position) position:vec4f)->@location(0) f32 {
+ let p=vec2i(position.xy);
+ if gbuffer_under_receiver(textureLoad(surface_depth,p,0),textureLoad(planar_depth,p,0)) {discard;}
+ return 0.;
+}
+
+@fragment fn receiver_planar_fs(@builtin(position) position:vec4f)->@location(0) vec4f {
+ if planar_coverage_place(planar_coverage,vec2i(position.xy))!=planar.place {discard;}
+ return receiver_picture(position);
+}
+
+struct ScreenPicture {
+ @location(0) light:vec4f,
+ @location(1) covered:f32,
+}
+// Only with SSR: expose misses to its normal trace, before it runs.
+// The first draw initializes the mask for all other reflectors. Each
+// subsequent draw replaces its own place alone.
+@fragment fn receiver_screen_fs(@builtin(position) position:vec4f)->ScreenPicture {
+ let p=vec2i(position.xy);
+ let place=planar_coverage_place(planar_coverage,p);
+ if place!=planar.place {
+  if planar.first==0u {discard;}
+  return ScreenPicture(vec4f(0.),f32(place)/255.);
+ }
+ let light=receiver_picture(position);
+ // A fully covered footprint can sum to just below one. Classify in
+ // the same binary16 precision that stores its confidence.
+ let covered=quantizeToF16(light.a)>=1. || !gbuffer_under_receiver(textureLoad(surface_depth,p,0),textureLoad(planar_depth,p,0));
+ return ScreenPicture(light,select(0.,f32(place)/255.,covered));
+}
+
+// The destination is the screen method's premultiplied RGBA. Scale
+// all four channels together before the picture goes over it, even at
+// a total picture miss. Ordinary receivers fade in forward shading.
+@fragment fn receiver_fade_fs(@builtin(position) position:vec4f)->@location(0) vec4f {
+ let p=vec2i(position.xy);
+ if planar_coverage_place(planar_coverage,p)==0u ||
+    !gbuffer_under_receiver(textureLoad(surface_depth,p,0),textureLoad(planar_depth,p,0)) {discard;}
+ let roughness=gbuffer_receiver_lobe(textureLoad(receivers,p,0)).roughness;
+ return vec4f(specular_trace_fade(roughness,planar.trace.x,planar.trace.y));
+}
+
+@group(0) @binding(10) var filtered:texture_2d<f32>;
+@fragment fn receiver_over_fs(@builtin(position) position:vec4f)->@location(0) vec4f {
+ let light=textureLoad(filtered,vec2i(position.xy),0);
+ if light.a<=0. {discard;}
+ return light;
+}
+"#
+
+// stages/reflections/probe_culling.wgsl
+priv const STAGE_PROBE_CULLING: str = r#"// Tiled culling of the baked specular probe collection: the probe portion of
+// Wicked Engine's lightCullingCS.hlsl (MIT, Turanszki Janos, commit 4323a33)
+// with its ADVANCED 2.5D depth mask (Harada et al., "Forward+", SIGGRAPH
+// 2012), which Wicked enables by default. Each tile of BLOCKSIZE by BLOCKSIZE
+// pixels (Wicked's TILED_CULLING_BLOCKSIZE) records the probes whose influence
+// can reach its pixels as PROBE_BUCKETS 32-probe buckets (Wicked's
+// SHADER_ENTITY_TILE_BUCKET_COUNT).
+// Divergences: WebGPU guarantees no wave intrinsics, so each thread performs
+// Wicked's per-wave atomics; SGL's infinite reversed-Z far plane puts sky depth
+// (0) at infinity, so sky pixels, which take no probes, stay out of the depth
+// bounds, and a tile of sky alone takes none; the tile's frustum planes, box
+// and depth bounds are built once a workgroup, by its first thread, into
+// workgroup memory, where Wicked's every thread builds them; a pixel's view
+// depth is the inverse projection's z and w rows at its device depth
+// (CullingCamera::depth), where Wicked's multiplies the whole matrix.
+struct CullingCamera {
+ // World to Wicked's left-handed view space (x right, y up, z forward), back,
+ // and clip to that view space.
+ view:mat4x4<f32>,
+ inverse_view:mat4x4<f32>,
+ inverse_projection:mat4x4<f32>,
+ // x: the near clip plane's view depth; y: 1 where the frame's device
+ // depths are not this projection's (an oblique clip).
+ z_near:vec4<f32>,
+ // A device depth d's view depth is (x d + y) / (z d + w): screen_to_view's
+ // z over w at the screen's corner, which no projection's x or y moves.
+ depth:vec4<f32>,
+}
+@group(0) @binding(0) var depth:texture_depth_2d;
+@group(0) @binding(1) var<uniform> camera:CullingCamera;
+@group(0) @binding(2) var<storage,read> collection:ProbeCollection;
+@group(0) @binding(3) var<storage,read_write> tiles:array<u32>;
+const BLOCKSIZE:u32=PROBE_TILE_SIZE;
+const THREADSIZE:u32=8u;
+const GRANULARITY:u32=4u;
+const BUCKETS:u32=PROBE_BUCKETS;
+// The eight corners of a box or bounded frustum, visited exactly once (AR-12).
+const PROBE_CULLING_CORNERS:u32=8u;
+const FLT_EPSILON:f32=1.192092896e-07;
+var<workgroup> min_depth:atomic<u32>;
+var<workgroup> max_depth:atomic<u32>;
+var<workgroup> depth_mask:atomic<u32>;
+var<workgroup> tile:array<atomic<u32>,BUCKETS>;
+// The tile's left, right, top and bottom planes (normal, distance), its
+// world-space box (centre, extent) and its view-space depth bounds (x near,
+// y far), which the first thread builds.
+var<workgroup> tile_planes:array<vec4<f32>,4>;
+var<workgroup> tile_box:array<vec3<f32>,2>;
+var<workgroup> tile_depths:vec2<f32>;
+
+fn construct_entity_mask(depth_range_min:f32,depth_range_recip:f32,center_z:f32,radius:f32)->u32 {
+ let f_min=center_z-radius;
+ let f_max=center_z+radius;
+ let start=u32(clamp(floor((f_min-depth_range_min)*depth_range_recip),0.,31.));
+ let end=u32(clamp(floor((f_max-depth_range_min)*depth_range_recip),0.,31.));
+ var mask=0xffffffffu;
+ mask>>=31u-(end-start);
+ mask<<=start;
+ return mask;
+}
+struct Plane {
+ n:vec3<f32>,
+ d:f32,
+}
+fn compute_plane(p0:vec3<f32>,p1:vec3<f32>,p2:vec3<f32>)->Plane {
+ let v0=p1-p0;
+ let v2=p2-p0;
+ let n=normalize(cross(v0,v2));
+ return Plane(n,dot(n,p0));
+}
+fn screen_to_view(screen:vec4<f32>,dim_rcp:vec2<f32>)->vec3<f32> {
+ let tex=screen.xy*dim_rcp;
+ let clip=vec4(vec2(tex.x,1.-tex.y)*2.-1.,screen.z,screen.w);
+ let view=camera.inverse_projection*clip;
+ return view.xyz/view.w;
+}
+// The view depth of device depth `d` (CullingCamera::depth).
+fn view_depth(d:f32)->f32 {
+ return (camera.depth.x*d+camera.depth.y)/(camera.depth.z*d+camera.depth.w);
+}
+fn sphere_inside_plane(center:vec3<f32>,radius:f32,plane:Plane)->bool {
+ return dot(plane.n,center)-plane.d < -radius;
+}
+fn sphere_inside_frustum(center:vec3<f32>,radius:f32,planes:array<Plane,4>,z_near:f32,z_far:f32)->bool {
+ var result=!(center.z+radius<z_near || center.z-radius>z_far);
+ result=result && !sphere_inside_plane(center,radius,planes[0]);
+ result=result && !sphere_inside_plane(center,radius,planes[1]);
+ result=result && !sphere_inside_plane(center,radius,planes[2]);
+ result=result && !sphere_inside_plane(center,radius,planes[3]);
+ return result;
+}
+struct Aabb {
+ c:vec3<f32>,
+ e:vec3<f32>,
+}
+fn intersect_aabb(a:Aabb,b:Aabb)->bool {
+ return all(abs(a.c-b.c)<=a.e+b.e);
+}
+fn aabb_from_min_max(lo:vec3<f32>,hi:vec3<f32>)->Aabb {
+ let c=(lo+hi)*0.5;
+ return Aabb(c,abs(hi-c));
+}
+fn aabb_transform(aabb:Aabb,m:mat4x4<f32>)->Aabb {
+ let lo=aabb.c-aabb.e;
+ let hi=aabb.c+aabb.e;
+ var a=vec3(1000000.);
+ var b=vec3(-1000000.);
+ for(var i=0u;i<PROBE_CULLING_CORNERS;i++) {
+  let corner=select(lo,hi,vec3((i&1u)!=0u,(i&2u)!=0u,(i&4u)!=0u));
+  let p=(m*vec4(corner,1.)).xyz;
+  a=min(a,p);
+  b=max(b,p);
+ }
+ return aabb_from_min_max(a,b);
+}
+
+@compute @workgroup_size(8,8,1)
+fn main(@builtin(workgroup_id) gid:vec3<u32>,@builtin(global_invocation_id) dtid:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
+ let dim=textureDimensions(depth);
+ let dim_rcp=1./vec2<f32>(dim);
+ if group_index<BUCKETS {
+  atomicStore(&tile[group_index],0u);
+ }
+ if group_index==0u {
+  atomicStore(&min_depth,0xffffffffu);
+  atomicStore(&max_depth,0u);
+  atomicStore(&depth_mask,0u);
+ }
+ // Min and max depth in the tile.
+ var depths:array<f32,16>;
+ var depth_min_unrolled=1.;
+ var depth_max_unrolled=0.;
+ for(var g=0u;g<GRANULARITY*GRANULARITY;g++) {
+  let pixel=min(dtid.xy*GRANULARITY+vec2(g%GRANULARITY,g/GRANULARITY),dim-1u);
+  depths[g]=textureLoad(depth,vec2<i32>(pixel),0);
+  if depths[g]>0. {
+   depth_min_unrolled=min(depth_min_unrolled,depths[g]);
+   depth_max_unrolled=max(depth_max_unrolled,depths[g]);
+  }
+ }
+ workgroupBarrier();
+ atomicMin(&min_depth,bitcast<u32>(depth_min_unrolled));
+ atomicMax(&max_depth,bitcast<u32>(depth_max_unrolled));
+ workgroupBarrier();
+ let geometry=atomicLoad(&max_depth)!=0u;
+ // The frame's depths are not the camera's projection's (camera.z_near.y:
+ // a view clipped at an oblique plane, whose device depth gives a view
+ // depth only with its pixel): the tile takes the frustum's whole depth.
+ let whole_depth=camera.z_near.y!=0.;
+ // Reversed depth.
+ var f_min_depth=saturate(bitcast<f32>(atomicLoad(&max_depth))+FLT_EPSILON);
+ // The far bound stays finite under the infinite far plane.
+ var f_max_depth=max(bitcast<f32>(atomicLoad(&min_depth))-FLT_EPSILON,FLT_EPSILON);
+ if whole_depth {
+  f_min_depth=1.;
+  f_max_depth=FLT_EPSILON;
+ }
+
+ if group_index==0u {
+  // View space frustum corners, near then far: top left, top right, bottom
+  // left, bottom right.
+  var view_space:array<vec3<f32>,PROBE_CULLING_CORNERS>;
+  for(var i=0u;i<PROBE_CULLING_CORNERS;i++) {
+   let corner=vec2<f32>(gid.xy+vec2(i&1u,(i>>1u)&1u))*f32(BLOCKSIZE);
+   view_space[i]=screen_to_view(vec4(corner,select(f_min_depth,f_max_depth,i>=4u),1.),dim_rcp);
+  }
+  // Left, right, top, bottom.
+  let planes=array(
+   compute_plane(view_space[2],view_space[0],view_space[4]),
+   compute_plane(view_space[1],view_space[3],view_space[5]),
+   compute_plane(view_space[0],view_space[1],view_space[4]),
+   compute_plane(view_space[3],view_space[2],view_space[6]),
+  );
+  tile_planes=array(
+   vec4(planes[0].n,planes[0].d),
+   vec4(planes[1].n,planes[1].d),
+   vec4(planes[2].n,planes[2].d),
+   vec4(planes[3].n,planes[3].d),
+  );
+  // An AABB around the min-max depth bounds for tighter culling; the
+  // frustum is asymmetric, so it takes every corner.
+  var min_aabb=vec3(10000000.);
+  var max_aabb=vec3(-10000000.);
+  for(var i=0u;i<PROBE_CULLING_CORNERS;i++) {
+   min_aabb=min(min_aabb,view_space[i]);
+   max_aabb=max(max_aabb,view_space[i]);
+  }
+  let box=aabb_transform(aabb_from_min_max(min_aabb,max_aabb),camera.inverse_view);
+  tile_box=array(box.c,box.e);
+  tile_depths=vec2(view_space[0].z,view_space[4].z);
+ }
+ workgroupBarrier();
+ let planes=array(
+  Plane(tile_planes[0].xyz,tile_planes[0].w),
+  Plane(tile_planes[1].xyz,tile_planes[1].w),
+  Plane(tile_planes[2].xyz,tile_planes[2].w),
+  Plane(tile_planes[3].xyz,tile_planes[3].w),
+ );
+ let group_aabb_ws=Aabb(tile_box[0],tile_box[1]);
+ let min_depth_vs=tile_depths.x;
+ let max_depth_vs=tile_depths.y;
+ let near_clip_vs=camera.z_near.x;
+
+ // Occupied slices of 32 between the depth bounds, in view space.
+ let depth_range_recip=31./(max_depth_vs-min_depth_vs);
+ var depth_mask_unrolled=0u;
+ if whole_depth {
+  depth_mask_unrolled=0xffffffffu;
+ }
+ for(var g=0u;g<GRANULARITY*GRANULARITY;g++) {
+  if depths[g]>0. && !whole_depth {
+   let real_depth_vs=view_depth(depths[g]);
+   let cell=u32(clamp(floor((real_depth_vs-min_depth_vs)*depth_range_recip),0.,31.));
+   depth_mask_unrolled|=1u<<cell;
+  }
+ }
+ atomicOr(&depth_mask,depth_mask_unrolled);
+ workgroupBarrier();
+ let occupied=atomicLoad(&depth_mask);
+
+ if geometry {
+  // At most the collection's probes, so the loop ends whatever the count
+  // says.
+  let probes=min(collection.counts.x,MAX_PROBES);
+  for(var i=group_index;i<probes;i+=THREADSIZE*THREADSIZE) {
+   let probe=collection.probes[i];
+   let center=(camera.view*vec4(probe.sphere.xyz,1.)).xyz;
+   let radius=probe.sphere.w;
+   if sphere_inside_frustum(center,radius,planes,near_clip_vs,max_depth_vs) {
+    // The tile's world-space AABB in the space of the probe's influence box.
+    let b=aabb_transform(group_aabb_ws,probe.world_to_local);
+    let a=aabb_from_min_max(probe.influence_min.xyz,probe.influence_max.xyz);
+    if intersect_aabb(a,b) && (occupied&construct_entity_mask(min_depth_vs,depth_range_recip,center.z,radius))!=0u {
+     atomicOr(&tile[i/PROBE_BUCKET_PROBES],1u<<(i%PROBE_BUCKET_PROBES));
+    }
+   }
+  }
+ }
+ workgroupBarrier();
+ let tiles_x=(dim.x+BLOCKSIZE-1u)/BLOCKSIZE;
+ if group_index<BUCKETS {
+  tiles[(gid.y*tiles_x+gid.x)*BUCKETS+group_index]=atomicLoad(&tile[group_index]);
+ }
+}
+"#
+
+// stages/reflections/reprojection.wgsl
+priv const STAGE_REFLECTION_REPROJECTION: str = r#"// The depth of a reflection's virtual point: AMD FidelityFX Denoiser,
+// revision d7dfecbabe7b9523b14e7b067216e06b86e8d189,
+// ffx-reflection-dnsr/ffx_denoiser_reflections_reproject.h,
+// FFX_DNSR_Reflections_GetHitPositionReprojection (MIT,
+// src/LICENSE-amd-fidelityfx-denoiser.txt). Extend the normalised view ray
+// by the reflected hit distance, rather than adding that distance to its
+// axial depth. SGL3D's infinite reversed-Z depth is inversely proportional
+// to axial depth, so the same ray-length ratio divides its device depth.
+// Velvet's trace and world-space rays' resolve share this formula.
+fn reflection_virtual_depth(surface_depth:f32,surface_distance:f32,hit_distance:f32)->f32 {
+ return surface_depth/(1.+hit_distance/max(surface_distance,1e-6));
+}
+"#
+
+// stages/reflections/temporal_reprojection.wgsl
+priv const STAGE_TEMPORAL_REPROJECTION: str = r#"// Temporal reprojection for reflections: Wicked Engine's (revision
+// 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see LICENSE-wicked.txt)
+// shaders/ssr_temporalCS.hlsl, with uv_to_clipspace, clipspace_to_uv and
+// is_saturated from globals.hlsli: dual reprojection by motion and by
+// reflection hit (Stachowiak and Uludag, SEED, "Towards Effortless
+// Photorealism Through Real-Time Raytracing", DD18), depth disocclusion and a
+// 3x3 colour box clamp. World-space rays and Velvet accumulate through it;
+// each pass keeps its own inputs, reset and outputs. Modified: translated to
+// WGSL; loads outside the grid are clamped where HLSL would read zero; the
+// pass keeps its own depth history at its traced size in place of the
+// previous frame's depth buffer, and supplies the velocity (SGL3D motion,
+// current minus previous, negated into Wicked's); a reflection hit on or
+// behind the previous camera's plane reprojects off the screen rather than
+// mirrored onto it (temporal_reprojection_uv); the depth history, raw
+// device depth, is linearised with the near plane it was written under; the
+// bilinear fallback floors its base texel where Wicked's uint2 truncates, so
+// within half a texel of the top or left edge the weights land on the edge
+// texel; only on-screen candidates may win the history selection; the
+// disocclusion test compares the history's depth with the receiver's depth
+// from the previous camera, where Wicked's (GetDisocclusion, also at
+// 4323a33) and AMD's reflection denoiser (FidelityFX SDK c6efa6b,
+// ffx_denoiser_reflections_reproject.h) compare it with this frame's, which
+// rejects a static plane the camera approaches. That depth is the
+// receiver's depth now plus the G-buffer's depth motion (NRD's
+// viewZprev = viewZ + motion.z, as the ambient occlusion's temporal pass
+// takes it), which holds the camera's movement and the surface's own, so a
+// surface the camera follows keeps its history, as it does in Wicked's; the
+// reflection hit reprojects between the two frames' cameras without their
+// jitter (TemporalView::reprojection), where Wicked's
+// CalculateReprojectionBuffer (also at 4323a33) goes through its camera's
+// matrices, which carry each frame's jitter (wiScene_Components.cpp,
+// CameraComponent::UpdateCamera), while its velocity
+// (visibility_velocityCS.hlsl) removes both frames': history is one pixel
+// grid, which the motion addresses without jitter (M-20), so a still view
+// reads each pixel's own history through either reprojection (D-115). The
+// chosen candidate's colour is the one its luminance was judged by, where
+// Wicked's samples it again, and the vicinity search tests the eight
+// candidates about the first, which it has already tested.
+// Reads `temporal_current`, `temporal_history`, `temporal_depth_history` and
+// `linear_sampler`.
+const TEMPORAL_RESPONSE:f32=.95;
+const TEMPORAL_SCALE:f32=2.;
+const DISOCCLUSION_DEPTH_WEIGHT:f32=1.;
+const DISOCCLUSION_THRESHOLD:f32=.9;
+// The pass's camera and traced grid.
+struct TemporalView {
+ // This frame's clip position to the previous frame's, neither with its
+ // frame's jitter (view/reflection_camera.rs, Camera::reprojection).
+ reprojection:mat4x4<f32>,
+ // Traced width, height, 1/width, 1/height.
+ size:vec4<f32>,
+ // The previous reversed-Z infinite projection's near plane, which wrote
+ // the depth history.
+ previous_near:f32,
+ // This frame's near plane, which wrote the receiver's depth.
+ near:f32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // depth disocclusion lookup with the previous frame's jittered depth grid
+ // while radiance reprojection stays on the unjittered grid (D-115).
+ jitter_delta:vec2<f32>,
+}
+fn temporal_saturated(uv:vec2<f32>)->bool {
+ return all(uv==clamp(uv,vec2(0.),vec2(1.)));
+}
+// Where the point at `depth` seen at `uv` was on the previous frame's screen.
+// A point on or behind the previous camera's plane (clip w <= 0) was not on
+// it: dividing by a negative w mirrors it onto the screen (a zero one gives
+// no finite position), so it lies a screen off, where temporal_saturated
+// rejects it. SGL3D's correction: Wicked's
+// ssr_temporalCS (2ff1d9e, and 4323a33) divides unguarded, as AMD's
+// reflection denoiser (FidelityFX SDK c6efa6b,
+// FFX_DNSR_Reflections_GetHitPositionReprojection through ProjectPosition,
+// ffx_denoiser_reflections_reproject.h and _common.h), Bevy 9d12036's motion
+// vectors (prepass.wesl, and bevy_solari's virtual reflection points in
+// resolve_dlss_rr_textures.wesl), Godot b130438's reflection hits
+// (effects/screen_space_reflection.glsl) and Filament ef1a133's
+// (surface_light_reflections.fs, ssrReprojection) and TAA history
+// (antiAliasing/taa/taa.mat) do; Wicked 4323a33's own velocity
+// (visibility_velocityCS.hlsl) keeps only a positive previous w, as
+// gbuffer_encode_motion does.
+fn temporal_previous_clip(view:TemporalView,uv:vec2<f32>,depth:f32)->vec4<f32> {
+ let screen=vec2(uv.x*2.-1.,1.-uv.y*2.);
+ return view.reprojection*vec4(screen,depth,1.);
+}
+fn temporal_reprojection_uv(view:TemporalView,uv:vec2<f32>,depth:f32)->vec2<f32> {
+ let previous=temporal_previous_clip(view,uv,depth);
+ if previous.w<=0. {
+  return vec2(-1.);
+ }
+ return previous.xy/previous.w*vec2(.5,-.5)+vec2(.5);
+}
+// Both depths belong to the previous camera: `depth` the receiver's view
+// depth from it in metres, `history` the device depth it stored. Comparing
+// current-camera depth instead rejects a static plane when the camera moves
+// toward it.
+fn temporal_disocclusion(view:TemporalView,depth:f32,history:f32)->f32 {
+ let previous=linear_depth(view.previous_near,history);
+ return exp(-abs(previous-depth)/depth*DISOCCLUSION_DEPTH_WEIGHT);
+}
+fn temporal_history_depth_texel(view:TemporalView,q:vec2<i32>)->f32 {
+ let last=vec2<i32>(view.size.xy)-vec2(1);
+ return textureLoad(temporal_depth_history,clamp(q,vec2(0),last),0).x;
+}
+// Evaluates depth disocclusion at history UV `uv` by reading the previous
+// frame's jittered depth grid at `uv + view.jitter_delta`. When jitter
+// changed between frames, reversed-Z device depth is affine in screen UV
+// across any perspective plane, so bilinear interpolation over four
+// continuous receiver taps (no depth cliff > 2x across one texel) matches a
+// sloped plane across sub-texel jitter without shifting the radiance history
+// off the unjittered grid (D-115); unjittered frames and silhouette/cliff
+// texels use the exact nearest tap.
+fn temporal_history_disocclusion(view:TemporalView,uv:vec2<f32>,depth:f32)->f32 {
+ let depth_uv=uv+view.jitter_delta;
+ if all(view.jitter_delta==vec2(0.)) {
+  let q=vec2<i32>(floor(depth_uv*view.size.xy));
+  return temporal_disocclusion(view,depth,temporal_history_depth_texel(view,q));
+ }
+ let pos=depth_uv*view.size.xy-vec2(.5);
+ let base=vec2<i32>(floor(pos));
+ let f=pos-floor(pos);
+ let d00=temporal_history_depth_texel(view,base);
+ let d10=temporal_history_depth_texel(view,base+vec2(1,0));
+ let d01=temporal_history_depth_texel(view,base+vec2(0,1));
+ let d11=temporal_history_depth_texel(view,base+vec2(1,1));
+ let near_x0=select(d00,d10,f.x>=.5);
+ let near_x1=select(d01,d11,f.x>=.5);
+ let nearest=select(near_x0,near_x1,f.y>=.5);
+ var weight=temporal_disocclusion(view,depth,nearest);
+ let min_d=min(min(d00,d10),min(d01,d11));
+ let max_d=max(max(d00,d10),max(d01,d11));
+ if min_d>0. && max_d<=min_d*2. {
+  let interp=mix(mix(d00,d10,f.x),mix(d01,d11,f.x),f.y);
+  weight=max(weight,temporal_disocclusion(view,depth,interp));
+ }
+ return weight;
+}
+// A history colour, the disocclusion weight where it was read (0 when
+// disoccluded) and its UV.
+struct TemporalHistory { color:vec4<f32>, disocclusion:f32, uv:vec2<f32> }
+// The history at `previous_uv`, whose colour `sampled` the caller has read
+// there.
+fn temporal_previous_color(view:TemporalView,previous_uv:vec2<f32>,sampled:vec4<f32>,depth:f32)->TemporalHistory {
+ var uv=previous_uv;
+ var color=sampled;
+ var disocclusion=temporal_history_disocclusion(view,uv,depth);
+ if disocclusion>DISOCCLUSION_THRESHOLD {
+  return TemporalHistory(color,disocclusion,uv);
+ }
+ // Find the closest sample in the vicinity if a disocclusion is not certain,
+ // offsetting each candidate from the best one so far.
+ if disocclusion<DISOCCLUSION_THRESHOLD {
+  let texel=view.size.zw;
+  for(var y=-1;y<=1;y++) {
+   for(var x=-1;x<=1;x++) {
+    if x==0 && y==0 {
+     continue;
+    }
+    let candidate=uv+vec2<f32>(vec2(x,y))*texel;
+    let weight=temporal_history_disocclusion(view,candidate,depth);
+    if weight>disocclusion {
+     disocclusion=weight;
+     uv=candidate;
+    }
+   }
+  }
+  color=textureSampleLevel(temporal_history,linear_sampler,uv,0.);
+ }
+ // Bilinear interpolation on fallback, near edges.
+ if disocclusion<DISOCCLUSION_THRESHOLD {
+  let f=fract(uv*view.size.xy+vec2(.5));
+  let weights=array((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+  let base=vec2<i32>(floor(view.size.xy*uv-vec2(.5)));
+  let offsets=array(vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,1));
+  var color_sum=vec4(0.);
+  var depth_sum=0.;
+  var weight_sum=0.;
+  for(var i=0;i<4;i++) {
+   let q=clamp(base+offsets[i],vec2(0),vec2<i32>(view.size.xy)-vec2(1));
+   color_sum+=weights[i]*textureLoad(temporal_history,q,0);
+   depth_sum+=weights[i]*textureLoad(temporal_depth_history,q,0).x;
+   weight_sum+=weights[i];
+  }
+  color=color_sum/max(weight_sum,.00001);
+  disocclusion=temporal_disocclusion(view,depth,depth_sum/max(weight_sum,.00001));
+ }
+ if disocclusion<DISOCCLUSION_THRESHOLD {
+  disocclusion=0.;
+ }
+ return TemporalHistory(color,disocclusion,uv);
+}
+// Accumulates `current`, the colour at traced pixel `p` whose receiver is at
+// device depth `depth` and moved by the G-buffer's `motion` (gbuffer.wgsl:
+// xy current minus previous UV, z previous minus current view depth, w above
+// 0 where that depth motion is valid), over the history the better of its
+// two reprojections finds. The result is not yet clamped to zero; its
+// disocclusion and UV are the history's.
+fn temporal_accumulate(view:TemporalView,p:vec2<i32>,current:vec4<f32>,motion:vec4<f32>,reprojection_depth:f32,depth:f32)->TemporalHistory {
+ // Welford's online algorithm over the 3x3 neighbourhood.
+ var m1=vec4(0.);
+ var m2=vec4(0.);
+ for(var x=-1;x<=1;x++) {
+  for(var y=-1;y<=1;y++) {
+   let q=clamp(p+vec2(x,y),vec2(0),vec2<i32>(view.size.xy)-vec2(1));
+   let sample=textureLoad(temporal_current,q,0);
+   m1+=sample;
+   m2+=sample*sample;
+  }
+ }
+ let mean=m1/9.;
+ let stddev=sqrt(max(m2/9.-mean*mean,vec4(0.)));
+ // Secondary reprojection based on ray lengths (SEED DD18, slide 45).
+ let uv=(vec2<f32>(p)+.5)*view.size.zw;
+ // The receiver's view depth from the previous camera: its depth now and
+ // the depth motion its geometry rasterized. Reprojecting its current point
+ // through the previous camera instead holds only for a surface at rest:
+ // one the camera follows keeps its depth while that point recedes by the
+ // camera's travel, and fails the test below once a frame's travel exceeds
+ // a tenth of its depth. A surface on or behind the previous camera
+ // (no valid depth motion) or nearer than its near plane supplied no
+ // history.
+ let previous_depth=linear_depth(view.near,depth)+motion.z;
+ if motion.w<=0. || previous_depth<=view.previous_near {
+  return TemporalHistory(current,0.,vec2(-1.));
+ }
+ // SGL3D motion (current minus previous), negated into Wicked's velocity.
+ let by_velocity=uv-motion.xy;
+ let by_hit=temporal_reprojection_uv(view,uv,reprojection_depth);
+ let velocity_inside=temporal_saturated(by_velocity);
+ let hit_inside=temporal_saturated(by_hit);
+ if !velocity_inside && !hit_inside {
+  return TemporalHistory(current,0.,vec2(-1.));
+ }
+ let color_velocity=textureSampleLevel(temporal_history,linear_sampler,by_velocity,0.);
+ let color_hit=textureSampleLevel(temporal_history,linear_sampler,by_hit,0.);
+ let distance_velocity=abs(luminance(color_velocity.rgb)-luminance(mean.rgb));
+ let distance_hit=abs(luminance(color_hit.rgb)-luminance(mean.rgb));
+ // A clamp-to-edge colour outside the viewport is no history candidate,
+ // even when its luminance fits better (as Crystal's DFX-57 selection).
+ let use_velocity=!hit_inside || (velocity_inside && distance_velocity<distance_hit);
+ let previous=temporal_previous_color(view,select(by_hit,by_velocity,use_velocity),select(color_hit,color_velocity,use_velocity),previous_depth);
+ var result=current;
+ if previous.disocclusion>DISOCCLUSION_THRESHOLD && temporal_saturated(previous.uv) {
+  // Colour box clamp.
+  let history=clamp(previous.color,mean-TEMPORAL_SCALE*stddev,mean+TEMPORAL_SCALE*stddev);
+  result=mix(current,history,TEMPORAL_RESPONSE);
+ }
+ return TemporalHistory(result,previous.disocclusion,previous.uv);
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_inputs.wgsl
+priv const STAGE_GODOT_REFLECTIONS_INPUTS: str = r#"// SGL3D's surface (the Surface contract, specs/sgl3d-architecture.md: the
+// receiver layer where a receiver is nearer than the opaque surface, else the
+// G-buffer) as the inputs of Godot's screen-space reflections (velvet.rs), at
+// full resolution: Godot's normal-roughness buffer (view-space normal packed
+// x0.5+0.5, perceptual roughness) and, traced at full size, its reversed-Z
+// depth buffer as the hierarchy's first level (inputs_full). Traced at half
+// size the hierarchy starts at the downsample, which reads the surface depth
+// itself, as the resolve does, so inputs_half writes no copy of it.
+@group(0) @binding(0) var stable_normal:texture_2d<f32>;
+@group(0) @binding(1) var stable_material:texture_2d<f32>;
+@group(0) @binding(2) var stable_f0:texture_2d<f32>;
+@group(0) @binding(3) var surface_depth:texture_depth_2d;
+// SGL3D's view matrix.
+@group(0) @binding(4) var<uniform> view:mat4x4<f32>;
+@group(0) @binding(5) var normal_roughness:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(6) var depth:texture_storage_2d<r32float,write>;
+@group(0) @binding(7) var opaque_depth:texture_depth_2d;
+@group(0) @binding(8) var surface_receivers:texture_2d<f32>;
+// The planar coverage mask (planar_coverage.wgsl): where a planar
+// reflector's surface is the surface, its reflection is the reflector's
+// picture, which the planar method writes over Velvet's result.
+@group(0) @binding(9) var reflector_coverage:texture_2d<f32>;
+
+// Writes pixel `p`'s normal-roughness and returns its surface depth.
+fn write_normal_roughness(p:vec2<i32>)->f32 {
+ let d=textureLoad(surface_depth,p,0);
+ // The traced lobe's normal and perceptual roughness; an unlit surface's 1
+ // is never traced.
+ let lobe=gbuffer_surface_lobe(d,textureLoad(opaque_depth,p,0),textureLoad(surface_receivers,p,0),textureLoad(stable_normal,p,0),textureLoad(stable_material,p,0),textureLoad(stable_f0,p,0));
+ let normal_view=normalize((view*vec4(lobe.normal,0.)).xyz);
+ // A planar reflector's surface is not traced either: it takes that
+ // roughness.
+ let roughness=select(lobe.roughness,1.,planar_coverage_place(reflector_coverage,p)!=0u);
+ textureStore(normal_roughness,p,vec4(normal_view*.5+.5,roughness));
+ return d;
+}
+@compute @workgroup_size(8,8) fn inputs_full(@builtin(global_invocation_id) id:vec3<u32>) {
+ if any(id.xy>=textureDimensions(normal_roughness)) {
+  return;
+ }
+ let p=vec2<i32>(id.xy);
+ // Infinite reversed-Z: the sky is 0, as Godot's reversed-Z background.
+ textureStore(depth,p,vec4(write_normal_roughness(p),0.,0.,0.));
+}
+@compute @workgroup_size(8,8) fn inputs_half(@builtin(global_invocation_id) id:vec3<u32>) {
+ if any(id.xy>=textureDimensions(normal_roughness)) {
+  return;
+ }
+ write_normal_roughness(vec2<i32>(id.xy));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_cutoff.wgsl
+priv const STAGE_GODOT_REFLECTIONS_CUTOFF: str = r#"// Velvet uses DiligentFX Hydrogent's perceptual limit (see velvet.rs).
+// Selection, trace, temporal pass and resolve read it here. Composition and
+// mip allocation use the Rust twin, velvet::ROUGHNESS_CUTOFF.
+const ROUGHNESS_CUTOFF: f32 = 0.4;
+"#
+
+// stages/reflections/velvet/godot_reflections_tone_map.wgsl
+priv const STAGE_GODOT_REFLECTIONS_TONE_MAP: str = r#"// The tone map of Godot Engine's screen-space reflections: WGSL port of the
+// trace's "Tone map the SSR color to have smoother roughness filtering across
+// samples with varying luminance" in
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection.glsl
+// and of its inverse in screen_space_reflection_resolve.glsl and
+// forward_clustered/scene_forward_clustered.glsl
+// (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). It is the encoding Velvet's hits are accumulated,
+// filtered and sampled in, from the trace to the resolve: a hit's
+// premultiplied radiance divided by 1 + its luminance. A linear average of
+// values so encoded, decoded by dividing by 1 less the average's luminance,
+// is the average weighted by w = 1 / (1 + luminance) each (Karis, "Tone
+// mapping", 2013): an encoded luminance is 1 - w, and the average's 1 less
+// the mean w.
+// Modified: translated to WGSL and kept in one module, which the trace, the
+// roughness filter and the resolve share; the confidence is encoded with the
+// radiance; the inverse's weight (ssr_tone_map_weight); the resolved
+// radiance is held to binary16's range.
+// The confidence (D-120): Godot encodes the radiance alone and averages the
+// confidence beside it unweighted. Wherever hits and misses are averaged
+// (the roughness filter's mips, the mip chain's bilinear taps, the temporal
+// accumulation), its decoded radiance is the weighted sum over the weights
+// of all samples, a miss's being 1, while its confidence is the plain share
+// of hits: hits of luminance L beside as many misses decode to L / (2 + L)
+// at confidence 1/2, a radiance of 2 L / (2 + L) where the hits' is L, which
+// darkens the edge of every blurred reflection. Encoded with the radiance,
+// the confidence decodes by the same weights, and the two keep the ratio of
+// a weighted mean of the hits' own radiance.
+
+const SSR_LUMINANCE_WEIGHTS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+// Binary16's largest finite value, which the resolved radiance is stored in,
+// and its step below 1, which the encoded luminance is stored to.
+const SSR_RADIANCE_MAX: f32 = 65504.0;
+const SSR_LUMINANCE_STEP: f32 = 1.0 / 2048.0;
+
+// A hit's premultiplied radiance (rgb) and confidence (a), encoded.
+fn ssr_tone_map(color: vec4<f32>) -> vec4<f32> {
+	return color / (1.0 + dot(color.rgb, SSR_LUMINANCE_WEIGHTS));
+}
+
+// The mean weight of the samples averaged into `encoded`: 1 less its
+// luminance, which RGBA16F stores to one step below 1, so the difference is
+// the weight to within that step, the whole weight of a sample 2048 times
+// white. (Godot's inverse divides by that difference, which halves or
+// doubles such a sample from one value to the next and gives infinity where
+// the luminance rounds to 1, #322.) The encoded confidence bounds the weight
+// from below, since no confidence exceeds 1, is stored to binary16's
+// relative precision, and is the weight itself where every sample is a full
+// hit. So the weight is taken as the least the stored luminance allows, and
+// no less than the confidence: exact where the samples are full hits however
+// bright, within a step of the weight elsewhere (0.1% where half of them
+// miss), and never so small that the decoded confidence exceeds 1 or the
+// decoded radiance the hits' own. Where the weight is under a step and the
+// samples are partial hits, their confidence decodes towards 1. The floor
+// keeps a value no encoding gives finite.
+fn ssr_tone_map_weight(encoded: vec4<f32>) -> f32 {
+	let by_luminance = 1.0 - dot(encoded.rgb, SSR_LUMINANCE_WEIGHTS) - SSR_LUMINANCE_STEP;
+	return max(max(by_luminance, encoded.a), 1.0 / SSR_RADIANCE_MAX);
+}
+
+// The confidence `encoded` holds.
+fn ssr_confidence(encoded: vec4<f32>) -> f32 {
+	return encoded.a / ssr_tone_map_weight(encoded);
+}
+
+// The premultiplied radiance and confidence `encoded` holds, the radiance
+// within binary16's range.
+fn ssr_inverse_tone_map(encoded: vec4<f32>) -> vec4<f32> {
+	let color = encoded / ssr_tone_map_weight(encoded);
+	return vec4<f32>(min(color.rgb, vec3<f32>(SSR_RADIANCE_MAX)), color.a);
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_downsample.wgsl
+priv const STAGE_GODOT_REFLECTIONS_DOWNSAMPLE: str = r#"// WGSL port of Godot Engine's
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_downsample.glsl
+// (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). Modified: translated to WGSL; the odd-size shader
+// variants are branches on the source size; the source depth is SGL3D's
+// surface depth itself (infinite reversed-Z, the sky 0, as Godot's), with no
+// copy of it between; the normal-roughness buffer is RGBA16F; SGL3D's motion (screen motion, depth motion and its validity) is
+// copied from the same pixel as the depth and normal-roughness, for the
+// temporal pass. Select a traceable pixel where possible (Crystal, DFX-58),
+// independently of the conservative nearest depth the hierarchy needs.
+
+@group(0) @binding(0) var source_depth: texture_depth_2d;
+@group(0) @binding(1) var source_normal_roughness: texture_2d<f32>;
+@group(0) @binding(2) var dest_depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var dest_normal_roughness: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var source_motion: texture_2d<f32>;
+@group(0) @binding(5) var dest_motion: texture_storage_2d<rgba16float, write>;
+
+@group(0) @binding(6) var dest_receiver_depth: texture_storage_2d<r32float, write>;
+
+// Even dimensions use 2 samples, odd dimensions cover the overlapping
+// third texel of Godot's downsample. A one-pixel axis has only one sample.
+const MAX_EXTENT: i32 = 3;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+	let pixel_pos = vec2<i32>(global_id.xy);
+	if (any(pixel_pos >= vec2<i32>(textureDimensions(dest_depth)))) {
+		return;
+	}
+
+	let size = vec2<i32>(textureDimensions(source_depth));
+	let extent = min(size, vec2<i32>(2) + size % vec2<i32>(2));
+	var winner = pixel_pos * 2;
+	var receiver_depth = 0.0;
+	var normal_roughness = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+	var blocker_depth = 0.0;
+	var eligible = false;
+	for (var y = 0; y < MAX_EXTENT; y++) {
+		if (y >= extent.y) { break; }
+		for (var x = 0; x < MAX_EXTENT; x++) {
+			if (x >= extent.x) { break; }
+			let p = pixel_pos * 2 + vec2<i32>(x, y);
+			let depth = textureLoad(source_depth, p, 0);
+			blocker_depth = max(blocker_depth, depth);
+			if (depth == 0.0 || (eligible && depth <= receiver_depth)) { continue; }
+			let surface = textureLoad(source_normal_roughness, p, 0);
+			let traceable = surface.w < ROUGHNESS_CUTOFF;
+			if (traceable || (!eligible && depth > receiver_depth)) {
+				winner = p;
+				receiver_depth = depth;
+				normal_roughness = surface;
+				eligible = traceable;
+			}
+		}
+	}
+	textureStore(dest_depth, pixel_pos, vec4<f32>(blocker_depth));
+	textureStore(dest_receiver_depth, pixel_pos, vec4<f32>(receiver_depth));
+	textureStore(dest_normal_roughness, pixel_pos, normal_roughness);
+	textureStore(dest_motion, pixel_pos, textureLoad(source_motion, winner, 0));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_hiz.wgsl
+priv const STAGE_GODOT_REFLECTIONS_HIZ: str = r#"// WGSL port of Godot Engine's
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_hiz.glsl
+// (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). Modified: translated to WGSL; the odd-size shader
+// variants are branches on the source size.
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var dest: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+	let pixel_pos = vec2<i32>(global_id.xy);
+	let screen_size = vec2<i32>(textureDimensions(dest));
+
+	if (any(pixel_pos >= screen_size)) {
+		return;
+	}
+
+	let parent_size = textureDimensions(source);
+	let odd_width = (parent_size.x % 2u) != 0u;
+	let odd_height = (parent_size.y % 2u) != 0u;
+
+	var depth = textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 0), 0).x;
+	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 0), 0).x);
+	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 1), 0).x);
+	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 1), 0).x);
+
+	if (odd_width) {
+		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 0), 0).x);
+		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 1), 0).x);
+	}
+
+	if (odd_height) {
+		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 2), 0).x);
+		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 2), 0).x);
+	}
+
+	if (odd_width && odd_height) {
+		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 2), 0).x);
+	}
+
+	textureStore(dest, pixel_pos, vec4<f32>(depth, 0.0, 0.0, 0.0));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_trace.wgsl
+priv const STAGE_GODOT_REFLECTIONS_TRACE: str = r#"// WGSL port of Godot Engine's
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection.glsl
+// (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). Modified: translated to WGSL for one view (no
+// multiview); push constants are a uniform; the normal-roughness buffer holds
+// perceptual roughness directly, without Godot's dynamic-object encoding; the
+// mip level is stored in R32F; source_last_frame is this frame's radiance, so
+// the host's reprojection is the identity. Godot's near-origin normal rejection
+// is retained. Godot validates a ray that runs out of steps before confirming
+// a hit at the finest level by its endpoint's depth proximity, which accepts
+// unfinished endpoints beside a surface; here such a ray is a miss, as AR-12
+// (specs/sgl3d-architecture.md) requires and Crystal does (sgl-post-fx
+// PROVENANCE.md, DFX-38).
+// Missing depth derivatives fall back to the receiver's stored normal, the
+// normal source used by AMD SSSR (ffx-sssr/ffx_sssr.h, revision
+// 34dcacd1feefcfab2855b82e76c7d711f2020a75). Exact zero-depth-gradient rays
+// are rejected because this Godot/Supnik Z-parameterization cannot represent them.
+// SGL3D also writes the post-projection depth of each receiver's reflected
+// point, the input of godot_reflections_temporal.wgsl's hit reprojection.
+// Radiance above binary16's range (+infinity) reads as its largest finite
+// value, as FSR's PrepareRgb clamps its input, so the tone map makes no
+// inf / inf (#464). The tone map encodes the confidence with the radiance
+// (godot_reflections_tone_map.wgsl, D-120). A ray that crosses less than
+// SCREEN_TRAVEL_MIN of the screen is a miss before the traversal divides by
+// its travel, which Godot's does unguarded.
+
+// The most steps a trace takes, the top of Godot's `ssr_max_steps` range
+// (scene/resources/environment.cpp at the revision above), so a trace ends
+// whatever its parameters say.
+const MOST_STEPS: i32 = 512;
+
+// The least a ray travels across the screen (in UV, per unit of device
+// depth) to be traced. The traversal steps by a ray's depth, so a ray that
+// keeps its screen position (a surface that faces the eye and reflects
+// straight back along its own view ray: a mirror square to an orthographic
+// view, or to the optical axis of a perspective one) has no screen edge to
+// stop at: t_max and the first step are x / 0, and the hit position, ray
+// length and mip level 0 * infinity. Device depth spans 1, so a ray under
+// this travels under a millionth of the screen from end to end, within its
+// own pixel at any render size, where the depth buffer holds nothing but
+// its receiver.
+const SCREEN_TRAVEL_MIN: f32 = 0.000001;
+
+@group(0) @binding(0) var source_last_frame: texture_2d<f32>;
+@group(0) @binding(1) var source_hiz: texture_2d<f32>;
+@group(0) @binding(2) var source_normal_roughness: texture_2d<f32>;
+@group(0) @binding(3) var output_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var output_mip_level: texture_storage_2d<r32float, write>;
+@group(0) @binding(8) var output_reprojection: texture_storage_2d<r32float, write>;
+
+// The half-resolution receiver may lie behind another sample in the
+// same block. Ray traversal still sees the closest blocker in source_hiz.
+@group(0) @binding(9) var receiver_depth: texture_2d<f32>;
+
+struct SceneData {
+	projection: mat4x4<f32>,
+	inv_projection: mat4x4<f32>,
+	reprojection: mat4x4<f32>,
+	eye_offset: vec4<f32>,
+}
+@group(0) @binding(5) var<uniform> scene_data: SceneData;
+
+struct Params {
+	screen_size: vec2<i32>,
+	mipmaps: i32,
+	num_steps: i32,
+	distance_fade: f32,
+	curve_fade_in: f32,
+	depth_tolerance: f32,
+	orthogonal: u32,
+}
+@group(0) @binding(6) var<uniform> params: Params;
+@group(0) @binding(7) var linear_sampler: sampler;
+
+fn compute_cell_count(level: i32) -> vec2<f32> {
+	let cell_count_x = max(1, params.screen_size.x >> u32(level));
+	let cell_count_y = max(1, params.screen_size.y >> u32(level));
+	return vec2<f32>(f32(cell_count_x), f32(cell_count_y));
+}
+
+// SGL3D: the inverse projection's z and w rows alone, which Godot's whole
+// product at x = y = 0 reduces to.
+fn linearize_depth(depth: f32) -> f32 {
+	let m = scene_data.inv_projection;
+	return (m[2].z * depth + m[3].z) / (m[2].w * depth + m[3].w);
+}
+
+fn compute_view_pos(screen_pos: vec3<f32>) -> vec3<f32> {
+	var pos: vec4<f32>;
+	pos = vec4<f32>(screen_pos.xy * 2.0 - 1.0, screen_pos.z, 1.0);
+	pos = scene_data.inv_projection * pos;
+	return pos.xyz / pos.w;
+}
+
+fn compute_screen_pos(pos: vec3<f32>) -> vec3<f32> {
+	var screen_pos = scene_data.projection * vec4<f32>(pos, 1.0);
+	screen_pos = vec4<f32>(screen_pos.xyz / screen_pos.w, screen_pos.w);
+	return vec3<f32>(screen_pos.xy * 0.5 + 0.5, screen_pos.z);
+}
+
+// SGL3D: a neighbour off the screen has no depth, 0 like sky. Godot relies on
+// Vulkan's robust image access returning 0 for it; on Metal and Vulkan without
+// robust access wgpu restricts an out-of-bounds load to the last texel, a
+// negative coordinate too (compared as unsigned). That fakes a neighbour at
+// the right or bottom edge's own depth, or at the opposite edge's depth.
+fn neighbour_depth(pos: vec2<i32>) -> f32 {
+	if (any(pos < vec2<i32>(0)) || any(pos >= params.screen_size)) {
+		return 0.0;
+	}
+	return textureLoad(receiver_depth, pos, 0).x;
+}
+
+// https://habr.com/ru/articles/744336/
+fn compute_geometric_normal(pixel_pos: vec2<i32>, depth_c: f32, view_c: vec3<f32>, pixel_offset: f32) -> vec3<f32> {
+	let H = vec4<f32>(
+			neighbour_depth(pixel_pos + vec2<i32>(-1, 0)),
+			neighbour_depth(pixel_pos + vec2<i32>(-2, 0)),
+			neighbour_depth(pixel_pos + vec2<i32>(1, 0)),
+			neighbour_depth(pixel_pos + vec2<i32>(2, 0)));
+
+	let V = vec4<f32>(
+			neighbour_depth(pixel_pos + vec2<i32>(0, -1)),
+			neighbour_depth(pixel_pos + vec2<i32>(0, -2)),
+			neighbour_depth(pixel_pos + vec2<i32>(0, 1)),
+			neighbour_depth(pixel_pos + vec2<i32>(0, 2)));
+
+	let he = abs((2.0 * H.xz - H.yw) - depth_c);
+	let ve = abs((2.0 * V.xz - V.yw) - depth_c);
+
+	// Sky has no finite view position with infinite reversed-Z. A derivative
+	// needs a geometry sample on each axis; otherwise use the receiver normal
+	// rather than reconstructing a surface from infinity.
+	if ((H.x == 0.0 && H.z == 0.0) || (V.x == 0.0 && V.z == 0.0)) {
+		return textureLoad(source_normal_roughness, pixel_pos, 0).xyz * 2.0 - 1.0;
+	}
+	let h_sign = select(1, -1, H.x != 0.0 && (H.z == 0.0 || he.x < he.y));
+	let v_sign = select(1, -1, V.x != 0.0 && (V.z == 0.0 || ve.x < ve.y));
+
+	let screen_size = vec2<f32>(params.screen_size);
+	let view_h = compute_view_pos(vec3<f32>((vec2<f32>(pixel_pos) + vec2<f32>(f32(h_sign), 0.0) + pixel_offset) / screen_size, H[1 + h_sign]));
+	let view_v = compute_view_pos(vec3<f32>((vec2<f32>(pixel_pos) + vec2<f32>(0.0, f32(v_sign)) + pixel_offset) / screen_size, V[1 + v_sign]));
+
+	let h_der = f32(h_sign) * (view_h - view_c);
+	let v_der = f32(v_sign) * (view_v - view_c);
+
+	let geometric_normal = cross(v_der, h_der);
+	if (dot(geometric_normal, geometric_normal) == 0.0) {
+		return textureLoad(source_normal_roughness, pixel_pos, 0).xyz * 2.0 - 1.0;
+	}
+	return geometric_normal;
+}
+
+const M_PI = 3.14159265359;
+
+// SGL3D: the point `distance` beyond the receiver along its normalised view
+// ray (AMD's reflection denoiser, reflection_reprojection.wgsl).
+fn reflected_depth(receiver: vec3<f32>, distance: f32) -> f32 {
+	let clip = scene_data.projection * vec4<f32>(receiver, 1.0);
+	return reflection_virtual_depth(clip.z / clip.w, length(receiver), distance);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+	let pixel_pos = vec2<i32>(global_id.xy);
+
+	if (any(pixel_pos >= params.screen_size)) {
+		return;
+	}
+
+	let screen_size = vec2<f32>(params.screen_size);
+	var color = vec4<f32>(0.0);
+	var mip_level = 0.0;
+	var reprojection = 0.0;
+
+	var screen_pos: vec3<f32>;
+	screen_pos = vec3<f32>((vec2<f32>(pixel_pos) + 0.5) / screen_size, textureLoad(receiver_depth, pixel_pos, 0).x);
+
+	let should_trace = screen_pos.z != 0.0;
+	if (should_trace) {
+		var pos = compute_view_pos(screen_pos);
+		let receiver_pos = pos;
+
+		let normal_roughness = textureLoad(source_normal_roughness, pixel_pos, 0);
+		let normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
+		// SGL3D: perceptual roughness as stored (Godot decodes its dynamic-object
+		// flag and 127/255 scale here).
+		let roughness = normal_roughness.w;
+
+		// A broad lobe retains the filtered environment and probe light.
+		if (roughness >= ROUGHNESS_CUTOFF) {
+			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_mip_level, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_reprojection, pixel_pos, vec4<f32>(0.0));
+			return;
+		}
+
+		let geom_normal = normalize(compute_geometric_normal(pixel_pos, screen_pos.z, pos, 0.5));
+
+		// Add a small bias towards the geometry normal to prevent self intersections.
+		pos += geom_normal * (1.0 - pow(clamp(dot(normal, geom_normal), 0.0, 1.0), 8.0));
+		screen_pos = compute_screen_pos(pos);
+
+		let view_dir = select(normalize(pos + scene_data.eye_offset.xyz), vec3<f32>(0.0, 0.0, -1.0), params.orthogonal != 0u);
+		var ray_dir = normalize(reflect(view_dir, normal));
+
+		// Check if the ray is immediately intersecting with itself. If so, bounce!
+		if (dot(ray_dir, geom_normal) < 0.0) {
+			ray_dir = normalize(reflect(ray_dir, geom_normal));
+		}
+
+		var end_pos = pos + ray_dir;
+
+		// Clip to near plane. Add a small bias so we don't go to infinity.
+		if (end_pos.z > 0.0) {
+			end_pos -= ray_dir / ray_dir.z * (end_pos.z + 0.00001);
+		}
+
+		let screen_end_pos = compute_screen_pos(end_pos);
+
+		// Normalize Z to -1.0 or +1.0 and do parametric T tracing as suggested here:
+		// https://hacksoflife.blogspot.com/2020/10/a-tip-for-hiz-ssr-parametric-t-tracing.html
+		var screen_ray_dir = screen_end_pos - screen_pos;
+		// No depth-plane parameter exists for a ray parallel to those planes.
+		// Leave this ray to probe/sky fallback; do not perturb its direction.
+		if (screen_ray_dir.z == 0.0) {
+			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_mip_level, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_reprojection, pixel_pos, vec4<f32>(reflected_depth(receiver_pos, 0.0)));
+			return;
+		}
+		screen_ray_dir /= abs(screen_ray_dir.z);
+		// SGL3D: a ray that stays in its receiver's pixel meets only its
+		// receiver, a miss with no length to blur over (SCREEN_TRAVEL_MIN).
+		if (dot(screen_ray_dir.xy, screen_ray_dir.xy) < SCREEN_TRAVEL_MIN * SCREEN_TRAVEL_MIN) {
+			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_mip_level, pixel_pos, vec4<f32>(0.0));
+			textureStore(output_reprojection, pixel_pos, vec4<f32>(reflected_depth(receiver_pos, 0.0)));
+			return;
+		}
+
+		let facing_camera = screen_ray_dir.z >= 0.0;
+
+		// Find the screen edge point where we will stop tracing.
+		let t0 = (vec2<f32>(0.0) - screen_pos.xy) / screen_ray_dir.xy;
+		let t1 = (vec2<f32>(1.0) - screen_pos.xy) / screen_ray_dir.xy;
+		let t2 = max(t0, t1);
+		let t_max = min(t2.x, t2.y);
+
+		let cell_step = vec2<f32>(select(1.0, -1.0, screen_ray_dir.x < 0.0), select(1.0, -1.0, screen_ray_dir.y < 0.0));
+
+		var cur_level = 0;
+		var cur_iteration = min(params.num_steps, MOST_STEPS);
+		// SGL3D: the hierarchy keeps every level, the roughness filter's
+		// chain only those the mip level reaches (params.mipmaps).
+		let hiz_levels = i32(textureNumLevels(source_hiz));
+
+		// Advance the start point to the closest next cell to prevent immediate self intersection.
+		var t: f32;
+		{
+			let cell_index = floor(screen_pos.xy * screen_size);
+			let new_cell_index = cell_index + clamp(cell_step, vec2<f32>(0.0), vec2<f32>(1.0));
+			let new_cell_pos = (new_cell_index / screen_size) + cell_step * 0.000001;
+			let pos_t = (new_cell_pos - screen_pos.xy) / screen_ray_dir.xy;
+			let edge_t = min(pos_t.x, pos_t.y);
+
+			t = edge_t;
+		}
+
+		while (cur_level >= 0 && cur_iteration > 0 && t < t_max) {
+			let cur_screen_pos = screen_pos + screen_ray_dir * t;
+
+			let cell_count = compute_cell_count(cur_level);
+			let cell_index = floor(cur_screen_pos.xy * cell_count);
+			let cell_depth = textureLoad(source_hiz, vec2<i32>(cell_index), cur_level).x;
+			let depth_t = (cell_depth - screen_pos.z) * screen_ray_dir.z; // Z is either -1.0 or 1.0 so we don't need to do a divide.
+
+			let new_cell_index = cell_index + clamp(cell_step, vec2<f32>(0.0), vec2<f32>(1.0));
+			let new_cell_pos = (new_cell_index / cell_count) + cell_step * 0.000001;
+			let pos_t = (new_cell_pos - screen_pos.xy) / screen_ray_dir.xy;
+			let edge_t = min(pos_t.x, pos_t.y);
+
+			var hit = select(depth_t <= edge_t, t <= depth_t, facing_camera);
+			var mip_offset = select(1, -1, hit);
+
+			if (cur_level == 0) {
+				let z0 = linearize_depth(cell_depth);
+				let z1 = linearize_depth(cur_screen_pos.z);
+
+				if ((z0 - z1) > params.depth_tolerance) {
+					hit = false;
+					mip_offset = 0; // Keep the mip index the same to prevent it from decreasing and increasing in repeat.
+				}
+			}
+
+			if (hit) {
+				if (!facing_camera) {
+					t = max(t, depth_t);
+				}
+			} else {
+				t = edge_t;
+			}
+
+			cur_level = min(cur_level + mip_offset, hiz_levels - 1);
+			cur_iteration -= 1;
+		}
+
+		let cur_screen_pos = screen_pos + screen_ray_dir * t;
+
+		var reprojected_pos: vec4<f32>;
+		reprojected_pos = vec4<f32>(cur_screen_pos.xy * 2.0 - 1.0, cur_screen_pos.z, 1.0);
+		reprojected_pos = scene_data.reprojection * reprojected_pos;
+		reprojected_pos = vec4<f32>(reprojected_pos.xy / reprojected_pos.w * 0.5 + 0.5, reprojected_pos.zw);
+
+		// Instead of hard rejecting samples, write sample validity to the alpha channel.
+		// This allows invalid samples to write mip levels to let valid samples have smoother roughness transitions.
+		var validity = 1.0;
+
+		// Hit validation logic is referenced from here:
+		// https://github.com/GPUOpen-Effects/FidelityFX-SSSR/blob/master/ffx-sssr/ffx_sssr.h
+
+		let cur_pixel_pos = vec2<i32>(cur_screen_pos.xy * screen_size);
+
+		let hit_depth = textureLoad(source_hiz, cur_pixel_pos, 0).x;
+		// SGL3D: a hit is confirmed only by descending below the finest level;
+		// a trace that ran out of steps first is a miss.
+		if (cur_level >= 0 || t >= t_max || hit_depth == 0.0) {
+			validity = 0.0;
+		}
+
+		// Preserve Godot's near-origin self-intersection test. Shading normals can
+		// face along a grazing ray even when it hits visible target geometry.
+		// Only test a hit against its own normal. A nearer rough blocker
+		// can occupy the same block as a different glossy receiver.
+		if (all(abs(screen_ray_dir.xy * t) < 2.0 / screen_size) &&
+				hit_depth == textureLoad(receiver_depth, cur_pixel_pos, 0).x) {
+			let hit_normal = textureLoad(source_normal_roughness, cur_pixel_pos, 0).xyz * 2.0 - 1.0;
+			if (dot(ray_dir, hit_normal) >= 0.0) {
+				validity = 0.0;
+			}
+		}
+
+		let cur_pos = compute_view_pos(cur_screen_pos);
+		let hit_pos = compute_view_pos(vec3<f32>(cur_screen_pos.xy, hit_depth));
+
+		let delta = length(cur_pos - hit_pos);
+		let confidence = 1.0 - smoothstep(0.0, params.depth_tolerance, delta);
+		validity *= clamp(confidence * confidence, 0.0, 1.0);
+
+		var margin_blend = 1.0;
+		let reprojected_pixel_pos = reprojected_pos.xy * screen_size;
+
+		let margin = vec2<f32>((screen_size.x + screen_size.y) * 0.05); // Make a uniform margin.
+		{
+			// Blend fading out towards inner margin.
+			// 0.5 = midpoint of reflection
+			let margin_grad = select(screen_size - reprojected_pixel_pos, reprojected_pixel_pos, reprojected_pixel_pos < screen_size * 0.5);
+			margin_blend = smoothstep(0.0, margin.x * margin.y, margin_grad.x * margin_grad.y);
+		}
+
+		let ray_len = length(screen_ray_dir.xy * t);
+
+		// Fade In / Fade Out
+		let grad = ray_len;
+		let fade_in = select(pow(clamp(grad, 0.0, 1.0), params.curve_fade_in), 1.0, params.curve_fade_in == 0.0);
+		let fade_out = select(pow(clamp(1.0 - grad, 0.0, 1.0), params.distance_fade), 1.0, params.distance_fade == 0.0);
+		var fade = fade_in * fade_out;
+
+		// Ensure that precision errors do not introduce any fade. Even if it is just slightly below 1.0,
+		// strong specular light can leak through the reflection.
+		if (fade > 0.999) {
+			fade = 1.0;
+		}
+
+		validity *= fade * margin_blend;
+
+		// A miss reprojects with its receiver.
+		reprojection = reflected_depth(receiver_pos, select(0.0, length(cur_pos - receiver_pos), validity > 0.0));
+
+		if (validity > 0.0) {
+			color = vec4<f32>(min(textureSampleLevel(source_last_frame, linear_sampler, reprojected_pos.xy, 0.0).xyz, vec3<f32>(65504.0)), 1.0) * validity;
+
+			// Tone map the SSR color to have smoother roughness filtering across samples with varying luminance.
+			// SGL3D: the confidence with it.
+			color = ssr_tone_map(color);
+		}
+
+		if (roughness > 0.001) {
+			let cone_angle = min(roughness, 0.999) * M_PI * 0.5;
+			let cone_len = ray_len;
+			let op_len = 2.0 * tan(cone_angle) * cone_len; // Opposite side of iso triangle.
+			var blur_radius: f32;
+			{
+				// Fit to sphere inside cone (sphere ends at end of cone), something like this:
+				// ___
+				// \O/
+				//  V
+				//
+				// as it avoids bleeding from beyond the reflection as much as possible. As a plus
+				// it also makes the rough reflection more elongated.
+				let a = op_len;
+				let h = cone_len;
+				let a2 = a * a;
+				let fh2 = 4.0 * h * h;
+				blur_radius = (a * (sqrt(a2 + fh2) - a)) / (4.0 * h);
+			}
+
+			// We approximate the integration in world space with a blur in screen space,
+			// and use a mip bias, `log2(/* screen_space_blur_radius */ + 1.0)`, to approximate the screen space blur.
+			// This + 1.0 is needed because mip level is logarithmic to the diameter (in pixels) of sampling region,
+			// which is 1 pixel when no blur is applied (log2(1) = 0).
+			mip_level = clamp(log2(blur_radius * max(screen_size.x, screen_size.y) / 16.0 + 1.0), 0.0, f32(params.mipmaps - 1));
+		}
+
+		// Because we still write mip level for invalid pixels to allow for smooth roughness transitions,
+		// this sometimes ends up creating a pyramid-like shape at very rough levels.
+		// We can fade the mip level near the end to make it significantly less visible.
+		mip_level *= pow(clamp(1.25 - ray_len, 0.0, 1.0), 0.2);
+	}
+
+	textureStore(output_color, pixel_pos, color);
+	textureStore(output_mip_level, pixel_pos, vec4<f32>(mip_level / 14.0, 0.0, 0.0, 0.0));
+	textureStore(output_reprojection, pixel_pos, vec4<f32>(reprojection, 0.0, 0.0, 0.0));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_temporal.wgsl
+priv const STAGE_GODOT_REFLECTIONS_TEMPORAL: str = r#"// Accumulates Godot's traced reflections over frames before its roughness
+// filter. Godot's trace is deterministic, but TAA's jitter moves its depth,
+// normal and radiance inputs every frame, so a thin bright hit appears at
+// different pixels and the Gaussian mips spread each into a blob larger than
+// TAA's neighbourhood. Wicked Engine's (revision
+// 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see LICENSE-wicked.txt)
+// shaders/ssr_temporalCS.hlsl, through temporal_reprojection.wgsl, as world
+// rays accumulate. Modified: at Godot's traced size, on its tone-mapped
+// premultiplied colour and confidence; no variance output; receiver depth is
+// Godot's hi-z mip 0 and the pass keeps its own depth history; motion is at
+// the traced size, from the pixel whose depth and normal-roughness the
+// downsample kept at half resolution; pixels Godot does not trace (sky,
+// roughness >= ROUGHNESS_CUTOFF) pass through. The result is written once,
+// to the first level of the history half this frame writes: Godot's
+// roughness filter builds its mip chain there and the resolve reads it, and
+// the next frame accumulates over that level.
+struct TemporalParams {
+	// This frame's clip position to the previous frame's, neither with its
+	// frame's jitter (TemporalView::reprojection).
+	reprojection: mat4x4<f32>,
+	// Traced width, height, 1/width, 1/height.
+	size: vec4<f32>,
+	// The previous reversed-Z infinite projection's near plane.
+	previous_near: f32,
+	// This frame's near plane.
+	near: f32,
+	// TEMPORAL_CONTINUES while history continues; clear, it resets.
+	flags: u32,
+	padding: u32,
+	// Previous-minus-current raster jitter in +y-down UV space, for depth disocclusion.
+	jitter_delta: vec2<f32>,
+	padding_jitter: vec2<f32>,
+}
+const TEMPORAL_CONTINUES: u32 = 1u;
+@group(0) @binding(0) var temporal_current: texture_2d<f32>;
+@group(0) @binding(1) var temporal_history: texture_2d<f32>;
+@group(0) @binding(2) var reprojection: texture_2d<f32>;
+@group(0) @binding(3) var motion: texture_2d<f32>;
+@group(0) @binding(4) var depth: texture_2d<f32>;
+@group(0) @binding(5) var temporal_depth_history: texture_2d<f32>;
+@group(0) @binding(6) var normal_roughness: texture_2d<f32>;
+@group(0) @binding(7) var linear_sampler: sampler;
+@group(0) @binding(8) var<uniform> params: TemporalParams;
+@group(0) @binding(9) var history_output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(10) var depth_output: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+	let p = vec2<i32>(id.xy);
+	if (any(vec2<f32>(id.xy) >= params.size.xy)) {
+		return;
+	}
+	let z = textureLoad(depth, p, 0).x;
+	textureStore(depth_output, p, vec4<f32>(z));
+	let c = textureLoad(temporal_current, p, 0);
+	let traced = z > 0.0 && textureLoad(normal_roughness, p, 0).w < ROUGHNESS_CUTOFF;
+	if ((params.flags & TEMPORAL_CONTINUES) == 0u || !traced) {
+		textureStore(history_output, p, c);
+		return;
+	}
+	let view = TemporalView(params.reprojection, params.size, params.previous_near, params.near, params.jitter_delta);
+	// SGL3D motion of the pixel whose depth `z` is.
+	let moved = textureLoad(motion, p, 0);
+	let accumulated = temporal_accumulate(view, p, c, moved, textureLoad(reprojection, p, 0).x, z);
+	textureStore(history_output, p, max(accumulated.color, vec4<f32>(0.0)));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_filter.wgsl
+priv const STAGE_GODOT_REFLECTIONS_FILTER: str = r#"// WGSL port of Godot Engine's
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_filter.glsl
+// (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). Modified: translated to WGSL; push constants are a
+// uniform; the destination is RGBA16F; a tap's weight takes the confidence
+// its encoding holds (godot_reflections_tone_map.wgsl, D-120), where
+// Godot's alpha is that confidence; tightened the workgroup tile to the exact
+// 14x14 support (row-major LDS) and unrolled the 7-tap Gaussian with compile-time
+// constant weights to avoid dynamic private-array indexing on Metal.
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var dest: texture_storage_2d<rgba16float, write>;
+
+struct Params {
+	screen_size: vec2<i32>,
+	mip_level: u32,
+	pad: i32,
+}
+@group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var source_sampler: sampler;
+
+// 8x8 output tile + 3-texel radius on each side = 14x14 input support (196 texels)
+// and 8x14 horizontal intermediate support (112 texels). Full FP32 storage preserves
+// bilinearly interpolated HDR tone-map confidence (D-120); reusing `cache` in-place
+// for the horizontal output keeps workgroup memory at 3,136 B (< 4 KB).
+const TILE_IN_DIM: u32 = 14u;
+const TILE_IN_TEXELS: u32 = TILE_IN_DIM * TILE_IN_DIM;
+// Four passes of 64 invocations cover 196 <= 256 input texels (AR-12).
+const TILE_LOAD_PASSES: u32 = 4u;
+
+var<workgroup> cache: array<vec4<f32>, TILE_IN_TEXELS>;
+
+// Godot's symmetric separable seven-tap Gaussian kernel.
+const W0: f32 = 0.07130343198685299;
+const W1: f32 = 0.1315141208431224;
+const W2: f32 = 0.18987923288883812;
+const W3: f32 = 0.21460642856237303;
+
+fn tap_weight(c: vec4<f32>, min_w: f32) -> f32 {
+	return mix(min_w, 1.0, ssr_confidence(c));
+}
+
+fn apply_gaus_horz(lx: u32, row: u32, min_w: f32) -> vec4<f32> {
+	let base = row * TILE_IN_DIM + lx;
+	let c0 = cache[base + 0u];
+	let c1 = cache[base + 1u];
+	let c2 = cache[base + 2u];
+	let c3 = cache[base + 3u];
+	let c4 = cache[base + 4u];
+	let c5 = cache[base + 5u];
+	let c6 = cache[base + 6u];
+
+	let w0 = W0 * tap_weight(c0, min_w);
+	let w1 = W1 * tap_weight(c1, min_w);
+	let w2 = W2 * tap_weight(c2, min_w);
+	let w3 = W3 * tap_weight(c3, min_w);
+	let w4 = W2 * tap_weight(c4, min_w);
+	let w5 = W1 * tap_weight(c5, min_w);
+	let w6 = W0 * tap_weight(c6, min_w);
+
+	let c = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4 + c5 * w5 + c6 * w6;
+	let w = w0 + w1 + w2 + w3 + w4 + w5 + w6;
+	return select(vec4<f32>(0.0), c / w, w > 0.0);
+}
+
+fn apply_gaus_vert(lx: u32, ly: u32, min_w: f32) -> vec4<f32> {
+	let base = ly * 8u + lx;
+	let c0 = cache[base + 0u];
+	let c1 = cache[base + 8u];
+	let c2 = cache[base + 16u];
+	let c3 = cache[base + 24u];
+	let c4 = cache[base + 32u];
+	let c5 = cache[base + 40u];
+	let c6 = cache[base + 48u];
+
+	let w0 = W0 * tap_weight(c0, min_w);
+	let w1 = W1 * tap_weight(c1, min_w);
+	let w2 = W2 * tap_weight(c2, min_w);
+	let w3 = W3 * tap_weight(c3, min_w);
+	let w4 = W2 * tap_weight(c4, min_w);
+	let w5 = W1 * tap_weight(c5, min_w);
+	let w6 = W0 * tap_weight(c6, min_w);
+
+	let c = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4 + c5 * w5 + c6 * w6;
+	let w = w0 + w1 + w2 + w3 + w4 + w5 + w6;
+	return select(vec4<f32>(0.0), c / w, w > 0.0);
+}
+
+fn get_sample(pixel_pos: vec2<i32>, size: vec2<f32>) -> vec4<f32> {
+	return textureSampleLevel(source, source_sampler, (vec2<f32>(pixel_pos) + 0.5) / size, 0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+	@builtin(global_invocation_id) global_id: vec3<u32>,
+	@builtin(local_invocation_id) local_id: vec3<u32>,
+	@builtin(workgroup_id) workgroup_id: vec3<u32>,
+	@builtin(local_invocation_index) local_idx: u32,
+) {
+	let global = vec2<i32>(global_id.xy);
+	let origin = vec2<i32>(workgroup_id.xy) * 8 - 3;
+	let size = vec2<f32>(params.screen_size);
+	let min_w = clamp(f32(params.mip_level) * 0.2, 0.0, 1.0);
+
+	for (var pass_idx = 0u; pass_idx < TILE_LOAD_PASSES; pass_idx++) {
+		let idx = local_idx + pass_idx * 64u;
+		if (idx < TILE_IN_TEXELS) {
+			let tx = i32(idx % TILE_IN_DIM);
+			let ty = i32(idx / TILE_IN_DIM);
+			cache[idx] = get_sample(origin + vec2<i32>(tx, ty), size);
+		}
+	}
+
+	workgroupBarrier();
+
+	let lx = local_id.x;
+	let ly = local_id.y;
+	let h0 = apply_gaus_horz(lx, ly, min_w);
+	var h1 = vec4<f32>(0.0);
+	if (ly < 6u) {
+		h1 = apply_gaus_horz(lx, ly + 8u, min_w);
+	}
+
+	workgroupBarrier();
+
+	cache[ly * 8u + lx] = h0;
+	if (ly < 6u) {
+		cache[(ly + 8u) * 8u + lx] = h1;
+	}
+
+	workgroupBarrier();
+
+	if (any(global >= params.screen_size)) {
+		return;
+	}
+
+	textureStore(dest, global, apply_gaus_vert(lx, ly, min_w));
+}
+"#
+
+// stages/reflections/velvet/godot_reflections_resolve.wgsl
+priv const STAGE_GODOT_REFLECTIONS_RESOLVE: str = r#"// WGSL port of Godot Engine's
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_resolve.glsl
+// (resolve_half) and of the SSR sampling in
+// servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+// (resolve_full) (https://github.com/godotengine/godot, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
+// (LICENSE-godot.txt). Modified: translated to WGSL; the normal-roughness
+// buffers hold perceptual roughness directly, without Godot's dynamic-object
+// encoding; the mip level is R32F; at full size, Godot's forward pass samples
+// the mip chain where resolve_full writes it once for SGL3D's composition.
+// Half-resolution UVs use the allocated texture dimensions, including odd sizes.
+// Resolve neighborhoods use floor-based texel centers at the top/left borders,
+// retaining interior weights, and clamp color and metadata together at all borders.
+// The inverse tone map is godot_reflections_tone_map.wgsl's, which decodes the
+// confidence with the radiance (D-120) and keeps a trace value that rounded
+// to 1.0 in RGBA16F finite (#322). resolve_half writes nothing but 0 for a
+// pixel the trace does not trace (the sky, roughness at or above
+// ROUGHNESS_CUTOFF), whose reflection composition and the receivers take
+// none of, before it reads its four samples; Godot's resolves every pixel.
+
+// SGL3D's surface depth, which the half-size depth was taken from.
+@group(0) @binding(0) var source_depth: texture_depth_2d;
+@group(0) @binding(1) var source_normal_roughness: texture_2d<f32>;
+@group(0) @binding(2) var source_depth_half: texture_2d<f32>;
+@group(0) @binding(3) var source_normal_roughness_half: texture_2d<f32>;
+@group(0) @binding(4) var source_color: texture_2d<f32>;
+@group(0) @binding(5) var source_mip_level: texture_2d<f32>;
+@group(0) @binding(6) var output_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var linear_sampler: sampler;
+
+// Each 8x8 full-resolution workgroup reads only 6x6 = 36 unique half-resolution
+// texels. Cooperatively cache them in workgroup memory and skip empty tiles.
+const HALF_TILE_DIM: u32 = 6u;
+const HALF_TILE_TEXELS: u32 = HALF_TILE_DIM * HALF_TILE_DIM;
+
+var<workgroup> tile_any_active: atomic<u32>;
+var<workgroup> tile_active_uniform: u32;
+var<workgroup> tile_color: array<vec4<f32>, HALF_TILE_TEXELS>;
+var<workgroup> tile_normal_rough: array<vec4<lpfloat>, HALF_TILE_TEXELS>;
+var<workgroup> tile_depth: array<f32, HALF_TILE_TEXELS>;
+
+fn load_half_tile_texel(half_origin: vec2<i32>, local_idx: u32) {
+	if (local_idx >= HALF_TILE_TEXELS) {
+		return;
+	}
+	let half_size = vec2<i32>(textureDimensions(source_color));
+	let tx = i32(local_idx % HALF_TILE_DIM);
+	let ty = i32(local_idx / HALF_TILE_DIM);
+	let sample_pos = clamp(half_origin + vec2<i32>(tx, ty), vec2<i32>(0), half_size - 1);
+	let sample_depth = textureLoad(source_depth_half, sample_pos, 0).x;
+	let sample_normal_roughness = textureLoad(source_normal_roughness_half, sample_pos, 0);
+	let sample_roughness = sample_normal_roughness.w;
+	// Untraced blocks are absent support. A traced miss, in contrast,
+	// must contribute its zero confidence to the weighted average.
+	if (sample_depth == 0.0 || sample_roughness >= ROUGHNESS_CUTOFF) {
+		tile_depth[local_idx] = -1.0;
+		tile_color[local_idx] = vec4<f32>(0.0);
+		tile_normal_rough[local_idx] = vec4<lpfloat>(0.0);
+	} else {
+		let sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
+		let uv = (vec2<f32>(sample_pos) + 0.5) / vec2<f32>(half_size);
+		let mip_level = textureLoad(source_mip_level, sample_pos, 0).x * 14.0;
+		tile_depth[local_idx] = sample_depth;
+		tile_normal_rough[local_idx] = vec4<lpfloat>(vec4<f32>(sample_normal, sample_roughness));
+		// Invert the tone mapping we applied in the main trace pass.
+		tile_color[local_idx] = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, uv, mip_level));
+	}
+}
+
+fn eval_cached_sample(
+	depth: f32,
+	normal: vec3<f32>,
+	roughness: f32,
+	idx: u32,
+	color: ptr<function, vec4<f32>>,
+	weight: ptr<function, f32>,
+) {
+	let sample_depth = tile_depth[idx];
+	if (sample_depth < 0.0) {
+		*color = vec4<f32>(0.0);
+		*weight = 0.0;
+		return;
+	}
+	let nr = vec4<f32>(tile_normal_rough[idx]);
+	*color = tile_color[idx];
+
+	const DEPTH_FACTOR = 2048.0;
+	const NORMAL_FACTOR = 32.0;
+	const ROUGHNESS_FACTOR = 16.0;
+
+	let depth_diff = abs(depth - sample_depth);
+	let weight_depth = exp(-depth_diff * DEPTH_FACTOR);
+
+	let normal_diff = clamp(1.0 - dot(normal, nr.xyz), 0.0, 1.0);
+	let weight_normal = exp(-normal_diff * NORMAL_FACTOR);
+
+	let roughness_diff = abs(roughness - nr.w);
+	let weight_roughness = exp(-roughness_diff * ROUGHNESS_FACTOR);
+
+	*weight = weight_depth * weight_normal * weight_roughness;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn resolve_half(
+	@builtin(global_invocation_id) global_id: vec3<u32>,
+	@builtin(workgroup_id) workgroup_id: vec3<u32>,
+	@builtin(local_invocation_index) local_idx: u32,
+) {
+	let pixel_pos = vec2<i32>(global_id.xy);
+	let screen_size = vec2<i32>(textureDimensions(output_color));
+	let in_bounds = all(pixel_pos < screen_size);
+
+	if (local_idx == 0u) {
+		atomicStore(&tile_any_active, 0u);
+	}
+	workgroupBarrier();
+
+	var depth = 0.0;
+	var normal = vec3<f32>(0.0);
+	var roughness = ROUGHNESS_CUTOFF;
+	var is_active = false;
+
+	if (in_bounds) {
+		depth = textureLoad(source_depth, pixel_pos, 0);
+		if (depth != 0.0) {
+			let normal_roughness = textureLoad(source_normal_roughness, pixel_pos, 0);
+			roughness = normal_roughness.w;
+			if (roughness < ROUGHNESS_CUTOFF) {
+				normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
+				is_active = true;
+			}
+		}
+		if (!is_active) {
+			textureStore(output_color, pixel_pos, vec4<f32>(0.0));
+		}
+	}
+
+	if (is_active) {
+		atomicStore(&tile_any_active, 1u);
+	}
+	workgroupBarrier();
+
+	if (local_idx == 0u) {
+		tile_active_uniform = atomicLoad(&tile_any_active);
+	}
+	if (workgroupUniformLoad(&tile_active_uniform) == 0u) {
+		return;
+	}
+
+	// Cooperatively fetch and inverse-tone-map the 6x6 half-res support once per tile.
+	let half_origin = vec2<i32>(workgroup_id.xy) * 4 - 1;
+	load_half_tile_texel(half_origin, local_idx);
+	workgroupBarrier();
+
+	if (!is_active) {
+		return;
+	}
+
+	// Convert the full-resolution pixel center to half-resolution texel centers.
+	let half_tex_coord = (vec2<f32>(pixel_pos) + 0.5) * 0.5 - 0.5;
+	let base_pixel = vec2<i32>(floor(half_tex_coord));
+	let bilinear_weights = fract(half_tex_coord);
+	let base_local = vec2<u32>(base_pixel - half_origin);
+	let row0 = base_local.y * HALF_TILE_DIM + base_local.x;
+	let row1 = row0 + HALF_TILE_DIM;
+
+	var color0: vec4<f32>;
+	var color1: vec4<f32>;
+	var color2: vec4<f32>;
+	var color3: vec4<f32>;
+	var weight0: f32;
+	var weight1: f32;
+	var weight2: f32;
+	var weight3: f32;
+
+	eval_cached_sample(depth, normal, roughness, row0, &color0, &weight0);
+	eval_cached_sample(depth, normal, roughness, row0 + 1u, &color1, &weight1);
+	eval_cached_sample(depth, normal, roughness, row1, &color2, &weight2);
+	eval_cached_sample(depth, normal, roughness, row1 + 1u, &color3, &weight3);
+
+	weight0 *= (1.0 - bilinear_weights.x) * (1.0 - bilinear_weights.y);
+	weight1 *= bilinear_weights.x * (1.0 - bilinear_weights.y);
+	weight2 *= (1.0 - bilinear_weights.x) * bilinear_weights.y;
+	weight3 *= bilinear_weights.x * bilinear_weights.y;
+
+	var result_color = color0 * weight0 + color1 * weight1 + color2 * weight2 + color3 * weight3;
+	let result_weight = weight0 + weight1 + weight2 + weight3;
+	if (result_weight > 0.0) {
+		result_color /= result_weight;
+	} else {
+		result_color = vec4<f32>(0.0);
+	}
+
+	textureStore(output_color, pixel_pos, result_color);
+}
+
+// scene_forward_clustered.glsl's "process ssr" at full size
+// (SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR): the mip chain at the pixel's mip
+// level, with the trace pass's tone mapping inverted. Premultiplied alpha.
+@compute @workgroup_size(8, 8, 1)
+fn resolve_full(@builtin(global_invocation_id) global_id: vec3<u32>) {
+	let pixel_pos = vec2<i32>(global_id.xy);
+	let screen_size = vec2<f32>(textureDimensions(output_color));
+
+	if (any(vec2<f32>(pixel_pos) >= screen_size)) {
+		return;
+	}
+
+	let screen_uv = (vec2<f32>(pixel_pos) + 0.5) / screen_size;
+	var ssr_mip_level = textureLoad(source_mip_level, pixel_pos, 0).x;
+	ssr_mip_level *= 14.0;
+	let ssr = ssr_inverse_tone_map(textureSampleLevel(source_color, linear_sampler, screen_uv, ssr_mip_level));
+
+	textureStore(output_color, pixel_pos, ssr);
+}
+"#
+
+// stages/reflections/world/world_reflections_common.wgsl
+priv const STAGE_WORLD_REFLECTIONS_COMMON: str = r#"// Shared by the world-space reflection classification, trace and denoiser:
+// the receiver G-buffer, the reduced tracing grid and camera
+// reconstruction, as Wicked Engine's RT reflection passes read them
+// (world_reflections.wgsl header), and the one owner of the tracing grid's
+// jitter and the ray list's packing.
+struct WorldParams {
+ // The camera as it rasterized, with the frame's jitter: the depth
+ // buffer's.
+ inverse_view_projection:mat4x4<f32>,
+ // This frame's clip position to the previous frame's, neither with its
+ // frame's jitter (TemporalView::reprojection).
+ reprojection:mat4x4<f32>,
+ // xyz eye; w the reversed-Z infinite projection's near plane.
+ eye:vec4<f32>,
+ // Full and reduced (tracing) resolutions: width, height, 1/width, 1/height.
+ full:vec4<f32>,
+ reduced:vec4<f32>,
+ // Frames since the last reset; 0 resets history.
+ frame:u32,
+ // The rays the classification listed this frame, copied in after it
+ // (world.rs), so the trace's compute stage reads no storage buffer
+ // (the architecture's Bind groups).
+ rays:u32,
+ // Alpha roughness below which the screen-space method traces a lobe.
+ traced:f32,
+ // Hybrid query limit and virtual distance of escaped sky, in metres.
+ range:f32,
+ // The previous frame's near plane, which wrote the depth history.
+ previous_near:f32,
+ // Width of the screen-space method's fade below its cutoff, in
+ // perceptual roughness.
+ fade:f32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // depth disocclusion lookup with the previous frame's jittered depth grid.
+ jitter_delta:vec2<f32>,
+ // The frame's sequence terms (world.rs FrameSequence, world_random): the
+ // preferred pixel of each block, then the Sobol points the rays' lobe
+ // and the resolve's scatter take.
+ jitter:vec2<u32>,
+ ray_sequence:vec2<u32>,
+ resolve_sequence:vec2<u32>,
+ // The half of the history pair this frame writes.
+ half:u32,
+ // Tracing the opaque lobe directly in hardware, without screen-space rays.
+ direct:u32,
+}
+@group(3) @binding(0) var world_depth:texture_depth_2d;
+@group(3) @binding(1) var world_normal:texture_2d<f32>;
+@group(3) @binding(2) var world_material:texture_2d<f32>;
+@group(3) @binding(3) var world_f0:texture_2d<f32>;
+@group(3) @binding(4) var<uniform> world:WorldParams;
+// The surface depth (the Surface contract, specs/sgl3d-architecture.md),
+// which the classification, the temporal pass and the upsample read.
+@group(3) @binding(7) var world_surface_depth:texture_depth_2d;
+
+// Full-resolution pixels per tracing pixel on each axis (world.rs
+// DOWNSCALE).
+const WORLD_DOWNSCALE:u32=2u;
+// The classification's workgroups: tiles of WORLD_TILE squared tracing
+// pixels (world.rs classify::TILE).
+const WORLD_TILE:u32=8u;
+// The trace's threads in a workgroup, and its workgroups in a row of its
+// indirect dispatch, small so that ordinary frames span several rows
+// (world.rs WORLD_TRACE_THREADS, WORLD_GROUP_ROW).
+const WORLD_TRACE_THREADS:u32=64u;
+const WORLD_GROUP_ROW:u32=64u;
+const WORLD_PI:f32=3.14159265359;
+const WORLD_FLT_MAX:f32=3.402823466e+38;
+// The largest finite binary16 value, which the stage's Rgba16Float targets
+// hold: a larger one stores +infinity.
+const WORLD_HALF_MAX:f32=65504.;
+// Wicked surfaceHF.hlsli min_roughness.
+const WORLD_MIN_ROUGHNESS:f32=0.045;
+
+// The lobe SSR traces (the coat of a coated receiver, else the base): its
+// normal, perceptual roughness, and whether the screen-space method traces it.
+struct WorldReceiver {
+ depth:f32,
+ normal:vec3<f32>,
+ roughness:f32,
+ traced:bool,
+}
+fn world_receiver(p:vec2<i32>)->WorldReceiver {
+ let q=world_clamped(p);
+ let depth=textureLoad(world_depth,q,0);
+ let normals=textureLoad(world_normal,q,0);
+ let material=gbuffer_material(textureLoad(world_material,q,0));
+ let lit=gbuffer_lit(textureLoad(world_f0,q,0));
+ let roughness=gbuffer_traced_roughness(material,lit);
+ return WorldReceiver(depth,gbuffer_reflection_normal(normals,material.coat),roughness,world_traces(depth,lit,roughness));
+}
+// A receiver pixel the classification already listed to trace (`lit == true`):
+// needs no `world_f0` load, leaving the trace's 16th sampled-texture slot free
+// for `world_anisotropy` (`gbuffer_environment_scale`, S3D-1).
+fn world_traced_receiver(p:vec2<i32>)->WorldSurface {
+ let q=world_clamped(p);
+ let depth=textureLoad(world_depth,q,0);
+ let normals=textureLoad(world_normal,q,0);
+ let material=gbuffer_material(textureLoad(world_material,q,0));
+ return WorldSurface(depth,gbuffer_reflection_normal(normals,material.coat),gbuffer_traced_roughness(material,true));
+}
+// What the denoiser compares of two traced lobes: device depth, normal and
+// perceptual roughness.
+struct WorldSurface {
+ depth:f32,
+ normal:vec3<f32>,
+ roughness:f32,
+}
+fn world_surface(receiver:WorldReceiver)->WorldSurface {
+ return WorldSurface(receiver.depth,receiver.normal,receiver.roughness);
+}
+// How far reduced texel `texel`'s selected surface is the surface
+// `surface` that reads it: 1 where depth, normal and roughness
+// agree, falling towards 0 across a silhouette or a crease. Godot Engine's
+// half-resolution SSR resolve weight (get_sample in
+// servers/rendering/renderer_rd/shaders/effects/
+// screen_space_reflection_resolve.glsl 23-55, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable, unchanged at
+// master 203bf0a23fd7d90a860917e66de08e20d2596244, MIT, see
+// LICENSE-godot.txt), with its factors: its depths are device depths, as
+// Godot's are (the depth buffer and its half-resolution copy), and its
+// roughness perceptual, as Godot's normal-roughness buffer holds it.
+// Modified: translated to WGSL; it takes decoded surfaces; each term is its
+// exponent, which world_same_depth and world_surface_edge share (#815).
+const WORLD_SURFACE_DEPTH_FACTOR:f32=2048.;
+const WORLD_SURFACE_NORMAL_FACTOR:f32=32.;
+const WORLD_SURFACE_ROUGHNESS_FACTOR:f32=16.;
+fn world_depth_exponent(difference:f32)->f32 {
+ return abs(difference)*WORLD_SURFACE_DEPTH_FACTOR;
+}
+fn world_normal_exponent(a:vec3<f32>,b:vec3<f32>)->f32 {
+ return clamp(1.-dot(a,b),0.,1.)*WORLD_SURFACE_NORMAL_FACTOR;
+}
+fn world_roughness_exponent(a:f32,b:f32)->f32 {
+ return abs(a-b)*WORLD_SURFACE_ROUGHNESS_FACTOR;
+}
+fn world_same_surface(texel:WorldSurface,surface:WorldSurface)->f32 {
+ let weight_depth=world_same_depth(texel.depth,surface.depth);
+ let weight_normal=exp(-world_normal_exponent(surface.normal,texel.normal));
+ let weight_roughness=exp(-world_roughness_exponent(surface.roughness,texel.roughness));
+ return weight_depth*weight_normal*weight_roughness;
+}
+// world_same_surface's depth term alone, which the resolve's spatial reuse
+// weighs a neighbour's rays by: how far a texel whose surface lies at
+// device depth `texel` is the surface at `depth`.
+fn world_same_depth(texel:f32,depth:f32)->f32 {
+ return exp(-world_depth_exponent(depth-texel));
+}
+// Whether texel surface `texel` meets its neighbour `neighbor` at an edge,
+// where the texel departs from the line through its two neighbours on that
+// neighbour's axis by half of `departure` in device depth:
+// world_same_surface below one half, with its depth term taken on that
+// departure rather than on the step between the two. Device depth is
+// affine in screen space over a plane, so with full pixel coordinates
+// a plane's departure is 0 at any slope and only a silhouette or a crease
+// breaks it. SVGF compensates its depth edge-stopping for slope the same
+// way, dividing the step by the depth gradient (Schied et al. 2017,
+// "Spatiotemporal Variance-Guided Filtering"; NVIDIA Falcor
+// 759aad033ff610fb0d82c74f7e0a508d0096d5f2,
+// Source/RenderPasses/SVGFPass/SVGFAtrous.ps.slang 97 and 122-124,
+// SVGFCommon.slang 35-54); this takes the idea, not that code. The same
+// depth term on another argument; the normal and roughness terms are
+// Godot's between the two. Below one half: where the exponents' sum
+// exceeds ln 2.
+const WORLD_LN_2:f32=.69314718;
+fn world_surface_edge(departure:f32,texel:WorldSurface,neighbor:WorldSurface)->bool {
+ return world_depth_exponent(departure)+world_normal_exponent(texel.normal,neighbor.normal)+world_roughness_exponent(texel.roughness,neighbor.roughness)>WORLD_LN_2;
+}
+// Whether a blended receiver is the surface at `p`, whose opaque depth is
+// `depth`: its opaque surface, which composes its fallback alone there,
+// traces no world ray, and the G-buffer's motion there is the receiver's.
+fn world_under_receiver(p:vec2<i32>,depth:f32)->bool {
+ return gbuffer_under_receiver(textureLoad(world_surface_depth,world_clamped(p),0),depth);
+}
+fn world_clamped(p:vec2<i32>)->vec2<i32> {
+ return clamp(p,vec2(0),vec2<i32>(world.full.xy)-vec2(1));
+}
+// Whether a receiver of `depth`, `lit` and traced `roughness` has a lobe
+// the screen-space method traces, which world-space rays fill.
+fn world_traces(depth:f32,lit:bool,roughness:f32)->bool {
+ return depth>0. && lit && specular_traces(roughness,world.traced);
+}
+// Low-discrepancy spatio-temporal sampler: a 64x64 Hilbert-curve spatial R2
+// shift (Roberts 2018 plastic constant in 32-bit fixed point) combined
+// modulo 2^32 with a permuted 2D Sobol (0, 2)-sequence in time, whose point
+// for the frame is the same at every pixel, so the CPU computes it
+// (world.rs FrameSequence). Zero textures, zero bindings, AR-12 bounded
+// loops.
+const WORLD_HILBERT_BITS:u32=6u;
+const WORLD_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
+fn world_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for (var i=0u;i<WORLD_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
+  }
+ }
+ return d;
+}
+// Pixel `p`'s bits of the frame's `sequence` point (world.ray_sequence or
+// world.resolve_sequence).
+fn world_random_bits(p:vec2<u32>,sequence:vec2<u32>)->vec2<u32> {
+ return world_hilbert_index(p)*WORLD_R2_STEP+sequence;
+}
+fn world_random(p:vec2<u32>,sequence:vec2<u32>)->vec2<f32> {
+ return vec2<f32>(world_random_bits(p,sequence)>>vec2(8u))*(1./16777216.);
+}
+// A block's four candidates, starting at the frame's jitter. Clamp for a
+// one-pixel side, whose reduced grid still has one texel.
+const WORLD_BLOCK_PIXELS:u32=WORLD_DOWNSCALE*WORLD_DOWNSCALE;
+fn world_block_index(offset:vec2<u32>)->u32 {
+ return offset.y*WORLD_DOWNSCALE+offset.x;
+}
+fn world_block_offset(index:u32)->vec2<u32> {
+ return vec2(index%WORLD_DOWNSCALE,index/WORLD_DOWNSCALE);
+}
+fn world_traced_pixel(tracing:vec2<u32>,attempt:u32)->vec2<i32> {
+ let preferred=world_block_index(world.jitter);
+ let offset=world_block_offset((preferred+attempt)%WORLD_BLOCK_PIXELS);
+ return world_clamped(vec2<i32>(tracing*WORLD_DOWNSCALE+offset));
+}
+// The denoiser's tiles: squares of WORLD_TILE tracing pixels, the
+// classification's workgroups and the resolve's and temporal pass's, 2 by 2
+// of the upsample's, over the full-resolution frame, whose last column or
+// row on an odd side holds no tracing pixel but lies in a tile.
+fn world_tile_grid()->vec2<u32> {
+ let side=WORLD_TILE*WORLD_DOWNSCALE;
+ return (vec2<u32>(world.full.xy)+vec2(side-1u))/side;
+}
+// The compact list indexes entries by dispatch order. The ray count and
+// receiver offsets are indexed by frame tile so neighbours can look them
+// up directly. Each of the 64 blocks needs two bits (x, then y).
+const WORLD_BLOCKS_PER_WORD:u32=16u;
+const WORLD_OFFSET_WORDS:u32=WORLD_TILE*WORLD_TILE/WORLD_BLOCKS_PER_WORD;
+struct WorldTile {
+ entry:u32,
+ rays:u32,
+ offsets:array<u32,WORLD_OFFSET_WORDS>,
+}
+fn world_tile_index(tile:vec2<u32>)->u32 {
+ return tile.y*world_tile_grid().x+tile.x;
+}
+fn world_offset_shift(lane:u32)->u32 {
+ return 2u*(lane%WORLD_BLOCKS_PER_WORD);
+}
+// A denoiser tile list's entry (world_reflections_classify.wgsl,
+// world_prepare_tiles): the tile's coordinates in 15 bits each and
+// WORLD_TILE_RETIRES where the tile's outputs are cleared rather than
+// denoised; WORLD_TILE_NONE past the list's end.
+const WORLD_TILE_RETIRES:u32=0x80000000u;
+const WORLD_TILE_NONE:u32=0xffffffffu;
+fn world_pack_tile(tile:vec2<u32>,retires:bool)->u32 {
+ return tile.x|(tile.y<<15u)|select(0u,WORLD_TILE_RETIRES,retires);
+}
+fn world_unpack_tile(entry:u32)->vec2<u32> {
+ return vec2(entry&0x7fffu,(entry>>15u)&0x7fffu);
+}
+// A listed ray: its full-resolution pixel's coordinates in 16 bits each, as
+// FidelityFX SSSR packs its denoiser tiles' (ffx_sssr_callbacks_hlsl.h
+// 418–421, StoreDenoiserTile), where its ray list's PackRayCoords gives x 15
+// bits and y 14 beside copy flags SGL3D has no use for.
+fn world_pack_ray(pixel:vec2<u32>)->u32 {
+ return pixel.x|(pixel.y<<16u);
+}
+fn world_unpack_ray(word:u32)->vec2<u32> {
+ return vec2(word&0xffffu,word>>16u);
+}
+// Ray `index`'s texel of the ray list, which holds a ray a tracing pixel
+// at most.
+fn world_ray_texel(index:u32)->vec2<u32> {
+ let width=u32(world.reduced.x);
+ return vec2(index%width,index/width);
+}
+// Wicked globals.hlsli reconstruct_position; linear depth for SGL3D's infinite
+// reversed-Z projection.
+fn world_position(uv:vec2<f32>,z:f32)->vec3<f32> {
+ let h=world.inverse_view_projection*vec4(uv.x*2.-1.,(1.-uv.y)*2.-1.,z,1.);
+ return h.xyz/h.w;
+}
+fn world_linear_depth(z:f32)->f32 {
+ return linear_depth(world.eye.w,z);
+}
+"#
+
+// stages/reflections/world/world_reflections_lobe.wgsl
+priv const STAGE_WORLD_REFLECTIONS_LOBE: str = r#"// The direction a world-space reflection ray takes and the density it is
+// drawn with, which the resolve divides its reuse by: Wicked Engine's
+// (revision 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see
+// LICENSE-wicked.txt) ReflectionDir_GGX, ImportanceSampleVisibleGGX,
+// GetTangentBasis and SampleDisk from shaders/stochasticSSRHF.hlsli,
+// and the roughness spread from shaders/rtreflectionCS.hlsl 68–70.
+// Modified: translated to WGSL; the density is the reflected direction's,
+// where Wicked stores the half vector's (world_reflected_pdf, D-119).
+
+// Bias used on the GGX importance sample when denoising, to remove part of the
+// tail that creates much more noise.
+const WORLD_GGX_IMPORTANCE_SAMPLE_BIAS:f32=0.1;
+const WORLD_MIRROR_ROUGHNESS:f32=.05;
+
+// Wicked adds GGX alpha (perceptual roughness squared) to a pixel cone.
+// Start at zero instead and subtract the mirror threshold's alpha so the
+// footprint opens continuously. At normal incidence the median GGX slope
+// is alpha, so reflection spans about 4 alpha across the central half of
+// the lobe. Filter only one alpha per ray; the sampled directions and
+// denoiser already integrate the lobe.
+fn world_reflection_spread(roughness:f32)->f32 {
+ return max(0.,roughness*roughness-WORLD_MIRROR_ROUGHNESS*WORLD_MIRROR_ROUGHNESS);
+}
+
+// Duff et al. 2017, "Building an Orthonormal Basis, Revisited".
+fn world_tangent_basis(z:vec3<f32>)->mat3x3<f32> {
+ let s=select(-1.,1.,z.z>=0.);
+ let a=-1./(s+z.z);
+ let b=z.x*z.y*a;
+ return mat3x3(vec3(1.+s*a*z.x*z.x,s*b,-s*z.x),vec3(b,s+a*z.y*z.y,-z.y),z);
+}
+fn world_sample_disk(xi:vec2<f32>)->vec2<f32> {
+ let theta=2.*WORLD_PI*xi.x;
+ let radius=sqrt(xi.y);
+ return radius*vec2(cos(theta),sin(theta));
+}
+// The density, over solid angle, of the direction a view at cosine `nv` to
+// the normal reflects about the unit tangent-space half vector `h`, which
+// world_sample_visible_ggx draws from the visible normals of GGX alpha
+// squared `alpha2`. The visible normals' density is
+// D_v(h) = G1(v) (v.h) D(h) / n.v (Heitz 2018, "Sampling the GGX
+// Distribution of Visible Normals"), and reflecting about h maps it to
+// directions by the Jacobian 1 / (4 v.h) (Walter et al. 2007, "Microfacet
+// Models for Refraction through Rough Surfaces"; Heitz gives the reflected
+// direction's density as D_v(h) / (4 v.h)), so the ray's density is
+// G1(v) D(h) / (4 n.v), as DiligentFX's SSR stores it
+// (SampleReflectionVector, PostProcess/ScreenSpaceReflection/private/
+// SSR_ComputeIntersection.fx 269-276 at
+// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b, Apache-2.0: G1 * D /
+// (4.0 * NdotV + FLT_EPS)). Wicked stores D_v(h) alone
+// (stochasticSSRHF.hlsli 115-116, unchanged at its master 4323a33), which
+// the resolve divides a ray's BRDF by as though it were the ray's (D-119).
+// With Wicked's G1 = 2 n.v / (n.v + sqrt(n.v^2 (1 - alpha2) + alpha2)) both
+// cosines cancel, which leaves nothing to divide by at a grazing view or a
+// grazing half vector: D(h) / (2 (n.v + sqrt(...))), finite from the
+// horizon, where a view under it (a normal turned from the camera) is read,
+// since alpha is never below WORLD_MIN_ROUGHNESS squared. D's denominator
+// is alpha2 n.h^2 + (1 - n.h^2), with 1 - n.h^2 taken from h's tangent
+// components: beside the normal, where a narrow lobe's samples lie, 1 -
+// n.h^2 loses every digit to the subtraction once alpha2 nears f32's
+// epsilon. The density is stored in binary16 and capped at its largest
+// finite value (WORLD_HALF_MAX), which a lobe of perceptual roughness below
+// 0.116 exceeds towards the horizon (its peak there is
+// 1 / (2 pi roughness^6)); uncapped, the stored value would be +infinity and
+// the ray's weight 0.
+fn world_reflected_pdf(alpha2:f32,view_cosine:f32,h:vec3<f32>)->f32 {
+ let nv=max(view_cosine,0.);
+ let f=alpha2*h.z*h.z+dot(h.xy,h.xy);
+ let d=alpha2/(WORLD_PI*f*f);
+ return min(d/(2.*(nv+sqrt(nv*(nv-nv*alpha2)+alpha2))),WORLD_HALF_MAX);
+}
+// Heitz 2018, "Sampling the GGX Distribution of Visible Normals": the half
+// vector and the density of the direction reflected about it.
+fn world_sample_visible_ggx(disk:vec2<f32>,roughness:f32,v:vec3<f32>)->vec4<f32> {
+ let alpha=clamp(roughness,WORLD_MIN_ROUGHNESS,1.)*clamp(roughness,WORLD_MIN_ROUGHNESS,1.);
+ let vh=normalize(vec3(alpha*v.xy,v.z));
+ let t0=select(vec3(1.,0.,0.),normalize(cross(vec3(0.,0.,1.),vh)),vh.z<0.9999);
+ let t1=cross(vh,t0);
+ var p=disk;
+ let s=.5+.5*vh.z;
+ p.y=(1.-s)*sqrt(1.-p.x*p.x)+s*p.y;
+ var h=p.x*t0+p.y*t1+sqrt(clamp(1.-dot(p,p),0.,1.))*vh;
+ h=normalize(vec3(alpha*h.xy,max(0.,h.z)));
+ return vec4(h,world_reflected_pdf(alpha*alpha,v.z,h));
+}
+// The ray's direction and its density: a mirror's own direction at density
+// 1 at or below perceptual roughness 0.05, where the lobe is not sampled.
+fn world_reflection_ggx(v:vec3<f32>,n:vec3<f32>,roughness_in:f32,random:vec2<f32>)->vec4<f32> {
+ let roughness=clamp(roughness_in,WORLD_MIN_ROUGHNESS,1.);
+ if roughness>WORLD_MIRROR_ROUGHNESS {
+  let basis=world_tangent_basis(n);
+  let tangent_v=transpose(basis)*v;
+  var xi=random;
+  xi.y=mix(xi.y,0.,WORLD_GGX_IMPORTANCE_SAMPLE_BIAS);
+  let h=world_sample_visible_ggx(world_sample_disk(xi),roughness,tangent_v);
+  return vec4(reflect(-v,basis*h.xyz),h.w);
+ }
+ return vec4(reflect(-v,n),1.);
+}
+"#
+
+// stages/reflections/world/world_reflections_classify.wgsl
+priv const STAGE_WORLD_REFLECTIONS_CLASSIFY: str = r#"// Classifies the tracing grid for world-space reflection rays: AMD
+// FidelityFX SDK 1.1.4 (revision c6efa6bf7f2027b3ec94f28578bb5965eabb9e55,
+// MIT, see LICENSE-amd-fidelityfx.txt), SSSR's ClassifyTiles
+// (sdk/include/FidelityFX/gpu/sssr/ffx_sssr_classify_tiles.h) and
+// PrepareIndirectArgs (ffx_sssr_prepare_indirect_args.h), dispatched as
+// sdk/src/components/sssr/ffx_sssr.cpp 684–687 dispatches them: a workgroup a
+// tile of tracing pixels, each deciding whether its receiver needs a ray,
+// the rays compacted into the ray list with one count increment a
+// workgroup, and the trace's indirect arguments from the count. Modified:
+// translated to WGSL; workgroup atomics in place of wave intrinsics; one
+// ray a tracing pixel (the trace already runs at a reduced resolution), so
+// no samples per quad, no variance-guided tracing and no environment
+// fallback, which composition supplies; a pixel needs a ray where
+// world_trace_ray would trace one (its receiver traced, its
+// fallback taking a share of it, as composition gives the fallback what
+// the screen-space method's confidence times the roughness fade leaves,
+// not under a blended receiver); unlisted
+// pixels' trace targets are cleared to a miss here while listed pixels
+// overwrite all three targets in world_trace; the ray list is
+// a texture and its count reaches the trace through WorldParams (world.rs),
+// since the trace's compute stage holds S3D-1's storage buffers already;
+// the count is cleared each frame before the classification rather than
+// reset here; the indirect dispatch runs in rows of WORLD_GROUP_ROW
+// workgroups; and the denoiser's tile list, which FidelityFX SSSR fills
+// with the tiles that hold a ray (ClassifyTiles' StoreDenoiserTile), holds
+// every tile within a tile of one that does, since the denoise passes read
+// their neighbours, and lists apart the tiles whose outputs hold an earlier
+// frame's work, to be cleared (world_prepare_tiles).
+// The screen-space method's result: a receiver whose lobe composition
+// takes whole from the method, or an opaque one under a blended receiver
+// (world_under_receiver), traces nothing.
+@group(3) @binding(5) var world_screen_space:texture_2d<f32>;
+@group(0) @binding(10) var classify_indirect:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(11) var classify_direction_pdf:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(12) var classify_length:texture_storage_2d<r32float,write>;
+@group(0) @binding(13) var classify_rays:texture_storage_2d<r32uint,write>;
+// The rays listed, cleared each frame before the classification (world.rs),
+// and the trace's indirect arguments.
+// The denoiser's tiles listed and the indirect dispatches over them: a
+// workgroup a tile for the resolve and the temporal pass, four for the
+// upsample.
+struct WorldRayCount {
+ rays:atomic<u32>,
+ groups:array<u32,3>,
+ tiles:atomic<u32>,
+ tile_groups:array<u32,3>,
+ upsample_groups:array<u32,3>,
+}
+@group(0) @binding(14) var<storage,read_write> world_ray_count:WorldRayCount;
+
+// Like Crystal (DFX-58), test the actual full-resolution candidate.
+// Reject rough lobes from material alone before reading any other texture:
+// an all-rough block visits all four candidates (#1136).
+fn world_needs_ray(pixel:vec2<i32>)->bool {
+ let material=gbuffer_material(textureLoad(world_material,pixel,0));
+ let roughness=gbuffer_traced_roughness(material,true);
+ if !specular_traces(roughness,world.traced) {
+  return false;
+ }
+ var confidence=0.;
+ if all(vec2<u32>(pixel)<textureDimensions(world_screen_space)) {
+  confidence=textureLoad(world_screen_space,pixel,0).a;
+ }
+ let fade=specular_trace_fade(roughness,sqrt(world.traced),world.fade);
+ if specular_fallback_share(confidence,fade)<=0.001 {
+  return false;
+ }
+ let depth=textureLoad(world_depth,pixel,0);
+ let lit=gbuffer_lit(textureLoad(world_f0,pixel,0));
+ return world_traces(depth,lit,roughness) && !world_under_receiver(pixel,depth);
+}
+// Each tile's record of what its outputs hold: WORLD_TILE_HALF << h where
+// the temporal pass's half h holds a frame's work, and
+// WORLD_TILE_SINGLE where the resolve's and the upsample's targets do.
+// Zero where they hold nothing, as on allocation.
+@group(0) @binding(16) var<storage,read_write> world_tile_state:array<u32>;
+const WORLD_TILE_HALF:u32=1u;
+const WORLD_TILE_SINGLE:u32=4u;
+// The denoiser's tile list (world_pack_tile), WORLD_TILE_NONE past its end
+// to the end of its last row of workgroups.
+@group(0) @binding(17) var<storage,read_write> world_denoise_tiles:array<WorldTile>;
+var<workgroup> tile_offsets:array<atomic<u32>,WORLD_OFFSET_WORDS>;
+var<workgroup> tile_rays:atomic<u32>;
+var<workgroup> tile_base:u32;
+@compute @workgroup_size(WORLD_TILE,WORLD_TILE)
+fn world_classify(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ let tracing=id.xy;
+ var pixel=vec2(0u);
+ var needs_ray=false;
+ if all(tracing<vec2<u32>(world.reduced.xy)) {
+  // Try at most the four pixels in this block. On exhaustion leave the miss and the
+  // zero offset (the first pixel for unlisted reconstruction, R-30).
+  for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+   let candidate=world_traced_pixel(tracing,i);
+   if world_needs_ray(candidate) {
+    pixel=vec2<u32>(candidate);
+    needs_ray=true;
+    break;
+   }
+  }
+  // Listed pixels unconditionally overwrite all three targets in world_trace.
+  if !needs_ray {
+   textureStore(classify_indirect,tracing,vec4(0.));
+   textureStore(classify_direction_pdf,tracing,vec4(0.));
+   textureStore(classify_length,tracing,vec4(0.));
+  }
+ }
+ var slot=0u;
+ if needs_ray {
+  slot=atomicAdd(&tile_rays,1u);
+  let bits=world_block_index(pixel%WORLD_DOWNSCALE);
+  atomicOr(&tile_offsets[lane/WORLD_BLOCKS_PER_WORD],bits<<world_offset_shift(lane));
+ }
+ workgroupBarrier();
+ let tile=world_tile_index(group.xy);
+ if lane<WORLD_OFFSET_WORDS {
+  world_denoise_tiles[tile].offsets[lane]=atomicLoad(&tile_offsets[lane]);
+ }
+ if lane==0u {
+  let rays=atomicLoad(&tile_rays);
+  if rays>0u {
+   tile_base=atomicAdd(&world_ray_count.rays,rays);
+  } else {
+   tile_base=0u;
+  }
+  world_denoise_tiles[tile].rays=rays;
+ }
+ let base=workgroupUniformLoad(&tile_base);
+ if needs_ray {
+  textureStore(classify_rays,world_ray_texel(base+slot),vec4(world_pack_ray(pixel),0u,0u,0u));
+ }
+}
+
+// The denoiser's tile list, a thread a tile: a tile within a tile of one
+// that holds a ray is denoised, its outputs recorded as holding this
+// frame's work; another whose outputs still hold an earlier frame's (the
+// temporal pass's half this frame writes, or the single targets) retires,
+// its outputs cleared and recorded empty, so that a history read there
+// finds no depth (the sky's 0, which disocclusion rejects), composition
+// finds no world-space rays and no pass reads a stale neighbour. A tile
+// that holds nothing is left out. The record is the outputs' own, not the
+// stage's history's, so it holds whichever half a frame writes.
+var<workgroup> tiles_listed:atomic<u32>;
+var<workgroup> tiles_base:u32;
+// A tile and its neighbours on each side.
+const WORLD_TILE_REACH:i32=1;
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_prepare_tiles(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ let grid=world_tile_grid();
+ var entry=WORLD_TILE_NONE;
+ if id.x<grid.x*grid.y {
+  let tile=vec2(id.x%grid.x,id.x/grid.x);
+  var near_rays=false;
+  for(var y=-WORLD_TILE_REACH;y<=WORLD_TILE_REACH;y++) {
+   for(var x=-WORLD_TILE_REACH;x<=WORLD_TILE_REACH;x++) {
+    let near=vec2<i32>(tile)+vec2(x,y);
+    if all(near>=vec2(0)) && all(near<vec2<i32>(grid)) && world_denoise_tiles[world_tile_index(vec2<u32>(near))].rays!=0u {
+     near_rays=true;
+    }
+   }
+  }
+  let written=(WORLD_TILE_HALF<<world.half)|WORLD_TILE_SINGLE;
+  let state=world_tile_state[id.x];
+  if near_rays {
+   world_tile_state[id.x]=state|written;
+   entry=world_pack_tile(tile,false);
+  } else if (state&written)!=0u {
+   world_tile_state[id.x]=state&~written;
+   entry=world_pack_tile(tile,true);
+  }
+ }
+ var slot=0u;
+ if entry!=WORLD_TILE_NONE {
+  slot=atomicAdd(&tiles_listed,1u);
+ }
+ workgroupBarrier();
+ if lane==0u {
+  let listed=atomicLoad(&tiles_listed);
+  if listed>0u {
+   tiles_base=atomicAdd(&world_ray_count.tiles,listed);
+  } else {
+   tiles_base=0u;
+  }
+ }
+ let base=workgroupUniformLoad(&tiles_base);
+ if entry!=WORLD_TILE_NONE {
+  world_denoise_tiles[base+slot].entry=entry;
+ }
+}
+
+// `groups` workgroups in rows of WORLD_GROUP_ROW.
+fn world_rows(groups:u32)->array<u32,3> {
+ return array(min(groups,WORLD_GROUP_ROW),(groups+WORLD_GROUP_ROW-1u)/WORLD_GROUP_ROW,1u);
+}
+// The trace's indirect dispatch, a workgroup each WORLD_TRACE_THREADS
+// listed rays, and the denoise passes', a workgroup a listed tile for the
+// resolve and the temporal pass and four for the upsample, each in rows of
+// WORLD_GROUP_ROW; the tile list's end marked to the end of its last row
+// (world_denoise_entry), at most a row's entries (AR-12).
+@compute @workgroup_size(1)
+fn world_prepare_rays() {
+ let rays=min(atomicLoad(&world_ray_count.rays),u32(world.reduced.x)*u32(world.reduced.y));
+ world_ray_count.groups=world_rows((rays+WORLD_TRACE_THREADS-1u)/WORLD_TRACE_THREADS);
+ let grid=world_tile_grid();
+ let tiles=min(atomicLoad(&world_ray_count.tiles),grid.x*grid.y);
+ world_ray_count.tile_groups=world_rows(tiles);
+ world_ray_count.upsample_groups=world_rows(tiles*4u);
+ let end=min(tiles+WORLD_GROUP_ROW,arrayLength(&world_denoise_tiles));
+ for(var entry=tiles;entry<end;entry++) {
+  world_denoise_tiles[entry].entry=WORLD_TILE_NONE;
+ }
+}
+"#
+
+// stages/reflections/world/world_reflections.wgsl
+priv const STAGE_WORLD_REFLECTIONS: str = r#"// World-space reflection rays for what screen-space reflections cannot see:
+// moving objects, which baked probes cannot hold, or everything. Ported
+// from Wicked Engine (revision 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b,
+// MIT, see LICENSE-wicked.txt): shaders/rtreflectionCS.hlsl, traced through
+// the scene ray function set (the portable scene BVH, as ddgi_raytraceCS.hlsl
+// traces Wicked's software BVH, or the hardware path's TLAS), each ray's
+// direction and density from stochasticSSRHF.hlsli
+// (world_reflections_lobe.wgsl). Modified: translated to WGSL; hits
+// are shaded as raster shades surfaces (surface_ray.wgsl); rays test all
+// scene geometry and reach what `Settings::world_space_reflections` says:
+// `Moving`, the closest moving hit, then static any-hit visibility to that
+// hit; `All`, the closest hit of either kind, as Wicked's ray traces every
+// instance in its reflection mask (rtreflectionCS.hlsl 74–81).
+// Every sample reads the same full-resolution receiver pixel (Wicked samples
+// depth at a differently offset UV); hashes replace the blue-noise texture.
+// Under `Moving`, a miss or a static blocker stores no radiance, no coverage
+// (a = 0) and a zero length, so composition keeps probe and sky specular
+// there; under `All`, a ray that misses every scene triangle escaped to the
+// sky, storing the sharp reflection environment along `direction` with full
+// coverage (a = 1) and `world.range` as its length so rotational hit
+// reprojection places the sky at far distance. Which tracing pixels
+// trace is the classification's (world_reflections_classify.wgsl), which
+// lists them and writes every pixel's unresolved zero first; the trace runs over its
+// list, a ray a thread, as FidelityFX SSSR intersects its ray list and the
+// AMD FidelityFX SDK 1.1.4 (revision
+// c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, MIT, see
+// LICENSE-amd-fidelityfx.txt) Hybrid Reflections sample traces its hardware
+// rays from theirs (samples/hybridreflections/shaders/Intersect.hlsl
+// 273–300).
+// The immediate second bounce follows Godot Engine (revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, MIT, see LICENSE-godot.txt),
+// servers/rendering/renderer_rd/shaders/effects/screen_space_reflection.glsl
+// 140–143. Use the receiver triangle because depth neighbours can cross
+// silhouettes. Excluding that triangle already handles self-intersection.
+// Raster identity of each receiver's triangle, excluded from its own ray,
+// and its anisotropy/environment_scale texel (`gbuffer_environment_scale`).
+@group(3) @binding(6) var world_source_id:texture_2d<u32>;
+@group(3) @binding(8) var world_anisotropy:texture_2d<f32>;
+// The classification's ray list (world_ray_texel) and the trace's targets.
+@group(3) @binding(9) var world_rays:texture_2d<u32>;
+@group(3) @binding(10) var world_indirect:texture_storage_2d<rgba16float,write>;
+@group(3) @binding(11) var world_direction_pdf:texture_storage_2d<rgba16float,write>;
+@group(3) @binding(12) var world_length:texture_storage_2d<r32float,write>;
+
+// The rays reach static geometry too (`WorldSpaceReflections::All`), else
+// moving objects alone.
+override world_reach_all:bool;
+
+struct WorldRay {
+ indirect:vec4<f32>,
+ direction_pdf:vec4<f32>,
+ length:f32,
+}
+// The ray of the tracing pixel `tracing`, which the classification listed.
+fn world_trace_ray(tracing:vec2<u32>,pixel:vec2<i32>)->WorldRay {
+ var output=WorldRay(vec4(0.),vec4(0.),0.);
+ let receiver=world_traced_receiver(pixel);
+ let uv=(vec2<f32>(pixel)+.5)*world.full.zw;
+ let p=world_position(uv,receiver.depth);
+ let v=normalize(world.eye.xyz-p);
+ let ggx=world_reflection_ggx(v,receiver.normal,receiver.roughness,world_random(tracing,world.ray_sequence));
+ let receiver_id=textureLoad(world_source_id,pixel,0).xy;
+ // Resolve weights the first bounce by its BRDF / PDF. Keep that draw
+ // intact. The second bounce redirects the radiance lookup only.
+ var direction=normalize(ggx.xyz);
+ output.direction_pdf=vec4(direction,ggx.w);
+ let plane=scene_receiver_plane(receiver_id);
+ let face=faceForward(plane.normal,-v,plane.normal);
+ let has_face=dot(face,face)>0.;
+ // Project depth-rounded points onto the recovered triangle plane when they
+ // sit below it within depth-rounding distance, then lift by a tight ULP
+ // offset (16 ULPs, ~2 mm at 1 km) so grazing rays clear adjacent triangles
+ // without jumping small nearby blockers (Falcor computeRayOrigin, Godot SSR).
+ var origin=p;
+ if has_face {
+  let plane_delta=dot(plane.point-p,face);
+  let snap_limit=max(.02,2e-3*length(world.eye.xyz-p));
+  let on_plane=select(p,p+face*plane_delta,plane_delta>0. && plane_delta<=snap_limit);
+  origin=scene_offset_ray_origin(on_plane,face,1./65536.,16.);
+  if dot(direction,face)<0. {
+   direction=normalize(reflect(direction,face));
+  }
+ }
+ // Direct queries must reach distant geometry. Keep real hit
+ // distances in R32Float for virtual depth, and world.range for sky alone.
+ let limit=select(world.range,WORLD_FLT_MAX,world.direct!=0u);
+ let ray=SceneRay(vec4(origin,.01),vec4(direction,limit));
+ // One trace call site for both `All` (one nearest query) and `Moving`
+ // (nearest moving hit followed by static any-hit visibility to that hit), so
+ // the ray traversal and predicate are inlined once.
+ var raw=RawSceneHit(vec4(0u),vec4(0.));
+ let steps=select(2u,1u,world_reach_all);
+ for (var step=0u;step<steps;step++) {
+  var trace_ray=ray;
+  var kinds=select(SCENE_KIND_MOVING,SCENE_KINDS_ALL,world_reach_all);
+  var any_hit=false;
+  var open_end=false;
+  if step==1u {
+   // Under `Moving`, a static blocker before the closest moving hit leaves
+   // probes/sky in charge.
+   trace_ray=SceneRay(ray.origin,vec4(direction,raw.coords.x));
+   kinds=SCENE_KIND_STATIC;
+   any_hit=true;
+   open_end=true;
+  }
+  let traced=scene_trace(trace_ray,kinds,any_hit,receiver_id,SCENE_SIDES_AS_RASTER,open_end);
+  if step==0u {
+   raw=traced;
+   if raw.intersection.x==0u {
+    if world_reach_all {
+     let env_scale=gbuffer_environment_scale(gbuffer_load_anisotropy(world_anisotropy,pixel));
+     let sky=max(vec3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
+     output.indirect=vec4(sky,1.);
+     output.length=world.range;
+    }
+    return output;
+   }
+  } else if traced.intersection.x!=0u {
+   return output;
+  }
+ }
+ let hit=scene_decode_hit(raw,origin,direction);
+ let spread=world_reflection_spread(receiver.roughness);
+ output.indirect=vec4(shade_ray_hit(hit,-direction,SHADOW_RECEIVER_CAPTURE,spread),1.);
+ output.length=hit.distance;
+ return output;
+}
+fn world_trace_group(group:vec3<u32>,lane:u32) {
+ let index=(group.y*WORLD_GROUP_ROW+group.x)*WORLD_TRACE_THREADS+lane;
+ // A ray a tracing pixel at most, whatever the count holds (AR-12).
+ if index>=min(world.rays,u32(world.reduced.x)*u32(world.reduced.y)) {
+  return;
+ }
+ let pixel=world_unpack_ray(textureLoad(world_rays,world_ray_texel(index),0).x);
+ let tracing=pixel/WORLD_DOWNSCALE;
+ let ray=world_trace_ray(tracing,vec2<i32>(pixel));
+ textureStore(world_indirect,tracing,ray.indirect);
+ textureStore(world_direction_pdf,tracing,ray.direction_pdf);
+ textureStore(world_length,tracing,vec4(ray.length));
+}
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_trace(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ world_trace_group(group,lane);
+}
+@compute @workgroup_size(WORLD_TRACE_THREADS)
+fn world_trace_observed(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ world_trace_group(group,lane);
+ scene_store_costs(group.y*WORLD_GROUP_ROW+group.x,lane,0u,scene_ray_work);
+}
+"#
+
+// stages/reflections/world/world_reflections_denoise.wgsl
+priv const STAGE_WORLD_REFLECTIONS_DENOISE: str = r#"// Denoises world-space reflection rays: Wicked Engine's (revision
+// 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see LICENSE-wicked.txt)
+// shaders/ssr_resolveCS.hlsl (BRDF-weighted spatial ray reuse),
+// ssr_temporalCS.hlsl (its colour accumulation in temporal_reprojection.wgsl,
+// its variance here) and ssr_upsampleCS.hlsl (bilateral upsample), with D_GGX
+// and V_SmithGGXCorrelated from brdf.hlsli, as Wicked's RT reflections run
+// them. Modified: translated to WGSL; alpha carries the share of rays that hit
+// (premultiplied radiance), weighted like colour, by the resolve's tone map
+// too, where Wicked's weighs colour alone (D-119); a pixel that traced nothing
+// contributes no weight; loads outside the grid are skipped or clamped where
+// HLSL would read zero; the resolve's first tap is the texel's own ray and
+// its others are scattered about the texel's centre, over a footprint that
+// narrows to nothing as roughness falls to 0, where Wicked scatters all four
+// about the texel's corner over at least two texels (D-119, at
+// world_resolve); a neighbour off the grid is skipped rather than read as
+// the edge pixel; the temporal pass keeps its own reduced-grid depth
+// history, and takes a traced surface under a blended receiver, where the
+// classification traced no ray and the motion is the receiver's, as
+// Wicked's temporal pass takes one that needs no reflection, storing no
+// depth there (0, the sky's), against which the surface fails the
+// disocclusion test once uncovered (#774); the upsample's blur skips a
+// neighbour under a blended receiver as Wicked's skips one that needs no
+// reflection, since it holds no rays and would fade the opaque pixels
+// beside the receiver toward their fallback (#806); the upsample reads the
+// reduced grid, at the pixel and at each blur tap, by the hardware's
+// bilinear filter as Wicked's does only where all four texels the read
+// takes hold rays, as the temporal pass records them (its variance
+// target's second channel); where some do not, it weights the four by the
+// filter's weights where they hold rays and 0 where they do not and
+// renormalises, as Godot Engine's half-resolution SSR resolve
+// (servers/rendering/renderer_rd/shaders/effects/
+// screen_space_reflection_resolve.glsl, revision
+// ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable, MIT, see
+// LICENSE-godot.txt) weights its four by its bilateral weights, the empty
+// colour where none does, so a texel that holds no rays (an opaque surface
+// the screen-space method does not trace, or one under a receiver) no
+// longer takes up to 75% of a traced pixel's reflection beside it to its
+// fallback (#811); the variance read beside it takes the same weights,
+// since a texel without rays stores 0 there, which would stop the blur
+// beside the edge; Wicked's upsample is unchanged at its current master
+// (55fca37716f1079a27df4859147f71b8f215d453) and Godot's resolve at
+// 203bf0a23fd7d90a860917e66de08e20d2596244, while Bevy (9d12036) and
+// Filament (ef1a133) trace their SSR at full resolution and FidelityFX
+// SSSR (c6efa6b) denoises at full resolution, so none has such a read;
+// each workgroup reads its texels' records once into a flag and takes
+// Wicked's reads unchanged where they all hold rays (and, since #815, none
+// is at an edge), and a read whose four do, at weight 1, is the hardware's
+// anywhere, so pixels away from a texel without rays are Wicked's to the
+// bit; with no such texel in view that costs about
+// 0.05 ms of the denoise passes' 2.15 ms at 1920x1080 on an Apple M5,
+// where testing the G-buffer at every read doubled them; the resolve reads
+// radiance above binary16's range (+infinity) as its largest finite value,
+// as FSR's PrepareRgb clamps its input, so its tone map makes no inf / inf,
+// and keeps its inverse within that range (#464). At a silhouette or a
+// crease the reduced texels on either side are different surfaces, judged
+// at their selected pixels, and Wicked's passes mix them: its resolve
+// reuses any neighbour of depth above 0, and its upsample reads the four
+// texels by the filter alone, so the farther surface's pixels took up to
+// 0.72 of the nearer one's reflection (#815). The resolve now weighs a
+// reused ray by Godot's depth term too (world_same_depth), with no load
+// more, the BRDF weight it already takes standing for the normal at a
+// crease; FidelityFX SSSR's denoiser weighs its prefilter's neighbours by
+// normal and linear depth (ffx_denoiser_reflections_prefilter.h, sigmas 512
+// and 4 at c6efa6b) but compares full-resolution pixels, and the texels'
+// weight keeps one owner, Godot's. The upsample reads a window by Godot's
+// half-resolution resolve weights (world_same_surface against the reading
+// pixel's surface, renormalised) where the temporal pass records an edge
+// or a texel without rays in it, and Wicked's hardware read elsewhere.
+// Godot weighs every read: done at all of the upsample's (the pixel and
+// its blur taps), that took the denoise passes from 1.9-2.0 to 3.5-3.7 ms
+// at 1920x1080 on an Apple M5, since on a slope its weight is never 1. The
+// gate is SGL3D's own: the temporal pass, which has each texel's judged
+// surface, marks a texel at an edge where world_surface_edge finds a
+// neighbour below one half, Godot's depth term taken on the texel's
+// departure from the line through its neighbours (SVGF's slope
+// compensation), so a plane at any slope takes the hardware's reads and a
+// silhouette or a crease does not; one half is where a neighbour counts for
+// less on this surface than off it (world_texel_edge). That costs about 7%
+// of the denoise passes on a frame without silhouettes.
+@group(0) @binding(8) var linear_sampler:sampler;
+
+// Walter et al. 2007; Heitz 2014 (Wicked brdf.hlsli, mediump-saturated).
+fn world_d_ggx(roughness:f32,nh:f32)->f32 {
+ let one=1.-nh*nh;
+ let a=nh*roughness;
+ let k=roughness/(one+a*a);
+ return min(k*k*(1./WORLD_PI),WORLD_HALF_MAX);
+}
+fn world_v_smith(roughness:f32,nv:f32,nl:f32)->f32 {
+ let a2=roughness*roughness;
+ let lambda_v=nl*sqrt((nv-a2*nv)*nv+a2);
+ let lambda_l=nv*sqrt((nl-a2*nl)*nl+a2);
+ return min(.5/(lambda_v+lambda_l),WORLD_HALF_MAX);
+}
+fn world_in_grid(p:vec2<i32>,size:vec4<f32>)->bool {
+ return all(p>=vec2(0)) && all(p<vec2<i32>(size.xy));
+}
+
+// Resolve.
+// The denoiser's tile list (world_reflections_classify.wgsl,
+// world_prepare_tiles), over which each pass dispatches in rows of
+// WORLD_GROUP_ROW workgroups, `per` workgroups a tile: the entry workgroup
+// `group` takes, which past the list's end is WORLD_TILE_NONE.
+@group(0) @binding(60) var<storage,read> denoise_tiles:array<WorldTile>;
+fn world_denoise_entry(group:vec2<u32>,per:u32)->u32 {
+ return denoise_tiles[(group.y*WORLD_GROUP_ROW+group.x)/per].entry;
+}
+// Read classification's choice even for neighbours across tile boundaries.
+fn world_receiver_pixel(p:vec2<i32>)->vec2<i32> {
+ let block=vec2<u32>(p);
+ let tile=world_tile_index(block/WORLD_TILE);
+ let local=block%WORLD_TILE;
+ let lane=local.y*WORLD_TILE+local.x;
+ let word=denoise_tiles[tile].offsets[lane/WORLD_BLOCKS_PER_WORD];
+ let offset=(word>>world_offset_shift(lane))%WORLD_BLOCK_PIXELS;
+ return vec2<i32>(block*WORLD_DOWNSCALE+world_block_offset(offset));
+}
+@group(0) @binding(10) var ray_indirect:texture_2d<f32>;
+@group(0) @binding(11) var ray_direction_pdf:texture_2d<f32>;
+@group(0) @binding(12) var ray_length:texture_2d<f32>;
+@group(0) @binding(20) var resolve_output:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(21) var resolve_variance_output:texture_storage_2d<r32float,write>;
+@group(0) @binding(22) var reprojection_output:texture_storage_2d<r32float,write>;
+// The side, in tracing texels, of the square the resolve scatters its reused
+// rays over, at perceptual roughness 0 and from 0.2. Wicked's is 2 to 8
+// (ssr_resolveCS.hlsl 16, "good to have a min size as downsample scale"),
+// which reads a mirror's neighbours' rays into it; from 0, as DiligentFX's
+// spatial reconstruction takes its radius (lerp(0.0, SpatialReconstructionRadius,
+// saturate(5 * Roughness)), SSR_ComputeSpatialReconstruction.fx 137-138 at
+// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b, Apache-2.0), a footprint under
+// one texel (roughness under 0.025) holds the texel's own ray alone (D-119).
+const RESOLVE_SPATIAL_SIZE_MIN_MAX:vec2<f32>=vec2(0.,8.);
+const RESOLVE_SPATIAL_RECONSTRUCTION_COUNT:u32=4u;
+// The weight a ray of unit direction `l`, drawn with density `pdf`, takes
+// in the resolve of a receiver of view `v`, normal `n`, perceptual
+// `roughness` and clamped n.v `nv`: the receiver's BRDF for it times n.l,
+// over that density (Wicked's GetWeight). A ray straight back along the
+// view has no half vector to take the BRDF at, and no weight.
+fn world_ray_weight(l:vec3<f32>,pdf:f32,v:vec3<f32>,n:vec3<f32>,roughness:f32,nv:f32)->f32 {
+ let sum=l+v;
+ if dot(sum,sum)<=0. {
+  return 0.;
+ }
+ let h=normalize(sum);
+ let nh=clamp(dot(n,h),0.,1.);
+ let nl=clamp(dot(n,l),0.,1.);
+ let alpha=clamp(roughness,WORLD_MIN_ROUGHNESS,1.)*clamp(roughness,WORLD_MIN_ROUGHNESS,1.);
+ let brdf=world_v_smith(alpha,nv,nl)*world_d_ggx(alpha,nh)*nl;
+ return brdf/max(pdf,.00001);
+}
+fn world_resolve_weight(neighbor:vec2<i32>,v:vec3<f32>,n:vec3<f32>,roughness:f32,nv:f32)->f32 {
+ let direction_pdf=textureLoad(ray_direction_pdf,neighbor,0);
+ if direction_pdf.w<=0. {
+  return 0.;
+ }
+ return world_ray_weight(normalize(direction_pdf.xyz),direction_pdf.w,v,n,roughness,nv);
+}
+// Hammersley with a random shift (Wicked ssr_resolveCS.hlsl).
+fn world_hammersley(index:u32,count:u32,random:vec2<u32>)->vec2<f32> {
+ var bits=index;
+ bits=(bits<<16u)|(bits>>16u);
+ bits=((bits&0x55555555u)<<1u)|((bits&0xAAAAAAAAu)>>1u);
+ bits=((bits&0x33333333u)<<2u)|((bits&0xCCCCCCCCu)>>2u);
+ bits=((bits&0x0F0F0F0Fu)<<4u)|((bits&0xF0F0F0F0u)>>4u);
+ bits=((bits&0x00FF00FFu)<<8u)|((bits&0xFF00FF00u)>>8u);
+ let radical=f32(bits^random.y)*2.3283064365386963e-10;
+ return vec2(fract(f32(index)/f32(count)+f32(random.x&0xffffu)/65536.),radical);
+}
+// A workgroup a listed tile; a retiring tile's texels cleared.
+@compute @workgroup_size(WORLD_TILE,WORLD_TILE) fn world_resolve(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,1u);
+ let id=world_unpack_tile(entry)*WORLD_TILE+local.xy;
+ if entry==WORLD_TILE_NONE || !world_in_grid(vec2<i32>(id),world.reduced) {
+  return;
+ }
+ let p=vec2<i32>(id);
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  textureStore(resolve_output,p,vec4(0.));
+  textureStore(resolve_variance_output,p,vec4(0.));
+  textureStore(reprojection_output,p,vec4(0.));
+  return;
+ }
+ let receiver=world_receiver(world_receiver_pixel(p));
+ if !receiver.traced {
+  textureStore(resolve_output,p,textureLoad(ray_indirect,p,0));
+  textureStore(resolve_variance_output,p,vec4(0.));
+  textureStore(reprojection_output,p,vec4(0.));
+  return;
+ }
+ // Reconstruct at the reduced texel centre, where temporal_accumulate
+ // reprojects the virtual point, independent of the ray's sampling jitter.
+ let uv=(vec2<f32>(id)+.5)*world.reduced.zw;
+ let position=world_position(uv,receiver.depth);
+ let v=normalize(world.eye.xyz-position);
+ let n=receiver.normal;
+ let nv=clamp(dot(n,v),0.,1.);
+ // Roughness 0.2 is the destination.
+ let spatial=mix(RESOLVE_SPATIAL_SIZE_MIN_MAX.x,RESOLVE_SPATIAL_SIZE_MIN_MAX.y,clamp(receiver.roughness*5.,0.,1.));
+ var result=vec4(0.);
+ var weight_sum=0.;
+ var mean=0.;
+ var s=0.;
+ var closest_length=0.;
+ let random=world_random_bits(id,world.resolve_sequence);
+ for(var i=0u;i<RESOLVE_SPATIAL_RECONSTRUCTION_COUNT;i++) {
+  // The first tap is the texel's own ray, the one drawn for this receiver;
+  // the others scatter about the texel's centre, so a footprint under one
+  // texel reads no other and a wider one reaches as far each way. Wicked
+  // scatters all four about the texel's corner (ssr_resolveCS.hlsl
+  // 126-128), half a texel up and left of it (D-119).
+  var offset=vec2(0.);
+  if i>0u {
+   offset=(world_hammersley(i,RESOLVE_SPATIAL_RECONSTRUCTION_COUNT,random)-vec2(.5))*spatial;
+  }
+  let neighbor=vec2<i32>(floor(vec2<f32>(p)+.5+offset));
+  if !world_in_grid(neighbor,world.reduced) {
+   continue;
+  }
+  let neighbor_depth=textureLoad(world_depth,world_receiver_pixel(neighbor),0);
+  if neighbor_depth<=0. {
+   continue;
+  }
+  let weight=world_resolve_weight(neighbor,v,n,receiver.roughness,nv)*world_same_depth(neighbor_depth,receiver.depth);
+  // Tone mapped whole: the share of rays that hit takes the weight its
+  // premultiplied radiance takes, where Wicked's takes colour alone
+  // (ssr_resolveCS.hlsl 136 and 152), so the round trip is an average of
+  // whole samples weighted by 1 / (1 + luminance) and a bright hit counts
+  // for as little of the coverage as of the radiance (D-119).
+  var color=min(textureLoad(ray_indirect,neighbor,0),vec4(WORLD_HALF_MAX));
+  color/=1.+luminance(color.rgb);
+  result+=color*weight;
+  weight_sum+=weight;
+  // Weighted incremental variance.
+  if weight_sum>0. {
+   let sample_luminance=luminance(color.rgb);
+   let old=mean;
+   mean+=weight/weight_sum*(sample_luminance-old);
+   s+=weight*(sample_luminance-old)*(sample_luminance-mean);
+  }
+  if weight>.001 {
+   closest_length=max(closest_length,textureLoad(ray_length,neighbor,0).x);
+  }
+ }
+ var variance=0.;
+ if weight_sum>0. {
+  result/=weight_sum;
+  result/=1.-luminance(result.rgb);
+  variance=s/weight_sum;
+ }
+ // Post-projection depth of the reflected point, for hit reprojection.
+ let reprojection=reflection_virtual_depth(receiver.depth,distance(world.eye.xyz,position),closest_length);
+ textureStore(resolve_output,p,clamp(result,vec4(.00001),vec4(WORLD_HALF_MAX)));
+ textureStore(resolve_variance_output,p,vec4(variance));
+ textureStore(reprojection_output,p,vec4(reprojection));
+}
+
+// Temporal.
+@group(0) @binding(30) var temporal_current:texture_2d<f32>;
+@group(0) @binding(31) var temporal_history:texture_2d<f32>;
+@group(0) @binding(32) var temporal_variance_current:texture_2d<f32>;
+@group(0) @binding(33) var temporal_variance_history:texture_2d<f32>;
+@group(0) @binding(34) var temporal_reprojection:texture_2d<f32>;
+@group(0) @binding(35) var world_motion:texture_2d<f32>;
+@group(0) @binding(36) var temporal_depth_history:texture_2d<f32>;
+@group(0) @binding(40) var temporal_output:texture_storage_2d<rgba16float,write>;
+// x variance, y zero without rays, otherwise 1 + roughness (negative at
+// an edge), zw octahedral world normal. Keep the previous lobe in the
+// existing history pair, with the sign carrying the upsample's edge bit.
+@group(0) @binding(41) var temporal_variance_output:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(42) var temporal_depth_output:texture_storage_2d<r32float,write>;
+const VARIANCE_TEMPORAL_RESPONSE:f32=.9;
+// The temporal pass's tile: its workgroup's texels and the texel beyond
+// each side of them (not the corners, which no texel's neighbours reach), in
+// a square of TEMPORAL_TILE, at their selected pixels: xyz
+// the normal, w the roughness; and their depths.
+const TEMPORAL_TILE:u32=10u;
+var<workgroup> temporal_normals:array<vec4<f32>,100>;
+var<workgroup> temporal_depths:array<f32,100>;
+var<workgroup> temporal_pixels:array<vec2<i32>,100>;
+fn world_tile_store(at:vec2<u32>,pixel:vec2<i32>,receiver:WorldReceiver) {
+ let index=at.y*TEMPORAL_TILE+at.x;
+ temporal_normals[index]=vec4(receiver.normal,receiver.roughness);
+ temporal_depths[index]=receiver.depth;
+ temporal_pixels[index]=pixel;
+}
+fn world_tile(at:vec2<u32>)->WorldSurface {
+ let index=at.y*TEMPORAL_TILE+at.x;
+ let normal=temporal_normals[index];
+ return WorldSurface(temporal_depths[index],normal.xyz,normal.w);
+}
+// The place in the tile of the texel beyond the workgroup that thread
+// `index` loads, for the first 32 threads: 8 above, 8 below, 8 left and 8
+// right.
+fn world_tile_border(index:u32)->vec2<u32> {
+ let along=index%8u+1u;
+ switch index/8u {
+  case 0u: {
+   return vec2(along,0u);
+  }
+  case 1u: {
+   return vec2(along,TEMPORAL_TILE-1u);
+  }
+  case 2u: {
+   return vec2(0u,along);
+  }
+  default: {
+   return vec2(TEMPORAL_TILE-1u,along);
+  }
+ }
+}
+// Move one pixel along a row or column only on continuous depth. Check a
+// third collinear pixel beyond the pair to avoid stepping onto an occluder.
+// At a viewport boundary use the other extension, or keep the selected
+// depth when neither exists. Device depth is affine over a perspective plane.
+fn world_aligned_depth(pixel:vec2<i32>,depth:f32,anchor:vec2<i32>)->f32 {
+ if all(pixel==anchor) {
+  return depth;
+ }
+ let delta=pixel-anchor;
+ let ahead=world_in_grid(pixel+delta,world.full);
+ let extension=select(anchor-delta,pixel+delta,ahead);
+ if !world_in_grid(extension,world.full) {
+  return depth;
+ }
+ let reference=textureLoad(world_depth,anchor,0);
+ let extra=textureLoad(world_depth,extension,0);
+ let departure=extra+select(depth,reference,ahead)-2.*select(reference,depth,ahead);
+ return select(depth,reference,reference>0. && extra>0. && world_depth_exponent(departure)<=WORLD_LN_2);
+}
+// Where the neighbour's selected pixel lies on a different row (column),
+// align its depth to the centre's row (column) before interpolating along
+// the axis. Otherwise even the exact axial distances miss a transverse tilt.
+fn world_axis_edge(p:vec2<i32>,at:vec2<u32>,texel:WorldSurface,axis:vec2<i32>)->bool {
+ let before=world_in_grid(p-axis,world.reduced);
+ let after=world_in_grid(p+axis,world.reduced);
+ let left=vec2<u32>(vec2<i32>(at)-axis);
+ let right=vec2<u32>(vec2<i32>(at)+axis);
+ let a=world_tile(left);
+ let b=world_tile(right);
+ var departure=0.;
+ if before && after {
+  let center=temporal_pixels[at.y*TEMPORAL_TILE+at.x];
+  let prev=temporal_pixels[left.y*TEMPORAL_TILE+left.x];
+  let next=temporal_pixels[right.y*TEMPORAL_TILE+right.x];
+  let l=dot(center-prev,axis);
+  let r=dot(next-center,axis);
+  let za=world_aligned_depth(prev,a.depth,center-l*axis);
+  let zb=world_aligned_depth(next,b.depth,center+r*axis);
+  // Twice the residual preserves the original equal-spacing edge scale.
+  departure=2.*(mix(za,zb,f32(l)/f32(l+r))-texel.depth);
+ }
+ return (before && world_surface_edge(departure,texel,a)) || (after && world_surface_edge(departure,texel,b));
+}
+// Whether texel `p`, at `at` in the tile, is at an edge with any of its
+// four neighbours. The edge is where world_same_surface, its depth term on
+// the departure from the line, falls below one half: where a neighbour
+// counts for less on this surface than off it. Above one half Godot's read
+// would still take that neighbour at more than half its weight, so a
+// window the upsample leaves to the hardware's read differs from Godot's by
+// no more than that allows. A surface curved enough to depart by more
+// counts as an edge too, which is only slower.
+fn world_texel_edge(p:vec2<i32>,at:vec2<u32>)->bool {
+ let texel=world_tile(at);
+ return world_axis_edge(p,at,texel,vec2(1,0)) || world_axis_edge(p,at,texel,vec2(0,1));
+}
+// FidelityFX reflections (c6efa6b, ffx_denoiser_reflections_reproject.h,
+// PickReprojection) compares previous normals and roughness. Apply our
+// spatial lobe criterion to every contributing colour tap after the depth
+// search, so neither a fallback nor a filtered read can cross a crease.
+fn world_history_matches(uv:vec2<f32>,surface:WorldSurface)->bool {
+ let pos=uv*world.reduced.xy-.5;
+ let base=vec2<i32>(floor(pos));
+ let f=fract(pos);
+ for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+  let offset=world_block_offset(i);
+  if any((offset!=vec2(0u)) & (f==vec2(0.))) {
+   continue;
+  }
+  let q=world_texel_clamped(base+vec2<i32>(offset));
+  let tap=textureLoad(temporal_variance_history,q,0);
+  let previous=WorldSurface(0.,octahedral_decode(tap.zw),abs(tap.y)-1.);
+  if tap.y==0. || world_surface_edge(0.,surface,previous) {
+   return false;
+  }
+ }
+ return true;
+}
+// A workgroup a listed tile; a retiring tile's texels cleared, its depth
+// the sky's, which disocclusion rejects.
+@compute @workgroup_size(WORLD_TILE,WORLD_TILE)
+fn world_temporal(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,1u);
+ if entry==WORLD_TILE_NONE {
+  return;
+ }
+ let origin=world_unpack_tile(entry)*WORLD_TILE;
+ let p=vec2<i32>(origin+local.xy);
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  if world_in_grid(p,world.reduced) {
+   textureStore(temporal_output,p,vec4(0.));
+   textureStore(temporal_variance_output,p,vec4(0.));
+   textureStore(temporal_depth_output,p,vec4(0.));
+  }
+  return;
+ }
+ let last=vec2<i32>(world.reduced.xy)-vec2(1);
+ let pixel=world_receiver_pixel(min(p,last));
+ let receiver=world_receiver(pixel);
+ world_tile_store(local.xy+vec2(1u),pixel,receiver);
+ let thread=local.y*8u+local.x;
+ if thread<32u {
+  let at=world_tile_border(thread);
+  let t=vec2<i32>(origin+at)-vec2(1);
+  let border=world_receiver_pixel(clamp(t,vec2(0),last));
+  world_tile_store(at,border,world_receiver(border));
+ }
+ workgroupBarrier();
+ if !world_in_grid(p,world.reduced) {
+  return;
+ }
+ let covered=receiver.traced && world_under_receiver(pixel,receiver.depth);
+ // R-21 samples a regular depth grid. Keep the ray and its motion at
+ // the chosen pixel but evaluate the plane at the same point every frame.
+ // Align the two axes separately: even a corner block has an extension
+ // on each axis where the diagonal can run off both sides of the screen.
+ let first=p*i32(WORLD_DOWNSCALE);
+ let zx=world_aligned_depth(pixel,receiver.depth,vec2(first.x,pixel.y));
+ let zy=world_aligned_depth(pixel,receiver.depth,vec2(pixel.x,first.y));
+ let aligned=zx+(zy-receiver.depth);
+ let depth=select(receiver.depth,aligned,aligned>0.);
+ textureStore(temporal_depth_output,p,vec4(select(depth,0.,covered)));
+ let current=textureLoad(temporal_current,p,0);
+ let holds_rays=receiver.traced && !covered;
+ var record=vec3(0.);
+ if holds_rays {
+  let sign=select(1.,-1.,world_texel_edge(p,local.xy+vec2(1u)));
+  record=vec3(sign*(1.+receiver.roughness),octahedral_encode(receiver.normal));
+ }
+ if world.frame==0u {
+  textureStore(temporal_output,p,current);
+  textureStore(temporal_variance_output,p,vec4(textureLoad(temporal_variance_current,p,0).x,record));
+  return;
+ }
+ if !holds_rays {
+  textureStore(temporal_output,p,current);
+  textureStore(temporal_variance_output,p,vec4(0.,record));
+  return;
+ }
+ let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta);
+ let motion=textureLoad(world_motion,pixel,0);
+ let accumulated=temporal_accumulate(view,p,current,motion,textureLoad(temporal_reprojection,p,0).x,depth);
+ if accumulated.disocclusion<=DISOCCLUSION_THRESHOLD || !temporal_saturated(accumulated.uv) ||
+    !world_history_matches(accumulated.uv,world_surface(receiver)) {
+  // White variance on disocclusion hides temporal artifacts.
+  textureStore(temporal_output,p,current);
+  textureStore(temporal_variance_output,p,vec4(1.,record));
+  return;
+ }
+ let current_variance=textureLoad(temporal_variance_current,p,0).x;
+ let previous_variance=textureSampleLevel(temporal_variance_history,linear_sampler,accumulated.uv,0.).x;
+ let variance=mix(current_variance,previous_variance,VARIANCE_TEMPORAL_RESPONSE);
+ textureStore(temporal_output,p,max(vec4(0.),accumulated.color));
+ textureStore(temporal_variance_output,p,vec4(max(0.,variance),record));
+}
+
+// Upsample.
+@group(0) @binding(50) var upsample_temporal:texture_2d<f32>;
+// The temporal pass's variance target: x the variance, y the texel's
+// record (0 without rays, positive with, negative with rays at an edge).
+@group(0) @binding(51) var upsample_variance:texture_2d<f32>;
+@group(0) @binding(52) var upsample_output:texture_storage_2d<rgba16float,write>;
+const UPSAMPLE_DEPTH_THRESHOLD:f32=10000.;
+const UPSAMPLE_NORMAL_THRESHOLD:f32=1.;
+// Larger variance values use stronger blur; variance must exceed the exit
+// threshold to accept blur.
+const UPSAMPLE_VARIANCE_ESTIMATE_THRESHOLD:f32=.015;
+const UPSAMPLE_VARIANCE_EXIT_THRESHOLD:f32=.005;
+const UPSAMPLE_RADIUS_MAX:f32=2.;
+const UPSAMPLE_BILATERAL_SIGMA:f32=.9;
+// The upsample's workgroups: squares of UPSAMPLE_GROUP full-resolution
+// pixels, which read the record of each reduced texel their reads take
+// once, a texel a thread. Their pixels and blur taps span the group and
+// UPSAMPLE_RADIUS_MAX pixels each side, 12 in all, whose bilinear reads take
+// 8 texels on each axis where the reduced grid has at most half the pixels,
+// so the window is the group's size. Four to a denoiser tile, whose side
+// is twice the group's.
+const UPSAMPLE_GROUP:u32=8u;
+// Not 0 where a texel of the window holds no rays or is at an edge.
+var<workgroup> upsample_edge:atomic<u32>;
+// The reduced grid's texel coordinates at full-resolution `uv`, as the
+// bilinear filter places its texel centres.
+fn world_reduced_coord(uv:vec2<f32>)->vec2<f32> {
+ return uv*world.reduced.xy-.5;
+}
+// The first texel of the window of the workgroup over the square `group`
+// of the full grid's UPSAMPLE_GROUP-pixel squares: the first that the read
+// at its first blur tap takes.
+fn world_window_first(group:vec2<u32>)->vec2<i32> {
+ let first=vec2<i32>(group*UPSAMPLE_GROUP)-vec2(i32(UPSAMPLE_RADIUS_MAX));
+ return vec2<i32>(floor(world_reduced_coord((vec2<f32>(first)+.5)*world.full.zw)));
+}
+// Reduced texel `t`, clamped to the grid as the sampler clamps it.
+fn world_texel_clamped(t:vec2<i32>)->vec2<i32> {
+ return clamp(t,vec2(0),vec2<i32>(world.reduced.xy)-vec2(1));
+}
+// A reduced texel: whether it holds rays, and its surface.
+struct WorldTexel {
+ holds_rays:bool,
+ surface:WorldSurface,
+}
+// Reduced texel `t`: whether it holds rays, as the temporal pass records
+// it, and the selected pixel's surface, which reads in
+// a flagged window load where they take the texel. Loading the window's
+// texels once a workgroup instead costs every workgroup, flagged or not,
+// about a tenth of the denoise passes at 1920x1080 on an Apple M5, though
+// it runs in flagged windows alone.
+fn world_texel(t:vec2<i32>)->WorldTexel {
+ let clamped=world_texel_clamped(t);
+ let holds_rays=textureLoad(upsample_variance,clamped,0).y!=0.;
+ return WorldTexel(holds_rays,world_surface(world_receiver(world_receiver_pixel(clamped))));
+}
+// The weight reduced texel `t` takes in a read for `surface`: 0 where it
+// holds no rays, else how far it is that surface (world_same_surface).
+fn world_texel_weight(t:vec2<i32>,surface:WorldSurface)->f32 {
+ let texel=world_texel(t);
+ return select(0.,world_same_surface(texel.surface,surface),texel.holds_rays);
+}
+// The four reduced texels a bilinear read at full-resolution `uv` for
+// `surface` takes (the first; the rest follow at +x, +y and +xy, clamped to
+// the grid as the sampler clamps them), the filter's weight of each in
+// that order times its own (world_texel_weight), and whether every own
+// weight is 1.
+struct WorldFootprint {
+ texel:vec2<i32>,
+ weights:vec4<f32>,
+ whole:bool,
+}
+fn world_footprint(uv:vec2<f32>,surface:WorldSurface)->WorldFootprint {
+ let coord=world_reduced_coord(uv);
+ let first=floor(coord);
+ let f=coord-first;
+ let texel=vec2<i32>(first);
+ let own=vec4(
+  world_texel_weight(texel,surface),
+  world_texel_weight(texel+vec2(1,0),surface),
+  world_texel_weight(texel+vec2(0,1),surface),
+  world_texel_weight(texel+vec2(1,1),surface),
+ );
+ let bilinear=vec4((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y);
+ return WorldFootprint(texel,bilinear*own,all(own==vec4(1.)));
+}
+// The reduced grid `reduced` at `uv` from the texels of `footprint`: the
+// hardware's bilinear read where every own weight is 1, else their
+// weighted sum renormalised, as Godot's half-resolution resolve weights its
+// four texels, and the empty colour where nothing is left.
+fn world_upsample_read(reduced:texture_2d<f32>,uv:vec2<f32>,footprint:WorldFootprint)->vec4<f32> {
+ if footprint.whole {
+  return textureSampleLevel(reduced,linear_sampler,uv,0.);
+ }
+ let total=dot(footprint.weights,vec4(1.));
+ if total<=0. {
+  return vec4(0.);
+ }
+ let last=vec2<i32>(world.reduced.xy)-vec2(1);
+ let t=footprint.texel;
+ let w=footprint.weights;
+ return (textureLoad(reduced,clamp(t,vec2(0),last),0)*w.x
+  +textureLoad(reduced,clamp(t+vec2(1,0),vec2(0),last),0)*w.y
+  +textureLoad(reduced,clamp(t+vec2(0,1),vec2(0),last),0)*w.z
+  +textureLoad(reduced,clamp(t+vec2(1,1),vec2(0),last),0)*w.w)/total;
+}
+// Four workgroups a listed tile, a quarter each; a retiring tile's pixels
+// cleared.
+@compute @workgroup_size(UPSAMPLE_GROUP,UPSAMPLE_GROUP)
+fn world_upsample(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+ let entry=world_denoise_entry(group.xy,4u);
+ if entry==WORLD_TILE_NONE {
+  return;
+ }
+ let quarter=(group.y*WORLD_GROUP_ROW+group.x)%4u;
+ let square=world_unpack_tile(entry)*2u+vec2(quarter%2u,quarter/2u);
+ let id=square*UPSAMPLE_GROUP+local.xy;
+ if (entry&WORLD_TILE_RETIRES)!=0u {
+  if world_in_grid(vec2<i32>(id),world.full) {
+   textureStore(upsample_output,vec2<i32>(id),vec4(0.));
+  }
+  return;
+ }
+ let texel=world_texel_clamped(world_window_first(square)+vec2<i32>(local.xy));
+ if textureLoad(upsample_variance,texel,0).y<=0. {
+  atomicOr(&upsample_edge,1u);
+ }
+ workgroupBarrier();
+ // Every texel of the window holds rays and none is at an edge: every read
+ // is the hardware's, as Wicked's.
+ let whole=atomicLoad(&upsample_edge)==0u;
+ if !world_in_grid(vec2<i32>(id),world.full) {
+  return;
+ }
+ let p=vec2<i32>(id);
+ let receiver=world_receiver(p);
+ if !receiver.traced {
+  textureStore(upsample_output,p,vec4(0.));
+  return;
+ }
+ let linear_depth=world_linear_depth(receiver.depth);
+ let n=receiver.normal;
+ let uv=(vec2<f32>(id)+.5)*world.full.zw;
+ var output=vec4(0.);
+ var variance=0.;
+ if whole {
+  output=textureSampleLevel(upsample_temporal,linear_sampler,uv,0.);
+  variance=textureSampleLevel(upsample_variance,linear_sampler,uv,0.).x;
+ } else {
+  let footprint=world_footprint(uv,world_surface(receiver));
+  output=world_upsample_read(upsample_temporal,uv,footprint);
+  variance=world_upsample_read(upsample_variance,uv,footprint).x;
+ }
+ // Roughness 0.125 is the destination.
+ let radius=mix(0.,select(0.,UPSAMPLE_RADIUS_MAX,variance>UPSAMPLE_VARIANCE_ESTIMATE_THRESHOLD),clamp(receiver.roughness*8.,0.,1.));
+ let sigma=radius*UPSAMPLE_BILATERAL_SIGMA;
+ // At most the largest radius, so the loop ends whatever the inputs hold.
+ let effective=clamp(i32(min(sigma*2.,radius)),0,i32(UPSAMPLE_RADIUS_MAX));
+ if variance>UPSAMPLE_VARIANCE_EXIT_THRESHOLD && effective>0 {
+  let position=world_position(uv,receiver.depth);
+  var result=vec4(0.);
+  var weight_sum=0.;
+  for(var d=0;d<2;d++) {
+   let direction=select(vec2(0,1),vec2(1,0),d<1);
+   for(var r=-effective;r<=effective;r++) {
+    // The centre, read above, counts at weight 1 on each axis.
+    if r==0 {
+     result+=output;
+     weight_sum+=1.;
+     continue;
+    }
+    let q=p+direction*r;
+    if !world_in_grid(q,world.full) {
+     continue;
+    }
+    let sample=world_receiver(q);
+    // Don't let invalid roughness samples interfere, nor a neighbour under
+    // a receiver, which holds no rays.
+    if !sample.traced || world_under_receiver(q,sample.depth) {
+     continue;
+    }
+    let sample_uv=(vec2<f32>(q)+.5)*world.full.zw;
+    var color=vec4(0.);
+    if whole {
+     color=textureSampleLevel(upsample_temporal,linear_sampler,sample_uv,0.);
+    } else {
+     color=world_upsample_read(upsample_temporal,sample_uv,world_footprint(sample_uv,world_surface(sample)));
+    }
+    let dq=position-world_position(sample_uv,sample.depth);
+    let plane=max(abs(dot(dq,sample.normal)),abs(dot(dq,n)));
+    let depth_weight=exp(-(plane/linear_depth)*(plane/linear_depth)*UPSAMPLE_DEPTH_THRESHOLD);
+    let normal_error=pow(clamp(dot(sample.normal,n),0.,1.),4.);
+    let normal_weight=clamp(1.-(1.-normal_error)*UPSAMPLE_NORMAL_THRESHOLD,0.,1.);
+    let gaussian=exp(-(f32(r)/sigma)*(f32(r)/sigma));
+    let weight=gaussian*depth_weight*normal_weight;
+    result+=color*weight;
+    weight_sum+=weight;
+   }
+  }
+  output=result/weight_sum;
+ }
+ // Direct rays replace the screen method. Fade their premultiplied
+ // radiance and coverage together so probes take the remaining share.
+ if world.direct!=0u {
+  output*=specular_trace_fade(receiver.roughness,sqrt(world.traced),world.fade);
+ }
+ textureStore(upsample_output,p,output);
+}
+"#
