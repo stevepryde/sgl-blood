@@ -408,7 +408,7 @@ SglHandle sgl_group(SglHandle device, SglHandle layout, const uint64_t *words, s
 }
 
 uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, size_t words_len) {
-    if (!valid_group(words,words_len)) return 0;
+    if (!valid_group(words,words_len) || fail_creation()) return 0;
     return group_entries(layout,words,words_len,5);
 }
 
