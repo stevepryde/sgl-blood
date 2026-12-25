@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// ambient_visibility.wgsl
+priv const WGSL_AMBIENT_VISIBILITY: str = r#"// The frame's ambient visibility word (view/targets.rs
+// AMBIENT_VISIBILITY_FORMAT, R32Uint), which the opaque stage's ambient
+// occlusion accumulates and source completion and composition read:
+// bits 0..15 the visibility, 0 to 1 in unorm16, which the accumulation's
+// running mean needs to follow one 8-bit step of its input at its rate;
+// bits 16..31 XeGTAO's world-space unit bent normal, octahedral
+// (octahedral.wgsl), snorm8 each coordinate, x in bits 16..23, as
+// XeGTAO_EncodeVisibilityBentNormal keeps it in 8 bits an axis (D-178).
+// A coordinate is never snorm8's -128 (pack4x8snorm writes -127 to 127),
+// so 0x80 in x marks none: the sky, a degenerate sum, or `AMBIENT_VISIBILITY_OPEN`
+// when a view runs no ambient occlusion.
+const AMBIENT_VISIBILITY_NO_BENT:u32=0x800000u;
+// The word of full visibility with no bent normal, which a view that ran
+// no ambient occlusion binds.
+const AMBIENT_VISIBILITY_OPEN:u32=0x80ffffu;
+// The bent normal's storage step in octahedral coordinates, which the
+// accumulation's least bent normal weight answers to.
+const AMBIENT_VISIBILITY_BENT_STEP:f32=1./127.;
+// `visibility` and a unit `bent` normal, or none where `bent` is 0.
+fn ambient_visibility_encode(visibility:f32,bent:vec3<f32>)->u32 {
+ let level=u32(saturate(visibility)*65535.+.5);
+ if dot(bent,bent)<=0. {
+  return level|AMBIENT_VISIBILITY_NO_BENT;
+ }
+ return level|(pack4x8snorm(vec4(octahedral_encode(bent),0.,0.))<<16u);
+}
+// A word's visibility in x and its bent normal in yzw, 0 where none.
+fn ambient_visibility_decode(word:u32)->vec4<f32> {
+ let visibility=f32(word&0xffffu)/65535.;
+ if (word&0xff0000u)==AMBIENT_VISIBILITY_NO_BENT {
+  return vec4(visibility,0.,0.,0.);
+ }
+ return vec4(visibility,octahedral_decode(unpack4x8snorm(word>>16u).xy));
+}
+"#
+
+// bilateral.wgsl
+priv const WGSL_BILATERAL: str = r#"// DiligentFX relative-depth Gaussian on both tangent planes.
+// Dot products are invariant under the view rotation.
+const HALF_DEPTH_EXP2_SCALE: f32 = -1.4426950408889634 / (2.0 * 0.0075 * 0.0075);
+fn bilateral_weight(spatial:f32,delta:vec3<f32>,inv_z:f32,n:vec3<f32>,ni:vec3<f32>)->f32 {
+    let nd = max(0.0, dot(n, ni));
+    if nd <= 0.0 {
+        return 0.0;
+    }
+    let plane_dist = max(abs(dot(n, delta)), abs(dot(ni, delta)));
+    let rel = plane_dist * inv_z;
+    let w_depth = exp2(rel * rel * HALF_DEPTH_EXP2_SCALE);
+    let nd2 = nd * nd;
+    return spatial * w_depth * (nd2 * nd2);
+}
+"#
+
+// depth.wgsl
+priv const WGSL_DEPTH: str = r#"// Linear view depth in metres of a device depth `z` under `perspective`'s
+// infinite reversed-Z projection with near plane `near`: very far where
+// nothing was drawn (depth 0). The mapping is its own inverse.
+fn linear_depth(near:f32,z:f32)->f32 {
+ return near/max(z,1e-30);
+}
+"#
+
+// finite.wgsl
+priv const WGSL_FINITE: str = r#"// Whether a value is neither infinite nor NaN, judged by its exponent bits:
+// a comparison such as abs(v)<=f32::MAX or v==v is one a compiler under fast
+// math (Metal's default, which wgpu-hal leaves) may assume true of every
+// value and fold away.
+const FINITE_EXPONENT_BITS:u32=0x7f800000u;
+fn finite(value:f32)->bool {
+ return (bitcast<u32>(value)&FINITE_EXPONENT_BITS)!=FINITE_EXPONENT_BITS;
+}
+// Whether no component of `value` is infinite or NaN. A narrower vector
+// passes its components with finite padding, e.g. vec4(v,0.).
+fn all_finite(value:vec4<f32>)->bool {
+ let exponent=bitcast<vec4<u32>>(value)&vec4(FINITE_EXPONENT_BITS);
+ return all(exponent!=vec4(FINITE_EXPONENT_BITS));
+}
+"#
+
+// fullscreen.wgsl
+priv const WGSL_FULLSCREEN: str = r#"// The one triangle that covers the viewport, drawn as vertices 0..3 without
+// vertex buffers: each vertex's corner in [0, 2] and its clip position.
+// fullscreen_vs.wgsl holds the vertex entry point that only draws it.
+fn fullscreen_corner(id:u32)->vec2<f32> {
+ return vec2(f32((id<<1u)&2u),f32(id&2u));
+}
+fn fullscreen_position(corner:vec2<f32>)->vec4<f32> {
+ return vec4(corner*2.-1.,0.,1.);
+}
+"#
+
+// fullscreen_vs.wgsl
+priv const WGSL_FULLSCREEN_VS: str = r#"// The full-screen triangle's vertex entry point, for passes that need
+// nothing else of their vertices.
+@vertex fn fullscreen_vs(@builtin(vertex_index) id:u32)->@builtin(position) vec4<f32> {
+ return fullscreen_position(fullscreen_corner(id));
+}
+"#
+
+// gbuffer.wgsl
+priv const WGSL_GBUFFER: str = r#"// The G-buffer: what the opaque stage records for later stages, and its
+// encodings (shading::gbuffer names the target formats).
+//
+// normal: RG the mapped base normal, BA the coat normal (its clearcoat normal
+//  map's, else the geometry normal), both signed [-1, 1] world-space
+//  octahedral coordinates.
+// material: RG base perceptual roughness and the base lobe's reflectance at
+//  grazing incidence (F90, surface_f90) as its environment lights it at the
+//  camera's view, beneath its sheen (surface_environment_lobe), in Rg8Unorm
+//  (MATERIAL_BASE) while no material in the scene has a clearcoat, and in
+//  Rgba8Unorm (MATERIAL_COATED) with coat strength and coat perceptual
+//  roughness in BA while one does; when Rg8Unorm is read, B loads 0 and
+//  gbuffer_material forces coat_roughness to 0.
+// f0: the base lobe's specular reflectance at normal incidence, as F90
+//  holds it; in alpha, one 8-bit code:
+//  0 where nothing lit was drawn (unlit materials and the clear); on a lit
+//  surface, 1 plus its material's occlusion in 254ths (gbuffer_occlusion).
+// anisotropy: RG the world anisotropy tangent, signed octahedral as normal
+//  holds one (0 without anisotropy), B its strength, A the environment
+//  scale, a material value the anisotropy pass of a device that cannot
+//  write this target with the others also writes (gbuffer_encode_anisotropy).
+//  While no material in the scene has anisotropy or a non-unit environment
+//  scale, a 1x1 stand-in holding (0, 0, 0, 1) is bound instead and read
+//  clamped through gbuffer_load_anisotropy.
+// motion: current minus previous unjittered UV, +y down, at most two screens
+//  along its longer axis in RG (gbuffer_encode_motion). B holds previous minus
+//  current view depth for perspective projections; A carries depth-motion
+//  validity by sign (> 0 valid, <= 0 invalid) and, while FRAME_HDR_EFFECT_MASK
+//  is set, an exact binary16 integer payload (0..=255 for the instance's
+//  effect_mask, MOTION_MASKED_SPRITE_PAYLOAD = 256 for masked sprites):
+//  1 + payload when valid, -payload when invalid (0 when payload is 0).
+//  Without an active HDR effect, payload is 0 so A is 1 (valid) or 0 (invalid).
+//  Sky writes 0 in B and A. Geometry supplies it from both clip positions.
+// ambient: in rgb (Rg11b10Ufloat where renderable, else Rgba16Float), the
+//  ambient light within lit colour (Shaded in surface.wgsl) before occlusion,
+//  its diffuse share and the specular multiple scattering it carries together;
+//  lit colour's alpha holds the multiple scattering's share of it, the albedo
+//  its occluded diffuse share bounces on and the cascades' sky visibility a(n)
+//  at the pixel, three codes in the 30,720 finite normal positive half floats
+//  0x0400..=0x7bff (gbuffer_encode_ambient, gbuffer_encode_ambient_split,
+//  gbuffer_decode_ambient_split, gbuffer_ambient), which source completion
+//  reads before writing alpha 1 and screen-space composition reads for sky
+//  specular occlusion, and completion takes from lit colour what its occlusion
+//  hides (occlusion_ambient). Zero where nothing lit was drawn. Where a lit
+//  pixel left its open indirect diffuse light to source completion
+//  (Shaded.deferred), lit colour's alpha is its split negated
+//  (gbuffer_encode_deferred_split) and ambient's rgb holds its response to
+//  that light's irradiance / PI in place of the light, unoccluded: completion
+//  multiplies the response by the light it samples there, which also holds the
+//  sky visibility (gbuffer_deferred_ambient).
+// receiver (the Surface contract, specs/sgl3d-architecture.md): where a
+//  blended receiver is the surface, RG its traced lobe's normal as `normal`
+//  holds one and B that lobe's perceptual roughness. Read only under a
+//  receiver, where the surface depth is nearer than the opaque depth.
+//
+// Its normals and tangents are octahedral (octahedral.wgsl).
+fn gbuffer_encode_normals(base:vec3<f32>,coat:vec3<f32>)->vec4<f32> {
+ return vec4(octahedral_encode(base),octahedral_encode(coat));
+}
+fn gbuffer_base_normal(packed:vec4<f32>)->vec3<f32> {
+ return octahedral_decode(packed.xy);
+}
+fn gbuffer_coat_normal(packed:vec4<f32>)->vec3<f32> {
+ return octahedral_decode(packed.zw);
+}
+// The normal of the lobe reflections trace (specular_traced_lobe): the
+// coat's on a coated receiver, else the base's.
+fn gbuffer_reflection_normal(packed:vec4<f32>,coat:f32)->vec3<f32> {
+ let coated=specular_traced_lobe(coat)==SPECULAR_COAT;
+ return octahedral_decode(select(packed.xy,packed.zw,coated));
+}
+
+struct GBufferMaterial {
+ coat_roughness:f32,
+ roughness:f32,
+ coat:f32,
+ f90:f32,
+}
+fn gbuffer_encode_material(coat_roughness:f32,roughness:f32,coat:f32,f90:f32)->vec4<f32> {
+ return vec4(roughness,f90,coat,coat_roughness);
+}
+fn gbuffer_material(packed:vec4<f32>)->GBufferMaterial {
+ let coat=packed.z;
+ return GBufferMaterial(select(0.,packed.w,coat>0.),packed.x,coat,packed.y);
+}
+// Loads pixel `p` of the anisotropy target, clamped to its extent so the 1x1
+// (0, 0, 0, 1) stand-in bound when no material in the scene has anisotropy or
+// a non-unit environment scale reads environment_scale 1 at every pixel.
+fn gbuffer_load_anisotropy(tex:texture_2d<f32>,p:vec2<i32>)->vec4<f32> {
+ let at=clamp(p,vec2(0),vec2<i32>(textureDimensions(tex))-vec2(1));
+ return textureLoad(tex,at,0);
+}
+// A surface's anisotropy, its world tangent and strength as Surface.anisotropy
+// holds them, and its environment scale. The tangent, a unit vector where
+// the strength is above 0, takes two channels, as the normals do, so the
+// environment scale has the fourth.
+fn gbuffer_encode_anisotropy(anisotropy:vec4<f32>,environment_scale:f32)->vec4<f32> {
+ var tangent=vec2(0.);
+ if anisotropy.w>0. {
+  tangent=octahedral_encode(anisotropy.xyz);
+ }
+ return vec4(tangent,anisotropy.w,environment_scale);
+}
+// The anisotropy `packed` records, its tangent and strength as
+// Surface.anisotropy holds them: zero without anisotropy.
+fn gbuffer_anisotropy(packed:vec4<f32>)->vec4<f32> {
+ if packed.z<=0. {
+  return vec4(0.);
+ }
+ return vec4(octahedral_decode(packed.xy),packed.z);
+}
+fn gbuffer_environment_scale(packed:vec4<f32>)->f32 {
+ return packed.w;
+}
+// The perceptual roughness of the lobe reflections trace
+// (specular_traced_lobe): the coat's on a coated receiver, else the base's.
+// Unlit receivers reflect nothing: 1, which no method traces.
+fn gbuffer_traced_roughness(material:GBufferMaterial,lit:bool)->f32 {
+ let coated=specular_traced_lobe(material.coat)==SPECULAR_COAT;
+ var roughness=select(material.roughness,material.coat_roughness,coated);
+ if !lit {
+  roughness=1.;
+ }
+ return roughness;
+}
+
+// The lobe reflections trace: its normal and perceptual roughness.
+struct GBufferTracedLobe {
+ normal:vec3<f32>,
+ roughness:f32,
+}
+// The traced lobe of a surface recorded as `normals`, `material` and `f0`.
+fn gbuffer_traced_lobe(normals:vec4<f32>,material:vec4<f32>,f0:vec4<f32>)->GBufferTracedLobe {
+ let decoded=gbuffer_material(material);
+ return GBufferTracedLobe(gbuffer_reflection_normal(normals,decoded.coat),gbuffer_traced_roughness(decoded,gbuffer_lit(f0)));
+}
+fn gbuffer_encode_receiver(lobe:GBufferTracedLobe)->vec4<f32> {
+ return vec4(octahedral_encode(lobe.normal),lobe.roughness,0.);
+}
+// Whether a pixel is under a receiver: its surface depth is nearer than its
+// opaque depth (reversed Z).
+fn gbuffer_under_receiver(surface_depth:f32,opaque_depth:f32)->bool {
+ return surface_depth>opaque_depth;
+}
+fn gbuffer_receiver_lobe(receiver:vec4<f32>)->GBufferTracedLobe {
+ return GBufferTracedLobe(octahedral_decode(receiver.xy),receiver.z);
+}
+// The traced lobe of the surface at a pixel: the receiver layer's
+// `receiver` under a receiver, else that of the opaque surface the G-buffer
+// records.
+fn gbuffer_surface_lobe(surface_depth:f32,opaque_depth:f32,receiver:vec4<f32>,normals:vec4<f32>,material:vec4<f32>,f0:vec4<f32>)->GBufferTracedLobe {
+ if gbuffer_under_receiver(surface_depth,opaque_depth) {
+  return gbuffer_receiver_lobe(receiver);
+ }
+ return gbuffer_traced_lobe(normals,material,f0);
+}
+
+// Source completion combines the lit surface's material occlusion with
+// the frame's ambient occlusion. Code 0 is reserved for unlit pixels.
+const GBUFFER_OCCLUSION_STEPS:f32=254.;
+fn gbuffer_encode_f0(f0:vec3<f32>,lit:bool,occlusion:f32)->vec4<f32> {
+ let code=1.+round(saturate(occlusion)*GBUFFER_OCCLUSION_STEPS);
+ return vec4(f0,select(0.,code/255.,lit));
+}
+fn gbuffer_lit(packed:vec4<f32>)->bool {
+ return packed.a*255.>=.5;
+}
+fn gbuffer_occlusion(packed:vec4<f32>)->f32 {
+ return saturate((round(packed.a*255.)-1.)/GBUFFER_OCCLUSION_STEPS);
+}
+
+// The motion of a point from its unjittered clip positions in this frame and
+// the last submitted one, for geometry and the sky alike, at most
+// GBUFFER_MOTION_LIMIT screens along its longer axis with its direction kept.
+// Two screens is off-screen for every temporal consumer, even after the
+// reflections' 3x3 vicinity search moves the reprojected position a few
+// texels, and finite in the half-float target. A previous position on or
+// behind the previous camera's plane (w <= 0) has no place on screen: its
+// motion is the limit, away from where its clip position points, as a point
+// in front tends to as its w reaches zero. Wicked Engine 4323a33
+// (WickedEngine/shaders/visibility_velocityCS.hlsl) likewise writes velocity
+// only for a positive previous w, clamped to one screen. The current w must
+// be positive, as a rasterized fragment's is; callers handle a point the
+// current camera cannot place on screen.
+const GBUFFER_MOTION_LIMIT:f32=2.;
+fn gbuffer_encode_motion(current_clip:vec4<f32>,previous_clip:vec4<f32>)->vec2<f32> {
+ let current=current_clip.xy/current_clip.w*vec2(0.5,-0.5);
+ // The motion times the previous w, finite as w reaches zero; at or behind
+ // the plane only the previous position's direction remains.
+ let previous_w=max(previous_clip.w,0.);
+ let scaled=current*previous_w-previous_clip.xy*vec2(0.5,-0.5);
+ let longest=max(abs(scaled.x),abs(scaled.y));
+ if previous_w>0. && longest<=GBUFFER_MOTION_LIMIT*previous_w {
+  // Subtract in the same space. Scaling current back up by w can leave
+  // a rounding remainder even when both clip positions are identical.
+  return current-previous_clip.xy/previous_w*vec2(0.5,-0.5);
+ }
+ // Directly behind the previous camera no direction remains.
+ if longest==0. {
+  return vec2(GBUFFER_MOTION_LIMIT,0.);
+ }
+ return scaled/longest*GBUFFER_MOTION_LIMIT;
+}
+
+// NRD's 2.5D motion convention: viewZprev = viewZ + motion.z. For
+// SGL's perspective projections clip.w is positive view depth. Both clip
+// positions already include instance, skin/morph and shader deformation at
+// their frame's time, so this follows moving surfaces as well as the camera.
+// XY retains the same bounded, unjittered screen motion. Invalid depth motion
+// (behind the old camera or outside finite half storage) rejects AO history.
+// A carries validity by sign (> 0 valid, <= 0 invalid) together with an exact
+// binary16 integer payload in 0..=256 (0..=255 instance effect_mask, 256
+// masked sprite): 1 + payload when valid, -payload when invalid (0 for 0).
+// Integers in -256..=257 are exact in IEEE-754 binary16.
+const GBUFFER_DEPTH_MOTION_LIMIT:f32=65504.;
+const MOTION_MASKED_SPRITE_PAYLOAD:u32=256u;
+fn gbuffer_encode_motion_alpha(valid:bool,payload:u32)->f32 {
+ let p=f32(min(payload,MOTION_MASKED_SPRITE_PAYLOAD));
+ return select(select(0.,-p,payload!=0u),1.+p,valid);
+}
+fn gbuffer_decode_motion_payload(alpha:f32)->u32 {
+ return u32(max(round(select(-alpha,alpha-1.,alpha>0.)),0.));
+}
+fn gbuffer_encode_velocity(current_clip:vec4<f32>,previous_clip:vec4<f32>,payload:u32)->vec4<f32> {
+ let delta=previous_clip.w-current_clip.w;
+ let valid=previous_clip.w>0. && abs(delta)<=GBUFFER_DEPTH_MOTION_LIMIT;
+ return vec4(gbuffer_encode_motion(current_clip,previous_clip),
+  select(0.,delta,valid),gbuffer_encode_motion_alpha(valid,payload));
+}
+
+// The ambient target's texel for a lit pixel whose ambient light holds the
+// diffuse share `diffuse` and the specular multiple scattering `multi`.
+fn gbuffer_encode_ambient(diffuse:vec3<f32>,multi:vec3<f32>)->vec4<f32> {
+ return vec4(max(diffuse,vec3(0.))+max(multi,vec3(0.)),0.);
+}
+// The multiple scattering's share of that ambient light, by luminance: 0
+// where it holds none.
+fn gbuffer_multiscatter_share(diffuse:vec3<f32>,multi:vec3<f32>)->f32 {
+ let total=luminance(max(diffuse,vec3(0.))+max(multi,vec3(0.)));
+ if total<=0. {
+  return 0.;
+ }
+ return saturate(luminance(max(multi,vec3(0.)))/total);
+}
+// Lit colour's alpha at a lit pixel, the split of its ambient light and its
+// sky visibility: the multiple scattering's share of it in 23rds (24 steps,
+// 0..=23), the albedo its occluded diffuse share bounces on (occlusion_albedo)
+// in 18ths (20 states: 0 for a negative albedo such as OCCLUSION_NO_BOUNCE, or
+// 1..=19 for 0..=18), and the cascades' sky visibility in 63rds (64 steps,
+// 0..=63). 24 * 20 * 64 = 30,720 codes fill the finite, normal positive half
+// floats 0x0400..=0x7bff exactly, each stored and loaded unchanged without
+// subnormals, infinities or NaNs, and untouched by transparent receivers.
+const GBUFFER_SPLIT_BASE:u32=0x0400u;
+const GBUFFER_SPLIT_MAX:u32=0x7bffu;
+const GBUFFER_SHARE_STATES:u32=24u;
+const GBUFFER_SHARE_STEPS:f32=23.;
+const GBUFFER_ALBEDO_STATES:u32=20u;
+const GBUFFER_ALBEDO_STEPS:f32=18.;
+const GBUFFER_SKY_STEPS:f32=63.;
+fn gbuffer_albedo_code(albedo:f32)->u32 {
+ if albedo<0. {
+  return 0u;
+ }
+ return 1u+u32(round(saturate(albedo)*GBUFFER_ALBEDO_STEPS));
+}
+fn gbuffer_albedo(code:u32)->f32 {
+ if code==0u {
+  return -1.;
+ }
+ return f32(code-1u)/GBUFFER_ALBEDO_STEPS;
+}
+fn gbuffer_encode_ambient_split(diffuse:vec3<f32>,multi:vec3<f32>,albedo:f32,sky_visibility:f32)->f32 {
+ let share=u32(round(gbuffer_multiscatter_share(diffuse,multi)*GBUFFER_SHARE_STEPS));
+ let albedo_code=gbuffer_albedo_code(albedo);
+ let sky=u32(round(saturate(sky_visibility)*GBUFFER_SKY_STEPS));
+ let code=GBUFFER_SPLIT_BASE+((sky*GBUFFER_ALBEDO_STATES+albedo_code)*GBUFFER_SHARE_STATES+share);
+ return unpack2x16float(code).x;
+}
+struct GBufferAmbientSplit {
+ share:f32,
+ albedo:f32,
+ sky_visibility:f32,
+}
+fn gbuffer_decode_ambient_split(split:f32)->GBufferAmbientSplit {
+ let code=pack2x16float(vec2(split,0.))&0x7fffu;
+ if code<GBUFFER_SPLIT_BASE || code>GBUFFER_SPLIT_MAX {
+  return GBufferAmbientSplit(0.,-1.,1.);
+ }
+ let packed=code-GBUFFER_SPLIT_BASE;
+ let share=f32(packed%GBUFFER_SHARE_STATES)/GBUFFER_SHARE_STEPS;
+ let rest=packed/GBUFFER_SHARE_STATES;
+ let albedo_code=rest%GBUFFER_ALBEDO_STATES;
+ let albedo=gbuffer_albedo(albedo_code);
+ let sky=f32(rest/GBUFFER_ALBEDO_STATES)/GBUFFER_SKY_STEPS;
+ return GBufferAmbientSplit(share,albedo,sky);
+}
+// A lit pixel's ambient light from its ambient texel `ambient` and its
+// `split` (lit colour's alpha, gbuffer_encode_ambient_split): the diffuse
+// share and the multiple scattering, each of the light's colour, exact
+// where either is none, the sky visibility, and the albedo the diffuse
+// share's occlusion bounces on, negative for none.
+struct GBufferAmbient {
+ diffuse:vec3<f32>,
+ multi:vec3<f32>,
+ sky_visibility:f32,
+ albedo:f32,
+}
+fn gbuffer_ambient(ambient:vec4<f32>,split:f32)->GBufferAmbient {
+ let decoded=gbuffer_decode_ambient_split(split);
+ let light=max(ambient.rgb,vec3(0.));
+ let multi=light*decoded.share;
+ return GBufferAmbient(light-multi,multi,decoded.sky_visibility,decoded.albedo);
+}
+// The cascades' sky visibility a(n) a lit pixel's `split` (lit colour's alpha)
+// holds.
+fn gbuffer_sky_visibility(split:f32)->f32 {
+ return gbuffer_decode_ambient_split(split).sky_visibility;
+}
+// Lit colour's alpha at a lit pixel that left its open indirect diffuse
+// light to source completion (Shaded.deferred): the split of its
+// response (gbuffer_encode_ambient_split) negated, a negative normal half
+// float, which no other split is. Its ambient texel holds the response.
+fn gbuffer_encode_deferred_split(split:f32)->f32 {
+ return -split;
+}
+// Whether lit colour's alpha `split` names a pixel completion lights.
+fn gbuffer_deferred(split:f32)->bool {
+ return split<0.;
+}
+// A deferred pixel's ambient light (gbuffer_ambient) from its ambient
+// texel `response`, its `split` and the resolve's `light`: irradiance / PI
+// in rgb and the sky's visibility in alpha.
+fn gbuffer_deferred_ambient(response:vec4<f32>,split:f32,light:vec4<f32>)->GBufferAmbient {
+ var ambient=gbuffer_ambient(vec4(max(response.rgb,vec3(0.))*max(light.rgb,vec3(0.)),0.),-split);
+ ambient.sky_visibility=light.a;
+ return ambient;
+}
+"#
+
+// hash.wgsl
+priv const WGSL_HASH: str = r#"// Pseudo-random numbers from a pixel and a frame, where Wicked Engine reads
+// its blue-noise texture: Wicked Engine 2ff1d9e's ssr_resolveCS.hlsl
+// baseHash and hash33 (MIT, src/LICENSE-wicked.txt).
+fn base_hash(p0:vec3<u32>)->u32 {
+ let p=1103515245u*((p0>>vec3(1u))^p0.yzx);
+ let h32=1103515245u*((p.x^p.z)^(p.y>>3u));
+ return h32^(h32>>16u);
+}
+fn hash33(x:vec3<u32>)->vec3<u32> {
+ let n=base_hash(x);
+ return vec3(n,n*16807u,n*48271u);
+}
+// Three numbers in [0, 1] from hash33: a word near 2^32 rounds up to 1 in
+// f32.
+fn hash33_unit(x:vec3<u32>)->vec3<f32> {
+ return vec3<f32>(hash33(x))*(1./4294967296.);
+}
+"#
+
+// lookup_tables.wgsl
+priv const WGSL_LOOKUP_TABLES: str = r#"// Lit group 0's lookup tables (scene/lookup_tables.rs), one 64×64 RGBA16F
+// texture array: the GGX fit rectangle lights are shaded with
+// (rect_light.wgsl) in two layers, its inverse matrix's four free elements,
+// then its magnitude and Fresnel weights; and in a third the DFG table, the
+// split sum's scale and bias in red and green over N.V across and perceptual
+// roughness down, Bevy 9d12036's, and in blue the sheen lobe's directional
+// albedo there, Filament ef1a133's (scene/lookup_tables.rs).
+const LOOKUP_LTC_MATRIX_LAYER:i32=0;
+const LOOKUP_LTC_WEIGHTS_LAYER:i32=1;
+const LOOKUP_DFG_LAYER:i32=2;
+// Texels on each side of a layer.
+const LOOKUP_LAYER_SIZE:f32=64.;
+// The DFG table at a receiver's N.V and perceptual roughness, filtered by
+// `filtering` between the table's first and last texel centres, which
+// hold N.V and roughness of 0.5/64 and 63.5/64 (Bevy's F_AB samples it at
+// (N.V, roughness) under a clamping sampler).
+fn lookup_dfg(tables:texture_2d_array<f32>,filtering:sampler,nv:f32,rough:f32)->vec2<f32> {
+ let uv=clamp(vec2(nv,rough),vec2(.5/LOOKUP_LAYER_SIZE),vec2(1.-.5/LOOKUP_LAYER_SIZE));
+ return textureSampleLevel(tables,filtering,uv,LOOKUP_DFG_LAYER,0.).xy;
+}
+// The sheen lobe's directional albedo E (sheen.wgsl) at a receiver's N.V and
+// sheen perceptual roughness, filtered as lookup_dfg filters the DFG table:
+// Filament ef1a133's prefilteredDFG(...).z (shaders/src/
+// surface_shading_lit.fs 275).
+fn lookup_sheen_albedo(tables:texture_2d_array<f32>,filtering:sampler,nv:f32,rough:f32)->f32 {
+ let uv=clamp(vec2(nv,rough),vec2(.5/LOOKUP_LAYER_SIZE),vec2(1.-.5/LOOKUP_LAYER_SIZE));
+ return textureSampleLevel(tables,filtering,uv,LOOKUP_DFG_LAYER,0.).z;
+}
+"#
+
+// luminance.wgsl
+priv const WGSL_LUMINANCE: str = r#"// Rec. 709 luminance of linear RGB.
+fn luminance(color:vec3<f32>)->f32 {
+ return dot(color,vec3(.2126,.7152,.0722));
+}
+"#
+
+// noise.wgsl
+priv const WGSL_NOISE: str = r#"// Interleaved gradient noise (Jimenez 2014, "Next Generation Post Processing
+// in Call of Duty: Advanced Warfare"), varied per frame.
+//
+// Ports Bevy 9d12036 crates/bevy_pbr/src/render/utils.wesl
+// interleaved_gradient_noise, MIT OR Apache-2.0 (src/LICENSE-bevy.txt).
+fn interleaved_gradient_noise(pixel_coordinates:vec2<f32>,frame:u32)->f32 {
+ let xy=pixel_coordinates+5.588238*f32(frame%64u);
+ return fract(52.9829189*fract(0.06711056*xy.x+0.00583715*xy.y));
+}
+"#
+
+// occlusion.wgsl
+priv const WGSL_OCCLUSION: str = r#"// Ambient occlusion of a receiver's ambient light: the visibility it takes,
+// and how that occludes its ambient diffuse, the specular multiple
+// scattering its indirect light carries, and each specular lobe's
+// environment; and the micro-shadowing its material's occlusion casts on
+// its direct light (occlusion_micro_shadow). Emission is not occluded, and
+// the frame's ambient occlusion occludes no direct light.
+// Occluded diffuse light bounces between the surfaces that hide it
+// (occlusion_diffuse, D-110).
+// Screen-space and world-space hits are visible surfaces and stay
+// unoccluded, as in Filament. Source completion occludes the camera's
+// opaque surfaces' ambient light (stages/reflections/source.wgsl); lit
+// shading (surface.wgsl) every other view's by its material's occlusion
+// alone.
+
+// A receiver's visibility: the lesser of its material's occlusion
+// (material_occlusion) and the frame's ambient occlusion, as Filament
+// ef1a133 takes min(material.ambientOcclusion, ssao) for its diffuse and
+// specular ambient occlusion (shaders/src/surface_light_indirect.fs
+// evaluateIBL), Bevy 9d12036 for its diffuse
+// (crates/bevy_pbr/src/deferred/deferred_lighting.wesl) and Godot b130438
+// for its ambient light (scene_forward_clustered.glsl).
+fn occlusion_visibility(material:f32,ambient:f32)->f32 {
+ return min(material,ambient);
+}
+// GTAO's multi-bounce: the visibility of light that has also bounced
+// between the surfaces that hide it, of albedo `albedo` each channel, never
+// less than `visibility` (Jimenez et al. 2016, "Practical Real-Time
+// Strategies for Accurate Indirect Occlusion", their cubic fit; Filament
+// ef1a133 shaders/src/surface_ambient_occlusion.fs gtaoMultiBounce,
+// Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL).
+fn occlusion_multi_bounce(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
+ let a=2.0404*albedo-vec3(.3324);
+ let b=-4.7951*albedo+vec3(.6417);
+ let c=2.7552*albedo+vec3(.6903);
+ return max(vec3(visibility),((visibility*a+b)*visibility+c)*visibility);
+}
+// Sentinel negative albedo for surfaces without diffuse multi-bounce (e.g.
+// unlit surfaces): occluded diffuse light takes visibility alone.
+const OCCLUSION_NO_BOUNCE:f32=-1.;
+// What a receiver's `visibility` lets through of its diffuse indirect
+// light, each channel: the visibility's multi-bounce on its diffuse colour
+// `albedo`, as Filament ef1a133 scales its diffuse indirect light
+// (surface_light_indirect.fs evaluateIBL 811, multiBounceAO(diffuseAO,
+// pixel.diffuseColor, Fd)) and Bevy 9d12036 its diffuse occlusion
+// (crates/bevy_pbr/src/deferred/deferred_lighting.wesl, ssao_multibounce
+// on the base colour). Modified: never above 1, which the fit passes by
+// 1e-4 near full visibility; full visibility occludes nothing, as
+// occlusion_environment; and a negative albedo (OCCLUSION_NO_BOUNCE)
+// takes the visibility alone.
+fn occlusion_diffuse(visibility:f32,albedo:vec3<f32>)->vec3<f32> {
+ if visibility>=1. {
+  return vec3(1.);
+ }
+ if albedo.x<0. {
+  return vec3(visibility);
+ }
+ return min(vec3(1.),occlusion_multi_bounce(visibility,albedo));
+}
+// The one albedo that stands for a surface's diffuse colour `albedo` where
+// its ambient diffuse light `diffuse` is occluded after shading (source
+// completion, whose G-buffer has one channel for it): the colour's mean by
+// that light's luminance, each channel. The multi-bounce is linear in the
+// albedo wherever it exceeds the visibility, so the light it lets through
+// has the luminance the three channels' own would have; a grey colour, or
+// light in one channel, gives the same light exactly. Without light, the
+// colour's luminance.
+fn occlusion_albedo(albedo:vec3<f32>,diffuse:vec3<f32>)->f32 {
+ let light=luminance(max(diffuse,vec3(0.)));
+ if light<=0. {
+  return saturate(luminance(albedo));
+ }
+ return saturate(luminance(albedo*max(diffuse,vec3(0.)))/light);
+}
+// `color` without the share of its ambient light that occlusion hides,
+// never negative: of its ambient diffuse `diffuse`, what
+// `diffuse_visibility` (occlusion_diffuse) hides, and of the specular
+// multiple scattering `multi` its indirect light carries, what
+// `multi_occlusion` (occlusion_multiscatter) hides. Lit colour
+// holds each as one additive term, so occluding them after shading equals
+// occluding them while shading, as Bevy's deferred lighting applies SSAO in
+// a screen pass over its G-buffer (9d12036
+// crates/bevy_pbr/src/deferred/deferred_lighting.wesl:65-77).
+fn occlusion_ambient(color:vec3<f32>,diffuse:vec3<f32>,multi:vec3<f32>,diffuse_visibility:vec3<f32>,multi_occlusion:vec3<f32>)->vec3<f32> {
+ return max(vec3(0.),color-(vec3(1.)-diffuse_visibility)*diffuse-(vec3(1.)-multi_occlusion)*multi);
+}
+// Specular occlusion of a lobe's environment specular by the receiver's
+// `visibility` of it, as Filament's desktop default evaluates it (ef1a133
+// shaders/src/surface_ambient_occlusion.fs SpecularAO_Lagarde, applied as
+// surface_light_indirect.fs evaluateIBL and evaluateClearCoatIBL do;
+// Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL).
+// Lagarde and de Rousiers 2014, "Moving Frostbite to PBR", with GTAO's
+// multi-bounce on the base lobe's F0 (occlusion_multi_bounce), for a lobe
+// of perceptual `roughness` seen at cosine `nv` to its normal.
+fn specular_ao_lagarde(nv:f32,visibility:f32,roughness:f32)->f32 {
+ if visibility>=1. {
+  return 1.;
+ }
+ let alpha=roughness*roughness;
+ return clamp(pow(nv+visibility,exp2(-16.*alpha-1.))-1.+visibility,0.,1.);
+}
+fn specular_occlusion(nv:f32,roughness:f32,coat:bool,visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ let ao=specular_ao_lagarde(nv,visibility,roughness);
+ if coat {
+  return vec3(ao);
+ }
+ return occlusion_multi_bounce(ao,f0);
+}
+// Cone-based specular occlusion from a world-space bent-normal cone:
+// Filament ef1a133 shaders/src/surface_ambient_occlusion.fs
+// sphericalCapsIntersection and SpecularAO_Cones, with acosFastPositive and
+// acosFast from shaders/src/common_math.glsl (Lagarde 2014 degree-1 fit;
+// Oat and Sander 2007, "Ambient Aperture Lighting"; Jimenez et al. 2016,
+// "Practical Real-Time Strategies for Accurate Indirect Occlusion", Section
+// 4.2; Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL,
+// takes perceptual `roughness` and squares to linear `alpha`, clamps cosine
+// arguments into [-1, 1] / [0, 1], and early-outs to 1 without 0/0 division
+// when `visibility >= 1` or `alpha <= 0.01` where Filament's smooth-metal
+// `smoothstep(0.01, 0.09, alpha)` fade already yields 1).
+const OCCLUSION_PI:f32=3.14159265359;
+fn occlusion_acos_fast_positive(x:f32)->f32 {
+ let clamped=clamp(x,0.,1.);
+ return (-.1565827*clamped+1.570796)*sqrt(1.-clamped);
+}
+fn occlusion_acos_fast(x:f32)->f32 {
+ let clamped=clamp(x,-1.,1.);
+ let y=abs(clamped);
+ let p=(-.1565827*y+1.570796)*sqrt(1.-y);
+ return select(OCCLUSION_PI-p,p,clamped>=0.);
+}
+fn occlusion_spherical_caps(cos_cap1:f32,cos_cap2:f32,cos_distance:f32)->f32 {
+ let r1=occlusion_acos_fast_positive(cos_cap1);
+ let r2=occlusion_acos_fast_positive(cos_cap2);
+ let d=occlusion_acos_fast(cos_distance);
+ let cap=max(cos_cap1,cos_cap2);
+ if min(r1,r2)<=max(r1,r2)-d {
+  return 1.-cap;
+ }
+ if r1+r2<=d {
+  return 0.;
+ }
+ let delta=abs(r1-r2);
+ let x=1.-saturate((d-delta)/max(r1+r2-delta,1e-4));
+ let area=x*x*(-2.*x+3.);
+ return area*(1.-cap);
+}
+fn specular_ao_cones(bent_normal:vec3<f32>,visibility:f32,roughness:f32,reflected:vec3<f32>)->f32 {
+ let alpha=roughness*roughness;
+ if visibility>=1. || alpha<=.01 {
+  return 1.;
+ }
+ let cos_av=sqrt(max(1.-visibility,0.));
+ let cos_as=exp2(-3.321928*alpha*alpha);
+ let cos_b=dot(bent_normal,reflected);
+ let ao=clamp(occlusion_spherical_caps(cos_av,cos_as,cos_b)/max(1.-cos_as,1e-6),0.,1.);
+ return mix(1.,ao,smoothstep(.01,.09,alpha));
+}
+// Horizon-calibrated directional cone specular occlusion (SGL3D's own over
+// Filament ef1a133's `SpecularAO_Cones` and `SpecularAO_Lagarde`, D-189):
+// Filament's full-sphere denominator `1 - cos_as` includes the below-horizon
+// half of a grazing reflection cap while the upper-hemisphere visibility cap
+// `cos_av` stops at 90 degrees, causing a ~34-45% step jump at `visibility == 1`
+// and darkening unbent grazing roads (`v = 0.98`) below 0.2. Calibrating the
+// unbent visibility cap radius via the analytic cubic-smoothstep inverse of
+// `specular_ao_lagarde` makes unbent cones reproduce `specular_ao_lagarde`
+// smoothly up to `visibility == 1` while preserving full directional opening
+// and wall occlusion from XeGTAO's bent normal.
+fn specular_ao_cones_horizon(nv:f32,bent_normal:vec3<f32>,visibility:f32,roughness:f32,reflected:vec3<f32>)->f32 {
+ let alpha=roughness*roughness;
+ if visibility>=1. || alpha<=.01 {
+  return 1.;
+ }
+ let v=clamp(visibility,0.,1.);
+ let lag=specular_ao_lagarde(nv,v,roughness);
+ let alpha_sq=alpha*alpha;
+ let cos_av=sqrt(max(1.-v,0.));
+ let cos_as=exp2(-3.321928*alpha_sq);
+ let one_minus_t=1.-alpha_sq;
+ let unbent_num=one_minus_t*nv+alpha_sq;
+ let unbent_den_sq=one_minus_t*one_minus_t+alpha_sq*alpha_sq+2.*alpha_sq*one_minus_t*nv;
+ let cos_unbent=clamp(unbent_num*inverseSqrt(max(unbent_den_sq,1e-12)),0.,1.);
+ let r1=occlusion_acos_fast_positive(cos_av);
+ let r2=occlusion_acos_fast_positive(cos_as);
+ let r2_safe=max(r2,1e-4);
+ let d_unbent=occlusion_acos_fast(cos_unbent);
+ let d_bent=occlusion_acos_fast(dot(bent_normal,reflected));
+ let ceil_ao=max(lag,min(1.,(1.-cos_av)/max(1.-cos_as,1e-6)));
+ let x_lag=.5-sin(asin(clamp(1.-2.*lag,-1.,1.))*(1./3.));
+ let r1_eff=max(r1,d_unbent+(2.*x_lag-1.)*r2_safe);
+ let x=saturate((r1_eff+r2_safe-d_bent)/(2.*r2_safe));
+ let ao=min(x*x*(3.-2.*x),ceil_ao);
+ return mix(1.,ao,smoothstep(.01,.09,alpha));
+}
+fn specular_occlusion_bent(lobe:SpecularLobe,coat:bool,non_directional:f32,ambient_occlusion:vec4<f32>,f0:vec3<f32>)->vec3<f32> {
+ let bent_len_sq=dot(ambient_occlusion.yzw,ambient_occlusion.yzw);
+ if ambient_occlusion.x<1. && bent_len_sq>1e-12 {
+  let bent=ambient_occlusion.yzw*inverseSqrt(bent_len_sq);
+  var ao=specular_ao_cones_horizon(lobe.nv,bent,ambient_occlusion.x,lobe.roughness,normalize(lobe.direction));
+  if non_directional<1. {
+   ao*=specular_ao_lagarde(lobe.nv,non_directional,lobe.roughness);
+  }
+  if ao>=1. {
+   return vec3(1.);
+  }
+  if coat {
+   return vec3(ao);
+  }
+  return min(vec3(1.),occlusion_multi_bounce(ao,f0));
+ }
+ let visibility=occlusion_visibility(non_directional,ambient_occlusion.x);
+ if visibility>=1. {
+  return vec3(1.);
+ }
+ return specular_occlusion(lobe.nv,lobe.roughness,coat,visibility,f0);
+}
+// A lobe's environment specular, its probes' share `probes` and the sky's
+// `sky`, occluded: when `ambient_occlusion` carries XeGTAO's bent-normal cone
+// (`ambient_occlusion.x < 1` and non-zero `.yzw`), screen-space occlusion
+// intersects that cone with `lobe` (specular_ao_cones) while non-directional
+// `material_visibility` and `sky_visibility` use Lagarde's specular occlusion;
+// without a bent normal (ambient occlusion off, probe captures, ray hits and
+// blended surfaces), both fall back to `specular_occlusion`. Full visibility
+// occludes nothing: the multi-bounce fit would raise a white metal's by 1e-4.
+fn occlusion_environment_bent(lobe:SpecularLobe,coat:bool,probes:vec3<f32>,sky:vec3<f32>,material_visibility:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ let occlusion=specular_occlusion_bent(lobe,coat,material_visibility,ambient_occlusion,f0);
+ var sky_occlusion=occlusion;
+ if sky_visibility<1. {
+  sky_occlusion=specular_occlusion_bent(lobe,coat,material_visibility*sky_visibility,ambient_occlusion,f0);
+ }
+ return probes*occlusion+sky*sky_occlusion;
+}
+fn occlusion_environment(lobe:SpecularLobe,coat:bool,probes:vec3<f32>,sky:vec3<f32>,visibility:f32,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ return occlusion_environment_bent(lobe,coat,probes,sky,visibility,vec4(1.,0.,0.,0.),sky_visibility,f0);
+}
+// The share of the specular multiple scattering indirect light carries that
+// a receiver's `visibility` lets through: its base lobe's specular occlusion
+// (specular_occlusion, at cosine `nv` and perceptual `roughness`, on F0
+// `f0`), as Filament ef1a133 occludes its energy-compensated specular by
+// its specular occlusion and its multi-bounce (surface_light_indirect.fs
+// evaluateIBL 758-759, 782-785, 812). Full visibility occludes nothing, as
+// occlusion_environment.
+fn occlusion_multiscatter(nv:f32,roughness:f32,visibility:f32,f0:vec3<f32>)->vec3<f32> {
+ if visibility>=1. {
+  return vec3(1.);
+ }
+ return specular_occlusion(nv,roughness,false,visibility,f0);
+}
+// The share of a direct light that a surface's material occlusion
+// `visibility` lets reach a lobe, at cosine `nl` between that lobe's normal
+// and the direction it takes the light from: Filament ef1a133's
+// computeMicroShadowing (shaders/src/surface_lighting.fs 86-91; Apache-2.0,
+// see LICENSE-filament.txt. Modified: translated to WGSL, full visibility
+// returns 1 unevaluated, and visibility below 1 is not clamped to 0.9999,
+// so the share tends to 1 as visibility does at every N·L above 0, D-125),
+// Chan 2018, "Material Advances in Call of Duty: WWII". A cosine-weighted
+// cone of visibility v has cos² of its half-angle 1 − v, so a light
+// reaches the surface where N·L exceeds √(1 − v), fading in quadratically
+// below that. glTF's occlusion leaves direct light alone; SGL3D departs
+// from it as Filament does, for every light (D-66). Below 1, 1 − v in f32
+// is at least 2⁻²⁴, so the aperture stays finite.
+fn occlusion_micro_shadow(nl:f32,visibility:f32)->f32 {
+ if visibility>=1. {
+  return 1.;
+ }
+ let aperture=inverseSqrt(1.-visibility);
+ let micro_shadow=saturate(nl*aperture);
+ return micro_shadow*micro_shadow;
+}
+"#
+
+// octahedral.wgsl
+priv const WGSL_OCTAHEDRAL: str = r#"// Octahedral unit-vector encoding from Bevy b56fc29d3016e641754765244b5ba3f9cc504671,
+// crates/bevy_pbr/src/render/utils.wgsl (MIT, see LICENSE-bevy.txt).
+// Modified: signed coordinates for float storage (no UNORM remap),
+// octahedral_decode_signed, clamp in place of saturate. The G-buffer's
+// normals and tangents (gbuffer.wgsl) and the ambient visibility's bent
+// normal (ambient_visibility.wgsl) take it.
+// Cigolle et al. 2014, "A Survey of Efficient Representations for Independent
+// Unit Vectors", https://jcgt.org/published/0003/02/01/paper.pdf.
+fn octahedral_encode(v:vec3<f32>)->vec2<f32> {
+ let n=v/(abs(v.x)+abs(v.y)+abs(v.z));
+ let wrap=(1.-abs(n.yx))*select(vec2(-1.),vec2(1.),n.xy>vec2(0.));
+ return select(wrap,n.xy,n.z>=0.);
+}
+fn octahedral_decode(v:vec2<f32>)->vec3<f32> {
+ var n=vec3(v,1.-abs(v.x)-abs(v.y));
+ let t=clamp(-n.z,0.,1.);
+ n=vec3(n.xy+select(vec2(t),vec2(-t),n.xy>=vec2(0.)),n.z);
+ return normalize(n);
+}
+"#
+
+// outline_projection.wgsl
+priv const WGSL_OUTLINE_PROJECTION: str = r#"fn outline_project(c:vec4<f32>,d:vec4<f32>,size:vec2<f32>,width:f32,limits:vec2<f32>)->vec2<f32>{
+ // Beyond these projection ranges leave the vertex unexpanded. With
+ // w in (1e-12, 1e12], |NDC| and |d| <= 1e10, and half-size <= 32768,
+ // every intermediate under any WGSL reassociation stays below 4e36.
+ if c.w<=1e-12 || c.w>1e12 || any(abs(c.xy)*1e-10>vec2(c.w)) ||
+    any(abs(d.xyw)>vec3(1e10)) {return vec2(0.);}
+ let half_size=size*0.5;
+ let q=half_size*(d.xy-c.xy/c.w*d.w)/c.w;
+ let scale=max(abs(q.x),abs(q.y));
+ if scale<=1e-12 {return vec2(0.);}
+ let unit=q/scale;
+ let magnitude=length(unit);
+ // Bound each product BEFORE multiplying. Even a minimum pixel
+ // clamp can exceed the clip budget. Half-size is at least 0.5,
+ // so the final offset is at most 2e30 per component.
+ let length_px=scale*magnitude;
+ let projected=length_px*min(width,1e30/max(length_px,1.));
+ let pixels=min(clamp(projected,limits.x,limits.y),1e30/max(c.w,1.));
+ return unit/magnitude*(pixels/half_size)*c.w;
+}
+fn outline_add(xy:vec2<f32>,offset:vec2<f32>)->vec2<f32>{
+ // Leave headroom for addition even at the largest finite clip input.
+ return clamp(xy,vec2(-1e37),vec2(1e37))+offset;
+}
+"#
+
+// scene_color.wgsl
+priv const WGSL_SCENE_COLOR: str = r#"// The scene colour as the passes after composition read it: motion blur,
+// post and the transmission copy here, TAA and FSR through their own ports'
+// clamps; and as composition (reflection source completion) reads the lit
+// colour and the ambient light within it, which hold +infinity alike. The
+// composed frame is RGBA16F radiance with no upper bound where it is
+// written, so a texel holds +infinity where radiance passed binary16's range
+// on a backend that rounds overflow to infinity (#464).
+// Read through finite_scene_color, it is binary16's largest finite value,
+// as Metal stores that overflow and as FSR2's PrepareRgb and sgl-post-fx's
+// SampleCurrColor (DFX-46) read their input. Every finite RGBA16F value
+// reads unchanged. The bound is for infinity alone: a NaN texel is a defect
+// of whatever wrote it, which no single value would correct, and WGSL
+// leaves min of NaN undefined, so it is not mapped to anything here.
+const SCENE_COLOR_MAX:f32=65504.;
+fn finite_scene_color(color:vec4<f32>)->vec4<f32> {
+ return min(color,vec4(SCENE_COLOR_MAX));
+}
+"#
+
+// scene_color_filter.wgsl
+priv const WGSL_SCENE_COLOR_FILTER: str = r#"// A linear sampler's filtered read of the scene colour, within
+// scene_color.wgsl's bound, for the passes that filter the completed frame:
+// post (stages/post/inputs.wgsl) and depth of field's prefilter
+// (stages/depth_of_field.wgsl).
+//
+// The edge-clamping linear sampler's bilinear filter of `input` at `uv`,
+// `offset` texels across, with every texel read through finite_scene_color:
+// the hardware filter of a texel of +infinity gives infinity or NaN before
+// any bound can act, so a filtered read of the completed scene whose result
+// is not finite, which only an infinite or NaN texel makes it, is taken
+// again through this. A NaN texel, outside the scene colour contract
+// (scene_color.wgsl), may still read as NaN.
+fn bounded_filter(input:texture_2d<f32>,uv:vec2<f32>,offset:vec2<i32>)->vec4<f32> {
+ let size=vec2<i32>(textureDimensions(input));
+ let position=uv*vec2<f32>(size)-.5+vec2<f32>(offset);
+ let corner=floor(position);
+ let weight=position-corner;
+ // The sampler clamps to the edge.
+ let low=clamp(vec2<i32>(corner),vec2(0),size-1);
+ let high=clamp(vec2<i32>(corner)+1,vec2(0),size-1);
+ let top=mix(
+  finite_scene_color(textureLoad(input,low,0)),
+  finite_scene_color(textureLoad(input,vec2(high.x,low.y),0)),
+  weight.x);
+ let bottom=mix(
+  finite_scene_color(textureLoad(input,vec2(low.x,high.y),0)),
+  finite_scene_color(textureLoad(input,high,0)),
+  weight.x);
+ return mix(top,bottom,weight.y);
+}
+// `sampled`, the linear sampler's filter of `input` at `uv`, `offset`
+// texels across, where it is finite, as it is wherever the footprint is
+// finite, so a finite scene reads exactly as sampled; else
+// bounded_filter's.
+fn finite_filtered(input:texture_2d<f32>,sampled:vec4<f32>,uv:vec2<f32>,offset:vec2<i32>)->vec4<f32> {
+ if all_finite(sampled) {
+  return sampled;
+ }
+ return bounded_filter(input,uv,offset);
+}
+"#
+
+// scene_source.wgsl
+priv const WGSL_SCENE_SOURCE: str = r#"// The scene source's layout: a header, then the ranges content owns
+// (scene::rays): each image's levels, each material's record, each model's
+// consecutive mesh records, each mesh's section table, packed vertices
+// (packed_vertex.wgsl) and indices, a deforming model's influences and morph
+// targets, a deforming instance's joint matrices, morph weights and
+// deformed vertices (deformation.wgsl). The BVH roots alone address
+// scene_instances, where both levels of the portable hierarchy live.
+// Word 0 starts no record, so a zero image or BVH root word means none.
+// The header's words: the enabled material visibility groups and the
+// instance BVHs' roots.
+const SCENE_HEADER_VISIBILITY_MASK:u32=0u;
+const SCENE_HEADER_STATIC_ROOT:u32=1u;
+const SCENE_HEADER_MOVING_ROOT:u32=2u;
+// An image's: its size and format; the levels each of its chains holds,
+// level 0 among them (1: level 0 alone); the words past its first where
+// its colour chain's (sRGB, averaged in linear light) and its data chain's
+// (averaged as stored) level 1 start, 0 for a use it has no chain for;
+// then level 0 row by row. RGBA8 uses one word per texel, linear HDR
+// two half pairs per texel and BC7 four words per 4×4 block. A chain's levels follow one another the same way, each
+// half the one above's size, at least 1 texel a side.
+const SCENE_IMAGE_WIDTH:u32=0u;
+const SCENE_IMAGE_HEIGHT:u32=1u;
+const SCENE_IMAGE_FORMAT:u32=2u;
+const SCENE_IMAGE_LEVELS:u32=3u;
+const SCENE_IMAGE_COLOR_CHAIN:u32=4u;
+const SCENE_IMAGE_DATA_CHAIN:u32=5u;
+const SCENE_IMAGE_TEXELS:u32=6u;
+// An image's formats.
+const SCENE_IMAGE_RGBA8:u32=0u;
+const SCENE_IMAGE_BC7:u32=1u;
+const SCENE_IMAGE_HDR:u32=2u;
+// The most levels an image's chain holds: a 16384-texel side's
+// (`content::load_budget::MAX_IMAGE_SIDE`).
+const SCENE_IMAGE_MOST_LEVELS:u32=15u;
+// A mesh record's: its packed vertices', indices' and material record's
+// words; its first vertex among its model's, where a deforming instance's
+// vertices of it start (deformation.wgsl); the rectangle its packed
+// UVs span (min in xy, extent in zw); its section table's first word
+// and section count; the first words of its shader data
+// (PreparedModel::with_shader_data) and second UV set. An absent stream
+// has offset zero and its vertices read zero.
+const SCENE_MESH_WORDS:u32=12u;
+const SCENE_MESH_VERTICES:u32=0u;
+const SCENE_MESH_INDICES:u32=1u;
+const SCENE_MESH_MATERIAL_WORD:u32=2u;
+const SCENE_MESH_FIRST_VERTEX:u32=3u;
+const SCENE_MESH_UV_RECT:u32=4u;
+const SCENE_MESH_SECTIONS:u32=8u;
+const SCENE_MESH_SECTION_COUNT:u32=9u;
+const SCENE_MESH_SHADER_DATA:u32=10u;
+const SCENE_MESH_UV1:u32=11u;
+// A mesh's second UV set: the rectangle its packed UVs span (min in xy,
+// extent in zw), then a word a vertex, packed as its first set's is
+// (packed_vertex_uv).
+const SCENE_UV1_RECT:u32=0u;
+const SCENE_UV1_VERTICES:u32=4u;
+// A vertex's shader data: four f32 words.
+const SCENE_SHADER_DATA_WORDS:u32=4u;
+// A section table entry's: a leaf of the mesh's range hierarchy, at most
+// SECTION_VERTICES / 3 triangles in the mesh's own order: its bounds in the
+// model's space, min then max, its first index, relative to its mesh's
+// indices, and its triangles, with SCENE_SECTION_PAIRED where they pair
+// (scene::rays::model::SECTION_PAIRED).
+const SCENE_SECTION_WORDS:u32=8u;
+const SCENE_SECTION_MIN:u32=0u;
+const SCENE_SECTION_MAX:u32=3u;
+const SCENE_SECTION_FIRST_INDEX:u32=6u;
+const SCENE_SECTION_TRIANGLES:u32=7u;
+const SCENE_SECTION_PAIRED:u32=2147483648u;
+// A material record's: its values (material.wgsl's Material, each member's
+// word, its maps' sampler states among them), then its textures' image words,
+// its binding flags, the word of its map bindings past the
+// record's sixteen (material_more_map_*) and each map binding's transform
+// (map_uv.wgsl's MapUv, SCENE_MAP_UV_WORDS each, its rows' words).
+const SCENE_MATERIAL_BASE:u32=0u;
+const SCENE_MATERIAL_EMISSION:u32=4u;
+const SCENE_MATERIAL_ENVIRONMENT_SCALE:u32=7u;
+const SCENE_MATERIAL_METALLIC:u32=8u;
+const SCENE_MATERIAL_ROUGHNESS:u32=9u;
+const SCENE_MATERIAL_COAT:u32=10u;
+const SCENE_MATERIAL_COAT_ROUGHNESS:u32=11u;
+const SCENE_MATERIAL_NORMAL_SCALE:u32=12u;
+const SCENE_MATERIAL_BUMP_SCALE:u32=13u;
+const SCENE_MATERIAL_ANISOTROPY_STRENGTH:u32=14u;
+const SCENE_MATERIAL_ANISOTROPY_ROTATION:u32=15u;
+const SCENE_MATERIAL_ALPHA_CUTOFF:u32=16u;
+const SCENE_MATERIAL_VISIBILITY_GROUP:u32=17u;
+const SCENE_MATERIAL_FLAGS:u32=18u;
+const SCENE_MATERIAL_OCCLUSION_STRENGTH:u32=19u;
+const SCENE_MATERIAL_SPECULAR_F0:u32=20u;
+const SCENE_MATERIAL_SPECULAR:u32=23u;
+const SCENE_MATERIAL_NORMAL_LAYERS:u32=24u;
+const SCENE_MATERIAL_MAPS:u32=32u;
+const SCENE_MATERIAL_COAT_NORMAL_SCALE:u32=33u;
+const SCENE_MATERIAL_IRIDESCENCE:u32=34u;
+const SCENE_MATERIAL_IRIDESCENCE_IOR:u32=35u;
+const SCENE_MATERIAL_IRIDESCENCE_THICKNESS:u32=36u;
+const SCENE_MATERIAL_MAP_UV_BITS:u32=38u;
+const SCENE_MATERIAL_TOON_SHADOW:u32=39u;
+const SCENE_MATERIAL_ATTENUATION:u32=40u;
+const SCENE_MATERIAL_TRANSMISSION:u32=43u;
+const SCENE_MATERIAL_THICKNESS:u32=44u;
+const SCENE_MATERIAL_IOR:u32=45u;
+const SCENE_MATERIAL_DISPERSION:u32=46u;
+const SCENE_MATERIAL_TOON_RIM:u32=47u;
+const SCENE_MATERIAL_SHEEN:u32=48u;
+const SCENE_MATERIAL_SHEEN_ROUGHNESS:u32=51u;
+const SCENE_MATERIAL_DIFFUSE_TRANSMISSION_COLOR:u32=52u;
+const SCENE_MATERIAL_DIFFUSE_TRANSMISSION:u32=55u;
+const SCENE_MATERIAL_MAP_SAMPLERS:u32=56u;
+const SCENE_MATERIAL_TEXTURES:u32=60u;
+const SCENE_MATERIAL_BINDING_FLAGS:u32=79u;
+const SCENE_MATERIAL_MORE_MAPS:u32=80u;
+const SCENE_MATERIAL_MAP_UVS:u32=81u;
+const SCENE_MAP_UV_WORDS:u32=8u;
+const SCENE_MAP_UV_U:u32=0u;
+const SCENE_MAP_UV_V:u32=4u;
+// A normal layer's (material.wgsl's NormalLayer): its words, each member's
+// word.
+const SCENE_NORMAL_LAYER_WORDS:u32=4u;
+const SCENE_NORMAL_LAYER_CYCLES:u32=0u;
+const SCENE_NORMAL_LAYER_SCALE:u32=2u;
+const SCENE_NORMAL_LAYER_STRENGTH:u32=3u;
+// Each texture's index in the record's texture words: the first
+// SCENE_TEXTURES, which `SceneMaterial::textures` holds for every hit, then
+// the occlusion and specular maps', which a hit reads only where the
+// record's bit says the map is in effect (scene_material_texture).
+const SCENE_TEXTURES:u32=16u;
+const SCENE_TEXTURE_BASE:u32=0u;
+const SCENE_TEXTURE_METALLIC_ROUGHNESS:u32=1u;
+const SCENE_TEXTURE_EMISSION:u32=2u;
+const SCENE_TEXTURE_NORMAL:u32=3u;
+const SCENE_TEXTURE_BUMP:u32=4u;
+const SCENE_TEXTURE_ANISOTROPY:u32=5u;
+const SCENE_TEXTURE_CLEARCOAT:u32=6u;
+const SCENE_TEXTURE_COAT_ROUGHNESS:u32=7u;
+const SCENE_TEXTURE_COAT_NORMAL:u32=8u;
+const SCENE_TEXTURE_IRIDESCENCE:u32=9u;
+const SCENE_TEXTURE_IRIDESCENCE_THICKNESS:u32=10u;
+const SCENE_TEXTURE_SHEEN_COLOR:u32=11u;
+const SCENE_TEXTURE_SHEEN_ROUGHNESS:u32=12u;
+const SCENE_TEXTURE_DIFFUSE_TRANSMISSION:u32=13u;
+const SCENE_TEXTURE_DIFFUSE_TRANSMISSION_COLOR:u32=14u;
+const SCENE_TEXTURE_THICKNESS:u32=15u;
+const SCENE_TEXTURE_OCCLUSION:u32=16u;
+const SCENE_TEXTURE_SPECULAR:u32=17u;
+const SCENE_TEXTURE_SPECULAR_COLOR:u32=18u;
+// A leaf primitive's inline geometry and identity: precomputed (v0, e1, e2)
+// in model space plus (mesh, triangle), eliminating dependent index/vertex
+// pointer chases during traversal.
+const SCENE_BVH_PRIMITIVE_WORDS:u32=11u;
+const SCENE_BVH_PRIMITIVE_V0:u32=0u;
+const SCENE_BVH_PRIMITIVE_MESH:u32=3u;
+const SCENE_BVH_PRIMITIVE_E1:u32=4u;
+const SCENE_BVH_PRIMITIVE_TRIANGLE:u32=7u;
+const SCENE_BVH_PRIMITIVE_E2:u32=8u;
+"#
+
+// srgb.wgsl
+priv const WGSL_SRGB: str = r#"// sRGB's transfer function (IEC 61966-2-1), each way. shading::srgb encodes
+// and decodes on the CPU.
+// The linear colour of sRGB-encoded `value`.
+fn srgb_to_linear(value:vec3<f32>)->vec3<f32> {
+ return select(pow((value+vec3(.055))/1.055,vec3(2.4)),value/12.92,value<=vec3(.04045));
+}
+// The sRGB encoding of linear `value`, at least 0.
+fn linear_to_srgb(value:vec3<f32>)->vec3<f32> {
+ return select(1.055*pow(value,vec3(1./2.4))-.055,value*12.92,value<=vec3(.0031308));
+}
+"#
+
+// volume_share.wgsl
+priv const WGSL_VOLUME_SHARE: str = r#"// A volume's share of a receiver's indirect diffuse light by where the
+// receiver lies on its lattice: whole within its extent, fading to nothing
+// over the one lattice step past each face, as RTXGI's volume blend weight
+// fades, so the receiver hands over to what follows the volume in the one
+// determination (surface.wgsl) without a seam. The result is a VolumeLight. `at` is
+// the receiver's position in steps from the extent's least corner and
+// `extent` the extent's size in steps.
+fn volume_share(at:vec3<f32>,extent:vec3<f32>)->f32 {
+ let beyond=max(-at,at-extent);
+ let fade=saturate(1.-beyond);
+ return fade.x*fade.y*fade.z;
+}
+// A volume's light at a receiver, which the one determination takes: its
+// own light, irradiance / PI; its sky visibility a(n), the share of the sky
+// that reaches the receiver, which occludes the sky's share of its
+// environment specular (occlusion_environment); and the volume's share of
+// the receiver's indirect diffuse light, 0 where the volume does not light
+// the frame or reach the receiver, where its sky visibility is 1.
+struct VolumeLight {
+ light:vec3<f32>,
+ sky_visibility:f32,
+ share:f32,
+}
+"#

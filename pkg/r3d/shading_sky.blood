@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub fn SkyAtmosphereUniform.of(sky: Sky) -> SkyAtmosphereUniform {
+    let s = sky.resolved()
+    SkyAtmosphereUniform { ground_albedo: s.ground_albedo, rayleigh: s.rayleigh, mie: s.mie, ozone: s.ozone }
+}
+
+pub fn camera_radius(sky: Sky, eye: math.Vec3) -> f32 {
+    let altitude = eye.y-sky.resolved().ground_height
+    SKY_GROUND_RADIUS + (if altitude.is_finite() { std.num.max(altitude,SKY_EPSILON) } else { SKY_EPSILON })
+}
+
+pub fn SkyUniform.of(sky: Sky, lights: [Option<DirectionalLight>; 2], eye: math.Vec3) -> SkyUniform {
+    let data = SkyUniform { atmosphere: SkyAtmosphereUniform.of(sky), camera_radius: camera_radius(sky,eye) }
+    for i in 0..2 {
+        if lights[i] is .Some(light) && light.is_on() {
+            data.lights[i].direction_to_light = array3(light.direction.normalize_or_zero().scale(-1.0))
+            data.lights[i].color = array3(vec3(light.color).scale(light.illuminance))
+        } else { data.lights[i].direction_to_light = [0.0,1.0,0.0] }
+    }
+    move data
+}
+
+priv fn sky_extinction(a: SkyAtmosphereUniform, r: f32) -> math.Vec3 {
+    let h = std.num.clamp(r-SKY_GROUND_RADIUS,0.0,SKY_TOP_RADIUS-SKY_GROUND_RADIUS)
+    let rayleigh = std.f32.exp(-h/SKY_RAYLEIGH_SCALE_HEIGHT)*a.rayleigh
+    let mie = std.f32.exp(-h/SKY_MIE_SCALE_HEIGHT)*a.mie
+    let ozone = std.num.max(0.0,1.0-std.f32.abs(h-SKY_OZONE_PEAK)/SKY_OZONE_HALF_WIDTH)*a.ozone
+    let absorption = math.Vec3.splat((SKY_MIE_EXTINCTION-SKY_MIE_SCATTERING)*mie).add(vec3(SKY_OZONE_ABSORPTION).scale(ozone))
+    let scattering = vec3(SKY_RAYLEIGH_SCATTERING).scale(rayleigh).add(math.Vec3.splat(SKY_MIE_SCATTERING*mie))
+    absorption.add(scattering)
+}
+
+priv fn horizon_mu(r: f32) -> f32 {
+    -std.f32.sqrt(std.num.max(0.0,1.0-SKY_GROUND_RADIUS*SKY_GROUND_RADIUS/(r*r)))
+}
+
+pub fn transmittance(a: SkyAtmosphereUniform, r: f32, cosine: f32) -> math.Vec3 {
+    let mu = std.num.max(cosine,horizon_mu(r))
+    let discriminant = std.num.max(0.0,r*r*(mu*mu-1.0)+SKY_TOP_RADIUS*SKY_TOP_RADIUS)
+    let distance = std.num.max(0.0,-r*mu+std.f32.sqrt(discriminant))
+    let dt = distance/SKY_TRANSMITTANCE_SAMPLES.to_f32()
+    let depth = math.Vec3.ZERO
+    for i in 0..SKY_TRANSMITTANCE_SAMPLES {
+        let t = dt*(i.to_f32()+0.5)
+        let radius = std.f32.sqrt(t*t+2.0*r*mu*t+r*r)
+        depth = depth.add(sky_extinction(a,radius).scale(dt))
+    }
+    math.Vec3.new(std.f32.exp(-depth.x),std.f32.exp(-depth.y),std.f32.exp(-depth.z))
+}
+
+pub fn visible_sun_ratio(r: f32, mu: f32, angular_diameter: f32) -> f32 {
+    let horizon = std.f32.acos(horizon_mu(r))
+    let angle = std.f32.acos(std.num.clamp(mu,-1.0,1.0))
+    let half = angular_diameter*0.5
+    if angle+half <= horizon { return 1.0 }
+    if angle-half >= horizon { return 0.0 }
+    std.num.clamp(0.5+(horizon-angle)/half*0.5,0.0,1.0)
+}
+pub fn disc_solid_angle(diameter: f32) -> f32 { diameter*diameter*0.25*3.141592653589793 }
+
+@derive(Copy)
+pub struct AtlasLevel { size: u32, origin: [u32; 2] }
+@derive(Copy)
+pub struct Atlas { cube: u32 }
+
+pub fn AtlasLevel.face_origin(l: AtlasLevel, face: u32) -> [u32; 2] {
+    [l.origin[0]+face%3*l.size,l.origin[1]+face/3*l.size]
+}
+priv fn Atlas.lod_max(a: Atlas) -> u32 {
+    let n = a.cube
+    let lod = 0u32
+    while n > 1 { n >>= 1; lod += 1 }
+    lod
+}
+pub fn Atlas.levels(a: Atlas) -> u32 { a.lod_max()-PMREM_FILTER_LOD_MIN+1+PMREM_FILTER_EXTRA_LEVELS }
+pub fn Atlas.size(a: Atlas) -> [u32; 2] { [3*std.num.max(a.cube,112),4*a.cube] }
+pub fn Atlas.level(a: Atlas, level: u32) -> AtlasLevel {
+    let top = a.lod_max()
+    let lod = std.num.max(top-std.num.min(top,level),PMREM_FILTER_LOD_MIN)
+    let side = 1u32 << lod
+    let extra = std.num.max(level+PMREM_FILTER_LOD_MIN,top)-top
+    AtlasLevel { size: side, origin: [3*side*extra,4*(a.cube-side)] }
+}
+pub fn Atlas.filter_roughness(a: Atlas, level: u32) -> f32 {
+    let last = (a.levels()-1).to_f32()
+    let target = level.to_f32()/last
+    let source = (level-1).to_f32()/last
+    std.f32.sqrt(target*target-source*source)*(target*1.25)
+}
+pub fn Atlas.mip(a: Atlas, level: u32) -> f32 { a.lod_max().to_f32()-level.to_f32() }
+pub fn Atlas.step(a: Atlas, level: u32, first_face: u32) -> SkyEnvironmentStepUniform {
+    let l = a.level(level)
+    SkyEnvironmentStepUniform { origin: l.origin, size: l.size, first_face,
+        roughness: if level == 0 { 0.0 } else { a.filter_roughness(level) },
+        mip_in: if level == 0 { 0.0 } else { a.mip(level-1) } }
+}

@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv fn flag(on: bool, mask: u32) -> u32 { if on { mask } else { 0 } }
+priv fn wrap_bits(w: TextureWrap) -> u32 {
+    match w { .Repeat => WRAP_REPEAT, .MirroredRepeat => WRAP_MIRRORED_REPEAT, .ClampToEdge => WRAP_CLAMP_TO_EDGE }
+}
+
+pub fn Sampler.code(s: Sampler) -> u32 {
+    let mip = match s.mipmap_filter {
+        .None => MIP_NONE
+        .Some(filter) => if filter == .Linear { MIP_LINEAR } else { MIP_NEAREST }
+    }
+    wrap_bits(s.wrap[0]) | (wrap_bits(s.wrap[1]) << 2) | flag(s.mag_filter == .Linear,MAG_LINEAR) |
+        flag(s.min_filter == .Linear,MIN_LINEAR) | (mip << MIP_SHIFT)
+}
+
+priv fn Sampler.trilinear(s: Sampler) -> bool {
+    s.mag_filter == .Linear && s.min_filter == .Linear && s.mipmap_filter == .Some(TextureFilter.Linear)
+}
+
+@derive(Copy, Eq)
+pub struct SamplerKey { sampler: Sampler, lod_max_clamp: f32, anisotropy_clamp: u16 }
+pub fn Sampler.key(s: Sampler, anisotropy: u16) -> SamplerKey {
+    SamplerKey { sampler: s, lod_max_clamp: if s.mipmap_filter.is_none() { 0.25 } else { 32.0 },
+        anisotropy_clamp: if s.trilinear() { anisotropy } else { 1 } }
+}
+
+pub struct MapSamplers { bound: Sampler, states: [Sampler; 19], shader_sampled: u32 }
+
+pub fn MapSamplers.new(states: [Option<Sampler>; 19]) -> MapSamplers {
+    let bound = Sampler.default()
+    let best = 0u32
+    for entry in states {
+        let .Some(s) = entry else { continue }
+        let count = 0u32
+        for sample in states { if sample == entry { count += 1 } }
+        if count > best || (count == best && s.trilinear() && !bound.trilinear()) {
+            best = count
+            bound = s
+        }
+    }
+    let result = MapSamplers { bound, states: [bound; 19], shader_sampled: 0 }
+    for i in 0..19 {
+        if states[i] is .Some(s) && s != bound {
+            result.states[i] = s
+            result.shader_sampled |= 1u32 << i.to_u32()
+        }
+    }
+    move result
+}
+
+pub fn MapSamplers.default() -> MapSamplers { MapSamplers.new([.None; 19]) }
+pub fn MapSamplers.state(s: MapSamplers, slot: u64) -> u32 { s.states[slot].code() }
+pub fn MapSamplers.codes(s: MapSamplers) -> [u32; 4] {
+    let words = [0u32; 4]
+    for i in 0..16 { words[i/4] |= s.state(i) << (8*(i%4).to_u32()) }
+    words
+}
+
+pub fn MapUv.of(t: TextureTransform) -> MapUv {
+    let s = std.f64.sin(t.rotation.to_f64())
+    let c = std.f64.cos(t.rotation.to_f64())
+    let x = t.scale[0].to_f64()
+    let y = t.scale[1].to_f64()
+    MapUv { u: [(x*c).to_f32(),(y*s).to_f32(),t.offset[0]], v: [(-x*s).to_f32(),(y*c).to_f32(),t.offset[1]] }
+}
+pub fn MapUv.apply(t: MapUv, uv: [f32; 2]) -> [f32; 2] {
+    [t.u[0]*uv[0]+t.u[1]*uv[1]+t.u[2], t.v[0]*uv[0]+t.v[1]*uv[1]+t.v[2]]
+}
+
+pub struct MapUvs { uv1: u32 = 0, transformed: u32 = 0, rows: [MapUv; 19] }
+pub fn MapUvs.new(maps: [Option<MaterialTexture>; 19]) -> MapUvs {
+    let identity = TextureTransform.default()
+    let result = MapUvs { rows: [MapUv.of(identity); 19] }
+    for i in 0..19 {
+        let .Some(m) = maps[i] else { continue }
+        let bit = 1u32 << i.to_u32()
+        if m.uv_set == .Uv1 { result.uv1 |= bit }
+        if m.transform != identity {
+            result.transformed |= bit
+            result.rows[i] = MapUv.of(m.transform)
+        }
+    }
+    move result
+}
+pub fn MapUvs.default() -> MapUvs { MapUvs.new([.None; 19]) }
+pub fn MapUvs.bits(m: MapUvs) -> u32 { (m.uv1 & 65535) | ((m.transformed & 65535) << TRANSFORMED_SHIFT) }
+
+pub fn more_maps(s: MapSamplers, m: MapUvs) -> u32 {
+    let word = 0u32
+    for i in 0..3u32 {
+        let slot = FIRST_MORE_SLOT+i
+        word |= ((m.uv1 >> slot) & 1) << i
+        word |= ((m.transformed >> slot) & 1) << (MORE_MAPS_TRANSFORMED_SHIFT+i)
+        word |= s.state(slot.to_u64()) << (MORE_MAPS_SAMPLER_SHIFT+8*i)
+    }
+    word
+}
+
+pub fn MaterialBindings.new(flags: u32, s: MapSamplers, m: MapUvs) -> MaterialBindings {
+    MaterialBindings { flags, more_maps: more_maps(s,m), map_uvs: m.rows }
+}
+
+pub fn animation_phase(seconds: f64) -> f32 {
+    if !seconds.is_finite() { return 0.0 }
+    let rem = seconds % ANIMATION_PERIOD_SECONDS
+    ((if rem < 0.0 { rem+ANIMATION_PERIOD_SECONDS } else { rem })/ANIMATION_PERIOD_SECONDS).to_f32()
+}
+
+pub fn layer_cycles(layer: NormalLayer) -> [f64; 2] {
+    let out = [0.0f64; 2]
+    for i in 0..2 { out[i] = std.f64.round(layer.velocity[i].to_f64()*layer.scale.to_f64()*ANIMATION_PERIOD_SECONDS) }
+    out
+}
+
+pub fn NormalLayerUniform.new(layer: NormalLayer) -> NormalLayerUniform {
+    let c = layer_cycles(layer)
+    NormalLayerUniform { cycles: [c[0].to_f32(),c[1].to_f32()], scale: layer.scale, strength: layer.strength }
+}
+
+priv fn toon_word(rgb: [f32; 3], alpha: f32) -> u32 {
+    let word = 0u32
+    let values = [rgb[0],rgb[1],rgb[2],alpha]
+    for i in 0..4 { word |= std.f32.round(std.num.clamp(values[i],0.0,1.0)*255.0).to_u32() << (8*i.to_u32()) }
+    word
+}
+pub fn pack_toon(t: ToonShading) -> [u32; 2] {
+    [toon_word(t.shadow_tint,t.softness),toon_word(t.rim_color,t.diffuse_ao_strength)]
+}
+pub fn ior_f0(ior: f32) -> f32 { let r = 1.0-2.0/(ior+1.0); r*r }
+pub fn attenuation_coefficient(color: f32, distance: f32) -> f32 {
+    if !distance.is_finite() { return 0.0 }
+    if color <= 0.0 { return OPAQUE_ATTENUATION }
+    std.num.min(-std.f32.ln(color)/distance,OPAQUE_ATTENUATION)
+}
+
+pub fn Modifiers.of(m: SurfaceMaterial) -> Modifiers {
+    Modifiers { detail: m.active_detail().is_some(), wet: m.active_wetness().is_some() }
+}
+pub fn MaterialModifiers.new(m: SurfaceMaterial) -> MaterialModifiers {
+    let data = MaterialModifiers {}
+    if m.micro_detail is .Some(d) {
+        data.scale = d.scale
+        data.strength = d.strength
+        data.fade_start = d.fade_start
+        data.fade_end = d.fade_end
+        data.triplanar = flag(d.projection == .Triplanar,1)
+    }
+    if m.wetness is .Some(w) { data.wetness = w.level; data.porosity = w.porosity }
+    data
+}
+
+@derive(Copy, Eq)
+pub enum MaterialMap {
+    Base,
+    MetallicRoughness,
+    PackedOcclusion,
+    Emission,
+    Normal,
+    Bump,
+    Anisotropy,
+    Clearcoat,
+    CoatRoughness,
+    CoatNormal,
+    Iridescence,
+    IridescenceThickness,
+    Transmission,
+    Thickness,
+    SheenColor,
+    SheenRoughness,
+    DiffuseTransmission,
+    DiffuseTransmissionColor,
+    Occlusion,
+    Specular,
+    SpecularColor,
+}
+
+pub fn MaterialMap.bit(m: MaterialMap) -> u32 {
+    match m {
+        .Base => 1u32 << 0
+        .MetallicRoughness => 1u32 << 1
+        .PackedOcclusion => 1u32 << 2
+        .Emission => 1u32 << 3
+        .Normal => 1u32 << 4
+        .Bump => 1u32 << 5
+        .Anisotropy => 1u32 << 6
+        .Clearcoat => 1u32 << 7
+        .CoatRoughness => 1u32 << 8
+        .CoatNormal => 1u32 << 9
+        .Iridescence => 1u32 << 10
+        .IridescenceThickness => 1u32 << 11
+        .Transmission => 1u32 << 12
+        .Thickness => 1u32 << 13
+        .SheenColor => 1u32 << 14
+        .SheenRoughness => 1u32 << 15
+        .DiffuseTransmission => 1u32 << 16
+        .DiffuseTransmissionColor => 1u32 << 17
+        .Occlusion => 1u32 << 18
+        .Specular => 1u32 << 19
+        .SpecularColor => 1u32 << 20
+    }
+}
+
+@derive(Copy)
+pub struct MaterialMaps { bits: u32 = 0 }
+pub fn MaterialMaps.of(maps: [MaterialMap]) -> MaterialMaps {
+    let bits = 0u32
+    for m in maps { bits |= m.bit() }
+    MaterialMaps { bits }
+}
+
+pub fn MaterialUniform.new(m: SurfaceMaterial, maps: MaterialMaps, samplers: MapSamplers, uvs: MapUvs) -> MaterialUniform {
+    let flags = flag(m.unlit,MATERIAL_UNLIT) | flag(m.double_sided,MATERIAL_DOUBLE_SIDED) |
+        flag(m.normal_layers.is_some(),MATERIAL_NORMAL_LAYERS) | flag(m.emits_into_gi,MATERIAL_EMITS_INTO_GI) |
+        flag(m.transmissive(),MATERIAL_TRANSMISSIVE) | flag(m.toon.is_some(),MATERIAL_TOON)
+    let alpha_cutoff = 0.0f32
+    match m.alpha {
+        .Opaque => ()
+        .Mask { cutoff } => { flags |= MATERIAL_ALPHA_MASK; alpha_cutoff = cutoff }
+        .Blend { receives_screen_space_reflections, keeps_specular } => {
+            flags |= MATERIAL_ALPHA_BLEND | flag(receives_screen_space_reflections,MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS) |
+                flag(keeps_specular,MATERIAL_KEEPS_SPECULAR)
+        }
+    }
+    let toon = match m.toon { .Some(t) => pack_toon(t), .None => [0u32; 2] }
+    let layers = [NormalLayerUniform {}; 2]
+    if m.normal_layers is .Some(pair) { for i in 0..2 { layers[i] = NormalLayerUniform.new(pair[i]) } }
+    let specular_f0 = [0.0f32; 3]
+    let attenuation = [0.0f32; 3]
+    for i in 0..3 {
+        specular_f0[i] = ior_f0(m.ior)*m.specular_color[i]
+        attenuation[i] = attenuation_coefficient(m.attenuation_color[i],m.attenuation_distance)
+    }
+    MaterialUniform {
+        base: m.base, emission: m.emission, environment_scale: m.environment_scale,
+        metallic: m.metallic, roughness: m.roughness, coat: m.clearcoat, coat_roughness: m.coat_roughness,
+        normal_scale: m.normal_scale, bump_scale: m.bump_scale, anisotropy_strength: m.anisotropy_strength,
+        anisotropy_rotation: m.anisotropy_rotation, alpha_cutoff, visibility_group: m.visibility_group, flags,
+        occlusion_strength: m.occlusion_strength, specular_f0, specular: m.specular, normal_layers: layers,
+        maps: maps.bits, coat_normal_scale: m.coat_normal_scale, iridescence: m.iridescence,
+        iridescence_ior: m.iridescence_ior, iridescence_thickness: m.iridescence_thickness,
+        map_uv_bits: uvs.bits(), toon_shadow: toon[0], attenuation, transmission: m.transmission,
+        thickness: m.thickness, ior: if m.ior.is_finite() { m.ior } else { 0.0 }, dispersion: m.dispersion,
+        toon_rim: toon[1], sheen: m.sheen_color, sheen_roughness: m.sheen_roughness,
+        diffuse_transmission_color: m.diffuse_transmission_color, diffuse_transmission: m.diffuse_transmission,
+        map_samplers: samplers.codes(),
+    }
+}
+
+pub fn MaterialUniform.normal_layers_move(m: MaterialUniform) -> bool {
+    for layer in m.normal_layers { if layer.cycles[0] != 0.0 || layer.cycles[1] != 0.0 { return true } }
+    false
+}
+pub fn MaterialUniform.surface_moves(m: MaterialUniform) -> bool {
+    (m.flags & MATERIAL_UNLIT) == 0 && m.normal_layers_move()
+}

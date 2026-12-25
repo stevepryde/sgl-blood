@@ -1,0 +1,1764 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// map_uv.wgsl
+priv const WGSL_MAP_UV: str = r#"// A material's map coordinates (specs/sgl3d-architecture.md, Material map
+// coordinates): which UV set each map binding samples and the transform it
+// samples it through, KHR_texture_transform's. Rust owner and encoder:
+// shading::map_uvs. Raster resolves a binding's coordinates with
+// material_map_uv (material_sampling.wgsl) and ray hits with scene_map_uv
+// (scene_rays.wgsl), both through map_uv_transform.
+//
+// Raster's pipeline constants (view::pipelines::Variant): whether a map
+// binding the pass samples takes the second UV set, and whether one takes a
+// transform. Where either is false the code for it compiles out, so a
+// material whose maps all sample the first set untransformed draws as if
+// neither existed; where it is true, each binding's bit in the record's
+// map_uv_bits selects (material_map_uv). A vertex stage reads the second
+// set only where material_uv1_enabled is true.
+override material_uv1_enabled:bool=false;
+override material_transforms_enabled:bool=false;
+// A record's map_uv_bits: a bit by MATERIAL_SLOT_* in its low half for each
+// map binding on the second set, and from this shift in its high half for
+// each whose transform is not the identity.
+const MAP_UV_TRANSFORMED_SHIFT:u32=16u;
+// A material's binding flags (MaterialBindings.flags.x in raster, the ray
+// record's flags word at hits), which the scene writes beside its values:
+// every mesh drawing it has a vertex tangent
+// frame, so its relief maps take it (surface_map_frame, ray_map_frame),
+// the derivative and triangle frames where clear, as in a record the
+// scene has not reached yet; and it casts no directional shadow
+// (asset::Material::casts_directional_shadow off), which a directional
+// light's shadow ray reads (scene_rays_predicate.wgsl), the cascades'
+// lists leaving its meshes out themselves. Rust owner: shading::map_uvs.
+const MATERIAL_BINDING_VERTEX_FRAMES:u32=1u;
+const MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW:u32=2u;
+// One map binding's transform: the rows of the matrix
+// translation * rotation * scale, so u' = dot(u.xy, uv) + u.z and
+// v' = dot(v.xy, uv) + v.z.
+struct MapUv {
+ u:vec3<f32>,
+ v:vec3<f32>,
+}
+// `uv` through `t`.
+fn map_uv_transform(t:MapUv,uv:vec2<f32>)->vec2<f32> {
+ return vec2(dot(t.u.xy,uv)+t.u.z,dot(t.v.xy,uv)+t.v.z);
+}
+// How a surface's position moves along a map's coordinates: along its U and
+// along its V.
+struct MapUvFrame {
+ du:vec3<f32>,
+ dv:vec3<f32>,
+}
+// The position derivatives along the coordinates `t` gives, from those
+// along the coordinates it takes, `du` and `dv`: [du dv] times the inverse
+// of t's linear part, so a rotation turns them and a negative scale mirrors
+// them. A transform that collapses an axis has no inverse and leaves them.
+fn map_uv_frame(t:MapUv,du:vec3<f32>,dv:vec3<f32>)->MapUvFrame {
+ let determinant=t.u.x*t.v.y-t.u.y*t.v.x;
+ if determinant==0. {
+  return MapUvFrame(du,dv);
+ }
+ return MapUvFrame((du*t.v.y-dv*t.v.x)/determinant,(dv*t.u.x-du*t.u.y)/determinant);
+}
+// The authored tangent frame `authored` (glTF's: T along increasing U and
+// B = (N x T) w toward decreasing V, the normal texture's +Y) carried
+// through `t`: the same frame of the coordinates `t` gives, T' along
+// increasing U' and B' toward decreasing V'. B is -dp/dv, so the position
+// derivatives (T, -B) are carried (map_uv_frame) and their dual taken
+// (map_uv_relief_frame).
+fn map_uv_authored_frame(t:MapUv,authored:mat3x3<f32>)->mat3x3<f32> {
+ let carried=map_uv_frame(t,authored[0],-authored[1]);
+ return map_uv_relief_frame(carried.du,carried.dv,authored[2],authored[2]);
+}
+// The frame a relief texel (a normal or clearcoat normal map's) is taken on
+// about the unit normal `n`, where its coordinates' surface gradients are
+// `gradient_u` and `gradient_v`, both perpendicular to `n` (any common
+// scale; a negative one, a back's, reverses T and B): glTF's tangent
+// space, orthonormal, T along increasing U and B = (N x T) w toward
+// decreasing V, so the texture's +Y points up its image (glTF 2.0 3.9.3,
+// 3.7.2.1). T is the surface's ∂p/∂U, which lies across the gradient of V,
+// and B the unit gradient of V reversed: per triangle, the frame MikkTSpace
+// builds (∂p/∂u normalised, its bitangent sign times N x T) and the Khronos
+// glTF Sample Renderer 0686eb2's derivative fallback takes
+// (material_info.glsl 164-171), which keeps no handedness. The one owner
+// of that frame for raster's derivative frame, a ray hit's triangle frame
+// and a carried authored frame (specs/sgl3d-architecture.md, Material map
+// coordinates). three.js r187 instead keeps the gradients as they are,
+// scaled by the longer one's inverse length (TangentUtils), so a stretched
+// or sheared unwrap shades flatter along its less dense axis and leans with
+// its shear, and takes B along the gradient of V, negating normalScale.y in
+// its glTF loader (GLTFLoader.js 3642-3645). No floor: raster's gradients
+// scale with a pixel's area. A degenerate frame (a gradient zero, or the two
+// parallel) takes none of the texel's slope.
+fn map_uv_texel_frame(gradient_u:vec3<f32>,gradient_v:vec3<f32>,n:vec3<f32>)->mat3x3<f32> {
+ let handedness=sign(dot(cross(gradient_u,gradient_v),n));
+ let squared=dot(gradient_v,gradient_v);
+ if handedness==0. || squared<=0. {
+  return mat3x3(vec3(0.),vec3(0.),n);
+ }
+ let scale=inverseSqrt(squared);
+ return mat3x3(cross(gradient_v,n)*(handedness*scale),-gradient_v*scale,n);
+}
+// The frame a relief texel is taken on about the normal `n`, where the
+// surface's position moves `du` and `dv` along the texel's coordinates:
+// the surface gradients of their dual (cotangent) frame, three.js r185's
+// TangentUtils', made glTF's frame by map_uv_texel_frame. The dual keeps
+// the signed UV Jacobian, measured against `facing`, the normal of the side
+// the derivatives were taken on: glTF's tangent.w, the handedness of
+// mirrored coordinates.
+fn map_uv_relief_frame(du:vec3<f32>,dv:vec3<f32>,n:vec3<f32>,facing:vec3<f32>)->mat3x3<f32> {
+ let orientation=sign(dot(cross(du,dv),facing));
+ return map_uv_texel_frame(cross(dv,n)*orientation,cross(n,du)*orientation,n);
+}
+"#
+
+// material.wgsl
+priv const WGSL_MATERIAL: str = r#"// One normal layer (MATERIAL_NORMAL_LAYERS; content::material::NormalLayer):
+// the material's normal map drawn `scale` times per unit of its UVs, moving
+// `cycles` whole repeats of the map along U and V each animation period, its
+// slopes taken at `strength` with the material's normal_scale. Rust mirror:
+// shading::material::NormalLayerUniform.
+struct NormalLayer {
+ cycles:vec2<f32>,
+ scale:f32,
+ strength:f32,
+}
+// A material's values as the GPU reads them: group 2's uniform
+// (bind_material.wgsl) and the first words of its record in the scene's ray
+// source (scene_rays.wgsl). Rust mirror: shading::material::MaterialUniform,
+// packed from the typed SurfaceMaterial. Flags are MATERIAL_* bits, and
+// its maps in effect MATERIAL_MAP_* bits in a word of their own.
+struct Material {
+ base:vec4<f32>,
+ emission:vec3<f32>,
+ environment_scale:f32,
+ metallic:f32,
+ roughness:f32,
+ coat:f32,
+ coat_roughness:f32,
+ normal_scale:f32,
+ bump_scale:f32,
+ anisotropy_strength:f32,
+ anisotropy_rotation:f32,
+ alpha_cutoff:f32,
+ visibility_group:u32,
+ flags:u32,
+ // glTF's occlusionTexture.strength, with MATERIAL_MAP_PACKED_OCCLUSION or
+ // MATERIAL_MAP_OCCLUSION (material_occlusion).
+ occlusion_strength:f32,
+ // KHR_materials_ior's F0 times KHR_materials_specular's specular colour
+ // factor, and its specular strength factor (material_specular,
+ // material_dielectric_f0).
+ specular_f0:vec3<f32>,
+ specular:f32,
+ normal_layers:array<NormalLayer,2>,
+ maps:u32,
+ // glTF's clearcoatNormalTexture.scale, with MATERIAL_MAP_COAT_NORMAL.
+ coat_normal_scale:f32,
+ // KHR_materials_iridescence's film: its strength (0 none), IOR and
+ // thinnest and thickest thickness in nanometres.
+ iridescence:f32,
+ iridescence_ior:f32,
+ iridescence_thickness:vec2<f32>,
+ // Where its first sixteen map bindings sample (map_uv.wgsl): a bit, by
+ // MATERIAL_SLOT_*, for each on the second UV set, and from
+ // MAP_UV_TRANSFORMED_SHIFT for each whose transform is not the identity;
+ // the rest are in the word of the map bindings past them
+ // (material_more_map_*).
+ map_uv_bits:u32,
+ toon_shadow:u32,
+ // KHR_materials_volume's Beer-Lambert attenuation coefficient per metre on
+ // each channel, -ln(attenuation colour) / attenuation distance, finite
+ // (shading::material::attenuation_coefficient), and
+ // KHR_materials_transmission's factor, with MATERIAL_TRANSMISSIVE
+ // (transmission.wgsl).
+ attenuation:vec3<f32>,
+ transmission:f32,
+ // Its volume's thickness in the mesh's units, 0 for a thin wall; its IOR as
+ // KHR_materials_ior writes it, 0 for an infinite one, which refraction
+ // alone reads (F0 is specular_f0's); and KHR_materials_dispersion's 20 over
+ // the Abbe number.
+ thickness:f32,
+ ior:f32,
+ dispersion:f32,
+ toon_rim:u32,
+ // KHR_materials_sheen's linear colour (0 none) and perceptual roughness.
+ sheen:vec3<f32>,
+ sheen_roughness:f32,
+ // KHR_materials_diffuse_transmission's colour, and the share of the light
+ // the base diffuses that it passes to its other side (0 none).
+ diffuse_transmission_color:vec3<f32>,
+ diffuse_transmission:f32,
+ // The first sixteen map bindings' sampler states (sampler_state.wgsl), a
+ // byte by MATERIAL_SLOT_*, four to a word (material_map_sampler); the rest
+ // are in the word of the map bindings past them.
+ map_samplers:vec4<u32>,
+}
+const MATERIAL_UNLIT:u32=1u;
+const MATERIAL_DOUBLE_SIDED:u32=2u;
+// Its alpha mode: masked or blended; neither is opaque. A blended one may
+// receive the frame's screen-space reflections (AlphaMode::Blend).
+const MATERIAL_ALPHA_MASK:u32=32u;
+const MATERIAL_ALPHA_BLEND:u32=64u;
+const MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS:u32=128u;
+// It draws its normal map as two scrolling layers (normal_layers).
+const MATERIAL_NORMAL_LAYERS:u32=256u;
+// Global illumination gathers the light it gives off itself, its emission
+// and an unlit material's whole colour (SurfaceMaterial::emits_into_gi).
+const MATERIAL_EMITS_INTO_GI:u32=512u;
+// A blended material whose alpha fades its diffuse and emitted light alone,
+// its specular keeping full strength (AlphaMode::Blend's keeps_specular):
+// Filament's transparent blending, where without it alpha fades all of its
+// light, Filament's fade (geometry.wgsl, blended_color).
+const MATERIAL_KEEPS_SPECULAR:u32=1024u;
+// A transmissive material (SurfaceMaterial::transmission above 0), drawn
+// with the blended surfaces whatever its alpha mode, which rays pass through.
+const MATERIAL_TRANSMISSIVE:u32=2048u;
+const MATERIAL_TOON:u32=4096u;
+// Its maps in effect (shading::bind::group2::MaterialMap::bit): those it
+// was added with whose binding the device binds, a bump map only without a
+// normal map, and an occlusion map either in the red channel of its
+// metallic-roughness map (ORM packing, MATERIAL_MAP_PACKED_OCCLUSION) or
+// in its own binding (MATERIAL_MAP_OCCLUSION). A map whose white texel is
+// not its neutral (the normal, bump and clearcoat normal maps, the
+// anisotropy direction) is read only with its bit, on the raster and ray
+// paths alike; every other map's white texel leaves its factor alone, and
+// the occlusion and specular maps are sampled only with their bits, so a
+// material without them takes no sample for them.
+const MATERIAL_MAP_BASE:u32=1u;
+const MATERIAL_MAP_METALLIC_ROUGHNESS:u32=2u;
+const MATERIAL_MAP_PACKED_OCCLUSION:u32=4u;
+const MATERIAL_MAP_EMISSION:u32=8u;
+const MATERIAL_MAP_NORMAL:u32=16u;
+const MATERIAL_MAP_BUMP:u32=32u;
+const MATERIAL_MAP_ANISOTROPY:u32=64u;
+const MATERIAL_MAP_CLEARCOAT:u32=128u;
+const MATERIAL_MAP_COAT_ROUGHNESS:u32=256u;
+const MATERIAL_MAP_COAT_NORMAL:u32=512u;
+const MATERIAL_MAP_IRIDESCENCE:u32=1024u;
+const MATERIAL_MAP_IRIDESCENCE_THICKNESS:u32=2048u;
+const MATERIAL_MAP_TRANSMISSION:u32=4096u;
+const MATERIAL_MAP_THICKNESS:u32=8192u;
+const MATERIAL_MAP_SHEEN_COLOR:u32=16384u;
+const MATERIAL_MAP_SHEEN_ROUGHNESS:u32=32768u;
+const MATERIAL_MAP_DIFFUSE_TRANSMISSION:u32=65536u;
+const MATERIAL_MAP_DIFFUSE_TRANSMISSION_COLOR:u32=131072u;
+const MATERIAL_MAP_OCCLUSION:u32=262144u;
+const MATERIAL_MAP_SPECULAR:u32=524288u;
+const MATERIAL_MAP_SPECULAR_COLOR:u32=1048576u;
+// Each map binding's slot: its index in shading::bind::group2::MAP_BINDINGS,
+// which names its byte of map_samplers, its bits of map_uv_bits and its bit
+// of material_shader_sampled_maps (material_sampling.wgsl). The
+// relief binding holds the normal map, else the bump map; the
+// metallic-roughness binding its packed occlusion too.
+const MATERIAL_SLOT_BASE:u32=0u;
+const MATERIAL_SLOT_METALLIC_ROUGHNESS:u32=1u;
+const MATERIAL_SLOT_EMISSION:u32=2u;
+const MATERIAL_SLOT_RELIEF:u32=3u;
+const MATERIAL_SLOT_ANISOTROPY:u32=4u;
+const MATERIAL_SLOT_CLEARCOAT:u32=5u;
+const MATERIAL_SLOT_COAT_ROUGHNESS:u32=6u;
+const MATERIAL_SLOT_COAT_NORMAL:u32=7u;
+const MATERIAL_SLOT_IRIDESCENCE:u32=8u;
+const MATERIAL_SLOT_IRIDESCENCE_THICKNESS:u32=9u;
+const MATERIAL_SLOT_TRANSMISSION:u32=10u;
+const MATERIAL_SLOT_THICKNESS:u32=11u;
+const MATERIAL_SLOT_SHEEN_COLOR:u32=12u;
+const MATERIAL_SLOT_SHEEN_ROUGHNESS:u32=13u;
+const MATERIAL_SLOT_DIFFUSE_TRANSMISSION:u32=14u;
+const MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR:u32=15u;
+const MATERIAL_SLOT_OCCLUSION:u32=16u;
+const MATERIAL_SLOT_SPECULAR:u32=17u;
+const MATERIAL_SLOT_SPECULAR_COLOR:u32=18u;
+// How many map bindings there are.
+const MATERIAL_SLOTS:u32=19u;
+// Map binding `slot`'s sampler state in a record's map_samplers, one of its
+// first sixteen.
+fn material_map_sampler(samplers:vec4<u32>,slot:u32)->u32 {
+ return (samplers[slot/4u]>>(8u*(slot%4u)))&255u;
+}
+// The word of the map bindings past the record's sixteen, from
+// MATERIAL_FIRST_MORE_SLOT (an occlusion map of its own and the specular
+// maps): for each a bit for the second UV set, one from
+// MATERIAL_MORE_MAPS_TRANSFORMED_SHIFT for a transform and its sampler
+// state's byte from MATERIAL_MORE_MAPS_SAMPLER_SHIFT. Rust owner:
+// shading::material::more_maps. Group 2's material_bindings.more_maps and
+// the ray record's SCENE_MATERIAL_MORE_MAPS hold it. Only those maps'
+// samples read it.
+const MATERIAL_FIRST_MORE_SLOT:u32=16u;
+const MATERIAL_MORE_MAPS_TRANSFORMED_SHIFT:u32=3u;
+const MATERIAL_MORE_MAPS_SAMPLER_SHIFT:u32=8u;
+fn material_more_map_on_uv1(word:u32,slot:u32)->bool {
+ return ((word>>(slot-MATERIAL_FIRST_MORE_SLOT))&1u)!=0u;
+}
+fn material_more_map_transformed(word:u32,slot:u32)->bool {
+ return ((word>>(slot-MATERIAL_FIRST_MORE_SLOT+MATERIAL_MORE_MAPS_TRANSFORMED_SHIFT))&1u)!=0u;
+}
+fn material_more_map_sampler(word:u32,slot:u32)->u32 {
+ return (word>>(MATERIAL_MORE_MAPS_SAMPLER_SHIFT+8u*(slot-MATERIAL_FIRST_MORE_SLOT)))&255u;
+}
+// The share of ambient light that reaches a texel of material `m` whose
+// occlusion map reads `texel`: with MATERIAL_MAP_PACKED_OCCLUSION or
+// MATERIAL_MAP_OCCLUSION its red channel at occlusion_strength, as glTF 2.0
+// (3.9.3) defines it, 1 + strength * (texel - 1); else all of it. The
+// caller passes the metallic-roughness map's texel where the occlusion is
+// packed there, as it does where the material has no occlusion map of its
+// own, and the occlusion map's own texel where it has one, so packed and
+// absent occlusion take one test and no sample.
+fn material_occlusion(m:Material,texel:vec4<f32>)->f32 {
+ if (m.maps&(MATERIAL_MAP_PACKED_OCCLUSION|MATERIAL_MAP_OCCLUSION))==0u {
+  return 1.;
+ }
+ return mix(1.,texel.r,m.occlusion_strength);
+}
+// Material `m`'s transmission and its volume's thickness at texels
+// `transmission` and `thickness` of its transmission and thickness maps:
+// KHR_materials_transmission's factor times the first's red channel, and
+// KHR_materials_volume's times the second's green, as three.js r185 reads
+// them (src/nodes/accessors/MaterialNode.js, TRANSMISSION and THICKNESS;
+// commit 2431a09f, MIT, stages/post/smaa/LICENSE-three.txt). White, which an
+// absent map reads, is each one's neutral.
+fn material_transmission(m:Material,transmission:vec4<f32>)->f32 {
+ return m.transmission*transmission.r;
+}
+fn material_thickness(m:Material,thickness:vec4<f32>)->f32 {
+ return m.thickness*thickness.g;
+}
+// Material `m`'s specular strength at a texel whose specular map reads
+// `texel` (white without one): its factor times the alpha channel, as
+// KHR_materials_specular defines specularTexture and three.js r187 reads it
+// (MaterialNode.SPECULAR_INTENSITY). The dielectric's F90, and the scale of
+// its F0 (material_dielectric_f0).
+fn material_specular(m:Material,texel:vec4<f32>)->f32 {
+ return m.specular*texel.a;
+}
+// Material `m`'s dielectric reflectance at normal incidence at a texel
+// whose specular colour map reads `color` (white without one; its RGB
+// decoded from sRGB) and whose specular strength is `specular`
+// (material_specular): the IOR's F0 times the colour factor and the map's
+// RGB, at most 1, times the strength, as KHR_materials_specular defines it
+// (min(f0_ior * specularColor, 1) * specular) and three.js r187 takes it
+// (MeshPhysicalNodeMaterial.setupSpecular). Metallic mixes it toward the
+// base, so a metal takes none of it (surface_f0).
+fn material_dielectric_f0(m:Material,color:vec4<f32>,specular:f32)->vec3<f32> {
+ return min(m.specular_f0*color.rgb,vec3(1.))*specular;
+}
+// The reflectance at normal incidence of a dielectric of index of
+// refraction `ior` seen from air, ((ior − 1) / (ior + 1))², 1 for the
+// record's 0, an infinite one: shading::material::ior_f0's twin.
+fn material_ior_f0(ior:f32)->f32 {
+ if ior==0. {
+  return 1.;
+ }
+ let r=1.-2./(ior+1.);
+ return r*r;
+}
+// Material `m`'s dielectric reflectance at normal incidence
+// (material_dielectric_f0) at a texel whose specular colour map reads
+// `color`, at the IOR `ior` and specular strength `specular` its shader
+// gives a fragment (shader_contract.wgsl's MaterialSurface): the record's at
+// its own IOR, else its specular colour's tint of its IOR's F0 at `ior`,
+// untinted where its IOR reflects nothing, times the map's RGB.
+fn material_surface_f0(m:Material,color:vec4<f32>,ior:f32,specular:f32)->vec3<f32> {
+ if ior==m.ior {
+  return material_dielectric_f0(m,color,specular);
+ }
+ let recorded=material_ior_f0(m.ior);
+ let tint=select(vec3(1.),m.specular_f0/max(recorded,1e-6),recorded>0.);
+ return min(tint*color.rgb*material_ior_f0(ior),vec3(1.))*specular;
+}
+// The unscaled, unnormalised signed tangent-space normal decoded from a
+// normal map's `texel` ([0, 1] -> [-1, 1]). Kept unnormalised so Toksvig
+// variance (pbr_toksvig_variance) can measure mipmap length shortening
+// before normal_scale is applied.
+fn material_raw_normal(texel:vec4<f32>)->vec3<f32> {
+ return texel.xyz*2.-vec3(1.);
+}
+// The tangent-space normal of material `m`'s normal map texel `texel`: its X
+// and Y scaled by normal_scale, as glTF's normalTexture.scale scales them.
+fn material_mapped_normal(m:Material,texel:vec4<f32>)->vec3<f32> {
+ let mapped=material_raw_normal(texel);
+ return vec3(mapped.xy*m.normal_scale,mapped.z);
+}
+// Material `m`'s clearcoat at a texel whose clearcoat map reads `texel`
+// (white without one): its factor times the red channel, as
+// KHR_materials_clearcoat defines clearcoatTexture and the Khronos glTF
+// Sample Renderer 0686eb2 reads it (source/Renderer/shaders/
+// material_info.glsl 379–382).
+fn material_coat(m:Material,texel:vec4<f32>)->f32 {
+ return m.coat*texel.r;
+}
+// Material `m`'s clearcoat perceptual roughness at a texel whose clearcoat
+// roughness map reads `texel`: its factor times the green channel
+// (clearcoatRoughnessTexture; material_info.glsl 384–387, and three.js
+// 2431a09's lights_physical_fragment, which reads .y).
+fn material_coat_roughness(m:Material,texel:vec4<f32>)->f32 {
+ return m.coat_roughness*texel.g;
+}
+// The tangent-space normal of material `m`'s clearcoat normal map texel
+// `texel`: its X and Y scaled by coat_normal_scale, normalised, as the
+// Khronos sample renderer builds it (material_info.glsl 200–202) before its
+// TBN, the base normal map's tangent frame about the geometry normal.
+fn material_coat_normal(m:Material,texel:vec4<f32>)->vec3<f32> {
+ let mapped=material_raw_normal(texel);
+ return normalize(vec3(mapped.xy*m.coat_normal_scale,mapped.z));
+}
+// Material `m`'s film strength at a texel whose iridescence map reads
+// `texel`: its factor times the red channel (iridescenceTexture;
+// material_info.glsl 323–325).
+fn material_iridescence(m:Material,texel:vec4<f32>)->f32 {
+ return m.iridescence*texel.r;
+}
+// Material `m`'s film thickness in nanometres at a texel whose iridescence
+// thickness map reads `texel`: the green channel mixed from the thinnest to
+// the thickest, the thickest without a map, whose white texel reads 1
+// (iridescenceThicknessTexture; material_info.glsl 321, 327–330).
+fn material_iridescence_thickness(m:Material,texel:vec4<f32>)->f32 {
+ return mix(m.iridescence_thickness.x,m.iridescence_thickness.y,texel.g);
+}
+// Material `m`'s sheen colour at a texel whose sheen colour map reads
+// `texel` (white without one): its factor times the map's RGB, as
+// KHR_materials_sheen defines sheenColorTexture and the Khronos glTF Sample
+// Renderer 0686eb2 reads it (material_info.glsl 248–251).
+fn material_sheen(m:Material,texel:vec4<f32>)->vec3<f32> {
+ return m.sheen*texel.rgb;
+}
+// Material `m`'s sheen perceptual roughness at a texel whose sheen roughness
+// map reads `texel`: its factor times the alpha channel
+// (sheenRoughnessTexture; material_info.glsl 253–256).
+fn material_sheen_roughness(m:Material,texel:vec4<f32>)->f32 {
+ return m.sheen_roughness*texel.a;
+}
+// Material `m`'s diffuse transmission at a texel whose diffuse transmission
+// map reads `texel`: its factor times the alpha channel, as
+// KHR_materials_diffuse_transmission defines diffuseTransmissionTexture and
+// the Sample Renderer reads it (material_info.glsl 358–360).
+fn material_diffuse_transmission(m:Material,texel:vec4<f32>)->f32 {
+ return m.diffuse_transmission*texel.a;
+}
+// Material `m`'s diffuse transmission colour at a texel whose diffuse
+// transmission colour map reads `texel`: its factor times the map's RGB
+// (diffuseTransmissionColorTexture; material_info.glsl 362–364).
+fn material_diffuse_transmission_color(m:Material,texel:vec4<f32>)->vec3<f32> {
+ return m.diffuse_transmission_color*texel.rgb;
+}
+// Where normal layer `layer` samples its material's normal map at material
+// UV `uv` at the frame's animation phase `phase` (Frame.animation_phase):
+// the map at the layer's scale, moved back by the whole repeats it travels
+// each period times the phase, so its pattern moves along its velocity.
+// Wicked Engine 4323a33 offsets its water's two normal map samples by the
+// material's texture animation (shaders/objectHF.hlsli, SHADERTYPE_WATER),
+// and Bevy 9d12036's water example each octave's UV by its velocity times
+// the time (assets/shaders/water_material.wesl); MIT, see LICENSE-wicked.txt
+// and LICENSE-bevy.txt.
+fn material_normal_layer_uv(layer:NormalLayer,uv:vec2<f32>,phase:f32)->vec2<f32> {
+ return uv*layer.scale-fract(layer.cycles*phase);
+}
+// The tangent-space normal of material `m`'s two normal layers, from their
+// map texels `first` and `second`: the height fields they draw added, so
+// their slopes add, each scaled by its layer's strength and normal_scale.
+// Barré-Brisebois and Hill's partial derivative blend ("Blending in Detail",
+// 2012), unnormalised: Wicked Engine's water adds its two samples' X and Y
+// over a unit Z, which agrees for shallow slopes.
+fn material_layered_normal(m:Material,first:vec4<f32>,second:vec4<f32>)->vec3<f32> {
+ let a=material_raw_normal(first);
+ let b=material_raw_normal(second);
+ let a_slope=a.xy*m.normal_scale*m.normal_layers[0].strength;
+ let b_slope=b.xy*m.normal_scale*m.normal_layers[1].strength;
+ return vec3(a_slope*b.z+b_slope*a.z,a.z*b.z);
+}
+// Whether material `m` cuts out a texel of base alpha `alpha`: a masked
+// material below its cutoff. Bevy 9d12036's alpha_discard
+// (crates/bevy_pbr/src/render/pbr_functions.wesl), MIT OR Apache-2.0
+// (src/LICENSE-bevy.txt); its shadow casters and prepass cut out the same
+// texels (prepass_alpha_discard in pbr_prepass_functions.wesl).
+fn material_cut_out(m:Material,alpha:f32)->bool {
+ return (m.flags&MATERIAL_ALPHA_MASK)!=0u && alpha<m.alpha_cutoff;
+}
+// Whether a mesh whose material's flags are `flags` is drawn blended, its
+// alpha its coverage, on an instance whose material override fades it or
+// not (`faded`, object_override_blends): a blended material's on every
+// instance, and an opaque one's on a faded instance. A masked material
+// stays masked there, its cut-out taking the override's alpha. Rays pass
+// through what this names. Which pass draws a mesh is
+// scene::instances::Instance::draws_blended's, which sends a transmissive
+// material's to the blended pass too, whatever its alpha mode.
+fn material_blends(flags:u32,faded:bool)->bool {
+ return (flags&MATERIAL_ALPHA_BLEND)!=0u || (faded && (flags&MATERIAL_ALPHA_MASK)==0u);
+}
+"#
+
+// material_detail.wgsl
+priv const WGSL_MATERIAL_DETAIL: str = r#"// Linear RGB normals, sampled at neutral mip bias as for the base lobe.
+@group(2) @binding(26) var detail_map:texture_2d<f32>;
+@group(2) @binding(27) var detail_sampler:sampler;
+
+fn detail_raw(uv:vec2<f32>)->vec3<f32> {
+ return material_raw_normal(textureSample(detail_map,detail_sampler,uv));
+}
+
+// Hill & Barré-Brisebois, Blending in Detail (2012), UDN. Accumulate
+// the detail XY perturbation in world space. For three projections,
+// project the weighted sum onto the tangent plane following Mikkelsen,
+// Surface Gradient-Based Bump Mapping Framework (JCGT 2020, sec. 5).
+// Flat detail leaves even a tilted base normal alone.
+fn material_detail(i:Fragment,front:bool,base:SurfaceNormalSample)->SurfaceNormalSample {
+ if !normal_maps_enabled {
+  return base;
+ }
+ let n=surface_geometry_normal(i,front);
+ let distance_to_eye=distance(view.eye,i.world);
+ let amount=modifiers.strength*(1.-smoothstep(modifiers.fade_start,modifiers.fade_end,distance_to_eye));
+ var perturbation:vec3<f32>;
+ var variance:f32;
+ if modifiers.triplanar!=0u {
+  let p=i.world*modifiers.scale;
+  let x=detail_raw(p.yz);
+  let y=detail_raw(p.zx);
+  let z=detail_raw(p.xy);
+  let squared=n*n;
+  let weights=squared*squared;
+  let w=weights/dot(weights,vec3(1.));
+  // Normal Y points along decreasing V, as in map_uv_texel_frame.
+  let delta=w.x*vec3(0.,x.x,-x.y)+w.y*vec3(-y.y,0.,y.x)+w.z*vec3(z.x,-z.y,0.);
+  // Reverse the entire frame on an authored back, as surface_derivative_frame does.
+  perturbation=select(-1.,1.,front)*(delta-n*dot(delta,n));
+  variance=dot(w*w,vec3(pbr_toksvig_variance(x,amount),pbr_toksvig_variance(y,amount),pbr_toksvig_variance(z,amount)));
+ } else {
+  let raw=detail_raw(i.uv*modifiers.scale);
+  let frame_uv=surface_derivative_frame(i,front,i.uv);
+  perturbation=frame_uv[0]*raw.x+frame_uv[1]*raw.y;
+  variance=pbr_toksvig_variance(raw,amount);
+ }
+ if amount==0. {
+  return base;
+ }
+ let combined=base.normal+amount*perturbation;
+ let normal=select(base.normal,normalize(combined),dot(combined,combined)>0.);
+ return SurfaceNormalSample(normal,min(base.variance+variance,PBR_TOKSVIG_MAX_VARIANCE));
+}
+"#
+
+// material_maps_basic.wgsl
+priv const WGSL_MATERIAL_MAPS_BASIC: str = r#"// The material-map provider of the Basic binding tier, which binds none of
+// the Extended tier's maps: each reads white, the texel an absent map reads.
+// Their bits are clear on Basic, and a map whose white texel is not its
+// neutral is read only with its bit. A program composes it or
+// material_maps_extended.wgsl, exactly one.
+fn material_anisotropy_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec3<f32> {
+ return vec3(1.);
+}
+fn material_clearcoat_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_coat_roughness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_coat_normal_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_iridescence_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_iridescence_thickness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+// The transmission map's texel.
+fn material_transmission_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+// The thickness map's texel.
+fn material_thickness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_sheen_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_sheen_roughness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_diffuse_transmission_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_diffuse_transmission_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+"#
+
+// material_maps_extended.wgsl
+priv const WGSL_MATERIAL_MAPS_EXTENDED: str = r#"// The material-map provider of the Extended binding tier: samples the maps
+// only it binds (bind_material_extended.wgsl) with the view's mip bias
+// (neutral 0 for the clearcoat normal map so TAA/FSR negative mip bias does
+// not push normal variation past Nyquist). A program composes it or
+// material_maps_basic.wgsl, exactly one, and calls it from
+// surface_raster.wgsl alone. Each reads its map where its binding samples
+// (material_map_uv) at a fragment whose first and second UV sets are `uv`
+// and `uv1`.
+// The anisotropy map's texel.
+fn material_anisotropy_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec3<f32> {
+ return material_map_sample(anisotropy_map,MATERIAL_SLOT_ANISOTROPY,material_map_uv(MATERIAL_SLOT_ANISOTROPY,uv,uv1),view.mip_bias).rgb;
+}
+// The clearcoat, clearcoat roughness, clearcoat normal, iridescence and
+// iridescence thickness maps' texels.
+fn material_clearcoat_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(clearcoat_map,MATERIAL_SLOT_CLEARCOAT,material_map_uv(MATERIAL_SLOT_CLEARCOAT,uv,uv1),view.mip_bias);
+}
+fn material_coat_roughness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(coat_roughness_map,MATERIAL_SLOT_COAT_ROUGHNESS,material_map_uv(MATERIAL_SLOT_COAT_ROUGHNESS,uv,uv1),view.mip_bias);
+}
+fn material_coat_normal_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(coat_normal_map,MATERIAL_SLOT_COAT_NORMAL,material_map_uv(MATERIAL_SLOT_COAT_NORMAL,uv,uv1),0.);
+}
+fn material_iridescence_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(iridescence_map,MATERIAL_SLOT_IRIDESCENCE,material_map_uv(MATERIAL_SLOT_IRIDESCENCE,uv,uv1),view.mip_bias);
+}
+fn material_iridescence_thickness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(iridescence_thickness_map,MATERIAL_SLOT_IRIDESCENCE_THICKNESS,material_map_uv(MATERIAL_SLOT_IRIDESCENCE_THICKNESS,uv,uv1),view.mip_bias);
+}
+// The transmission map's texel.
+fn material_transmission_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(transmission_map,MATERIAL_SLOT_TRANSMISSION,material_map_uv(MATERIAL_SLOT_TRANSMISSION,uv,uv1),view.mip_bias);
+}
+// The thickness map's texel.
+fn material_thickness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(thickness_map,MATERIAL_SLOT_THICKNESS,material_map_uv(MATERIAL_SLOT_THICKNESS,uv,uv1),view.mip_bias);
+}
+// The sheen colour and roughness and the diffuse transmission and its
+// colour maps' texels.
+fn material_sheen_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(sheen_color_map,MATERIAL_SLOT_SHEEN_COLOR,material_map_uv(MATERIAL_SLOT_SHEEN_COLOR,uv,uv1),view.mip_bias);
+}
+fn material_sheen_roughness_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(sheen_roughness_map,MATERIAL_SLOT_SHEEN_ROUGHNESS,material_map_uv(MATERIAL_SLOT_SHEEN_ROUGHNESS,uv,uv1),view.mip_bias);
+}
+fn material_diffuse_transmission_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(diffuse_transmission_map,MATERIAL_SLOT_DIFFUSE_TRANSMISSION,material_map_uv(MATERIAL_SLOT_DIFFUSE_TRANSMISSION,uv,uv1),view.mip_bias);
+}
+fn material_diffuse_transmission_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return material_map_sample(diffuse_transmission_color_map,MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,material_map_uv(MATERIAL_SLOT_DIFFUSE_TRANSMISSION_COLOR,uv,uv1),view.mip_bias);
+}
+"#
+
+// material_modifiers.wgsl
+priv const WGSL_MATERIAL_MODIFIERS: str = r#"// Raster only. Rust mirror in shading::material.
+struct MaterialModifiers {
+ scale:f32,
+ strength:f32,
+ fade_start:f32,
+ fade_end:f32,
+ triplanar:u32,
+ wetness:f32,
+ porosity:f32,
+ padding:u32,
+}
+@group(2) @binding(25) var<uniform> modifiers:MaterialModifiers;
+"#
+
+// material_occlusion_specular.wgsl
+priv const WGSL_MATERIAL_OCCLUSION_SPECULAR: str = r#"// The occlusion and specular provider of a material that samples an
+// occlusion map of its own or a specular or specular colour map, on the
+// Extended binding tier (view::pipelines::Variant::occlusion_specular): each
+// map's texel where its bit in the record's maps puts it in effect, else its
+// fallback. A program composes it or material_occlusion_specular_none.wgsl,
+// exactly one, so a material without those maps draws with programs that
+// never reference their bindings. Each reads its map where its binding
+// samples (material_more_map_sample) at a fragment whose first and second UV
+// sets are `uv` and `uv1`, with the view's mip bias.
+// The occlusion texel material_occlusion takes: its own occlusion map's,
+// else the metallic-roughness texel `mr`, where packed occlusion lies.
+fn material_occlusion_texel(uv:vec2<f32>,uv1:vec2<f32>,mr:vec4<f32>)->vec4<f32> {
+ if (material.maps&MATERIAL_MAP_OCCLUSION)==0u {
+  return mr;
+ }
+ return material_more_map_sample(occlusion_map,MATERIAL_SLOT_OCCLUSION,uv,uv1,view.mip_bias);
+}
+// The specular map's texel (its alpha the strength) and the specular colour
+// map's (its RGB, sRGB), white without one.
+fn material_specular_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ if (material.maps&MATERIAL_MAP_SPECULAR)==0u {
+  return vec4(1.);
+ }
+ return material_more_map_sample(specular_map,MATERIAL_SLOT_SPECULAR,uv,uv1,view.mip_bias);
+}
+fn material_specular_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ if (material.maps&MATERIAL_MAP_SPECULAR_COLOR)==0u {
+  return vec4(1.);
+ }
+ return material_more_map_sample(specular_color_map,MATERIAL_SLOT_SPECULAR_COLOR,uv,uv1,view.mip_bias);
+}
+"#
+
+// material_occlusion_specular_none.wgsl
+priv const WGSL_MATERIAL_OCCLUSION_SPECULAR_NONE: str = r#"// The occlusion and specular provider of a material that samples none of an
+// occlusion map of its own and the specular and specular colour maps, on
+// either binding tier: their fallbacks, referencing none of their bindings,
+// so its programs are those of a material before those maps existed. A
+// program composes it or material_occlusion_specular.wgsl, exactly one.
+// The occlusion texel material_occlusion takes: the metallic-roughness
+// texel `mr`, where packed occlusion lies. A material with an occlusion map
+// of its own is drawn with this provider only by passes that read no
+// occlusion (view::pipelines::PipelineKey::new), where the value is unused.
+fn material_occlusion_texel(uv:vec2<f32>,uv1:vec2<f32>,mr:vec4<f32>)->vec4<f32> {
+ return mr;
+}
+// The specular and specular colour maps' texels: white, their neutral.
+fn material_specular_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+fn material_specular_color_texel(uv:vec2<f32>,uv1:vec2<f32>)->vec4<f32> {
+ return vec4(1.);
+}
+"#
+
+// material_outline.wgsl
+priv const WGSL_MATERIAL_OUTLINE: str = r#"// Expanded back faces after deformation, adapted from Three.js r187
+// 7e89746a687bb88271253698fa108b1dd59825d0 examples/jsm/effects/OutlineEffect.js.
+// Copyright © 2010-2026 three.js authors. MIT, see stages/post/smaa/LICENSE-three.txt.
+// Use the projection differential in physical output pixels. Preserve z,w.
+@group(3) @binding(20) var<storage,read> outline_words:array<u32>;
+struct OutlineInk { color:vec3<f32>,width:f32,limits:vec2<f32>, }
+@group(3) @binding(21) var<uniform> ink:OutlineInk;
+// A u32-addressed table needs at most 32 halvings. A directory miss
+// or invalid stream emits a dummy vertex, never a different mesh's ink.
+const OUTLINE_SEARCH_STEPS:u32=32u;
+const OUTLINE_DIRECTORY_STRIDE:u32=6u;
+struct OutlineStream {start:u32,vertices:u32,end:u32,indices:u32,deforming:bool,}
+fn outline_stream(mesh:u32)->OutlineStream{
+ let size=arrayLength(&outline_words);
+ var lo=0u;
+ var hi=outline_words[0];
+ if hi>(size-1u)/OUTLINE_DIRECTORY_STRIDE {return OutlineStream();}
+ for(var step=0u;step<OUTLINE_SEARCH_STEPS;step++){
+  if lo>=hi {break;}
+  let mid=lo+(hi-lo)/2u;
+  let at=1u+mid*OUTLINE_DIRECTORY_STRIDE;
+  let key=outline_words[at];
+  if key==mesh {
+   let start=outline_words[at+1u];
+   let count=outline_words[at+2u];
+   let end=outline_words[at+3u];
+   if start<1u+OUTLINE_DIRECTORY_STRIDE*outline_words[0] || end>size || end<=start || count>end-start {break;}
+   let kind=outline_words[at+5u];
+   if kind>1u || (kind==1u && !deformed_vertices) {break;}
+   return OutlineStream(start,count,end,outline_words[at+4u],kind==1u);
+  }
+  if key<mesh {lo=mid+1u;}else{hi=mid;}
+ }
+ return OutlineStream();
+}
+fn outline_scaled_edge(e:vec3<f32>)->vec3<f32>{
+ let s=max(abs(e.x),max(abs(e.y),abs(e.z)));
+ let bits=bitcast<u32>(s);
+ if bits==0u || (bits&0x7f800000u)==0x7f800000u {return vec3(0.);}
+ var v=e;
+ var exp=i32((bits>>23u)&0xffu);
+ if exp==0 {
+  v=ldexp(v,vec3(64));
+  let ls=max(abs(v.x),max(abs(v.y),abs(v.z)));
+  let lbits=bitcast<u32>(ls);
+  if lbits==0u || (lbits&0x7f800000u)==0x7f800000u {return vec3(0.);}
+  exp=i32((lbits>>23u)&0xffu);
+ }
+ // Shift exponent to [2, 4) with shift in [-126, 127], inside WGSL's
+ // exact ldexp range, so cross/dot/length never overflow or underflow.
+ return ldexp(v,vec3(128-exp));
+}
+struct ExpF { m:f32,e:i32, }
+fn expf_norm(v:f32,e:i32)->ExpF{
+ let bits=bitcast<u32>(abs(v));
+ if bits==0u || (bits&0x7f800000u)==0x7f800000u {return ExpF(0.,0);}
+ var x=v;
+ var ex=i32((bits>>23u)&0xffu);
+ var shift=0;
+ if ex==0 {
+  x=ldexp(x,64);
+  let lbits=bitcast<u32>(abs(x));
+  if lbits==0u || (lbits&0x7f800000u)==0x7f800000u {return ExpF(0.,0);}
+  ex=i32((lbits>>23u)&0xffu);
+  shift=64;
+ }
+ // Normalize |m| into [2, 4) with shift in [-126, 127] and signed i32 exponent.
+ return ExpF(ldexp(x,128-ex),e+(ex-128)-shift);
+}
+fn expf_from(v:f32)->ExpF{return expf_norm(v,0);}
+fn outline_ldexp_f32(v:f32,e:i32)->f32{
+ if e<=-150 {return 0.;}
+ if e<-126 {return ldexp(ldexp(v,-64),e+64);}
+ return ldexp(v,e);
+}
+fn expf_mul(a:ExpF,b:ExpF)->ExpF{
+ if a.m==0. || b.m==0. {return ExpF(0.,0);}
+ return expf_norm(a.m*b.m,a.e+b.e);
+}
+fn expf_add(a:ExpF,b:ExpF)->ExpF{
+ if a.m==0. {return b;}
+ if b.m==0. {return a;}
+ if a.e>=b.e {
+  return expf_norm(a.m+outline_ldexp_f32(b.m,b.e-a.e),a.e);
+ }
+ return expf_norm(b.m+outline_ldexp_f32(a.m,a.e-b.e),b.e);
+}
+fn expf_sub(a:ExpF,b:ExpF)->ExpF{return expf_add(a,ExpF(-b.m,b.e));}
+fn expf_add3(a_in:ExpF,b_in:ExpF,c_in:ExpF)->ExpF{
+ var a=a_in;
+ var b=b_in;
+ var c=c_in;
+ if a.m==0. {return expf_add(b,c);}
+ if b.m==0. {return expf_add(a,c);}
+ if c.m==0. {return expf_add(a,b);}
+ // Sum the two largest-exponent terms first so equal-magnitude cancellation
+ // preserves a smaller third term.
+ if b.e<c.e {let t=b;b=c;c=t;}
+ if a.e<b.e {let t=a;a=b;b=t;}
+ if b.e<c.e {let t=b;b=c;c=t;}
+ return expf_add(expf_add(a,b),c);
+}
+struct Df { hi:f32,lo:f32, }
+struct Df3 { x:Df,y:Df,z:Df, }
+fn df_two_sum(a:f32,b:f32)->Df{
+ let s=a+b;
+ let v=s-a;
+ return Df(s,(a-(s-v))+(b-v));
+}
+fn df_two_diff(a:f32,b:f32)->Df{
+ let s=a-b;
+ let v=s-a;
+ return Df(s,(a-(s-v))-(b+v));
+}
+fn df_add(a:Df,b:Df)->Df{
+ let s=df_two_sum(a.hi,b.hi);
+ let t=df_two_sum(a.lo,b.lo);
+ let c=df_two_sum(s.hi,s.lo+t.hi);
+ return df_two_sum(c.hi,c.lo+t.lo);
+}
+fn df_sub(a:Df,b:Df)->Df{return df_add(a,Df(-b.hi,-b.lo));}
+fn df_split(a:f32)->Df{
+ let c=4097.*a;
+ let hi=c-(c-a);
+ return Df(hi,a-hi);
+}
+fn df_two_prod(a:f32,b:f32)->Df{
+ let p=a*b;
+ let sa=df_split(a);
+ let sb=df_split(b);
+ let err=((sa.hi*sb.hi-p)+sa.hi*sb.lo+sa.lo*sb.hi)+sa.lo*sb.lo;
+ return Df(p,err);
+}
+fn df_mul(a:Df,b:Df)->Df{
+ let p=df_two_prod(a.hi,b.hi);
+ let t=(a.hi*b.lo+a.lo*b.hi)+a.lo*b.lo;
+ return df_two_sum(p.hi,p.lo+t);
+}
+fn df_mul_f32(a:Df,b:f32)->Df{
+ let p=df_two_prod(a.hi,b);
+ return df_two_sum(p.hi,p.lo+a.lo*b);
+}
+fn df3_zero()->Df3{let z=Df(0.,0.);return Df3(z,z,z);}
+fn df3_add(a:Df3,b:Df3)->Df3{return Df3(df_add(a.x,b.x),df_add(a.y,b.y),df_add(a.z,b.z));}
+fn df3_diff(a:vec3<f32>,b:vec3<f32>)->Df3{
+ return Df3(df_two_diff(a.x,b.x),df_two_diff(a.y,b.y),df_two_diff(a.z,b.z));
+}
+fn df3_scale(e:Df3)->Df3{
+ let hi=vec3(e.x.hi,e.y.hi,e.z.hi);
+ let s=max(abs(hi.x),max(abs(hi.y),abs(hi.z)));
+ let bits=bitcast<u32>(s);
+ if bits==0u || (bits&0x7f800000u)==0x7f800000u {return df3_zero();}
+ var h=hi;
+ var l=vec3(e.x.lo,e.y.lo,e.z.lo);
+ var exp=i32((bits>>23u)&0xffu);
+ if exp==0 {
+  h=ldexp(h,vec3(64));
+  l=ldexp(l,vec3(64));
+  let ls=max(abs(h.x),max(abs(h.y),abs(h.z)));
+  let lbits=bitcast<u32>(ls);
+  if lbits==0u || (lbits&0x7f800000u)==0x7f800000u {return df3_zero();}
+  exp=i32((lbits>>23u)&0xffu);
+ }
+ let sh=vec3(128-exp);
+ h=ldexp(h,sh);
+ l=ldexp(l,sh);
+ return Df3(Df(h.x,l.x),Df(h.y,l.y),Df(h.z,l.z));
+}
+fn df3_cross(a:Df3,b:Df3)->Df3{
+ return Df3(
+  df_sub(df_mul(a.y,b.z),df_mul(a.z,b.y)),
+  df_sub(df_mul(a.z,b.x),df_mul(a.x,b.z)),
+  df_sub(df_mul(a.x,b.y),df_mul(a.y,b.x)),
+ );
+}
+// Six exact two-product pairs yield 12 f32 terms for Shewchuk's grow_expansion
+// (fixed compile-time bound; nested inside OUTLINE_MAX_INCIDENT_FACES).
+const OUTLINE_EXPANSION_TERMS:u32=12u;
+fn outline_orient2d_nonzero(u0:f32,v0:f32,u1:f32,v1:f32,u2:f32,v2:f32)->bool{
+ if (u0==u1 && u1==u2) || (v0==v1 && v1==v2) {return false;}
+ let au=outline_scaled_edge(vec3(u0,u1,u2));
+ let av=outline_scaled_edge(vec3(v0,v1,v2));
+ let p0=df_two_prod(au.y,av.z);
+ let p1=df_two_prod(-au.z,av.y);
+ let p2=df_two_prod(au.x,av.y);
+ let p3=df_two_prod(-au.y,av.x);
+ let p4=df_two_prod(au.z,av.x);
+ let p5=df_two_prod(-au.x,av.z);
+ var terms=array<f32,12>(
+  p0.lo,p0.hi,p1.lo,p1.hi,p2.lo,p2.hi,p3.lo,p3.hi,p4.lo,p4.hi,p5.lo,p5.hi,
+ );
+ var exp=array<f32,12>();
+ var len=0u;
+ for(var t=0u;t<OUTLINE_EXPANSION_TERMS;t++){
+  var q=terms[t];
+  if q==0. {continue;}
+  for(var i=0u;i<OUTLINE_EXPANSION_TERMS;i++){
+   if i>=len {break;}
+   let s=df_two_sum(q,exp[i]);
+   q=s.hi;
+   exp[i]=s.lo;
+  }
+  exp[len]=q;
+  len+=1u;
+ }
+ for(var i=0u;i<OUTLINE_EXPANSION_TERMS;i++){
+  if i<len && exp[i]!=0. {return true;}
+ }
+ return false;
+}
+fn df_sqrt(a:Df)->Df{
+ let x=sqrt(a.hi);
+ let r=df_sub(a,df_two_prod(x,x));
+ return df_two_sum(x,(r.hi+r.lo)/(2.*x));
+}
+fn df_recip(a:Df)->Df{
+ let q=1./a.hi;
+ let r=df_sub(Df(1.,0.),df_mul_f32(a,q));
+ return df_two_sum(q,(r.hi+r.lo)*q);
+}
+fn df_ldexp(a:Df,e:i32)->Df{
+ if e>126 {
+  let m=Df(ldexp(a.hi,64),ldexp(a.lo,64));
+  return Df(ldexp(m.hi,e-64),ldexp(m.lo,e-64));
+ }
+ if e<-126 {
+  let m=Df(ldexp(a.hi,-64),ldexp(a.lo,-64));
+  return Df(ldexp(m.hi,e+64),ldexp(m.lo,e+64));
+ }
+ return Df(ldexp(a.hi,e),ldexp(a.lo,e));
+}
+fn df_half_atan(t:Df)->Df{
+ let denom=df_add(Df(1.,0.),df_sqrt(df_add(Df(1.,0.),df_mul(t,t))));
+ return df_mul(t,df_recip(denom));
+}
+fn df_atan2(y_in:Df,x_in:Df)->Df{
+ let ms=max(abs(x_in.hi),abs(y_in.hi));
+ let mbits=bitcast<u32>(ms);
+ if mbits==0u || (mbits&0x7f800000u)==0x7f800000u {return Df(0.,0.);}
+ var x=x_in;
+ var y=y_in;
+ var mexp=i32((mbits>>23u)&0xffu);
+ if mexp==0 {
+  x=df_ldexp(x,64);
+  y=df_ldexp(y,64);
+  let lbits=bitcast<u32>(max(abs(x.hi),abs(y.hi)));
+  if lbits==0u || (lbits&0x7f800000u)==0x7f800000u {return Df(0.,0.);}
+  mexp=i32((lbits>>23u)&0xffu);
+ }
+ let sh=128-mexp;
+ x=df_ldexp(x,sh);
+ y=df_ldexp(y,sh);
+ let neg_x=x.hi<0. || (x.hi==0. && x.lo<0.);
+ var ax=x;
+ if neg_x {ax=Df(-x.hi,-x.lo);}
+ let neg_y=y.hi<0. || (y.hi==0. && y.lo<0.);
+ var ay=y;
+ if neg_y {ay=Df(-y.hi,-y.lo);}
+ let swap=ay.hi>ax.hi || (ay.hi==ax.hi && ay.lo>ax.lo);
+ var num=ay;
+ var den=ax;
+ if swap {
+  num=ax;
+  den=ay;
+ }
+ let t=df_mul(num,df_recip(den));
+ let u=df_half_atan(df_half_atan(df_half_atan(t)));
+ let u2=df_mul(u,u);
+ var p=Df(0.0769230798,-2.86560797e-09);
+ p=df_add(Df(-0.0909090936,2.70930212e-09),df_mul(u2,p));
+ p=df_add(Df(0.111111112,-8.27842295e-10),df_mul(u2,p));
+ p=df_add(Df(-0.142857149,6.386212e-09),df_mul(u2,p));
+ p=df_add(Df(0.200000003,-2.98023228e-09),df_mul(u2,p));
+ p=df_add(Df(-0.333333343,9.93410776e-09),df_mul(u2,p));
+ p=df_add(Df(1.,0.),df_mul(u2,p));
+ var ang=df_ldexp(df_mul(u,p),3);
+ if swap {ang=df_sub(Df(1.57079637,-4.37113883e-08),ang);}
+ if neg_x {ang=df_sub(Df(3.14159274,-8.74227766e-08),ang);}
+ return ang;
+}
+fn outline_face_local(p0:vec3<f32>,p1:vec3<f32>,p2:vec3<f32>)->Df3{
+ let pm=max(max(abs(p0),abs(p1)),abs(p2));
+ let ps=max(pm.x,max(pm.y,pm.z));
+ let pbits=bitcast<u32>(ps);
+ if pbits==0u || (pbits&0x7f800000u)==0x7f800000u {return df3_zero();}
+ // Reject exactly collinear local triangles before f32 subtraction.
+ if !outline_orient2d_nonzero(p0.y,p0.z,p1.y,p1.z,p2.y,p2.z)
+  && !outline_orient2d_nonzero(p0.z,p0.x,p1.z,p1.x,p2.z,p2.x)
+  && !outline_orient2d_nonzero(p0.x,p0.y,p1.x,p1.y,p2.x,p2.y) {
+  return df3_zero();
+ }
+ var q0=p0;
+ var q1=p1;
+ var q2=p2;
+ let pexp=i32((pbits>>23u)&0xffu);
+ if pexp>=253 {
+  q0=ldexp(q0,vec3(-2));
+  q1=ldexp(q1,vec3(-2));
+  q2=ldexp(q2,vec3(-2));
+ }else if pexp<=1 {
+  q0=ldexp(q0,vec3(64));
+  q1=ldexp(q1,vec3(64));
+  q2=ldexp(q2,vec3(64));
+ }
+ let ula=df3_scale(df3_diff(q1,q0));
+ let ulb=df3_scale(df3_diff(q2,q0));
+ let wn=df3_cross(ula,ulb);
+ let nh=vec3(wn.x.hi,wn.y.hi,wn.z.hi);
+ let s=max(abs(nh.x),max(abs(nh.y),abs(nh.z)));
+ let sbits=bitcast<u32>(s);
+ if sbits==0u || (sbits&0x7f800000u)==0x7f800000u {return df3_zero();}
+ // Keep full double-single precision through normalization and atan2 so
+ // nearly opposite faces preserve their low-order difference before summing.
+ var sh_h=nh;
+ var sh_l=vec3(wn.x.lo,wn.y.lo,wn.z.lo);
+ var swn_exp=i32((sbits>>23u)&0xffu);
+ var lifted=false;
+ if swn_exp==0 {
+  sh_h=ldexp(sh_h,vec3(64));
+  sh_l=ldexp(sh_l,vec3(64));
+  let ls=max(abs(sh_h.x),max(abs(sh_h.y),abs(sh_h.z)));
+  let lbits=bitcast<u32>(ls);
+  if lbits==0u || (lbits&0x7f800000u)==0x7f800000u {return df3_zero();}
+  swn_exp=i32((lbits>>23u)&0xffu);
+  lifted=true;
+ }
+ let swn_sh=128-swn_exp;
+ sh_h=ldexp(sh_h,vec3(swn_sh));
+ sh_l=ldexp(sh_l,vec3(swn_sh));
+ let swn=Df3(Df(sh_h.x,sh_l.x),Df(sh_h.y,sh_l.y),Df(sh_h.z,sh_l.z));
+ let len2=df_add(df_add(df_mul(swn.x,swn.x),df_mul(swn.y,swn.y)),df_mul(swn.z,swn.z));
+ if len2.hi<=0. {return df3_zero();}
+ let len_swn=df_sqrt(len2);
+ let inv=df_recip(len_swn);
+ var area=df_ldexp(len_swn,-swn_sh);
+ if lifted {area=df_ldexp(area,-64);}
+ let d=df_add(df_add(df_mul(ula.x,ulb.x),df_mul(ula.y,ulb.y)),df_mul(ula.z,ulb.z));
+ let angle=df_atan2(area,d);
+ return Df3(
+  df_mul(df_mul(swn.x,inv),angle),
+  df_mul(df_mul(swn.y,inv),angle),
+  df_mul(df_mul(swn.z,inv),angle),
+ );
+}
+fn outline_world_offset(c:vec4<f32>,pv:mat4x4<f32>,normal:vec3<f32>)->vec2<f32>{
+ if c.w<=1e-12 {return vec2(0.);}
+ let scaled=outline_scaled_edge(normal);
+ if dot(scaled,scaled)<=0. {return vec2(0.);}
+ let d=pv*vec4(normalize(scaled),0.);
+ return outline_project(c,d,view.output_size,ink.width,ink.limits);
+}
+fn outline_cofactor_axis(
+ a0:ExpF,b0:ExpF,c0:ExpF,d0:ExpF,sx:ExpF,
+ a1:ExpF,b1:ExpF,c1:ExpF,d1:ExpF,sy:ExpF,
+ a2:ExpF,b2:ExpF,c2:ExpF,d2:ExpF,sz:ExpF,
+)->ExpF{
+ let t0=expf_mul(expf_sub(expf_mul(a0,b0),expf_mul(c0,d0)),sx);
+ let t1=expf_mul(expf_sub(expf_mul(a1,b1),expf_mul(c1,d1)),sy);
+ let t2=expf_mul(expf_sub(expf_mul(a2,b2),expf_mul(c2,d2)),sz);
+ return expf_add3(t0,t1,t2);
+}
+fn outline_offset(c:vec4<f32>,pv:mat4x4<f32>,model:mat4x4<f32>,n:vec3<f32>,mirrored:bool)->vec2<f32>{
+ if c.w<=1e-12 {return vec2(0.);}
+ let scaled=outline_scaled_edge(n);
+ if dot(scaled,scaled)<=0. {return vec2(0.);}
+ let sx=expf_from(scaled.x);
+ let sy=expf_from(scaled.y);
+ let sz=expf_from(scaled.z);
+ let m0x=expf_from(model[0].x);let m0y=expf_from(model[0].y);let m0z=expf_from(model[0].z);
+ let m1x=expf_from(model[1].x);let m1y=expf_from(model[1].y);let m1z=expf_from(model[1].z);
+ let m2x=expf_from(model[2].x);let m2y=expf_from(model[2].y);let m2z=expf_from(model[2].z);
+ let wx=outline_cofactor_axis(m1y,m2z,m1z,m2y,sx,m2y,m0z,m2z,m0y,sy,m0y,m1z,m0z,m1y,sz);
+ let wy=outline_cofactor_axis(m1z,m2x,m1x,m2z,sx,m2z,m0x,m2x,m0z,sy,m0z,m1x,m0x,m1z,sz);
+ let wz=outline_cofactor_axis(m1x,m2y,m1y,m2x,sx,m2x,m0y,m2y,m0x,sy,m0x,m1y,m0y,m1x,sz);
+ var e_max=-10000;
+ if wx.m!=0. {e_max=max(e_max,wx.e);}
+ if wy.m!=0. {e_max=max(e_max,wy.e);}
+ if wz.m!=0. {e_max=max(e_max,wz.e);}
+ if e_max==-10000 {return vec2(0.);}
+ let world_n=vec3(
+  select(0.,outline_ldexp_f32(wx.m,wx.e-e_max),wx.m!=0.),
+  select(0.,outline_ldexp_f32(wy.m,wy.e-e_max),wy.m!=0.),
+  select(0.,outline_ldexp_f32(wz.m,wz.e-e_max),wz.m!=0.),
+ )*select(1.,-1.,mirrored);
+ return outline_world_offset(c,pv,world_n);
+}
+// 128 covers high-valence poles well beyond typical triangle fans.
+// Larger groups are prepared empty for every seam copy.
+const OUTLINE_MAX_INCIDENT_FACES:u32=128u;
+const OUTLINE_ZERO_DIRECTION:f32=1e-12;
+@vertex fn ink_vs(@builtin(vertex_index) draw_vertex:u32,drawn:DrawInstance)->Fragment {
+ var dummy:Fragment;
+ dummy.clip=SCENE_DUMMY_CLIP;
+ if drawn_dummy(drawn,draw_vertex){return dummy;}
+ let mesh=drawn.mesh;
+ let obj=drawn.object;
+ let index=drawn_index(drawn,draw_vertex);
+ let stream=outline_stream(mesh);
+ if index>=stream.indices {return dummy;}
+ let vi=scene_pulled_vertex(mesh,index);
+ if vi>=stream.vertices {return dummy;}
+ let word=outline_words[stream.start+vi];
+ var v=scene_source_vertex(obj,mesh,index);
+ var n=vec3(0.);
+ var last=vec3(0.);
+ let object=objects[obj];
+ let mirrored=object_mirrored(obj);
+ let prev_mirrored=(object.flags&OBJECT_PREVIOUS_MIRRORED)!=0u;
+ if stream.deforming {
+  if word<stream.vertices || word>stream.end-stream.start || stream.end-stream.start-word<2u {return dummy;}
+  let group=stream.start+word;
+  let first=outline_words[group];
+  let count=outline_words[group+1u];
+  if first>=stream.vertices || count>OUTLINE_MAX_INCIDENT_FACES || count>stream.end-group-2u {return dummy;}
+  v.position=scene_deformed_position(object.deformed_positions,mesh,first);
+  v.previous_position=scene_deformed_position(object.previous_positions,mesh,first);
+  var sum=df3_zero();
+  var last_sum=df3_zero();
+  var abs_sum=vec3(0.);
+  var last_abs_sum=vec3(0.);
+  for(var j=0u;j<OUTLINE_MAX_INCIDENT_FACES;j++){
+   if j>=count {break;}
+   let corner=outline_words[group+2u+j];
+   if corner>=stream.indices || corner>0xfffffffdu {return dummy;}
+   let face=corner/3u*3u;
+   if face+2u>=stream.indices {return dummy;}
+   let a=scene_pulled_vertex(mesh,face+(corner+1u)%3u);
+   let b=scene_pulled_vertex(mesh,face+(corner+2u)%3u);
+   if a>=stream.vertices || b>=stream.vertices {return dummy;}
+   let cur=outline_face_local(
+    v.position,
+    scene_deformed_position(object.deformed_positions,mesh,a),
+    scene_deformed_position(object.deformed_positions,mesh,b),
+   );
+   let old=outline_face_local(
+    v.previous_position,
+    scene_deformed_position(object.previous_positions,mesh,a),
+    scene_deformed_position(object.previous_positions,mesh,b),
+   );
+   sum=df3_add(sum,cur);
+   last_sum=df3_add(last_sum,old);
+   abs_sum+=abs(vec3(cur.x.hi,cur.y.hi,cur.z.hi));
+   last_abs_sum+=abs(vec3(old.x.hi,old.y.hi,old.z.hi));
+  }
+  // Drop only double-single rounding noise (~1e-14) within the shared
+  // local-space zero-direction tolerance, matching rigid pack().
+  let nh=vec3(sum.x.hi,sum.y.hi,sum.z.hi);
+  let lh=vec3(last_sum.x.hi,last_sum.y.hi,last_sum.z.hi);
+  n=select(nh,vec3(0.),abs(nh)<abs_sum*OUTLINE_ZERO_DIRECTION);
+  last=select(lh,vec3(0.),abs(lh)<last_abs_sum*OUTLINE_ZERO_DIRECTION);
+ }else if word!=0x80008000u {
+  n=octahedral_decode(unpack2x16snorm(word));
+  last=n;
+ }
+ let rest=MaterialVertex(v.position,v.normal,v.tangent,v.uv,v.color,v.shader_data,vec4(0.));
+ var o=vertex(obj,rest,v.uv1,v.previous_position);
+ o.source_id=v.source_id;
+ let c=view.stable_view_projection*object_world_point(obj,v.position);
+ let p=view.previous_view_projection*(object.previous_model*vec4(v.previous_position,1.));
+ let offset=outline_offset(c,view.stable_view_projection,object.model,n,mirrored);
+ let prev=outline_offset(p,view.previous_view_projection,object.previous_model,last,prev_mirrored);
+ o.current_clip=vec3(outline_add(c.xy,offset),c.w);
+ o.previous_clip=vec3(outline_add(p.xy,prev),p.w);
+ o.clip=vec4(outline_add(o.clip.xy,offset),o.clip.zw);
+ return o;
+}
+fn ink_stable(i:Fragment)->StableOutput{
+ unlit_alpha_discard(i,false);
+ var safe=i;
+ if dot(i.normal,i.normal)<1e-12 {safe.normal=vec3(0.,0.,-1.);}
+ return stable_unlit(safe,false);
+}
+fn ink_color()->vec4<f32>{
+ return camera_color(shade_unlit(unlit_surface(vec4(ink.color,1.),vec3(0.))));
+}
+@fragment fn ink_fused_fs(i:Fragment)->FusedOpaqueOutput{
+ let s=ink_stable(i);
+ return FusedOpaqueOutput(s.normal,s.material,s.motion,s.f0,ink_color(),vec4(0.),i.source_id,s.anisotropy);
+}
+@fragment fn ink_stable_fs(i:Fragment)->StableOutput{return ink_stable(i);}
+@fragment fn ink_legacy_fs(i:Fragment)->LegacyStableOutput{
+ let s=ink_stable(i);
+ return LegacyStableOutput(s.normal,s.material,s.motion,s.f0);
+}
+@fragment fn ink_anisotropy_fs(i:Fragment)->@location(0) vec4<f32>{return ink_stable(i).anisotropy;}
+@fragment fn ink_color_fs(i:Fragment)->SourceOutput{
+ unlit_alpha_discard(i,false);
+ return SourceOutput(ink_color(),vec4(0.),fragment_velocity(i),i.source_id);
+}
+"#
+
+// material_raster.wgsl
+priv const WGSL_MATERIAL_RASTER: str = r#"// A rasterized texel's base colour, where its first and second UV sets are
+// `uv` and `uv1`: the material's base times the vertex colour and the base
+// map at its binding's coordinates (material_map_uv), sampled with the
+// view's mip bias. Every raster pass that reads it, lit and caster alike,
+// takes it from here.
+fn material_base_color(uv:vec2<f32>,uv1:vec2<f32>,color:vec4<f32>)->vec4<f32> {
+ return material.base*color*material_map_sample(base_map,MATERIAL_SLOT_BASE,material_map_uv(MATERIAL_SLOT_BASE,uv,uv1),view.mip_bias);
+}
+// A rasterized texel's material maps, white where a view samples none: its
+// base colour (material_base_color), its emission map's colour and its
+// metallic-roughness, occlusion (material_occlusion's: the
+// metallic-roughness texel but for an occlusion map of its own), specular,
+// clearcoat, clearcoat roughness, transmission and thickness maps' texels.
+struct MaterialTexels {
+ base_color:vec4<f32>,
+ emission:vec3<f32>,
+ metallic_roughness:vec4<f32>,
+ occlusion:vec4<f32>,
+ specular:vec4<f32>,
+ coat:vec4<f32>,
+ coat_roughness:vec4<f32>,
+ transmission:vec4<f32>,
+ thickness:vec4<f32>,
+}
+// The material's surface (shader_contract.wgsl's MaterialSurface) at
+// texels `t` with the mapped normal `normal`: each value its record's
+// factor times its map's channel (material.wgsl), as a material's shader
+// function receives it.
+fn material_texel_surface(t:MaterialTexels,normal:vec3<f32>)->MaterialSurface {
+ let mr=t.metallic_roughness;
+ return MaterialSurface(t.base_color,material.emission*t.emission,material.metallic*mr.b,material.roughness*mr.g,normal,material_occlusion(material,t.occlusion),material_specular(material,t.specular),material_coat(material,t.coat),material_coat_roughness(material,t.coat_roughness),material_transmission(material,t.transmission),material_thickness(material,t.thickness),material.attenuation,material.ior,material.dispersion);
+}
+// Whether the pipeline draws a masked material, whose fragments discard the
+// texels it cuts out: a pipeline constant (view::pipelines::Alpha), so
+// pipelines of opaque materials have no discard and keep early depth.
+override alpha_mask:bool=false;
+
+// Discards a fragment of base alpha `alpha` that the masked material cuts
+// out (material_cut_out). Called after a fragment's last derivative.
+fn material_alpha_discard(alpha:f32) {
+ if alpha_mask && material_cut_out(material,alpha) {
+  discard;
+ }
+}
+"#
+
+// material_sampling.wgsl
+priv const WGSL_MATERIAL_SAMPLING: str = r#"// A rasterized fragment's sample of the bound material's maps
+// (specs/sgl3d-architecture.md, Material samplers). Group 2's one sampler,
+// tex_sampler, samples every map binding in its state. A binding in another
+// state is sampled here in the shader, as Vulkan's texel filtering and image
+// level selection define it, where its bit (by MATERIAL_SLOT_*) is set in
+// the pipeline constant material_shader_sampled_maps
+// (view::pipelines::Variant::shader_sampled). Each call names its slot, so
+// a pipeline compiles the shader path in for those bindings alone, and one
+// of a material whose maps share one state pays nothing for it.
+override material_shader_sampled_maps:u32=0u;
+// Texel `p` of level `level` of `map`, `size` texels, wrapped by `state`.
+fn material_sampling_load(map:texture_2d<f32>,p:vec2<i32>,level:i32,size:vec2<i32>,state:u32)->vec4<f32> {
+ let x=sampler_wrap(p.x,size.x,sampler_wrap_mode(state,0u));
+ let y=sampler_wrap(p.y,size.y,sampler_wrap_mode(state,1u));
+ return textureLoad(map,vec2(x,y),level);
+}
+// Level `level` of `map` at `uv`: its texel there or, `linear`, the four
+// nearest texel centres blended (Vulkan, Texel Nearest and Linear
+// Filtering), each wrapped by `state`.
+fn material_sampling_level(map:texture_2d<f32>,uv:vec2<f32>,level:i32,linear:bool,state:u32)->vec4<f32> {
+ let size=vec2<i32>(textureDimensions(map,level));
+ let p=uv*vec2<f32>(size);
+ if !linear {
+  return material_sampling_load(map,vec2<i32>(floor(p)),level,size,state);
+ }
+ let footprint=sampler_linear(p);
+ let i=footprint.texel;
+ let f=footprint.weight;
+ let low=mix(material_sampling_load(map,i,level,size,state),material_sampling_load(map,i+vec2(1,0),level,size,state),f.x);
+ let high=mix(material_sampling_load(map,i+vec2(0,1),level,size,state),material_sampling_load(map,i+vec2(1,1),level,size,state),f.x);
+ return mix(low,high,f.y);
+}
+// `map` at `uv` under sampler state `state` with level-of-detail bias
+// `bias`, as Vulkan's image level selection takes it: the level of detail
+// is the log2 of the longer of uv's screen derivatives in level-0 texels
+// (its isotropic ρmax) plus the bias. At 0 or below the map is magnified:
+// level 0 through the magnification filter. Above, the minification filter
+// takes level 0 without mipmaps, the nearest level (half rounding down) with
+// nearest mip selection, else the two nearest levels blended. No
+// anisotropic filtering.
+fn material_sample_in_shader(map:texture_2d<f32>,uv:vec2<f32>,bias:f32,state:u32)->vec4<f32> {
+ let size=vec2<f32>(textureDimensions(map));
+ let lod=log2(max(length(dpdx(uv)*size),length(dpdy(uv)*size)))+bias;
+ if !(lod>0.) {
+  return material_sampling_level(map,uv,0,(state&SAMPLER_MAG_LINEAR)!=0u,state);
+ }
+ let linear=(state&SAMPLER_MIN_LINEAR)!=0u;
+ let mip=sampler_mip_filter(state);
+ if mip==SAMPLER_MIP_NONE {
+  return material_sampling_level(map,uv,0,linear,state);
+ }
+ let last=i32(textureNumLevels(map))-1;
+ let d=min(lod,f32(last));
+ if mip==SAMPLER_MIP_NEAREST {
+  return material_sampling_level(map,uv,i32(ceil(d+.5))-1,linear,state);
+ }
+ let level=i32(floor(d));
+ let finer=material_sampling_level(map,uv,level,linear,state);
+ let coarser=material_sampling_level(map,uv,min(level+1,last),linear,state);
+ return mix(finer,coarser,d-floor(d));
+}
+// Whether the bound material's map binding `slot` (MATERIAL_SLOT_*)
+// samples the second UV set, and whether through a transform: never in the
+// pipelines of a material none of whose maps does (material_uv1_enabled,
+// material_transforms_enabled), else as its record's map_uv_bits say.
+fn material_map_on_uv1(slot:u32)->bool {
+ return material_uv1_enabled && (material.map_uv_bits&(1u<<slot))!=0u;
+}
+fn material_map_transformed(slot:u32)->bool {
+ return material_transforms_enabled && (material.map_uv_bits&(1u<<(slot+MAP_UV_TRANSFORMED_SHIFT)))!=0u;
+}
+// Where the bound material's map binding `slot` samples at a fragment
+// whose first and second UV sets are `uv` and `uv1`
+// (specs/sgl3d-architecture.md, Material map coordinates): its set, through
+// its transform. The one resolution of every raster pass.
+fn material_map_uv(slot:u32,uv:vec2<f32>,uv1:vec2<f32>)->vec2<f32> {
+ var coordinates=uv;
+ if material_map_on_uv1(slot) {
+  coordinates=uv1;
+ }
+ if material_map_transformed(slot) {
+  coordinates=map_uv_transform(material_bindings.map_uvs[slot],coordinates);
+ }
+ return coordinates;
+}
+// The bound material's map `map`, in binding `slot` (MATERIAL_SLOT_*), at
+// `uv` with level-of-detail bias `bias`: through group 2's sampler, or in
+// the shader where its state is another.
+fn material_map_sample(map:texture_2d<f32>,slot:u32,uv:vec2<f32>,bias:f32)->vec4<f32> {
+ if (material_shader_sampled_maps&(1u<<slot))!=0u {
+  return material_sample_in_shader(map,uv,bias,material_map_sampler(material.map_samplers,slot));
+ }
+ return textureSampleBias(map,tex_sampler,uv,bias);
+}
+// The bound material's map `map`, in binding `slot` one past the record's
+// sixteen (MATERIAL_FIRST_MORE_SLOT on), at a fragment whose first and second
+// UV sets are `uv` and `uv1`, with level-of-detail bias `bias`: its set,
+// transform and sampler state from group 2's word for those bindings
+// (material_more_map_*), which only these samples read; material_map_uv's
+// and material_map_sample's twin for them.
+fn material_more_map_sample(map:texture_2d<f32>,slot:u32,uv:vec2<f32>,uv1:vec2<f32>,bias:f32)->vec4<f32> {
+ let word=material_bindings.more_maps;
+ var coordinates=uv;
+ if material_uv1_enabled && material_more_map_on_uv1(word,slot) {
+  coordinates=uv1;
+ }
+ if material_transforms_enabled && material_more_map_transformed(word,slot) {
+  coordinates=map_uv_transform(material_bindings.map_uvs[slot],coordinates);
+ }
+ if (material_shader_sampled_maps&(1u<<slot))!=0u {
+  return material_sample_in_shader(map,coordinates,bias,material_more_map_sampler(word,slot));
+ }
+ return textureSampleBias(map,tex_sampler,coordinates,bias);
+}
+"#
+
+// material_shader.wgsl
+priv const WGSL_MATERIAL_SHADER: str = r#"// The material's shader functions (shader_contract.wgsl) where SGL3D calls
+// them. Its vertex function: in every pass that rasterises scene geometry,
+// after SGL3D's
+// deformation and before the instance's pose, as Filament ef1a133 calls
+// materialVertex() after morphing and skinning (shaders/src/surface_main.vs)
+// and Godot b130438 its vertex() over its already skinned vertices
+// (scene_forward_clustered.glsl). The camera's passes that write motion
+// evaluate it again at the last submitted frame (motion_vertices), with that
+// frame's time, phase, parameters, pose and instance data, as Godot's
+// motion-vector variant calls vertex_shader() twice
+// (scene_forward_clustered.glsl 776–860). Its surface function: where
+// surface_raster.wgsl's raster_material and a masked caster's coverage
+// evaluate the material, at the context material_context gives it. Reads
+// `view`, `frame`, `objects` and its program's inputs (material_instance,
+// material_shader_params).
+
+// Whether the pipeline writes motion, so its vertices are evaluated at the
+// last submitted frame too: a pipeline constant (view::pipelines), off for
+// the blended draws and the temporal composition mask, which write none. It
+// changes no input of the evaluation this frame.
+override motion_vertices:bool=true;
+// What material_vertex evaluates the instance whose object record is at
+// index `object` at: this frame, or the last submitted one (`previous`).
+fn material_vertex_context(object:u32,previous:bool)->VertexContext {
+ if previous {
+  return VertexContext(raster_object(object).previous_model,material_instance(object,true),frame.previous_elapsed_seconds,frame.previous_animation_phase,true);
+ }
+ return VertexContext(raster_object(object).model,material_instance(object,false),frame.elapsed_seconds,frame.animation_phase,false);
+}
+// `rest` as the material's vertex function places it for the instance at
+// `object`, this frame or the last submitted one (`previous`): a normal the
+// function changed is made unit again, and one it made zero, which has no
+// direction and which the contract does not allow, keeps the rest normal
+// rather than becoming NaN; the pose's transforms (object_normal,
+// object_tangent) make the tangent perpendicular to it.
+fn material_shaded_vertex(object:u32,rest:MaterialVertex,previous:bool)->MaterialVertex {
+ var shaded=material_vertex(rest,material_vertex_context(object,previous),material_shader_params(previous));
+ if any(shaded.normal!=rest.normal) {
+  let length2=dot(shaded.normal,shaded.normal);
+  shaded.normal=select(rest.normal,shaded.normal*inverseSqrt(length2),length2>0.);
+ }
+ return shaded;
+}
+// The fragment of vertex `rest` of the instance whose object record is at
+// index `object`, with its second UV set. Motion is
+// measured from `previous_position` at the instance's previous pose, where
+// the pipeline writes motion as the material's vertex function places it
+// at the last submitted frame, with this frame's normal and tangent.
+fn vertex(object:u32,rest:MaterialVertex,uv1:vec2<f32>,previous_position:vec3<f32>)->Fragment {
+ var o:Fragment;
+ let model=raster_object(object).model;
+ let v=material_shaded_vertex(object,rest,false);
+ let p=object_world_point(object,v.position);
+ o.clip=scene_raster_clip(p);
+ o.world=p.xyz;
+ let mirrored=object_mirrored(object);
+ o.normal=object_normal(model,v.normal,mirrored);
+ o.tangent=object_tangent(model,v.tangent,normalize(o.normal),mirrored);
+ o.uv=v.uv;
+ o.uv1=uv1;
+ o.color=v.color;
+ fragment_set_shader_inputs(&o,v.custom,material_instance(object,false));
+ let current=view.stable_view_projection*p;
+ o.current_clip=current.xyw;
+ var previous=rest;
+ previous.position=previous_position;
+ if motion_vertices {
+  previous=material_shaded_vertex(object,previous,true);
+ }
+ o.previous_clip=(view.previous_view_projection*(raster_object(object).previous_model*vec4(raster_placed(object,previous.position,true),1))).xyw;
+ return o;
+}
+// The unit view vector of the pass's view at `world` (pbr_view): toward its
+// eye under a perspective projection, its backward axis, its view matrix's
+// third row, under an orthographic one.
+fn material_view(world:vec3<f32>)->vec3<f32> {
+ let backward=vec3(view.view[0].z,view.view[1].z,view.view[2].z);
+ return pbr_view(world,view.eye,backward,projection_perspective(view.projection));
+}
+// A fragment's position's screen derivatives under the view's mip bias, as
+// material samples follow their UVs': the footprint along which decals and
+// spot cookies select the decal atlas's level.
+fn raster_position_dx(world:vec3<f32>)->vec3<f32> {
+ return dpdx(world)*exp2(view.mip_bias);
+}
+fn raster_position_dy(world:vec3<f32>)->vec3<f32> {
+ return dpdy(world)*exp2(view.mip_bias);
+}
+// What the material's surface function evaluates a fragment of the instance
+// whose object record is at index `object` at (shader_contract.wgsl's
+// SurfaceContext): its render-frame position `world`, geometry normal on
+// the shaded side, UV, colour and `custom`, its instance's shader data
+// `instance`, which its vertex passed it (material_instance), whether it is
+// the material's authored front, and its `pixel` in the pass's target. A
+// shadow view's eye and depth are its light's view's.
+fn material_context(object:u32,world:vec3<f32>,geometry_normal:vec3<f32>,uv:vec2<f32>,color:vec4<f32>,custom:vec4<f32>,instance:vec4<f32>,front:bool,pixel:vec2<f32>)->SurfaceContext {
+ let model=raster_object(object).model;
+ let view_depth=-(view.view*vec4(world,1.)).z;
+ let dx=raster_position_dx(world);
+ let dy=raster_position_dy(world);
+ return SurfaceContext(world,geometry_normal,material_view(world),uv,color,custom,instance,model,transmission_model_scale(model),frame.elapsed_seconds,frame.animation_phase,front,pixel,view_depth,dx,dy,max(length(dx),length(dy)),frame.primary_sun.sun_dir,frame.primary_sun.sun_color);
+}
+"#
+
+// material_surface_raster.wgsl
+priv const WGSL_MATERIAL_SURFACE_RASTER: str = r#"// A rasterized fragment's material (raster_material, which the material's
+// shader function finishes): material textures
+// sampled with the view's mip bias, normal and bump maps along screen derivatives,
+// a normal map's scrolling layers where the frame's time puts them,
+// roughness filtered by the geometry normal's variance. Camera geometry and
+// shader-driven masked casters evaluate their material through this owner.
+// Reads `view`, `frame`, object records, the material and the tier's maps
+// through the program's material-map provider (material_maps_basic.wgsl,
+// material_maps_extended.wgsl) and its occlusion and specular provider
+// (material_occlusion_specular.wgsl, material_occlusion_specular_none.wgsl).
+// The index of the object record of the instance a fragment shows: its
+// source identity is that index plus one. Its fields are read where they are
+// used, so a stage loads only those.
+fn fragment_object(i:Fragment)->u32 {
+ return i.source_id.x-1u;
+}
+// Whether the face raster takes as `front` of fragment `i` is its
+// material's front (object_front).
+fn object_front_face(i:Fragment,front:bool)->bool {
+ return object_front(fragment_object(i),front);
+}
+// The fragment's tangent frame on the side shaded.
+fn surface_tangent_frame(i:Fragment,front:bool)->mat3x3<f32> {
+ let f=pbr_tangent_frame(normalize(i.normal),i.tangent);
+ let side=select(-1.,1.,front);
+ return mat3x3(f[0]*side,f[1]*side,f[2]*side);
+}
+// The roughness the geometry normal's screen variance adds to every lobe
+// the fragment filters (pbr_kernel_roughness), taken once per fragment.
+fn surface_kernel_roughness(i:Fragment)->f32 {
+ return pbr_kernel_roughness(normalize(i.normal));
+}
+fn surface_geometry_normal(i:Fragment,front:bool)->vec3<f32> {
+ return side_normal(i.normal,front);
+}
+// Where the bound material's map binding `slot` samples at fragment `i`
+// (material_map_uv).
+fn surface_map_uv(i:Fragment,slot:u32)->vec2<f32> {
+ return material_map_uv(slot,i.uv,i.uv1);
+}
+// The tangent frame the texel of normal-map binding `slot` (the normal
+// map's or the clearcoat normal map's) is taken on: the frame of the
+// coordinates it was sampled at (specs/sgl3d-architecture.md, Material map
+// coordinates). Where every mesh drawing the material has a vertex tangent
+// frame, authored or generated at import (its binding flags leave
+// MATERIAL_BINDING_VERTEX_FRAMES set), and the binding samples the
+// vertex frame's UV set (the normal map's, the first without one), the
+// vertex tangent frame carried through the binding's transform
+// (map_uv_authored_frame), as KHR_materials_clearcoat takes the coat's on
+// the base's (the Khronos glTF Sample Renderer 0686eb2's NormalInfo t and b,
+// material_info.glsl 196–207); else three.js r185's derivative cotangent
+// frame (TangentUtils) of the binding's coordinates, made glTF's frame
+// (map_uv_texel_frame), which follows their set, rotation and mirroring by
+// construction.
+fn surface_map_frame(i:Fragment,front:bool,slot:u32)->mat3x3<f32> {
+ let normal_set=(material.maps&MATERIAL_MAP_NORMAL)!=0u && material_map_on_uv1(MATERIAL_SLOT_RELIEF);
+ if (material_bindings.flags&MATERIAL_BINDING_VERTEX_FRAMES)!=0u && material_map_on_uv1(slot)==normal_set {
+  let authored=surface_tangent_frame(i,front);
+  if !material_map_transformed(slot) {
+   return authored;
+  }
+  return map_uv_authored_frame(material_bindings.map_uvs[slot],authored);
+ }
+ return surface_derivative_frame(i,front,surface_map_uv(i,slot));
+}
+fn surface_derivative_frame(i:Fragment,front:bool,uv:vec2<f32>)->mat3x3<f32> {
+ let face=select(-1.0,1.0,front);
+ let n=surface_geometry_normal(i,front);
+ let dx=dpdx(i.world);
+ let dy=dpdy(i.world);
+ let uv_dx=dpdx(uv);
+ let uv_dy=dpdy(uv);
+ // Three185.1 TangentUtils uses GLSL dFdy; its WebGPU builder lowers that
+ // to -dpdy. Negate BOTH world and UV Y derivatives. The cotangent frame
+ // is scaled by dot(cross(dx,-dy),n), positive wherever n faces the view,
+ // an accepted back's flipped normal included, so the UV-weighted sums of
+ // a and b below are the surface's own gradients of U and V on either
+ // side; face reverses them on a back, to (-T,-B,-N) as
+ // surface_tangent_frame, ray_map_frame and the Khronos glTF Sample
+ // Renderer 0686eb2 (material_info.glsl 164–171) give.
+ let a=cross(-dy,n);
+ let b=cross(n,dx);
+ return map_uv_texel_frame((a*uv_dx.x-b*uv_dy.x)*face,(a*uv_dx.y-b*uv_dy.y)*face,n);
+}
+// A mapped normal and its Toksvig sub-texel variance (added to GGX alpha²).
+struct SurfaceNormalSample {
+ normal:vec3<f32>,
+ variance:f32,
+}
+fn surface_normal_sample(i:Fragment,front:bool)->SurfaceNormalSample {
+ let face=select(-1.0,1.0,front);
+ var n=surface_geometry_normal(i,front);
+ var variance=0.;
+ if normal_maps_enabled && (material.maps&MATERIAL_MAP_NORMAL)!=0u {
+  var mapped:vec3<f32>;
+  let uv=surface_map_uv(i,MATERIAL_SLOT_RELIEF);
+  // Normal maps sample at neutral mip bias (0), not view.mip_bias: negative
+  // TAA/FSR mip bias sharpens past Nyquist and causes specular shimmer.
+  if (material.flags&MATERIAL_NORMAL_LAYERS)!=0u {
+   let phase=frame.animation_phase;
+   let first=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[0],uv,phase),0.);
+   let second=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,material_normal_layer_uv(material.normal_layers[1],uv,phase),0.);
+   mapped=material_layered_normal(material,first,second);
+   let v0=pbr_toksvig_variance(material_raw_normal(first),material.normal_scale*material.normal_layers[0].strength);
+   let v1=pbr_toksvig_variance(material_raw_normal(second),material.normal_scale*material.normal_layers[1].strength);
+   variance=min(v0+v1,PBR_TOKSVIG_MAX_VARIANCE);
+  } else {
+   let texel=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv,0.);
+   mapped=material_mapped_normal(material,texel);
+   variance=pbr_toksvig_variance(material_raw_normal(texel),material.normal_scale);
+  }
+  n=normalize(surface_map_frame(i,front,MATERIAL_SLOT_RELIEF)*mapped);
+ }
+ // Three185.1 MaterialNode.NORMAL selects normalMap OR ELSE bumpMap: a bump
+ // map is in effect only without a normal map (scene::materials::maps), so
+ // its bit alone selects it, with the normal-map stage disabled too.
+ if bump_maps_enabled && (material.maps&MATERIAL_MAP_BUMP)!=0u {
+  // Three185.1 BumpMapNode: forward samples along GLSL screen derivatives,
+  // with normalized position derivatives so authored bump does not scale
+  // with world-space pixel size. WebGPU lowers GLSL dFdy to -dpdy.
+  let uv=surface_map_uv(i,MATERIAL_SLOT_RELIEF);
+  let steps=pbr_bump_steps(uv);
+  let height=material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv,0.).r;
+  let forward=vec2(material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv+steps[0],0.).r,material_map_sample(relief_map,MATERIAL_SLOT_RELIEF,uv+steps[1],0.).r);
+  n=pbr_bump_normal(i.world,n,height,forward,material.bump_scale,face);
+ }
+ return SurfaceNormalSample(n,variance);
+}
+fn surface_normal(i:Fragment,front:bool)->vec3<f32> {
+ return surface_normal_sample(i,front).normal;
+}
+// The coat's normal (Surface.coat_normal) and its Toksvig sub-texel variance:
+// its clearcoat normal map's on its binding's frame (surface_map_frame),
+// where the map is in effect and the normal-map diagnostic switch is on,
+// else the geometry normal with zero variance.
+fn surface_coat_normal_sample(i:Fragment,front:bool)->SurfaceNormalSample {
+ if normal_maps_enabled && (material.maps&MATERIAL_MAP_COAT_NORMAL)!=0u {
+  let texel=material_coat_normal_texel(i.uv,i.uv1);
+  return SurfaceNormalSample(
+   normalize(surface_map_frame(i,front,MATERIAL_SLOT_COAT_NORMAL)*material_coat_normal(material,texel)),
+   pbr_toksvig_variance(material_raw_normal(texel),material.coat_normal_scale),
+  );
+ }
+ return SurfaceNormalSample(surface_geometry_normal(i,front),0.);
+}
+fn surface_coat_normal(i:Fragment,front:bool)->vec3<f32> {
+ return surface_coat_normal_sample(i,front).normal;
+}
+// The anisotropy direction and strength around the mapped normal `n`.
+fn surface_anisotropy(i:Fragment,front:bool,n:vec3<f32>)->vec4<f32> {
+ return pbr_resolve_anisotropy(n,surface_tangent_frame(i,front),material.anisotropy_strength,material.anisotropy_rotation,(material.maps&MATERIAL_MAP_ANISOTROPY)!=0u,material_anisotropy_texel(i.uv,i.uv1));
+}
+// The fragment's emitted light `emission`, none from a moving instance
+// while the instance emission diagnostics layer is off.
+fn raster_emission(i:Fragment,emission:vec3<f32>)->vec3<f32> {
+ if !instance_emission_enabled && (raster_object(fragment_object(i)).flags&OBJECT_STATIC)==0u {
+  return vec3(0.);
+ }
+ return emission;
+}
+// A rasterized fragment's material (shader_contract.wgsl's MaterialSurface):
+// its record and maps at the fragment (material_texel_surface), the normal
+// mapped (surface_normal), as the material's shader function then makes it
+// (material_surface, with its context, material_surface_context). Every
+// raster pass that reads the material, lit and caster alike, takes it from
+// here; a material without a shader takes its record and maps unchanged.
+// Its instance's material override (object_override.wgsl) is part of what
+// the shader function receives: the base colour and alpha times its tint,
+// the emission plus its own, as a ray hit takes them (ray_base_color,
+// ray_emission).
+// Each map is read where its binding samples (surface_map_uv).
+// Each Extended map is sampled only where its factor or flag leaves it
+// anything to scale, the occlusion and specular maps only by programs that
+// compose their sampling provider (material_occlusion_specular.wgsl) and
+// where their bits put them in effect, so a material without them takes no
+// sample for them. The base, metallic-roughness and emission maps are
+// sampled unconditionally, their white fallback standing in for a map the
+// material lacks: a branch around them made the opaque pass slower (D-133).
+fn raster_material(i:Fragment,front:bool)->MaterialSurface {
+ let mr=material_map_sample(mr_map,MATERIAL_SLOT_METALLIC_ROUGHNESS,surface_map_uv(i,MATERIAL_SLOT_METALLIC_ROUGHNESS),view.mip_bias);
+ let emission=material_map_sample(emission_map,MATERIAL_SLOT_EMISSION,surface_map_uv(i,MATERIAL_SLOT_EMISSION),view.mip_bias).rgb;
+ // The occlusion texel (the metallic-roughness map's but for an occlusion
+ // map of its own) and the specular map's, from the program's occlusion and
+ // specular provider.
+ let occlusion=material_occlusion_texel(i.uv,i.uv1,mr);
+ let specular=material_specular_texel(i.uv,i.uv1);
+ var coat=vec4(1.);
+ var coat_roughness=vec4(1.);
+ if clearcoat_enabled && material.coat>0. {
+  coat=material_clearcoat_texel(i.uv,i.uv1);
+  coat_roughness=material_coat_roughness_texel(i.uv,i.uv1);
+ }
+ var transmission=vec4(1.);
+ if (material.flags&MATERIAL_TRANSMISSIVE)!=0u {
+  transmission=material_transmission_texel(i.uv,i.uv1);
+ }
+ var thickness=vec4(1.);
+ if (material.flags&MATERIAL_TRANSMISSIVE)!=0u || material.diffuse_transmission>0. {
+  thickness=material_thickness_texel(i.uv,i.uv1);
+ }
+ let object=fragment_object(i);
+ let texels=MaterialTexels(material_base_color(i.uv,i.uv1,i.color)*object_override_tint(object),emission,mr,occlusion,specular,coat,coat_roughness,transmission,thickness);
+ let sampled_normal=material_detail(i,front,surface_normal_sample(i,front));
+ var recorded=material_wetness(material_texel_surface(texels,sampled_normal.normal));
+ if sampled_normal.variance>0. {
+  recorded.roughness=pbr_filtered_roughness(recorded.roughness,sampled_normal.variance);
+ }
+ recorded.emission+=object_override_emission(object);
+ if !MATERIAL_HAS_SHADER {
+  return recorded;
+ }
+ return material_surface(recorded,material_surface_context(i,front),material_shader_params(false));
+}
+// What the material's shader function evaluates a fragment at
+// (material_context).
+fn material_surface_context(i:Fragment,front:bool)->SurfaceContext {
+ return material_context(fragment_object(i),i.world,surface_geometry_normal(i,front),i.uv,i.color,fragment_custom(i),fragment_instance(i),front,i.clip.xy);
+}
+"#
+
+// material_wetness.wgsl
+priv const WGSL_MATERIAL_WETNESS: str = r#"// Lagarde, Water drop 3b (2013), explicit porosity. Use the wet
+// dielectric share for the film and the porous share for absorption.
+// Smooth before filtering to preserve subpixel normal variance.
+const MATERIAL_WET:bool=true;
+fn material_wetness(base:MaterialSurface)->MaterialSurface {
+ let film=modifiers.wetness*(1.-base.metallic);
+ if film<=0. {
+  return base;
+ }
+ var wet=base;
+ wet.base_color=vec4(base.base_color.rgb*(1.-.7*modifiers.porosity*film),base.base_color.a);
+ wet.roughness=mix(base.roughness,min(base.roughness,PBR_MIN_PERCEPTUAL_ROUGHNESS),film);
+ // Zero encodes infinite IOR. Interpolate its reciprocal in that case.
+ wet.ior=mix(base.ior,1.333,film);
+ if base.ior==0. {
+  wet.ior=1.333/film;
+ }
+ return wet;
+}
+"#
+
+// sampler_state.wgsl
+priv const WGSL_SAMPLER_STATE: str = r#"// A material map's sampler state (asset::Sampler), one byte of the record's
+// map_samplers: U's wrap mode in bits 0-1 and V's in 2-3, linear
+// magnification and minification at 16 and 32, and the mipmap filter in
+// bits 6-7. Rust owner: shading::samplers, which encodes it.
+const SAMPLER_WRAP_REPEAT:u32=0u;
+const SAMPLER_WRAP_MIRRORED_REPEAT:u32=1u;
+const SAMPLER_WRAP_CLAMP_TO_EDGE:u32=2u;
+const SAMPLER_MAG_LINEAR:u32=16u;
+const SAMPLER_MIN_LINEAR:u32=32u;
+const SAMPLER_MIP_SHIFT:u32=6u;
+const SAMPLER_MIP_NONE:u32=0u;
+const SAMPLER_MIP_NEAREST:u32=1u;
+const SAMPLER_MIP_LINEAR:u32=2u;
+// State `state`'s wrap mode along `axis`, 0 for U and 1 for V.
+fn sampler_wrap_mode(state:u32,axis:u32)->u32 {
+ return (state>>(axis*2u))&3u;
+}
+fn sampler_mip_filter(state:u32)->u32 {
+ return (state>>SAMPLER_MIP_SHIFT)&3u;
+}
+// The four texels a linear filter blends at `p`, in texels (Vulkan, Texel
+// Linear Filtering): the first's coordinate, the others one step along
+// each axis, and the share of the second along each axis.
+struct SamplerLinear {
+ texel:vec2<i32>,
+ weight:vec2<f32>,
+}
+fn sampler_linear(p:vec2<f32>)->SamplerLinear {
+ let q=p-.5;
+ return SamplerLinear(vec2<i32>(floor(q)),q-floor(q));
+}
+// Texel `p` of a level `size` texels long, wrapped by `mode` (glTF 2.0
+// 3.8.4, the Vulkan specification's wrapping operation): repeated, repeated
+// with every other copy mirrored, or clamped to the edge. The one wrap
+// formula of the shader-sampled maps and ray hits.
+fn sampler_wrap(p:i32,size:i32,mode:u32)->i32 {
+ if mode==SAMPLER_WRAP_CLAMP_TO_EDGE {
+  return clamp(p,0,size-1);
+ }
+ if mode==SAMPLER_WRAP_MIRRORED_REPEAT {
+  let q=((p%(size*2))+size*2)%(size*2);
+  return min(q,size*2-1-q);
+ }
+ return ((p%size)+size)%size;
+}
+"#

@@ -1,6 +1,6 @@
 # sgl.r3d
 
-The CPU content and animation layers use pure Blood. The package has
+The content, animation and shading layers use pure Blood. The package has
 no FFI or GPU dependency. File entry points use `std.sys.Fs`. Applications
 that already have bytes can import assets without providing a filesystem.
 
@@ -219,6 +219,50 @@ and an inline step selector. `Crouch.update` and `Handoff.finish` take
 
 See the [sgl-tech](LICENSE-sgl-tech.txt) and
 [Motion-Matching](LICENSE-motion-matching.txt) licenses.
+
+## Shared shading library (Layer 2a)
+
+The 12 files in [shaders](shaders/) embed all 157 WGSL sources from
+`sgl-3d/src/shading`, including comments and license headers. The three
+reflection source completion shaders come from `stages/reflections`.
+[shading_modules.blood](shading_modules.blood) lists the sources and their
+ordered dependencies. Some modules are fragments that need a stage's
+bindings or a provider supplied by the calling program.
+
+```blood
+let geometry = sgl.r3d.geometry_program(.Instance, .Camera(.ShadowMask),
+    .Extended, .Default, true, sgl.r3d.Modifiers { detail: true })
+let portable = sgl.r3d.compose_trace([sgl.r3d.ray_trace_root(.None)], false)
+```
+
+- `compose` emits each dependency once, before its first user, and moves
+  WGSL enable directives to the front. `compose_with` substitutes module
+  bodies. `compose_precision` specializes the low-precision alias.
+- `geometry_program` and `caster_program` choose material, shadow, water
+  and instance providers. Scatter materials do not render material outlines
+  (matching upstream `scatter.rs`); for WGSL composition hygiene, combining
+  `.Scatter` with outline modules routes `ink_vs` through `raster_object`
+  so group 1 binding 0 does not conflict.
+- The other builders cover portable and hardware rays, deferred GI,
+  sky layers, displacement, emission, glow and HDR effects. Game shader
+  text is supplied by the caller. These functions do not validate user
+  shaders or create GPU resources.
+
+### Uploads
+
+Use `record.pack_bytes()` for one record or `record.write_bytes(mut out)`
+to append to an existing byte vector. Each type's `BYTE_SIZE` is the
+serialized stride. The packers write little-endian words, explicit padding
+and column-major matrices. Use `matrix_columns` for a `math.Mat4`.
+Vertex buffers use their attribute offsets and strides, including the
+76-byte glow vertex. Scene vertices use `PackedVertex.new` with a mesh UV
+rectangle, a compressed quaternion frame and sRGB color in seven words.
+
+[Layout tests](shading_layout_tests.blood) exercise field offsets against
+Naga and Rust layouts. [Program tests](shading_tests.blood) use digests of
+upstream debug-build WGSL, where the Rust embed macro retains comments.
+
+## Checks
 
 Run from the workspace root.
 

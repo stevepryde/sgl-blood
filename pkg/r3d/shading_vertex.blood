@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub fn UvRect.of(uvs: [[f32; 2]]) -> UvRect {
+    if uvs.len() == 0 { return UvRect {} }
+    let lo = uvs[0]
+    let hi = lo
+    for uv in uvs {
+        for i in 0..2 {
+            lo[i] = std.num.min(lo[i], uv[i])
+            hi[i] = std.num.max(hi[i], uv[i])
+        }
+    }
+    UvRect { min: lo, extent: [hi[0]-lo[0], hi[1]-lo[1]] }
+}
+
+pub fn UvRect.words(r: UvRect) -> [f32; 4] { [r.min[0], r.min[1], r.extent[0], r.extent[1]] }
+
+priv fn unorm_code(v: f64, steps: f64) -> u32 {
+    std.f64.round(std.num.clamp(v, 0.0, 1.0)*steps).to_u32()
+}
+
+pub fn pack_uv(uv: [f32; 2], rect: UvRect) -> u32 {
+    let result = 0u32
+    for i in 0..2 {
+        if rect.extent[i] > 0.0 {
+            let fraction = (uv[i].to_f64()-rect.min[i].to_f64()) / rect.extent[i].to_f64()
+            result |= unorm_code(fraction, 65535.0) << (16*i.to_u32())
+        }
+    }
+    result
+}
+
+// Extract a rotation from the tangent, bitangent and normal columns. Choose
+// a well-conditioned diagonal before normalizing, even for half turns.
+priv fn frame_rotation(t: Wide, n: Wide) -> [f64; 4] {
+    let b = n.cross(t)
+    let q: [f64; 4] = if n.z <= 0.0 {
+        let d = b.y-t.x
+        if d <= 0.0 { [1.0-n.z-d,t.y+b.x,t.z+n.x,b.z-n.y] }
+        else { [t.y+b.x,1.0-n.z+d,b.z+n.y,n.x-t.z] }
+    } else {
+        let s = b.y+t.x
+        if s <= 0.0 { [t.z+n.x,b.z+n.y,1.0+n.z-s,t.y-b.x] }
+        else { [b.z-n.y,n.x-t.z,t.y-b.x,1.0+n.z+s] }
+    }
+    // Keep both scaling steps. At a tie their rounding determines which
+    // quaternion component the upstream encoder drops.
+    let diagonal = if n.z <= 0.0 { 1.0-n.z+std.f64.abs(b.y-t.x) } else { 1.0+n.z+std.f64.abs(b.y+t.x) }
+    let scale = 0.5/std.f64.sqrt(diagonal)
+    for i in 0..4 { q[i] *= scale }
+    let inverse = 1.0/std.f64.sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3])
+    for i in 0..4 { q[i] *= inverse }
+    q
+}
+
+priv fn decode_frame(largest: u64, codes: [u32; 3]) -> (Wide, Wide) {
+    let q = [0.0f64; 4]
+    let sum = 0.0f64
+    let at = 0u64
+    for i in 0..4 {
+        if i == largest { continue }
+        q[i] = (codes[at].to_f64()*(2.0/32767.0)-1.0)*0.7071067811865476
+        sum += q[i]*q[i]
+        at += 1
+    }
+    q[largest] = std.f64.sqrt(std.num.max(0.0,1.0-sum))
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    (Wide { x: 2.0*x*z+2.0*y*w, y: -2.0*x*w+2.0*y*z, z: 1.0-2.0*x*x-2.0*y*y },
+     Wide { x: 1.0-2.0*y*y-2.0*z*z, y: 2.0*y*x+2.0*z*w, z: -2.0*y*w+2.0*z*x })
+}
+
+priv fn quantize_frame(n: Wide, t: Wide, authored: bool) -> [u32; 2] {
+    let q = frame_rotation(t,n)
+    let largest = 0u64
+    for i in 1..4 {
+        if std.f64.abs(q[i]) >= std.f64.abs(q[largest]) { largest = i }
+    }
+    let sign = if q[largest] < 0.0 { -1.0f64 } else { 1.0f64 }
+    let bounds = [[0u32; 2]; 3]
+    let at = 0u64
+    for i in 0..4 {
+        if i == largest { continue }
+        let coord = std.num.clamp(q[i]*sign*0.7071067811865476+0.5,0.0,1.0)*32767.0
+        bounds[at] = [std.f64.floor(coord).to_u32(), std.f64.ceil(coord).to_u32()]
+        at += 1
+    }
+    // Minimize the error of the decoded directions over all eight corners.
+    let best = [0u32; 2]
+    let least = 1e30f64
+    for a in bounds[0] {
+        for b in bounds[1] {
+            for c in bounds[2] {
+                let (dn,dt) = decode_frame(largest,[a,b,c])
+                let nd = dn.sub(n)
+                let td = dt.sub(t)
+                let e = nd.dot(nd)
+                if authored { e += td.dot(td) }
+                if e < least {
+                    least = e
+                    best = [a | (b << 15) | (largest.to_u32() << 30), c]
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn PackedVertex.new(v: Vertex, rect: UvRect) -> PackedVertex {
+    let .Some(n) = wide(vec3(v.normal)).unit() else { assert false; return PackedVertex {} }
+    let authored = v.has_tangent()
+    let t = n.perpendicular()
+    if authored {
+        let raw = wide(math.Vec3.new(v.tangent[0],v.tangent[1],v.tangent[2]))
+        if raw.sub(n.scale(n.dot(raw))).unit() is .Some(unit) { t = unit }
+    }
+    let frame = quantize_frame(n,t,authored)
+    if !authored || v.tangent[3] > 0.0 { frame[1] |= 32768 }
+    let color = unorm_code(v.color[3].to_f64(),255.0) << 24
+    for i in 0..3 {
+        let channel = linear_to_srgb(std.num.clamp(v.color[i],0.0,1.0))
+        color |= unorm_code(channel.to_f64(),255.0) << (8*i.to_u32())
+    }
+    PackedVertex { position: v.position, frame: frame[0], frame_handed: frame[1], uv: pack_uv(v.uv,rect), color }
+}
+
+pub fn PackedVertex.directions(v: PackedVertex) -> (math.Vec3, math.Vec4) {
+    let (n,t) = decode_frame((v.frame >> 30).to_u64(), [v.frame & 32767, (v.frame >> 15) & 32767, v.frame_handed & 32767])
+    (n.narrow(), t.narrow().extend(if (v.frame_handed & 32768) == 0 { -1.0 } else { 1.0 }))
+}
+
+pub fn octahedral_encode(v: math.Vec3) -> [f32; 2] {
+    let p = v.scale(1.0/(std.f32.abs(v.x)+std.f32.abs(v.y)+std.f32.abs(v.z)))
+    if p.z >= 0.0 { return [p.x,p.y] }
+    [(1.0-std.f32.abs(p.y)) * (if p.x > 0.0 { 1.0 } else { -1.0 }),
+     (1.0-std.f32.abs(p.x)) * (if p.y > 0.0 { 1.0 } else { -1.0 })]
+}
+
+pub fn octahedral_decode(v: [f32; 2]) -> math.Vec3 {
+    let z = 1.0-std.f32.abs(v[0])-std.f32.abs(v[1])
+    let t = std.num.clamp(-z,0.0,1.0)
+    math.Vec3.new(v[0]+(if v[0] >= 0.0 { -t } else { t }),v[1]+(if v[1] >= 0.0 { -t } else { t }),z).normalize_or_zero()
+}
+
+pub fn InfluenceRecord.of(v: Influence) -> InfluenceRecord { InfluenceRecord { joints: v.joints, weights: v.weights } }
+pub fn MorphDeltaRecord.of(v: MorphDelta) -> MorphDeltaRecord { MorphDeltaRecord { position: v.position, normal: v.normal, tangent: v.tangent } }
+
+@derive(Copy, Eq)
+pub enum VertexFormat { Uint32, Float32, Float32x2, Float32x3, Float32x4 }
+@derive(Copy, Eq)
+pub enum VertexStep { Vertex, Instance }
+@derive(Copy)
+pub struct VertexAttribute { location: u32, offset: u64, format: VertexFormat }
+pub struct VertexLayout { stride: u64, step: VertexStep, attributes: Vec<VertexAttribute> }
+
+pub fn draw_instance_layout() -> VertexLayout {
+    VertexLayout { stride: DrawInstance.BYTE_SIZE, step: .Instance, attributes: [
+        VertexAttribute { location: 1, offset: 0, format: .Uint32 },
+        VertexAttribute { location: 2, offset: 4, format: .Uint32 },
+        VertexAttribute { location: 3, offset: 8, format: .Uint32 },
+        VertexAttribute { location: 4, offset: 12, format: .Uint32 },
+        VertexAttribute { location: 5, offset: 16, format: .Uint32 },
+    ] }
+}
+
+pub fn caster_layout() -> VertexLayout {
+    VertexLayout { stride: CasterVertex.BYTE_SIZE, step: .Vertex, attributes: [
+        VertexAttribute { location: 0, offset: 0, format: .Float32x3 },
+    ] }
+}
+
+pub fn glow_layout() -> VertexLayout {
+    VertexLayout { stride: GlowVertex.BYTE_SIZE, step: .Vertex, attributes: [
+        VertexAttribute { location: 0, offset: 0, format: .Float32x3 },
+        VertexAttribute { location: 1, offset: 12, format: .Float32x4 },
+        VertexAttribute { location: 2, offset: 28, format: .Uint32 },
+        VertexAttribute { location: 3, offset: 32, format: .Float32 },
+        VertexAttribute { location: 4, offset: 36, format: .Float32x2 },
+        VertexAttribute { location: 5, offset: 44, format: .Float32 },
+        VertexAttribute { location: 6, offset: 48, format: .Float32x2 },
+        VertexAttribute { location: 7, offset: 56, format: .Float32 },
+        VertexAttribute { location: 8, offset: 60, format: .Float32x3 },
+        VertexAttribute { location: 9, offset: 72, format: .Float32 },
+    ] }
+}
+
+pub fn mist_layout() -> VertexLayout {
+    VertexLayout { stride: MistInstance.BYTE_SIZE, step: .Instance, attributes: [
+        VertexAttribute { location: 0, offset: 0, format: .Float32x3 },
+        VertexAttribute { location: 1, offset: 12, format: .Uint32 },
+    ] }
+}
+
+pub fn geometry_buffers() -> [VertexLayout; 2] { [draw_instance_layout(),caster_layout()] }

@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub fn slice_unit(view_depth: f32, length: f32) -> f32 {
+    std.f32.sqrt(std.num.clamp(view_depth/length,0.0,1.0))
+}
+pub fn froxel_projection(m: math.Mat4) -> [f32; 4] { [m.x_axis.x,m.y_axis.y,m.z_axis.x,m.z_axis.y] }
+
+pub fn FogLayout.new(fog: Option<(u32,f32)>, aerial: bool) -> FogLayout {
+    let layout = FogLayout { aerial_reach: AERIAL_REACH, aerial_slices: flag(aerial,AERIAL_SLICES) }
+    if fog is .Some(f) { layout.fog_slices = f.0; layout.inverse_length = 1.0/f.1 }
+    layout
+}
+pub fn FogLayout.slices(f: FogLayout) -> u32 { f.fog_slices+f.aerial_slices+flag(f.aerial_slices > 0,1) }
+
+// Rows of the inverse rigid transform, with per-axis scale and bias for
+// the decal's XZ texture coordinates. The upload stores columns.
+priv fn local_columns(axes: math.Mat3, center: math.Vec3, scale: [f32; 3], bias: [f32; 3]) -> [[f32; 4]; 4] {
+    let rows = [axes.x_axis,axes.y_axis,axes.z_axis]
+    let columns = [[0.0f32; 4]; 4]
+    for i in 0..3 {
+        let v = rows[i].scale(scale[i])
+        columns[0][i] = v.x
+        columns[1][i] = v.y
+        columns[2][i] = v.z
+        columns[3][i] = bias[i]-rows[i].dot(center)*scale[i]
+    }
+    columns[3][3] = 1.0
+    columns
+}
+
+pub fn FogVolumeRecord.new(v: FogVolume) -> FogVolumeRecord {
+    let half = v.size.scale(0.5)
+    FogVolumeRecord {
+        local_from_world: local_columns(v.rotation.normalize_or_identity().to_mat3(),v.center,[1.0; 3],[0.0; 3]),
+        half_size: array3(half), density: v.density, albedo: v.albedo, edge_fade: v.edge_fade,
+        center: array3(v.center), radius_squared: half.length_sq(),
+    }
+}
+pub fn FogVolume.corners(v: FogVolume) -> [math.Vec3; 8] {
+    let result = [math.Vec3.ZERO; 8]
+    let q = v.rotation.normalize_or_identity()
+    let h = v.size.scale(0.5)
+    for i in 0..8 {
+        let corner = math.Vec3.new(if (i & 1) == 0 { -h.x } else { h.x },
+            if (i & 2) == 0 { -h.y } else { h.y }, if (i & 4) == 0 { -h.z } else { h.z })
+        result[i] = v.center.add(q.mul_vec3(corner))
+    }
+    result
+}
+
+@derive(Copy)
+pub struct DecalRects {
+    base_color: [f32; 4]
+    normal: Option<[f32; 4]> = .None
+    metallic_roughness: Option<[f32; 4]> = .None
+}
+pub fn DecalRecord.new(d: Decal, rects: DecalRects) -> DecalRecord {
+    let axes = d.rotation.normalize_or_identity().to_mat3()
+    DecalRecord {
+        decal_from_world: local_columns(axes,d.position,[1.0/d.size.x,2.0/d.size.y,1.0/d.size.z],[0.5,0.0,0.5]),
+        x_axis: array3(axes.x_axis), y_axis: array3(axes.y_axis), z_axis: array3(axes.z_axis),
+        upper_fade: d.upper_fade, lower_fade: d.lower_fade, normal_fade: d.normal_fade,
+        color: d.color, base_color_rect: rects.base_color, base_color_mix: d.base_color_mix,
+        normal_rect: rects.normal ?? [0.0; 4], metallic_roughness_rect: rects.metallic_roughness ?? [0.0; 4],
+    }
+}
+
+pub fn GlowVertex.new(g: Glow) -> GlowVertex {
+    let v = GlowVertex { position: g.position, uv: g.uv, color: g.color, kind: GLOW_UNIFORM, soft_distance: g.soft_distance }
+    match g.kind {
+        .Uniform => ()
+        .Tapered { profile } => {
+            v.kind = GLOW_TAPERED
+            v.taper = std.num.max(profile.taper,0.0)
+            v.ripple_frequency = profile.ripple_frequency
+            v.ripple_amplitude = std.num.clamp(profile.ripple_amplitude,0.0,0.5)
+        }
+        .Line { other, offset } => { v.kind = GLOW_LINE; v.other = other; v.offset = offset }
+    }
+    move v
+}
+
+pub fn ParticleAppearance.rotates(p: ParticlePool) -> bool {
+    p.rotation != 0.0 || p.angular_velocity != 0.0 || p.rotation_jitter != 0.0 || p.angular_velocity_jitter != 0.0
+}
+pub fn ParticleAppearance.new(p: ParticlePool) -> Option<ParticleAppearance> {
+    if !ParticleAppearance.rotates(p) && p.atlas.is_none() && p.color_end.is_none() { return .None }
+    let a = ParticleAppearance {
+        rotation: p.rotation, rotation_jitter: p.rotation_jitter, angular_velocity: p.angular_velocity,
+        angular_velocity_jitter: p.angular_velocity_jitter, color_end: p.color_end ?? [p.color[0],p.color[1],p.color[2]],
+        columns: 1, rows: 1,
+    }
+    if p.atlas is .Some(atlas) {
+        a.columns = atlas.columns
+        a.rows = atlas.rows
+        a.atlas_mode = if atlas.mode == .RandomCell { PARTICLES_RANDOM_CELL } else { 2 }
+    }
+    .Some(a)
+}
+pub fn particle_state_bytes(capacity: u32) -> u64 { 16+Particle.BYTE_SIZE*capacity.to_u64() }
+
+pub fn SpriteRecord.new(s: Sprite) -> SpriteRecord {
+    SpriteRecord {
+        position: array3(s.position), rotation: s.rotation, size: [s.size.x,s.size.y], pivot: [s.pivot.x,s.pivot.y],
+        r#region: [s.r#region.min[0],s.r#region.min[1],s.r#region.max[0],s.r#region.max[1]], tint: s.tint,
+    }
+}
+pub fn SpriteBatchUniform.new(b: SpriteBatch) -> SpriteBatchUniform {
+    let result = SpriteBatchUniform { flags: flag(b.sizing == .Fixed,SPRITE_FIXED_SIZE), soft_distance: b.soft_distance }
+    if b.facing is .Axis(axis) { result.axis = array3(axis.normalize_or_zero()) }
+    if b.facing is .Velocity { stretch_seconds } { result.stretch_seconds = stretch_seconds }
+    if b.blend is .Masked { cutoff } { result.cutoff = cutoff }
+    result
+}
+priv fn view_back(m: math.Mat4) -> math.Vec3 { math.Vec3.new(m.x_axis.z,m.y_axis.z,m.z_axis.z) }
+pub fn facing_axes(m: math.Mat4, facing: SpriteFacing) -> [math.Vec3; 2] {
+    let right = math.Vec3.new(m.x_axis.x,m.y_axis.x,m.z_axis.x)
+    let up = math.Vec3.new(m.x_axis.y,m.y_axis.y,m.z_axis.y)
+    let .Axis(raw) = facing else { return [right,up] }
+    let axis = raw.normalize_or_zero()
+    let back = view_back(m)
+    let turned = axis.cross(back).scale(if right.cross(up).dot(back) < 0.0 { -1.0 } else { 1.0 })
+    if turned.length_sq() < 1e-12 { turned = right.sub(axis.scale(axis.dot(right))) }
+    [turned.normalize_or_zero(),axis]
+}
+pub fn facing_normal(m: math.Mat4, facing: SpriteFacing) -> math.Vec3 {
+    let axes = facing_axes(m,facing)
+    let n = axes[0].cross(axes[1]).normalize_or_zero()
+    if n.dot(view_back(m)) < 0.0 { n.scale(-1.0) } else { n }
+}
+pub fn order_key(position: math.Vec3, normal: math.Vec3, eye: math.Vec3, eye_matters: bool) -> f32 {
+    if eye_matters { -std.f32.abs(position.sub(eye).dot(normal)) } else { position.dot(normal) }
+}
