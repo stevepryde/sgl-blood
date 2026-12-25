@@ -100,10 +100,10 @@ fn PoolBuffer.retire(mut p: PoolBuffer, span: UploadSpan, stride: u64) {
     p.mirror.trim(p.ranges.end*stride)
 }
 
-// Raster pulling, compute skinning and future rays address the same array
+// Raster pulling, compute skinning and rays address the same array
 // in 32-bit words. Word zero is the absent optional stream sentinel.
 pub struct GeometryPool {
-    source: PoolBuffer = PoolBuffer {ranges:Ranges {end:1}}
+    source: PoolBuffer = PoolBuffer {ranges:Ranges {end:4}}, rays: RaySource = RaySource {}
     positions: PoolBuffer = PoolBuffer {}, indices: PoolBuffer = PoolBuffer {}
     outlines: Mirror = Mirror {}
     priv streams: Vec<OutlineStream> = [], priv outlines_dirty: bool = false
@@ -116,12 +116,16 @@ pub fn GeometryPool.upload(mut pool: GeometryPool, gpu: UploadContext) needs { s
         pool.outlines.write(0,bytes)
         pool.outlines_dirty = false
     }
-    pool.source.mirror.upload(gpu,128,4)?
+    pool.rays.header.write(mut pool.source)
+    pool.source.mirror.upload(gpu,128|32|4,16)?
+    if pool.rays.instances.ranges.end > 1 { pool.rays.instances.mirror.upload(gpu,128,80)? }
     pool.indices.mirror.upload(gpu,16,4)?
     pool.positions.mirror.upload(gpu,128|32,CasterVertex.BYTE_SIZE)?
     pool.outlines.upload(gpu,128,4)?
 }
 pub fn GeometryPool.release(mut pool: GeometryPool) needs { sgl.gpu.Driver } {
+    pool.rays.leaves.release()
+    pool.rays.instances.mirror.release()
     pool.source.mirror.release()
     pool.indices.mirror.release()
     pool.positions.mirror.release()
@@ -134,8 +138,8 @@ fn append_words(mut data: Vec<u8>, base: u64, bytes: [u8]) -> u32 {
     data.push_bytes(bytes)
     at
 }
-fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: PreparedModel) -> Model needs { sgl.gpu.Driver } fails { SceneError } {
-    let model = Model {bounds:p.bounds,joints:p.joints,weights:p.weights,vertex_count:p.vertex_count}
+fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, mats: Materials, move p: PreparedModel) -> Model needs { sgl.gpu.Driver } fails { SceneError } {
+    let model = Model {ray_displacement:p.ray_displacement,bounds:p.bounds,joints:p.joints,weights:p.weights,vertex_count:p.vertex_count}
     let sections = Vec.new<u8>()
     // Plan on copies so a late index, outline or source failure takes no holes.
     let source = pool.source.ranges.clone()
@@ -146,7 +150,9 @@ fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: Prepar
     let spans = Vec.new<(UploadSpan,UploadSpan)>()
     let outline_words = 1u64
     for stream in pool.streams { outline_words += DIRECTORY_STRIDE.to_u64()+stream.words.len() }
-    let size = 12*p.meshes.len()
+    let vertex_words = PACKED_VERTEX_WORDS.to_u64()
+    let size = SCENE_MESH_WORDS.to_u64()*p.meshes.len()
+    for m in p.meshes { size += m.ranges.sections.to_u64()*SCENE_SECTION_WORDS.to_u64() }
     let total = 0u64
     for m in p.meshes {
         total += m.positions.len()
@@ -155,6 +161,7 @@ fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: Prepar
         let indices = indices_plan.allocate(m.indices.len()/4,4,buffer)?
         spans.push((positions,indices))
         if !m.outline.is_empty() { outline_words += DIRECTORY_STRIDE.to_u64()+m.outline.len() }
+        size = aligned_word(size,vertex_words)
         size += (m.vertices.len()+m.indices.len()+m.skin.len()+m.morph.len()+m.uv1.len()+m.shader_data.len())/4
         for i in 0..m.ranges.nodes.len() {
             let node = m.ranges.nodes[i]
@@ -162,11 +169,16 @@ fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: Prepar
             write_floats(mut sections,array3(node.bounds[0]))
             write_floats(mut sections,array3(node.bounds[1]))
             sections.push_u32_le(node.indices.start.to_u32())
-            sections.push_u32_le((node.indices.len()/3).to_u32())
+            let pair = paired(m.indices[node.indices.start*4..node.indices.end*4])
+            sections.push_u32_le((node.indices.len()/3).to_u32() | flag(pair,SCENE_SECTION_PAIRED))
         }
     }
     let _ = checked_count(outline_words,4,storage)?
-    model.source = source.allocate(size+sections.len()/4,4,storage)?
+    model.source = source.words(size,vertex_words,storage)?
+    let tree = move p.tree
+    let allocation = pool.rays.instances.ranges.tree(tree.size(),storage)?
+    let root = RayTree.store(move tree,mut pool.rays.instances.mirror,allocation)
+    model.ray = RayModel {mesh_word:model.source.start.to_u32(),bvh_root:root,tree:allocation}
     pool.source.ranges = move source
     pool.positions.ranges = move positions_plan
     pool.indices.ranges = move indices_plan
@@ -179,16 +191,18 @@ fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: Prepar
     body.push_bytes(sections)
     for m in move p.meshes {
         let address = (base+records.len()/4).to_u32()
-        let vertices = append_words(mut body,payload,m.vertices)
-        let indices = append_words(mut body,payload,m.indices)
+        while (payload+body.len()/4)%vertex_words != 0 { body.push_u32_le(0) }
+        let vertices = (payload+body.len()/4).to_u32()
+        body.push_bytes(m.vertices)
+        let indices = (payload+body.len()/4).to_u32()
+        body.push_bytes(m.indices)
         let skin = append_words(mut body,payload,m.skin)
         let morph = append_words(mut body,payload,m.morph)
         let shader_data = append_words(mut body,payload,m.shader_data)
         let uv1 = append_words(mut body,payload,m.uv1)
         records.push_u32_le(vertices)
         records.push_u32_le(indices)
-        // Ray material records are assigned by the ray-data layer.
-        records.push_u32_le(0)
+        records.push_u32_le(mats.get_view(m.material)?.ray.start.to_u32())
         records.push_u32_le(first.to_u32())
         m.rect.write_bytes(mut records)
         records.push_u32_le(section.to_u32())
@@ -220,6 +234,7 @@ fn GeometryPool.place(mut pool: GeometryPool, gpu: UploadContext, move p: Prepar
     move model
 }
 fn GeometryPool.free(mut pool: GeometryPool, m: Model) {
+    pool.rays.instances.retire(m.ray.tree,4)
     pool.source.retire(m.source,4)
     for mesh in m.meshes {
         pool.positions.retire(mesh.positions,12)

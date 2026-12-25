@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+pub enum RayDisplacement { Rest, Inactive, Active, DeviceLimit }
+struct DisplacedRays {
+    geometry: UploadSpan = UploadSpan {}, ray: RayModel = RayModel {}, bounds: [math.Vec3;2]
+    points: Vec<[f32;3]>, selection: RayDisplacement = .Inactive
+    shader: Option<ShaderId>, margin: f32
+}
+pub fn PreparedModel.with_ray_displacement(move p: PreparedModel) -> PreparedModel fails { SceneError } {
+    if p.ray_data == .Disabled || p.joints != 0 || p.weights != 0 || p.meshes.len() != 1 || p.meshes[0].indices.len() < 12 {
+        fail .InvalidRayDisplacement
+    }
+    p.ray_displacement = true
+    move p
+}
+fn Instance.mark_displacement(item: Instance, mut edits: GiEdits, bounds: [math.Vec3;2]) {
+    if item.mobility.contributes_to_gi() && item.placement.capture_visible {
+        edits.record(union_bounds(item.bounds,posed_bounds(bounds,item.pose)),true)
+    }
+}
+fn GeometryPool.clear_displaced(mut pool: GeometryPool, mut item: Instance, mut edits: GiEdits) {
+    if item.displaced.take() is .Some(d) {
+        if d.selection == .Active { item.mark_displacement(mut edits,d.bounds) }
+        d.retire(mut pool)
+    }
+}
+pub fn Scene.ray_displacement(s: Scene, id: InstanceId) -> RayDisplacement fails { SceneError } {
+    let .Some(d) = s.instance(id)?.displaced else { return .Rest }
+    d.selection
+}
+pub fn Scene.set_instance_ray_positions(mut s: Scene, id: InstanceId, positions: Option<[[f32;3]]>) fails { SceneError } {
+    let i = s.instances.resolve(id)?
+    if positions is .Some(points) { return s.register_ray_positions(i,points,.None,0.0)? }
+    s.models.geometry.clear_displaced(mut s.instances.slots.values[i],mut s.instances.gi_edits)
+}
+pub fn Scene.use_material_ray_displacement(mut s: Scene, id: InstanceId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.instances.resolve(id)?
+    let model = s.models.get_view(s.instances.slots.values[i].model)?
+    if !model.ray_displacement { fail .InvalidRayDisplacement }
+    let .Some(m) = s.material(model.meshes[0].material)?.values.shader else { fail .InvalidRayDisplacement }
+    let shader = s.sources.shaders.get_view(m.shader)?
+    if m.displacement_bound <= 0.0 || !shader.current.is_empty() { fail .InvalidRayDisplacement }
+    let _ = try { validate_displacement(shader.validated.source)? } catch { e => fail .Shader(move e) }
+    s.register_ray_positions(i,[],.Some(m.shader),m.displacement_bound)?
+}
+fn Scene.register_ray_positions(mut s: Scene, i: u64, points: [[f32;3]], shader: Option<ShaderId>, margin: f32) fails { SceneError } {
+    let item = s.instances.slots.values[i]
+    let model = s.models.get_view(item.model)?
+    if !model.ray_displacement || model.ray_class == .None || (shader.is_none() && points.len() != model.vertex_count.to_u64()) {
+        fail .InvalidRayDisplacement
+    }
+    let bounds = grown(model.bounds,margin)
+    for j in 0..points.len() {
+        let point = vec3(points[j])
+        if !point.is_finite() { fail .NonFiniteGeometry }
+        bounds = if j == 0 { [point;2] } else { union_bounds(bounds,[point;2]) }
+    }
+    let placed = posed_bounds(bounds,item.pose)
+    if !placed[0].is_finite() || !placed[1].is_finite() { fail .NonFiniteGeometry }
+    s.models.geometry.clear_displaced(mut s.instances.slots.values[i],mut s.instances.gi_edits)
+    s.instances.slots.values[i].displaced = .Some(DisplacedRays {bounds,points:points.to_vec(),shader,margin})
+    s.models.geometry.rays.static_key = .None
+}
+fn DisplacedRays.retire(mut d: DisplacedRays, mut pool: GeometryPool) {
+    if d.geometry.len() == 0 { return }
+    // A GPU bake can differ from the rest data in the CPU mirrors.
+    // Restore reused holes even when the next upload has identical bytes.
+    if d.shader.is_some() {
+        pool.source.mirror.dirty.mark(d.geometry.start*4,d.geometry.end*4)
+        pool.rays.instances.mirror.dirty.mark(d.ray.tree.start*4,d.ray.tree.end*4)
+    }
+    pool.source.retire(d.geometry,4)
+    pool.rays.instances.retire(d.ray.tree,4)
+    pool.rays.static_key = .None
+    d.geometry = UploadSpan {}
+    d.ray = RayModel {}
+}
+fn DisplacedRays.upload(mut d: DisplacedRays, mut pool: GeometryPool, mesh: LiveMesh, limit: u64) fails { SceneError } {
+    if d.geometry.len() != 0 { return }
+    let shader = d.shader
+    let margin = d.margin
+    let rest = pool.source.mirror.bytes
+    let positions = Vec.new<math.Vec3>()
+    let vertices = Vec.new<u8>()
+    for v in 0..mesh.vertex_count.to_u64() {
+        let at = (mesh.vertices.to_u64()+v*7)*4
+        let xyz = [0.0f32;3]
+        if shader.is_some() {
+            for j in 0..3 { xyz[j] = std.f32.from_bits(std.bytes.load_u32_le(rest,at+j*4)) }
+        } else { xyz = d.points[v] }
+        let p = vec3(xyz)
+        positions.push(p)
+        write_floats(mut vertices,xyz)
+        vertices.push_bytes(rest[at+12..at+28])
+    }
+    let start = mesh.address.to_u64()*4
+    let record = rest[start..start+48].to_vec()
+    let at = std.bytes.load_u32_le(record,4).to_u64()*4
+    let r = PreparedRayModel {}
+    r.append(0,positions,rest[at..at+mesh.indices.len()*4],margin)?
+    let tree = build_ray_tree(mut r.items,r.payload,false,shader.is_some())?
+    let source = pool.source.ranges.clone()
+    let trees = pool.rays.instances.ranges.clone()
+    // Two words of leading padding align vertices while leaving exactly
+    // one mesh before the (empty) section table for receiver lookup.
+    let geometry = source.words(14+vertices.len()/4,7,limit)?
+    let span = trees.tree(tree.size(),limit)?
+    let mesh_word = (geometry.start+2).to_u32()
+    let first = mesh_word+12
+    pool.source.ranges = move source
+    pool.rays.instances.ranges = move trees
+    pool.source.mirror.write(mesh_word.to_u64()*4,record)
+    pool.source.mirror.write_words(mesh_word.to_u64(),[first])
+    pool.source.mirror.write_words(mesh_word.to_u64()+8,[first,0])
+    pool.source.mirror.write(first.to_u64()*4,vertices)
+    let root = RayTree.store(move tree,mut pool.rays.instances.mirror,span)
+    d.ray = RayModel {mesh_word,bvh_root:root,tree:span}
+    d.geometry = geometry
+    pool.rays.static_key = .None
+}
+fn Instances.reclaim_displaced(mut t: Instances, mut models: Models, mats: Materials, evict: bool) -> bool fails { SceneError } {
+    let pending = false
+    let mask = models.geometry.rays.header.visibility_mask
+    for item in mut t.slots.values {
+        if item.displaced.take() is .Some(d) {
+            defer item.displaced = .Some(move d)
+            let j = models.resolve(item.model)?
+            let model = models.slots.values[j]
+            if !item.ray_candidate(model,mats,mask)? {
+                if d.selection == .Active { item.mark_displacement(mut t.gi_edits,d.bounds) }
+                d.retire(mut models.geometry)
+                d.selection = .Inactive
+                continue
+            }
+            if d.shader.is_some() {
+                let margin = mats.get_view(model.meshes[0].material)?.values.displacement()
+                if d.margin != margin {
+                    if d.selection == .Active { item.mark_displacement(mut t.gi_edits,d.bounds) }
+                    d.retire(mut models.geometry)
+                    d.selection = .Inactive
+                    d.margin = margin
+                    d.bounds = grown(model.bounds,margin)
+                }
+            }
+            let placed = posed_bounds(d.bounds,item.pose)
+            if !placed[0].is_finite() || !placed[1].is_finite() { fail .InvalidPose }
+            if evict && d.selection == .Active {
+                item.mark_displacement(mut t.gi_edits,d.bounds)
+                d.retire(mut models.geometry)
+                d.selection = .DeviceLimit
+            }
+            if d.geometry.len() == 0 { d.selection = .DeviceLimit; pending = true }
+        }
+    }
+    pending
+}
+fn Instances.upload_displaced(mut t: Instances, mut models: Models, limit: u64) -> bool fails { SceneError } {
+    let changed = false
+    for item in mut t.slots.values {
+        if item.displaced.take() is .Some(d) {
+            defer item.displaced = .Some(move d)
+            if d.selection == .Active || d.selection == .Inactive { continue }
+            let model = models.slots.values[models.resolve(item.model)?]
+            match try d.upload(mut models.geometry,model.meshes[0],limit) {
+                .Ok(_) => {
+                    d.selection = .Active
+                    item.mark_displacement(mut t.gi_edits,d.bounds)
+                    changed = true
+                }
+                .Err(.DeviceLimit) => { d.selection = .DeviceLimit }
+                .Err(e) => fail move e
+            }
+        }
+    }
+    changed
+}

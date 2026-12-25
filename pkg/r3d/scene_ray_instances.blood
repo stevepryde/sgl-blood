@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn Instance.ray_candidate(item: Instance, model: Model, mats: Materials, mask: u32) -> bool fails { SceneError } {
+    if !item.placement.capture_visible || model.deforms() || model.ray_class == .None { return false }
+    for mesh in model.meshes {
+        if mesh.ray_class == .None { continue }
+        let v = mats.get_view(mesh.material)?.values
+        if (v.visibility_group & mask) == v.visibility_group && (!item.placement.blends(v) || v.blend_ray_mask().is_some()) { return true }
+    }
+    false
+}
+// The forward transform, capture flags, overrides and deformation streams
+// live in ObjectUniform at the same stable index as this inverse record.
+fn RaySource.prepare(mut rays: RaySource, objects: Slots<Instance>, models: Slots<Model>, mats: Materials, limit: u64, key: [u64;5]) fails { SceneError } {
+    let statics = Vec.new<RayPrimitive>()
+    let moving = Vec.new<RayPrimitive>()
+    let rebuild = rays.static_key != .Some(key)
+    let count = objects.record_count()*SCENE_INSTANCE_WORDS.to_u64()
+    let _ = checked_count(count,4,limit)?
+    let records = Vec.filled(count*4,0u8)
+    let record = Vec.with_capacity<u8>(80)
+    for i in 0..objects.len() {
+        let item = objects.values[i]
+        let index = objects.keys[i].index
+        let .Some(j) = models.find(item.model.index,item.model.generation) else { fail .UnknownModel }
+        let model = models.values[j]
+        let ray = model.ray
+        let bounds = model.bounds
+        if item.displaced is .Some(d) && d.selection == .Active {
+            ray = d.ray
+            bounds = d.bounds
+        }
+        let .Some(inverse) = item.pose.try_inverse() else { fail .InvalidPose }
+        record.clear()
+        for column in matrix_columns(inverse) { write_floats(mut record,column) }
+        record.push_u32_le(ray.mesh_word)
+        record.push_u32_le(if model.deforms() { 0 } else { ray.bvh_root })
+        record.push_u32_le(0)
+        record.push_u32_le(0)
+        for k in 0..80 { records[index.to_u64()*80+k] = record[k] }
+        if !rebuild && item.mobility == .Static { continue }
+        if ray.bvh_root == 0 || !item.ray_candidate(model,mats,rays.header.visibility_mask)? { continue }
+        let placed = posed_bounds(bounds,item.pose)
+        if !placed[0].is_finite() || !placed[1].is_finite() { fail .InvalidPose }
+        let p = RayPrimitive {bounds:placed,index}
+        if item.mobility == .Static { statics.push(p) } else { moving.push(p) }
+    }
+    let a = build_ray_tree(mut statics,[],false,false)?
+    let b = build_ray_tree(mut moving,[],false,false)?
+    // Keep the reserved spans when only bounds or mesh addresses change.
+    if count != rays.entries.len() || (rebuild && a.size() != rays.statics.len()) || b.size() != rays.moving.len() {
+        let ranges = rays.instances.ranges.clone()
+        ranges.retire(rays.entries)
+        if rebuild { ranges.retire(rays.statics) }
+        ranges.retire(rays.moving)
+        let entries = ranges.words(count,4,std.num.min(limit,2147483648u64*4))?
+        let static_span = if rebuild { ranges.tree(a.size(),limit)? } else { rays.statics }
+        rays.moving = ranges.tree(b.size(),limit)?
+        rays.statics = static_span
+        rays.entries = entries
+        rays.instances.mirror.trim(ranges.end*4)
+        rays.instances.ranges = move ranges
+    }
+    let entries = rays.entries
+    rays.instances.mirror.write_words(0,[entries.start.to_u32()])
+    rays.instances.mirror.write(entries.start*4,records)
+    if rebuild {
+        rays.header.static_root = RayTree.store(move a,mut rays.instances.mirror,rays.statics)
+        rays.static_key = .Some(key)
+    }
+    rays.header.moving_root = RayTree.store(move b,mut rays.instances.mirror,rays.moving)
+}

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Primitive indices address the immutable triangle payload, or the stable
+// object table in the top-level tree. Partition only the smaller records.
+@derive(Copy)
+struct RayPrimitive { bounds: [math.Vec3;2], index: u32 }
+fn RayPrimitive.center(p: RayPrimitive, axis: u64) -> f32 {
+    array3(p.bounds[0])[axis]*0.5+array3(p.bounds[1])[axis]*0.5
+}
+@derive(Copy)
+struct RayBin { bounds: [math.Vec3;2] = [math.Vec3.ZERO;2], count: u64 = 0 }
+fn RayBin.include(mut b: RayBin, bounds: [math.Vec3;2], n: u64) {
+    if n == 0 { return }
+    b.bounds = if b.count == 0 { bounds } else { union_bounds(b.bounds,bounds) }
+    b.count += n
+}
+fn ray_area(bounds: [math.Vec3;2]) -> f32 {
+    let d = bounds[1].sub(bounds[0])
+    d.x*d.y+d.y*d.z+d.z*d.x
+}
+@derive(Copy)
+struct RayPart { start: u64, end: u64, bounds: [math.Vec3;2] }
+fn ray_part(items: [RayPrimitive], start: u64, end: u64) -> RayPart {
+    let bounds = items[start].bounds
+    for i in start+1..end { bounds = union_bounds(bounds,items[i].bounds) }
+    RayPart {start,end,bounds}
+}
+fn ray_swap(mut items: Vec<RayPrimitive>, i: u64, j: u64) {
+    let p = items[i]
+    items[i] = items[j]
+    items[j] = p
+}
+fn ray_median(mut items: Vec<RayPrimitive>, part: RayPart) -> u64 {
+    let d = array3(part.bounds[1].sub(part.bounds[0]))
+    let axis = 0u64
+    for a in 1..3 { if d[a] > d[axis] { axis = a } }
+    let lo = part.start
+    let hi = part.end
+    let mid = (lo+hi)/2
+    while hi > lo+1 {
+        let pivot = items[(lo+hi)/2].center(axis)
+        let left = lo
+        let right = hi
+        let i = lo
+        while i < right {
+            let c = items[i].center(axis)
+            if c < pivot { ray_swap(mut items,left,i); left += 1; i += 1 }
+            else if c > pivot { right -= 1; ray_swap(mut items,right,i) }
+            else { i += 1 }
+        }
+        if mid < left { hi = left }
+        else if mid >= right { lo = right }
+        else { break }
+    }
+    mid
+}
+fn ray_bin(c: f32, low: f32, scale: f32) -> u64 {
+    std.num.min(15u64,((c-low)*scale).to_u64())
+}
+fn ray_split(mut items: Vec<RayPrimitive>, part: RayPart, sah: bool) -> u64 {
+    if !sah { return ray_median(mut items,part) }
+    let best = std.f32.MAX
+    let axis = 0u64
+    let split = 0u64
+    let origin = 0.0f32
+    let factor = 0.0f32
+    for a in 0..3 {
+        let low = std.f32.MAX
+        let high = -std.f32.MAX
+        for i in part.start..part.end {
+            let c = items[i].center(a)
+            low = std.num.min(low,c)
+            high = std.num.max(high,c)
+        }
+        if high <= low { continue }
+        let scale = 16.0/(high-low)
+        if !scale.is_finite() || scale == 0.0 { continue }
+        let bins = [RayBin {};16]
+        for i in part.start..part.end {
+            let j = ray_bin(items[i].center(a),low,scale)
+            bins[j].include(items[i].bounds,1)
+        }
+        let left = [RayBin {};16]
+        for j in 1..16 {
+            left[j] = left[j-1]
+            left[j].include(bins[j-1].bounds,bins[j-1].count)
+        }
+        let right = RayBin {}
+        for k in 1..16 {
+            let j = 16-k
+            right.include(bins[j].bounds,bins[j].count)
+            if left[j].count == 0 || right.count == 0 { continue }
+            let cost = left[j].count.to_f32()*ray_area(left[j].bounds)+right.count.to_f32()*ray_area(right.bounds)
+            if cost < best { best = cost; axis = a; split = j; origin = low; factor = scale }
+        }
+    }
+    if split == 0 { return ray_median(mut items,part) }
+    let mid = part.start
+    for i in part.start..part.end {
+        if ray_bin(items[i].center(axis),origin,factor) < split { ray_swap(mut items,mid,i); mid += 1 }
+    }
+    mid
+}
+
+fn ray_round(x: f32, upper: bool) -> f32 {
+    if x == 0.0 { return std.f32.from_bits(if upper {1} else {0x80000001}) }
+    let bits = x.to_bits()
+    let next = std.f32.from_bits(if upper == (x > 0.0) {bits+1} else {bits-1})
+    if next.is_finite() { next } else { x }
+}
+// WGSL reconstructs base + unpack4x8unorm(bits) * scale. Correct the
+// integer rounding against that f32 reconstruction, including flat axes.
+fn ray_quantize(mut words: Vec<u32>, at: u64, axis: u64, parts: [RayPart]) fails { SceneError } {
+    let lo = std.f32.MAX
+    let hi = -std.f32.MAX
+    for p in parts {
+        lo = std.num.min(lo,ray_round(array3(p.bounds[0])[axis],false))
+        hi = std.num.max(hi,ray_round(array3(p.bounds[1])[axis],true))
+    }
+    let span = (hi.to_f64()-lo.to_f64()).to_f32()
+    let exponent = std.num.max(1u32,span.to_bits() >> 23)
+    while exponent < 254 && lo+std.f32.from_bits(exponent << 23) < hi { exponent += 1 }
+    let scale = std.f32.from_bits(exponent << 23)
+    if exponent > 254 || lo+scale < hi { fail .NonFiniteGeometry }
+    words[at+axis] = lo.to_bits()
+    words[at+3] |= exponent << (axis.to_u32()*8)
+    let factor = 255.0f64/scale.to_f64()
+    for i in 0..4 {
+        let low = 255u32
+        let high = 0u32
+        if i < parts.len() {
+            let a = ray_round(array3(parts[i].bounds[0])[axis],false)
+            let b = ray_round(array3(parts[i].bounds[1])[axis],true)
+            low = std.num.min(255u32,std.f64.floor((a.to_f64()-lo.to_f64())*factor).to_u32())
+            high = std.num.min(255u32,std.f64.ceil((b.to_f64()-lo.to_f64())*factor).to_u32())
+            while low > 0 && lo+low.to_f32()/255.0*scale > a { low -= 1 }
+            while high < 255 && lo+high.to_f32()/255.0*scale < b { high += 1 }
+        }
+        words[at+4+axis] |= low << (i.to_u32()*8)
+        words[at+8+axis] |= high << (i.to_u32()*8)
+    }
+}
+
+struct RayTree {
+    nodes: Vec<u32> = [], leaves: Vec<u32> = [], root: u32 = 0
+    inverse: Vec<u32> = []
+}
+fn RayTree.build(mut t: RayTree, mut items: Vec<RayPrimitive>, payload: [u32], part: RayPart, depth: u64, sah: bool) -> u32 fails { SceneError } {
+    if part.end-part.start <= SCENE_BVH_LEAF_PRIMITIVES.to_u64() {
+        let offset = checked_count(t.leaves.len(),1,2147483647)?
+        t.leaves.push((part.end-part.start).to_u32())
+        for i in part.start..part.end {
+            let id = items[i].index
+            if payload.is_empty() { t.leaves.push(id) }
+            else {
+                let start = id.to_u64()*SCENE_BVH_PRIMITIVE_WORDS.to_u64()
+                if !t.inverse.is_empty() { t.inverse[id.to_u64()] = t.leaves.len().to_u32() }
+                for j in start..start+11 { t.leaves.push(payload[j]) }
+            }
+        }
+        return SCENE_BVH_LEAF_BIT | offset
+    }
+    let parts = [part;4]
+    let n = 1u64
+    while n < 4 {
+        let pick = 0u64
+        let best = -1.0f32
+        for i in 0..n {
+            let count = parts[i].end-parts[i].start
+            if count <= 4 { continue }
+            let score = if sah { ray_area(parts[i].bounds) } else { count.to_f32() }
+            if best < 0.0 || score > best { best = score; pick = i }
+        }
+        if best < 0.0 { break }
+        let p = parts[pick]
+        let mid = ray_split(mut items,p,sah && depth < 32)
+        parts[pick] = ray_part(items,p.start,mid)
+        parts[n] = ray_part(items,mid,p.end)
+        n += 1
+    }
+    let at = t.nodes.len()
+    let offset = checked_count(at,1,2147483647)?
+    for i in 0..16 { t.nodes.push(0) }
+    for axis in 0..3 { ray_quantize(mut t.nodes,at,axis,parts[0..n])? }
+    for i in 0..n {
+        let child = t.build(mut items,payload,parts[i],depth+1,sah)?
+        t.nodes[at+12+i] = child
+    }
+    t.nodes[at+7] = t.nodes.len().to_u32()
+    offset
+}
+priv fn build_ray_tree(mut items: Vec<RayPrimitive>, payload: [u32], sah: bool, inverse: bool) -> RayTree fails { SceneError } {
+    let t = RayTree {}
+    if items.is_empty() { return move t }
+    if inverse { t.inverse = Vec.filled(items.len(),0u32) }
+    let part = ray_part(items,0,items.len())
+    t.root = t.build(mut items,payload,part,0,sah)?
+    move t
+}
+fn RayTree.size(t: RayTree) -> u64 { t.nodes.len()+t.leaves.len()+t.inverse.len() }
+fn RayTree.store(move t: RayTree, mut mirror: Mirror, span: UploadSpan) -> u32 {
+    if span.len() == 0 { return 0 }
+    let base = span.start.to_u32()
+    let leaf = base+t.nodes.len().to_u32()
+    for i in 0..t.nodes.len()/16 {
+        let at = i*16
+        t.nodes[at+7] += base
+        for j in at+12..at+16 {
+            let child = t.nodes[j]
+            if child != 0 { t.nodes[j] += if (child & SCENE_BVH_LEAF_BIT) != 0 { leaf } else { base } }
+        }
+    }
+    for v in mut t.inverse { v += leaf }
+    mirror.write_words(span.start,t.nodes)
+    mirror.write_words(leaf.to_u64(),t.leaves)
+    mirror.write_words(span.end-t.inverse.len(),t.inverse)
+    if t.nodes.is_empty() { t.root+leaf } else { base }
+}

@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+pub struct RayEmissionId { priv index: u32, priv generation: u64 }
+@derive(Copy, Eq)
+enum EmissionSource { Managed(RayEmissionId), External(ShaderResourceId) }
+struct RayBake { program: RayProgram = RayProgram {}, validated: ValidatedShader, size: [u32;2], params: Vec<u8>, revision: u64 = 0 }
+struct RayImage {
+    source: EmissionSource, size: [u32;2], users: Vec<MaterialId> = []
+    chain: UploadSpan = UploadSpan {}, dirty: bool = true, revision: u64 = 0
+    encoded: bool = false, buffer_revision: u64 = 0
+}
+pub struct RayEmission {
+    priv bakes: Slots<RayBake> = Slots {}, priv images: Vec<RayImage> = []
+    priv clock: RayEmissionContext = RayEmissionContext {}
+    priv gi: bool = true, priv reflections: WorldSpaceReflections = .All
+    priv refresh: RayProgram = RayProgram {}
+}
+fn RayEmission.release(mut e: RayEmission) needs { sgl.gpu.Driver } {
+    e.refresh.release()
+    for b in mut e.bakes.values { b.program.release() }
+}
+fn RayEmission.resolve(e: RayEmission, id: RayEmissionId) -> u64 fails { SceneError } {
+    let .Some(i) = e.bakes.find(id.index,id.generation) else { fail .UnknownShaderResource }
+    i
+}
+pub fn Scene.add_ray_emission_shader(mut s: Scene, source: str, size: [u32;2]) -> RayEmissionId needs { sgl.gpu.Driver } fails { SceneError } {
+    if size[0] == 0 || size[1] == 0 || std.num.max(size[0],size[1]) > 512 { fail .InvalidShaderResource("ray emission requires 1..512 texels per side") }
+    let validated = try { validate_emission(source)? } catch { e => fail .Shader(move e) }
+    let params = Vec.filled(validated.layout.size.to_u64(),0u8)
+    let k = s.ray_emission.bakes.insert(RayBake {validated:move validated,size,params:move params})
+    RayEmissionId {index:k.index,generation:k.generation}
+}
+pub fn Scene.ray_emission_parameters_layout(s: Scene, id: RayEmissionId) -> ShaderParamsLayout fails { SceneError } {
+    s.ray_emission.bakes.values[s.ray_emission.resolve(id)?].validated.layout.clone()
+}
+pub fn Scene.set_ray_emission_parameters(mut s: Scene, id: RayEmissionId, bytes: [u8]) fails { SceneError } {
+    let i = s.ray_emission.resolve(id)?
+    let expected = s.ray_emission.bakes.values[i].validated.layout.size
+    if bytes.len() != expected.to_u64() { fail .ShaderParameters {expected,given:std.num.min(bytes.len(),std.u32.MAX.to_u64()).to_u32()} }
+    if std.bytes.cmp(s.ray_emission.bakes.values[i].params,bytes) == .Equal { return }
+    s.ray_emission.bakes.values[i].params = bytes.to_vec()
+    s.ray_emission.bakes.values[i].revision += 1
+}
+pub fn Scene.remove_ray_emission_shader(mut s: Scene, id: RayEmissionId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.ray_emission.resolve(id)?
+    for img in s.ray_emission.images { if img.source == .Managed(id) { fail .ShaderResourceInUse } }
+    s.ray_emission.bakes.values[i].program.release()
+    let _ = s.ray_emission.bakes.remove(id.index,id.generation)
+}
+fn Instances.mark_emission(mut t: Instances, models: Models, id: MaterialId) {
+    for item in t.slots.values {
+        if !item.mobility.contributes_to_gi() || !item.placement.capture_visible ||
+            !(item.placement.material_override ?? MaterialOverride.default()).emits_into_gi { continue }
+        let .Ok(model) = try models.get_view(item.model) else { continue }
+        for mesh in model.meshes {
+            if mesh.material != id { continue }
+            let bounds = item.bounds
+            if item.displaced is .Some(d) && d.selection == .Active { bounds = posed_bounds(d.bounds,item.pose) }
+            t.gi_edits.record(bounds,false)
+            break
+        }
+    }
+}
+fn Scene.detach_emission(mut s: Scene, material: MaterialId) {
+    for i in 0..s.ray_emission.images.len() {
+        for j in 0..s.ray_emission.images[i].users.len() {
+            if s.ray_emission.images[i].users[j] != material { continue }
+            let .Ok(_) = try s.ray_emission.images[i].users.swap_remove(j) else { return }
+            s.instances.mark_emission(s.models,material)
+            if (try s.materials.get_view(material)) is .Ok(m) { m.sync_ray_emission(mut s.models.geometry.source,0) }
+            if s.ray_emission.images[i].users.is_empty() {
+                let .Ok(img) = try s.ray_emission.images.swap_remove(i) else { return }
+                s.models.geometry.source.retire_chain(img.chain)
+                if img.source is .External(id) { s.resources.reference(id,false) }
+            }
+            return
+        }
+    }
+}
+fn Scene.bind_emission(mut s: Scene, material: MaterialId, source: Option<EmissionSource>, size: [u32;2]) fails { SceneError } {
+    let _ = s.materials.resolve(material)?
+    for img in s.ray_emission.images {
+        if source == .Some(img.source) { for m in img.users { if m == material { return } } }
+    }
+    s.detach_emission(material)
+    let .Some(key) = source else { return }
+    s.instances.mark_emission(s.models,material)
+    for img in mut s.ray_emission.images {
+        if img.source == key { img.users.push(material); return }
+    }
+    if key is .External(id) { s.resources.reference(id,true) }
+    s.ray_emission.images.push(RayImage {source:key,size,users:[material]})
+}
+pub fn Scene.set_procedural_ray_emission(mut s: Scene, material: MaterialId, id: Option<RayEmissionId>) fails { SceneError } {
+    if id is .Some(key) {
+        let size = s.ray_emission.bakes.values[s.ray_emission.resolve(key)?].size
+        return s.bind_emission(material,.Some(.Managed(key)),size)?
+    }
+    s.bind_emission(material,.None,[0,0])?
+}
+pub fn Scene.set_ray_emission(mut s: Scene, material: MaterialId, id: Option<ShaderResourceId>) fails { SceneError } {
+    if id is .Some(key) {
+        let _ = s.resources.get_view(key)?
+        // ShaderResources currently exposes only RGBA8 sampled images.
+        fail .InvalidShaderResource("ray emission requires an RGBA16Float or RGBA32Float texture")
+    }
+    s.bind_emission(material,.None,[0,0])?
+}
+pub fn Scene.set_ray_consumers(mut s: Scene, gi: bool, reflections: WorldSpaceReflections) {
+    s.ray_emission.gi = gi
+    s.ray_emission.reflections = reflections
+}
+pub fn Scene.set_ray_time(mut s: Scene, seconds: f64) fails { SceneError } {
+    if !seconds.to_f32().is_finite() { fail .InvalidFrame }
+    let clock = RayEmissionContext {time:seconds.to_f32(),phase:animation_phase(seconds)}
+    if s.ray_emission.clock.time != clock.time || s.ray_emission.clock.phase != clock.phase {
+        for bake in mut s.ray_emission.bakes.values { if bake.validated.reads_time { bake.revision += 1 } }
+        for item in s.instances.slots.values {
+            if item.displaced is .Some(d) && d.selection == .Active && d.shader is .Some(shader) &&
+                s.sources.shaders.get_view(shader)?.validated.reads_time {
+                item.mark_displacement(mut s.instances.gi_edits,d.bounds)
+            }
+        }
+        s.ray_emission.clock = clock
+    }
+}
+fn Scene.emission_wanted(s: Scene, users: [MaterialId]) -> bool fails { SceneError } {
+    let mask = s.models.geometry.rays.header.visibility_mask
+    for item in s.instances.slots.values {
+        if !item.placement.capture_visible { continue }
+        let model = s.models.get_view(item.model)?
+        let gi = s.ray_emission.gi && item.mobility.contributes_to_gi() && (item.placement.material_override ?? MaterialOverride.default()).emits_into_gi
+        let trace = model.ray.bvh_root != 0 && (s.ray_emission.reflections == .All ||
+            (s.ray_emission.reflections == .Moving && item.mobility.is_moving()))
+        if !gi && !trace { continue }
+        for mesh in model.meshes {
+            if mesh.ray_class == .None { continue }
+            for id in users {
+                if mesh.material != id { continue }
+                let v = s.material(id)?.values
+                if (mask & v.visibility_group) == v.visibility_group && (trace || v.emits_into_gi) &&
+                    (!item.placement.blends(v) || v.blend_ray_mask().is_some()) { return true }
+            }
+        }
+    }
+    false
+}
+fn PoolBuffer.hdr_chain(mut source: PoolBuffer, size: [u32;2], limit: u64) -> UploadSpan fails { SceneError } {
+    let w = size[0]
+    let h = size[1]
+    let levels = 1u32
+    let first = 6+2*w*h
+    let words = first
+    while w > 1 || h > 1 {
+        w = std.num.max(1u32,w/2)
+        h = std.num.max(1u32,h/2)
+        levels += 1
+        words += 2*w*h
+    }
+    let span = source.ranges.words(words.to_u64(),1,limit)?
+    source.mirror.write_words(span.start,[size[0],size[1],SCENE_IMAGE_HDR,levels,first,0])
+    if source.mirror.bytes.len() < span.end*4 { source.mirror.bytes.resize_u8(span.end*4,0) }
+    span
+}
+fn Scene.prepare_emission(mut s: Scene) needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.ray_emission.images.is_empty() { return }
+    let wanted = Vec.new<bool>()
+    for i in 0..s.ray_emission.images.len() {
+        let active = s.emission_wanted(s.ray_emission.images[i].users)?
+        wanted.push(active)
+        if !active && s.ray_emission.images[i].chain.len() != 0 {
+            for id in s.ray_emission.images[i].users {
+                s.materials.get_view(id)?.sync_ray_emission(mut s.models.geometry.source,0)
+                s.instances.mark_emission(s.models,id)
+            }
+            s.models.geometry.source.retire_chain(s.ray_emission.images[i].chain)
+            s.ray_emission.images[i].chain = UploadSpan {}
+        }
+    }
+    let limit = storage_limit(s.gpu.device)
+    for i in 0..wanted.len() {
+        if !wanted[i] { continue }
+        let img = s.ray_emission.images[i]
+        let revision = match img.source {
+            .Managed(id) => s.ray_emission.bakes.values[s.ray_emission.resolve(id)?].revision
+            .External(id) => s.resources.get_view(id)?.revision
+        }
+        let changed = img.chain.len() == 0 || revision != img.revision
+        if img.chain.len() == 0 {
+            let chain = match try s.models.geometry.source.hdr_chain(img.size,limit) {
+                .Ok(span) => span
+                .Err(.DeviceLimit) => continue
+                .Err(e) => fail move e
+            }
+            s.ray_emission.images[i].chain = chain
+        }
+        if changed {
+            for id in s.ray_emission.images[i].users { s.instances.mark_emission(s.models,id) }
+            s.ray_emission.images[i].revision = revision
+            s.ray_emission.images[i].dirty = true
+        }
+    }
+    for img in s.ray_emission.images {
+        for id in img.users { s.materials.get_view(id)?.sync_ray_emission(mut s.models.geometry.source,img.chain.start.to_u32()) }
+    }
+}
+fn PoolBuffer.retire_chain(mut source: PoolBuffer, span: UploadSpan) {
+    // GPU-generated HDR texels are absent from the CPU mirror.
+    source.mirror.dirty.mark(span.start*4,span.end*4)
+    source.retire(span,4)
+}

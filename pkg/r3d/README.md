@@ -340,8 +340,8 @@ let instance = instances.add(mut models,materials,InstanceState.new(model),.Movi
 uploading meshes that may draw ink, including their LOD alternatives.
 `with_shader_data` takes meshes, one vector per mesh and options. Each
 vector is empty or contains one four-float row per vertex. The model and
-registry must have the same `ray_data` setting. The ray layer supplies BVHs
-and material addresses separately.
+registry must have the same `ray_data` setting. Preparation builds the triangle BVH for rigid models when enabled.
+Use the scene methods for material and texture addresses in the ray source.
 
 `Models.set_lods` takes up to eight alternatives from other rigid models.
 The base mesh supplies their material. A live instance or LOD reference
@@ -400,7 +400,7 @@ tables independently. Finish with the shared layouts and samplers.
 `Scene.new(gpu, options)` creates a linear owner for the layouts, samplers,
 lookup tables, registries and GPU allocations. The caller keeps the device
 and queue. `SceneOptions.ray_data` defaults to `.Enabled` and must match
-prepared models. Ray construction and traversal belong to Layer 3c.
+prepared models. See Layer 3c for ray preparation and compute work.
 
 ```blood
 let scene = Scene.new(UploadContext {device,queue},SceneOptions {})?
@@ -482,6 +482,57 @@ Scene.release(move scene)
   separate buffers.
 - `add_scatter` holds a rigid model and its materials. Blended, outlined,
   planar and render-texture-emissive materials are ineligible.
+
+## Portable scene rays (Layer 3c)
+
+The portable WGSL walker uses the same two buffers on native GPUs and
+WebGPU. The source starts with the visibility mask and static and moving
+roots. It holds level-zero texture data, material and section records,
+indices and packed vertices. The second buffer holds inverse transforms,
+model BVHs and both instance BVHs. The model builder uses 16-bin surface
+area splits. Each four-way node has outward-rounded bounds and leaves
+hold at most four triangles or instance indices. Instance rays preserve
+world distance through nonuniform scale.
+
+Set `SceneOptions.ray_data` and `PreparedModelOptions.ray_data` to
+`.Disabled` together to omit ray images, ray records and BVHs. Raster
+pulling still uses the shared geometry buffer. Hardware BLAS and TLAS
+support is tracked in [issue #7](https://github.com/stevepryde/sgl-blood/issues/7).
+
+- Set `set_ray_visibility_mask` before preparation. Group zero is always
+  visible. Opaque and masked rigid meshes participate when capture is
+  enabled. A blended mesh needs a ray alpha cutoff. Transmission and
+  skinned or morphed instances stay outside the portable walk.
+- For a single rigid mesh, call `PreparedModel.with_ray_displacement`
+  before adding it. Use `set_instance_ray_positions` for model-space
+  positions in vertex order, or `use_material_ray_displacement` for a
+  bounded material vertex shader without external inputs. Pass `.None`
+  to clear positions. `ray_displacement` reports the selection after
+  preparation, including fallback to rest geometry on a storage limit.
+- Register a procedural HDR image with `add_ray_emission_shader` and
+  attach it to materials with `set_procedural_ray_emission`. Update its
+  parameter block with `set_ray_emission_parameters`. External emission requires HDR, so
+  `set_ray_emission` rejects the available RGBA8 shader textures.
+  Shared images have one mip chain while in use. Pass `.None` to restore
+  authored emission before removing a producer.
+
+For GPU displacement or emission, use the caller's command encoder.
+Set the clock and consumers before preparing the view. The default
+consumers are GI and all reflections.
+
+```blood
+let attempt = scene.begin_frame()
+scene.set_ray_time(seconds)?
+scene.set_ray_consumers(gi,reflections)
+scene.prepare_view(camera,size)?
+scene.encode_ray_updates(encoder)?
+// Record ray consumers and submit the encoder.
+let submitted = scene.finish_frame(attempt)
+```
+
+Call `discard_frame(attempt)` for an abandoned encoder. A discarded
+bake remains dirty for the next attempt. An origin change invalidates a
+prepared view and the next prepare rebases both instance trees.
 
 ## Checks
 

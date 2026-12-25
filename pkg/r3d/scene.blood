@@ -21,7 +21,7 @@ pub linear struct Scene {
     scatter: Scatter = Scatter {}
     oceans: Oceans = Oceans {}
     water: Water = Water {}
-    frame: FrameRecord = FrameRecord {}, priv ray_instances: Mirror = Mirror {}
+    frame: FrameRecord = FrameRecord {}, ray_emission: RayEmission = RayEmission {}
 }
 pub fn Scene.new(gpu: UploadContext, options: SceneOptions) -> Scene needs { sgl.gpu.Driver } fails { SceneError } {
     let .Ok(layouts) = try BindLayouts.new(gpu.device) else { fail .GpuAllocation }
@@ -39,7 +39,7 @@ pub fn Scene.new(gpu: UploadContext, options: SceneOptions) -> Scene needs { sgl
 }
 pub fn Scene.release(move s: Scene) needs { sgl.gpu.Driver } {
     let Scene {layouts,samplers,sources,models,instances,materials,resources,effects,sky,environments,tables,
-        lights,atlas,decals,ray_instances,light_volume,probe_grid,sprites,particles,transient,probes,shadows,scatter,water,..} = move s
+        lights,atlas,decals,ray_emission,light_volume,probe_grid,sprites,particles,transient,probes,shadows,scatter,water,..} = move s
     if light_volume is .Some(v) { v.owned.release() }
     if probe_grid is .Some(p) { p.release() }
     sprites.release()
@@ -65,7 +65,7 @@ pub fn Scene.release(move s: Scene) needs { sgl.gpu.Driver } {
     resources.release()
     environments.release()
     tables.release()
-    ray_instances.release()
+    ray_emission.release()
     Samplers.release(move samplers)
     BindLayouts.release(move layouts)
 }
@@ -83,6 +83,7 @@ pub fn Scene.begin_frame(mut s: Scene) -> u64 {
 fn Scene.abandon(mut s: Scene) {
     s.sources.shaders.discard_frame(mut s.resources)
     s.materials.discard_frame()
+    for img in mut s.ray_emission.images { img.encoded = false }
     for item in mut s.instances.slots.values { item.frame = .None }
     s.instances.frame_ids.clear()
     for p in mut s.particles.pools.values { p.advancing = false }
@@ -107,10 +108,14 @@ pub fn Scene.prepare_view(mut s: Scene, camera: Camera, size: [u32;2]) needs { s
         !camera.projection.is_finite() || size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
     let gpu = s.gpu
     errdefer s.abandon()
+    if s.ray_data() == .Enabled {
+        s.materials.sync_ray_flags(mut s.models.geometry.source)
+        s.prepare_emission()?
+    }
     s.instances.prepare_frame(mut s.models,s.materials,gpu)?
-    s.ray_instances.upload(gpu,128,16)?
-    s.instances.objects.bind(gpu.device,s.layouts,s.models.geometry,s.ray_instances.buffer)?
-    let buffers = s.instances.objects.buffers(s.models.geometry,s.ray_instances.buffer)
+    let ray_buffer = if s.ray_data() == .Enabled { s.models.geometry.rays.instances.mirror.buffer } else { s.models.geometry.source.mirror.buffer }
+    s.instances.objects.bind(gpu.device,s.layouts,s.models.geometry,ray_buffer)?
+    let buffers = s.instances.objects.buffers(s.models.geometry,ray_buffer)
     s.atlas.upload(gpu)?
     s.lights.upload(gpu,s.atlas)?
     s.decals.upload(gpu,s.atlas)?
@@ -151,6 +156,7 @@ pub fn Scene.prepare_view(mut s: Scene, camera: Camera, size: [u32;2]) needs { s
 }
 pub fn Scene.finish_frame(mut s: Scene, attempt: u64) -> bool needs { sgl.gpu.Driver } {
     if s.frame.open != .Some(attempt) || !s.frame.prepared { return false }
+    for img in mut s.ray_emission.images { if img.encoded { img.dirty = false; img.encoded = false } }
     s.instances.finish_frame()
     s.footprints.finish()
     for shader in mut s.sources.shaders.surfaces.values { shader.finish(mut s.resources) }
@@ -167,13 +173,31 @@ pub fn Scene.finish_frame(mut s: Scene, attempt: u64) -> bool needs { sgl.gpu.Dr
 }
 
 pub fn Scene.add_texture(mut s: Scene, image_data: Image) -> TextureId needs { sgl.gpu.Driver } fails { SceneError } {
-    s.sources.textures.add(s.gpu,image_data)?
+    let id = s.sources.textures.add(s.gpu,image_data)?
+    errdefer { let _ = try s.sources.textures.remove(id) }
+    if s.ray_data() == .Enabled {
+        let i = s.sources.textures.resolve(id)?
+        let span = s.models.geometry.source.ray_image(image_data,storage_limit(s.gpu.device))?
+        s.sources.textures.slots.values[i].ray = span
+    }
+    id
 }
 pub fn Scene.remove_texture(mut s: Scene, id: TextureId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let span = s.sources.textures.get_view(id)?.ray
     s.sources.textures.remove(id)?
+    s.models.geometry.source.retire(span,4)
 }
 pub fn Scene.add_material(mut s: Scene, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) -> MaterialId needs { sgl.gpu.Driver } fails { SceneError } {
-    s.materials.add(s.gpu,s.layouts,s.samplers,mut s.sources,authored,values,images)?
+    let span = UploadSpan {}
+    if s.ray_data() == .Enabled {
+        span = s.models.geometry.source.ranges.words(SCENE_MATERIAL_WORDS,1,storage_limit(s.gpu.device))?
+    }
+    errdefer s.models.geometry.source.retire(span,4)
+    let id = s.materials.add(s.gpu,s.layouts,s.samplers,mut s.sources,authored,values,images)?
+    let i = s.materials.resolve(id)?
+    s.materials.slots.values[i].ray = span
+    s.materials.slots.values[i].write_ray(mut s.models.geometry.source)
+    id
 }
 pub fn Scene.material(s: Scene, id: MaterialId) -> view Material fails { SceneError } {
     s.materials.get_view(id)?
@@ -187,11 +211,29 @@ pub fn Scene.set_material(mut s: Scene, id: MaterialId, authored: AssetMaterial,
         changes = s.scatter_changes(.Some(id),values.displacement(),.None,.None,[])?
     }
     s.materials.set_with_resources(id,s.models,mut s.instances,s.gpu,s.layouts,s.samplers,mut s.sources,mut s.resources,authored,values,images)?
+    for model in mut s.models.slots.values { model.classify(s.materials) }
+    for item in mut s.instances.slots.values {
+        if item.displaced is .Some(d) && d.shader is .Some(shader) &&
+            s.models.slots.find(item.model.index,item.model.generation) is .Some(j) &&
+            s.models.slots.values[j].meshes[0].material == id &&
+            !(values.shader is .Some(next) && next.shader == shader && next.displacement_bound > 0.0) {
+            s.models.geometry.clear_displaced(mut item,mut s.instances.gi_edits)
+        }
+    }
+    s.materials.get_view(id)?.write_ray(mut s.models.geometry.source)
     s.apply_scatter_changes(changes)
     s.collect_asset_images()
 }
 pub fn Scene.set_shader_parameters(mut s: Scene, id: MaterialId, bytes: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let changed = std.bytes.cmp(s.material(id)?.params,bytes) != .Equal
     s.materials.set_params(id,s.gpu.queue,bytes)?
+    if !changed { return }
+    for item in s.instances.slots.values {
+        if item.displaced is .Some(d) && d.selection == .Active && d.shader.is_some() &&
+            s.models.get_view(item.model)?.meshes[0].material == id {
+            item.mark_displacement(mut s.instances.gi_edits,d.bounds)
+        }
+    }
 }
 pub fn Scene.add_model(mut s: Scene, move model: PreparedModel) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
     s.models.add(mut s.materials,move model)?
@@ -334,6 +376,9 @@ pub fn Scene.remove_sky_layer(mut s: Scene, id: SkyLayerId) needs { sgl.gpu.Driv
     s.sky.remove(id,mut s.resources)?
 }
 pub fn Scene.remove_material(mut s: Scene, id: MaterialId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let span = s.materials.get_view(id)?.ray
     s.materials.remove_with_resources(id,mut s.sources,mut s.resources)?
+    s.models.geometry.source.retire(span,4)
+    s.detach_emission(id)
     s.collect_asset_images()
 }

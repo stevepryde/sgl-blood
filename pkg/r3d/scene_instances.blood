@@ -21,6 +21,7 @@ fn WorldPlacement.relative(p: WorldPlacement, origin: RenderOrigin) -> math.Mat4
     pose
 }
 pub struct Instance {
+    priv displaced: Option<DisplacedRays> = .None
     model: ModelId, mobility: Mobility, placement: WorldPlacement, pose: math.Mat4
     displacement: f32, bounds: [math.Vec3;2], local_bounds: [math.Vec3;2], deformation: Deformation = Deformation {}
     priv edit: u64 = 0, priv drawn: Option<WorldPlacement> = .None, priv frame: Option<WorldPlacement> = .None
@@ -132,7 +133,11 @@ fn Instances.touch(mut t: Instances, i: u64) {
     let key = t.slots.keys[i]
     let _ = t.dirty.insert(InstanceId {index:key.index,generation:key.generation})
     if instance.mobility == .Static { t.static_edits.record(instance.bounds) }
-    if instance.mobility.contributes_to_gi() && instance.placement.capture_visible { t.gi_edits.record(instance.bounds,true) }
+    if instance.displaced is .Some(d) && d.selection == .Active {
+        instance.mark_displacement(mut t.gi_edits,d.bounds)
+    } else if instance.mobility.contributes_to_gi() && instance.placement.capture_visible {
+        t.gi_edits.record(instance.bounds,true)
+    }
 }
 @derive(Copy, Eq)
 enum MapEdit { None, Surface, Coverage }
@@ -153,7 +158,9 @@ fn Instances.material_edit(mut t: Instances, models: Models, mats: Materials, id
             affected = true
             if instance.mobility.contributes_to_gi() && instance.placement.capture_visible {
                 let b = if model.deforms() { instance.deformation.bounds[j] } else { mesh.ranges.nodes[0].bounds }
-                t.gi_edits.record(posed_bounds(grown(b,displacement),instance.pose),structural)
+                let world = posed_bounds(grown(b,displacement),instance.pose)
+                if instance.displaced is .Some(d) && d.selection == .Active { world = union_bounds(world,d.bounds) }
+                t.gi_edits.record(world,structural)
             }
         }
         if affected && old.displacement() != values.displacement() {
@@ -250,6 +257,7 @@ pub fn Instances.remove(mut t: Instances, id: InstanceId, mut models: Models) fa
         t.objects.records.write(id.index.to_u64()*ObjectUniform.BYTE_SIZE,ObjectUniform {}.pack_bytes())
         t.objects.shader_data.write(id.index.to_u64()*32,[0u8;32])
     }
+    models.geometry.clear_displaced(mut t.slots.values[i],mut t.gi_edits)
     let .Some(instance) = t.slots.remove(id.index,id.generation) else { fail .UnknownInstance }
     t.planned = .None
     let end = t.slots.locations.len()
@@ -275,6 +283,10 @@ fn Instances.rebase_to(mut t: Instances, next: RenderOrigin) fails { SceneError 
         let pose = instance.placement.relative(next)?
         let bounds = posed_bounds(grown(instance.local_bounds,instance.displacement),pose)
         if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidOrigin }
+        if instance.displaced is .Some(d) {
+            let b = posed_bounds(d.bounds,pose)
+            if !b[0].is_finite() || !b[1].is_finite() { fail .InvalidOrigin }
+        }
         if instance.drawn is .Some(p) { let _ = next.relative(p.world,p.pose)? }
         if instance.frame is .Some(p) { let _ = next.relative(p.world,p.pose)? }
     }
@@ -324,6 +336,24 @@ pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: 
         if t.slots.values[i].deformation.revision == 0 { continue }
         t.slots.values[i].deformation.prepare(mut models.geometry.source)
         t.candidates.deformed(id.index,t.slots.values[i].deformation,models.get_view(t.slots.values[i].model)?)
+    }
+    if models.ray_data == .Enabled {
+        let pending = t.reclaim_displaced(mut models,materials,false)?
+        let key = [t.static_edits.revision,t.origin.revision,materials.draw_revision,models.revision,models.geometry.rays.header.visibility_mask.to_u64()]
+        // Reserve mandatory records and trees first. Growing the table may
+        // also need space occupied by previously resident private trees.
+        match try models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key) {
+            .Ok(_) => {}
+            .Err(.DeviceLimit) => {
+                pending = t.reclaim_displaced(mut models,materials,true)?
+                models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key)?
+            }
+            .Err(e) => fail move e
+        }
+        if pending && t.upload_displaced(mut models,limit)? {
+            // Median-split TLAS sizes depend only on the candidate counts.
+            models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key)?
+        }
     }
     models.geometry.upload(gpu)?
     let source_revision = models.geometry.source.mirror.revision

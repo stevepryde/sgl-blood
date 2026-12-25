@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "portable ray storage splits aligned holes and rejects overflowing spans without mutation" {
+    let p = PoolBuffer {ranges:Ranges {end:4}}
+    let a = p.ranges.words(4,7,256)?
+    let b = p.ranges.words(10,16,256)?
+    let c = p.ranges.words(5,7,256)?
+    p.mirror.write_words(c.start,[1,2,3,4,5])
+    assert a.start == 7 && b.start == 16 && c.start == 28
+    p.retire(a,4)
+    let d = p.ranges.words(12,1,256)?
+    assert d.start == 4
+    p.retire(b,4)
+    assert (try p.ranges.words(4294967297,1,std.u64.MAX)) is .Err(.DeviceLimit)
+    assert (try p.ranges.words(36,7,256)) is .Err(.DeviceLimit)
+    let e = p.ranges.words(8,4,256)?
+    assert e.start == 16
+    p.retire(e,4)
+    p.retire(c,4)
+    assert p.mirror.bytes.len() == 64 && p.mirror.dirty.spans.is_empty()
+    p.retire(d,4)
+    assert p.ranges.end == 4 && p.mirror.bytes.len() == 16
+    let huge = Ranges {end:4294967290}
+    assert (try huge.words(4,16,std.u64.MAX)) is .Err(.DeviceLimit)
+}
+priv fn rw(bytes: [u8], at: u32) -> u32 { std.bytes.load_u32_le(bytes,at.to_u64()*4) }
+priv fn rf(bytes: [u8], at: u32) -> f32 { std.f32.from_bits(rw(bytes,at)) }
+priv fn rv(bytes: [u8], at: u32) -> math.Vec3 { math.Vec3.new(rf(bytes,at),rf(bytes,at+1),rf(bytes,at+2)) }
+
+@derive(Copy)
+struct ProbeRay { origin: math.Vec3, dir: math.Vec3 }
+@derive(Copy)
+struct ProbeHit { t: f32 = std.f32.MAX, u: f32 = 0.0, v: f32 = 0.0, instance: u32 = 0, mesh: u32 = 0, triangle: u32 = 0 }
+priv fn ProbeHit.test_triangle(mut hit: ProbeHit, ray: ProbeRay, a: math.Vec3, ab: math.Vec3, ac: math.Vec3, ids: [u32;3]) {
+    let p = ray.dir.cross(ac)
+    let det = ab.dot(p)
+    if std.f32.abs(det) < 0.000001 { return }
+    let s = ray.origin.sub(a)
+    let u = s.dot(p)/det
+    let q = s.cross(ab)
+    let v = ray.dir.dot(q)/det
+    let t = ac.dot(q)/det
+    if u >= 0.0 && v >= 0.0 && u+v <= 1.0 && t > 0.0 && t < hit.t {
+        hit = ProbeHit {t,u,v,instance:ids[0],mesh:ids[1],triangle:ids[2]}
+    }
+}
+// Decode the binding using the WGSL addresses, without consulting builder
+// metadata. The direction must retain its length through the inverse.
+priv fn ProbeRay.box(ray: ProbeRay, bytes: [u8], node: u32, lane: u32, closest: f32) -> bool {
+    let near = 0.0f32
+    let far = closest
+    for i in 0..3 {
+        let j = i.to_u32()
+        let base = rf(bytes,node+j)
+        let scale = std.f32.from_bits(((rw(bytes,node+3) >> (8*j)) & 255) << 23)
+        let low = base+((rw(bytes,node+4+j) >> (8*lane)) & 255).to_f32()/255.0*scale
+        let high = base+((rw(bytes,node+8+j) >> (8*lane)) & 255).to_f32()/255.0*scale
+        let origin = array3(ray.origin)[i]
+        let dir = array3(ray.dir)[i]
+        if dir == 0.0 {
+            if origin < low || origin > high { return false }
+        } else {
+            let a = (low-origin)/dir
+            let b = (high-origin)/dir
+            near = std.num.max(near,std.num.min(a,b))
+            far = std.num.min(far,std.num.max(a,b))
+        }
+    }
+    near <= far
+}
+priv fn ProbeHit.walk(mut hit: ProbeHit, bytes: [u8], node: u32, ray: ProbeRay, object: Option<u32>) {
+    if node == 0 { return }
+    if (node & 0x80000000) == 0 {
+        let escape = rw(bytes,node+7)
+        assert escape >= node+16 && escape.to_u64()*4 <= bytes.len()
+        for i in 0..4 {
+            let child = rw(bytes,node+12+i.to_u32())
+            if child == 0 || !ray.box(bytes,node,i.to_u32(),hit.t) { continue }
+            assert child > node && (child >= 0x80000000 || child < escape)
+            hit.walk(bytes,child,ray,object)
+        }
+        return
+    }
+    let leaf = node & 0x7fffffff
+    let n = rw(bytes,leaf)
+    assert n >= 1 && n <= 4
+    for i in 0..n.to_u64() {
+        if object is .Some(id) {
+            let at = leaf+1+i.to_u32()*11
+            hit.test_triangle(ray,rv(bytes,at),rv(bytes,at+4),rv(bytes,at+8),[id,rw(bytes,at+3),rw(bytes,at+7)])
+        } else {
+            let index = rw(bytes,leaf+1+i.to_u32())
+            let at = rw(bytes,0)+20*index
+            let m = [0.0f32;16]
+            for j in 0..16 { m[j] = rf(bytes,at+j.to_u32()) }
+            let inv = matrix4(m)
+            let local = ProbeRay {origin:inv.transform_point3(ray.origin),dir:inv.transform_vector3(ray.dir)}
+            hit.walk(bytes,rw(bytes,at+17),local,.Some(index))
+        }
+    }
+}
+priv fn trace_packed(s: Scene, ray: ProbeRay) -> ProbeHit {
+    let source = s.models.geometry.source.mirror.bytes
+    let bytes = s.models.geometry.rays.instances.mirror.bytes
+    let hit = ProbeHit {}
+    hit.walk(bytes,rw(source,1),ray,.None)
+    hit.walk(bytes,rw(source,2),ray,.None)
+    hit
+}
+priv fn ray_strip(mat: MaterialId, y: f32) -> ModelMesh {
+    let m = triangle_mesh(mat)
+    m.indices.clear()
+    m.vertices.clear()
+    let template = triangle_mesh(mat)
+    for j in 0..19 {
+        let by = math.Vec3.new(j.to_f32()*1.5,y,0.0)
+        for v in template.vertices {
+            let point = v
+            point.position = array3(vec3(v.position).add(by))
+            m.indices.push(m.vertices.len().to_u32())
+            m.vertices.push(point)
+        }
+    }
+    move m
+}
+priv fn compare_walk(s: Scene, meshes: [ModelMesh], ray: ProbeRay) {
+    let brute = ProbeHit {}
+    for i in 0..s.instances.slots.len() {
+        let pose = s.instances.slots.values[i].pose
+        for j in 0..meshes.len() {
+            let m = meshes[j]
+            for k in 0..m.indices.len()/3 {
+                let points = [math.Vec3.ZERO;3]
+                for t in 0..3 { points[t] = pose.transform_point3(vec3(m.vertices[m.indices[k*3+t].to_u64()].position)) }
+                brute.test_triangle(ray,points[0],points[1].sub(points[0]),points[2].sub(points[0]),
+                    [s.instances.slots.keys[i].index,j.to_u32(),k.to_u32()])
+            }
+        }
+    }
+    let got = trace_packed(s,ray)
+    assert got.instance == brute.instance && got.mesh == brute.mesh && got.triangle == brute.triangle
+    assert std.f32.abs(got.t-brute.t) < 0.0002 && std.f32.abs(got.u-brute.u) < 0.0002 && std.f32.abs(got.v-brute.v) < 0.0002
+}
+test "portable ray packed two level walk agrees with world triangles before and after edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(ray_strip(mat,0.0))
+        meshes.push(ray_strip(mat,2.0))
+        let model = s.add_model(PreparedModel.new(meshes.clone())?)?
+        let ids = Vec.new<InstanceId>()
+        for i in 0..13 {
+            let p = InstanceState.new(model)
+            p.pose = math.Mat4.from_scale_rotation_translation(math.Vec3.new(1.2,0.75,2.0),math.Quat.from_rotation_z(0.18),
+                math.Vec3.new(0.0,(i%12).to_f32()*6.0,i.to_f32()*0.5))
+            ids.push(s.add_instance(p,if i < 6 {.Static} else {.Moving})?)
+        }
+        for step in 0..3 {
+            if step == 1 {
+                let p = InstanceState.new(model)
+                p.pose = math.Mat4.from_translation(math.Vec3.new(3.0,1.0,7.0))
+                s.set_instance(ids[12],p)?
+                s.set_render_origin([8.0,-4.0,2.0])?
+            }
+            if step == 2 { s.remove_instance(ids[0])?; s.remove_instance(ids[12])? }
+            let attempt = s.begin_frame()
+            s.prepare_frame()?
+            let source = s.models.geometry.source.mirror.buffer
+            assert sgl.gpu_mock.Record.word(source,1) > 0 && sgl.gpu_mock.Record.word(source,1) < 0x80000000
+            assert sgl.gpu_mock.Record.word(source,2) > 0 && sgl.gpu_mock.Record.word(source,2) < 0x80000000
+            for item in s.instances.slots.values {
+                for x in [0.23f32,7.83,18.14,27.34,31.2] {
+                    for y in [0.21f32,2.31] {
+                        let p = item.pose.transform_point3(math.Vec3.new(x,y,0.0))
+                        let ray = ProbeRay {origin:p.add(math.Vec3.Z.scale(20.0)),dir:math.Vec3.NEG_Z}
+                        compare_walk(s,meshes,ray)
+                        if x < 30.0 { assert trace_packed(s,ray).t < 21.0 }
+                    }
+                }
+            }
+            compare_walk(s,meshes,ProbeRay {origin:math.Vec3.new(0.25,4.25,20.0),dir:math.Vec3.NEG_Z})
+            assert s.finish_frame(attempt)
+        }
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "portable ray source addresses images materials sections and leaf roots only when enabled" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [RayData.Enabled,RayData.Disabled] {
+            sgl.gpu_mock.Record.reset(1048576)
+            let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {ray_data:mode})?
+            errdefer Scene.release(move s)
+            let tex = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[9,12,24,255]}))?
+            let a = AssetMaterial.default()
+            a.base_texture = .Some(MaterialTexture.new(0))
+            let v = SurfaceMaterial.authored(a)
+            v.visibility_group = 4
+            v.emission = [1.0,2.0,3.0]
+            v.roughness = 0.75
+            let mat = s.add_material(a,v,[tex])?
+            let data = Vec.new<ModelMesh>()
+            data.push(triangle_mesh(mat))
+            data.push(triangle_mesh(mat))
+            let model = s.add_model(PreparedModel.with_options(move data,PreparedModelOptions {ray_data:mode})?)?
+            let state = InstanceState.new(model)
+            state.pose = math.Mat4.from_translation(math.Vec3.X.scale(4.0))
+            let id = s.add_instance(state,.Static)?
+            s.set_ray_visibility_mask(4)
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            let pool = s.models.geometry
+            let bytes = pool.source.mirror.bytes
+            let mesh = s.models.get_view(model)?.meshes[0].address
+            for at in [mesh,mesh+12] {
+                let vertices = rw(bytes,at)
+                assert vertices%7 == 0 && rv(bytes,vertices+7) == math.Vec3.X
+                assert rw(bytes,rw(bytes,at+1)+2) == 2
+                let table = rw(bytes,at+8)
+                assert rv(bytes,table+3) == math.Vec3.new(1.0,1.0,0.0)
+                assert rw(bytes,table+7) == 0x80000001
+            }
+            let material = rw(bytes,mesh+2)
+            if mode == .Enabled {
+                assert material != 0 && rw(bytes,mesh+14) == material && rw(bytes,mesh+15) == 3
+                assert rv(bytes,material+4) == math.Vec3.new(1.0,2.0,3.0) && rf(bytes,material+9) == 0.75
+                assert rw(bytes,material+17) == 4 && rf(bytes,material+81) == 1.0
+                let image_word = rw(bytes,material+60)
+                assert rw(bytes,image_word) == 1 && rw(bytes,image_word+3) == 1
+                assert sgl.gpu_mock.Record.word(pool.source.mirror.buffer,image_word+6) == 0xff180c09
+                assert rw(bytes,0) == 4 && rw(bytes,1) >= 0x80000000 && rw(bytes,2) == 0
+                let trees = pool.rays.instances.mirror.bytes
+                let at = rw(trees,0)
+                assert rf(trees,at+12) == -4.0 && rw(trees,at+16) == mesh
+                let leaf = rw(trees,at+17) & 0x7fffffff
+                assert rw(trees,leaf) == 2 && rv(trees,leaf+5) == math.Vec3.X && rw(trees,leaf+15) == 1
+            } else {
+                assert material == 0 && s.sources.textures.get_view(tex)?.ray.len() == 0
+                assert pool.rays.instances.mirror.buffer == 0 && pool.rays.instances.mirror.bytes.is_empty()
+                assert sgl.gpu_mock.Record.bound(s.instances.objects.group,2) == pool.source.mirror.buffer
+            }
+            assert s.finish_frame(frame)
+            s.remove_instance(id)?
+            s.remove_model(model)?
+            s.remove_material(mat)?
+            s.remove_texture(tex)?
+            let end = s.begin_frame()
+            s.prepare_frame()?
+            assert s.models.geometry.source.mirror.bytes.len() == 16
+            assert s.models.geometry.rays.header.static_root == 0
+            assert s.finish_frame(end)
+            Scene.release(move s)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "portable ray coverage changes with visibility transmission and masked blend edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.default()
+        let mat = s.add_material(a,v,[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = s.add_instance(InstanceState.new(model),.Moving)?
+        assert s.models.get_view(model)?.ray_class == .Opaque
+        v.transmission = 0.7
+        s.set_material(mat,a,v,[])?
+        assert s.models.get_view(model)?.ray_class == .None
+        let first = s.begin_frame()
+        s.prepare_frame()?
+        assert s.models.geometry.rays.header.moving_root == 0 && s.finish_frame(first)
+        v.transmission = 0.0
+        v.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+        v.visibility_group = 8
+        v.ray_alpha_cutoff = .Some(0.6)
+        s.set_material(mat,a,v,[])?
+        assert s.models.get_view(model)?.ray_class == .Masked
+        let second = s.begin_frame()
+        s.prepare_frame()?
+        assert s.models.geometry.rays.header.moving_root == 0 && s.finish_frame(second)
+        s.set_ray_visibility_mask(8)
+        let third = s.begin_frame()
+        s.prepare_frame()?
+        let word = s.material(mat)?.ray.start.to_u32()
+        let bytes = s.models.geometry.source.mirror.bytes
+        assert (rw(bytes,word+18) & MATERIAL_ALPHA_MASK) != 0 && rf(bytes,word+16) == 0.6
+        assert (sgl.gpu_mock.Record.word(s.material(mat)?.uniform,18) & MATERIAL_ALPHA_BLEND) != 0
+        assert s.models.geometry.rays.header.moving_root != 0 && s.finish_frame(third)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "portable ray private positions change one hit and shader jobs address each displaced triangle" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        let mat = s.add_material(a,SurfaceMaterial.default(),[])?
+        let prepared = prepare_triangle(mat,false)?
+        let model = s.add_model(PreparedModel.with_ray_displacement(move prepared)?)?
+        let id = s.add_instance(InstanceState.new(model),.Static)?
+        let other = s.add_instance(InstanceState.new(model),.Moving)?
+        let ray = ProbeRay {origin:math.Vec3.new(0.2,0.3,3.0),dir:math.Vec3.NEG_Z}
+        assert (try s.set_instance_ray_positions(id,.Some([[0.0;3]]))) is .Err(.InvalidRayDisplacement)
+        let initial = s.instances.gi_edits.revision
+        s.set_instance_ray_positions(id,.Some([[0.0,0.0,1.5],[1.0,0.0,1.5],[0.0,1.0,1.5]]))?
+        let attempt = s.begin_frame()
+        s.prepare_frame()?
+        let hit = trace_packed(s,ray)
+        assert hit.t == 1.5 && hit.instance == id.index && s.ray_displacement(id)? == .Active
+        assert s.ray_displacement(other)? == .Rest
+        assert s.discard_frame(attempt)
+        assert s.instances.gi_edits.since(initial) is .Some(edits) && !edits.is_empty() &&
+            edits[0].bounds[0].z <= 0.0 && edits[0].bounds[1].z >= 1.5
+        let active = s.instances.gi_edits.revision
+        s.set_instance_ray_positions(id,.None)?
+        assert s.instances.gi_edits.revision > active
+        let restored = s.begin_frame()
+        s.prepare_frame()?
+        assert trace_packed(s,ray).t == 3.0
+        assert s.finish_frame(restored)
+        mock_program(16,false)
+        let shader = s.add_shader(WGSL_SHADER_DEFAULT,[])?
+        let values = SurfaceMaterial.default()
+        values.shader = .Some(MaterialShader {shader,displacement_bound:0.5})
+        s.set_material(mat,a,values,[])?
+        mock_program(16,false)
+        s.use_material_ray_displacement(id)?
+        let third = s.begin_frame()
+        s.prepare_frame()?
+        let .Some(d) = s.instance(id)?.displaced else { fail SceneError.InvalidRayDisplacement }
+        let trees = s.models.geometry.rays.instances.mirror.bytes
+        let target = rw(trees,d.ray.tree.end.to_u32()-1)
+        assert target == (d.ray.bvh_root & 0x7fffffff)+1 && rv(trees,target+8) == math.Vec3.Y
+        s.encode_ray_updates(1)?
+        assert sgl.gpu_mock.Record.dispatches() == 2
+        assert s.finish_frame(third)
+        let before_params = s.instances.gi_edits.revision
+        s.set_shader_parameters(mat,[1u8;16])?
+        assert s.instances.gi_edits.revision > before_params
+        s.set_material(mat,a,SurfaceMaterial.default(),[])?
+        assert s.ray_displacement(id)? == .Rest
+        s.remove_shader(shader)?
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "portable ray emission shares an HDR chain retries discarded work and releases inactive consumers" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        let ma = s.add_material(a,SurfaceMaterial.default(),[])?
+        let mb = s.add_material(a,SurfaceMaterial.default(),[])?
+        let model = s.add_model(prepare_triangle(ma,false)?)?
+        let instance = s.add_instance(InstanceState.new(model),.Static)?
+        mock_program(16,false)
+        let bake = s.add_ray_emission_shader("struct RayEmissionParams { gain:vec4f } fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {return p.gain.rgb*c.time;}",[5,3])?
+        assert (try s.set_ray_emission_parameters(bake,[1])) is .Err(.ShaderParameters {..})
+        for mat in [ma,mb] { s.set_procedural_ray_emission(mat,.Some(bake))? }
+        assert (try s.remove_ray_emission_shader(bake)) is .Err(.ShaderResourceInUse)
+        for i in 0..4 {
+            let revision = s.instances.gi_edits.revision
+            if i == 3 { s.set_ray_emission_parameters(bake,[1u8;16])? }
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            let source = s.models.geometry.source.mirror.bytes
+            let hdr = rw(source,s.material(ma)?.ray.start.to_u32()+62)
+            assert hdr != 0 && hdr == rw(source,s.material(mb)?.ray.start.to_u32()+62)
+            assert rw(source,hdr) == 5 && rw(source,hdr+1) == 3 && rw(source,hdr+2) == 2
+            assert rw(source,hdr+3) == 3 && rw(source,hdr+4) == 36
+            let before = sgl.gpu_mock.Record.dispatches()
+            s.encode_ray_updates(1)?
+            assert sgl.gpu_mock.Record.dispatches()-before == (if i == 2 {0} else {4})
+            if i == 0 || i == 3 {
+                assert s.discard_frame(frame)
+                assert s.instances.gi_edits.since(revision) is .Some(edits) && !edits.is_empty()
+            } else { assert s.finish_frame(frame) }
+        }
+        s.remove_instance(instance)?
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        assert rw(s.models.geometry.source.mirror.bytes,s.material(ma)?.ray.start.to_u32()+62) == 0
+        assert s.finish_frame(frame)
+        s.remove_material(mb)?
+        s.set_procedural_ray_emission(ma,.None)?
+        s.remove_ray_emission_shader(bake)?
+        let external = s.add_shader_texture([2,2,1],[12u8;16])?
+        assert (try s.set_ray_emission(ma,.Some(external.id))) is .Err(.InvalidShaderResource(_))
+        s.remove_shader_resource(external.id)?
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "portable ray coincident centroids fall back to bounded leaves and empty models have no root" {
+    let mat = MaterialId {index:0,generation:1}
+    let meshes = Vec.new<ModelMesh>()
+    let m = triangle_mesh(mat)
+    m.indices.clear()
+    for i in 0..31 { for j in [0u32,0,0] { m.indices.push(j) } }
+    meshes.push(move m)
+    let p = PreparedModel.new(move meshes)?
+    let bytes = Mirror {}
+    let ranges = Ranges {end:1}
+    let span = ranges.tree(p.tree.size(),8192)?
+    let root = RayTree.store(move p.tree,mut bytes,span)
+    let todo = Vec.new<u32>()
+    todo.push(root)
+    let seen = [false;31]
+    while !todo.is_empty() {
+        let at = todo.pop()?
+        if (at & 0x80000000) == 0 {
+            for i in 0..4 {
+                let child = rw(bytes.bytes,at+12+i.to_u32())
+                if child > 0 { todo.push(child) }
+            }
+        } else {
+            let first = at & 0x7fffffff
+            let count = rw(bytes.bytes,first)
+            assert count > 0 && count <= 4
+            for i in 0..count.to_u64() {
+                let tri = rw(bytes.bytes,first+8+i.to_u32()*11).to_u64()
+                assert !seen[tri]
+                seen[tri] = true
+            }
+        }
+    }
+    for present in seen { assert present }
+    let empty = PreparedModel.new([])?
+    assert empty.tree.size() == 0
+}
+
+test "portable ray deformation uses current object streams without binding two snapshots" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let m = triangle_mesh(mat)
+        m.deformation.influences = Vec.filled(3,Influence {joints:[0;4],weights:[1.0,0.0,0.0,0.0]})
+        let delta = MorphDelta {position:[0.0,0.0,1.0],normal:[0.0;3],tangent:[0.0;3]}
+        m.deformation.morph_targets.push(MorphTarget {weight:0,deltas:Vec.filled(3,delta)})
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(move m)
+        let model = s.add_model(PreparedModel.new(move meshes)?)?
+        let id = s.add_instance(InstanceState.new(model),.Moving)?
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        let d = s.instance(id)?.deformation
+        assert d.positions != 0 && d.normals != 0
+        let bytes = s.models.geometry.rays.instances.mirror.bytes
+        let at = rw(bytes,0)+20*id.index
+        assert rw(bytes,at+17) == 0 && rw(bytes,at+19) == 0
+        assert s.finish_frame(frame)
+        Scene.release(move s)
+    }
+}
+
+test "portable ray mandatory table and top level tree take priority over private triangles" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let m = triangle_mesh(mat)
+        for i in 0..4000 { m.indices.push(0); m.indices.push(1); m.indices.push(2) }
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(move m)
+        // Fill the ray binding past the minimum size of unrelated frame buffers.
+        let _ = s.add_model(PreparedModel.new(move meshes)?)?
+        let small = triangle_mesh(mat)
+        small.indices = [0,1,2,0,1,2,0,1,2,0,1,2]
+        let data = Vec.new<ModelMesh>()
+        data.push(move small)
+        let prepared = PreparedModel.new(move data)?
+        let model = s.add_model(PreparedModel.with_ray_displacement(move prepared)?)?
+        let id = s.add_instance(InstanceState.new(model),.Static)?
+        s.set_instance_ray_positions(id,.Some([[0.0,0.0,1.5],[1.0,0.0,1.5],[0.0,1.0,1.5]]))?
+        let trees = s.models.geometry.rays.instances.ranges.end
+        // A four-triangle leaf alone fits, but leaves no room for the table.
+        sgl.gpu_mock.Record.limit(2,((trees+15)/16*16+45)*4)
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        assert s.ray_displacement(id)? == .DeviceLimit
+        assert trace_packed(s,ProbeRay {origin:math.Vec3.new(0.2,0.3,3.0),dir:math.Vec3.NEG_Z}).t == 3.0
+        assert s.finish_frame(frame)
+        Scene.release(move s)
+    }
+}
+
+test "portable ray oversized emission restores authored maps when visibility switches" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let tex = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[9,12,24,255]}))?
+        let a = AssetMaterial.default()
+        a.emissive_texture = .Some(MaterialTexture.new(0))
+        let slots = Vec.new<u32>()
+        let shader = "struct RayEmissionParams { gain:vec4f } fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {return p.gain.rgb;}"
+        for group in [1u32,2] {
+            let v = SurfaceMaterial.authored(a)
+            v.visibility_group = group
+            let mat = s.add_material(a,v,[tex])?
+            slots.push(s.material(mat)?.ray.start.to_u32()+62)
+            let model = s.add_model(prepare_triangle(mat,false)?)?
+            let _ = s.add_instance(InstanceState.new(model),.Static)?
+            mock_program(16,false)
+            let bake = s.add_ray_emission_shader(shader,if group == 1 { [4,4] } else { [512,512] })?
+            s.set_procedural_ray_emission(mat,.Some(bake))?
+        }
+        let authored = rw(s.models.geometry.source.mirror.bytes,slots[0])
+        assert authored != 0
+        s.set_ray_visibility_mask(1)
+        let first = s.begin_frame()
+        s.prepare_frame()?
+        assert rw(s.models.geometry.source.mirror.bytes,slots[0]) != authored
+        assert s.finish_frame(first)
+        s.set_ray_visibility_mask(2)
+        let second = s.begin_frame()
+        s.prepare_frame()?
+        for at in slots { assert rw(s.models.geometry.source.mirror.bytes,at) == authored }
+        s.encode_ray_updates(1)?
+        assert sgl.gpu_mock.Record.dispatches() == 0
+        assert s.finish_frame(second)
+        Scene.release(move s)
+    }
+}
+
+test "portable ray mip offsets address distinct color and data texels and shared BC7 blocks" {
+    let p = PoolBuffer {ranges:Ranges {end:4}}
+    let chain = Rgba8MipChain.new(image.Image {w:2,h:1,pixels:[0,0,0,255,255,255,255,255]})?
+    let span = p.ray_image(.Rgba8Mips(move chain),1024)?
+    let at = span.start.to_u32()
+    let bytes = p.mirror.bytes
+    assert rw(bytes,at+3) == 2 && rw(bytes,at+4) == 8 && rw(bytes,at+5) == 9
+    assert rw(bytes,at+8) == 0xffbcbcbc && rw(bytes,at+9) == 0xff808080
+    let bc = CompressedImage {format:.Bc7,width:4,height:4,levels:[Vec.filled(16,1u8),Vec.filled(16,2u8),Vec.filled(16,3u8)]}
+    let base = p.ray_image(.Compressed(move bc),1024)?.start.to_u32()
+    let packed = p.mirror.bytes
+    assert rw(packed,base+3) == 3 && rw(packed,base+4) == 10 && rw(packed,base+5) == 10
+    assert rw(packed,base+10) == 0x02020202 && rw(packed,base+14) == 0x03030303
+    // 4x4 ETC2 with decoded companion builds 3 mip levels with color/data offsets 22 and 27.
+    let etc = CompressedImage {format:.Etc2Rgba8,width:4,height:4,levels:[Vec.filled(16,0u8)],
+        decoded_level_0:.Some(image.Image {w:4,h:4,pixels:Vec.filled(64,128u8)})}
+    let ebase = p.ray_image(.Compressed(move etc),2048)?.start.to_u32()
+    let epacked = p.mirror.bytes
+    assert rw(epacked,ebase+3) == 3 && rw(epacked,ebase+4) == 22 && rw(epacked,ebase+5) == 27
+}
+
+test "material edit on active displaced ray instance unions displaced bounds into GI edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.authored(a)
+        let mat = s.add_material(a,v,[])?
+        let prepared = prepare_triangle(mat,false)?
+        let model = s.add_model(PreparedModel.with_ray_displacement(move prepared)?)?
+        let inst = s.add_instance(InstanceState.new(model),.Static)?
+        s.set_instance_ray_positions(inst,.Some([[10.0,0.0,0.0],[12.0,0.0,0.0],[10.0,1.0,0.0]]))?
+        let f = s.begin_frame()
+        s.prepare_frame()?
+        assert s.finish_frame(f)
+        let rev = s.instances.gi_edits.revision
+        v.emission = [5.0,0.0,0.0]
+        s.set_material(mat,a,v,[])?
+        let .Some(edits) = s.instances.gi_edits.since(rev) else { assert false; return }
+        assert !edits.is_empty() && edits[0].bounds[1].x >= 12.0
+        Scene.release(move s)
+    }
+}
