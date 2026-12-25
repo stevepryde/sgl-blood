@@ -12,6 +12,7 @@ and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 | [pkg/net](pkg/net/README.md) | Memory, UDP, binary WebSocket and server multiplexing |
 | [pkg/physics](pkg/physics/) | Collision queries, character movement, 3D surfaces and planar vehicle impacts |
 | [pkg/input](pkg/input/README.md) | Controller discovery, input events, held state and rumble |
+| [pkg/font](pkg/font/README.md) | TrueType outlines, Unicode lookup, kerning and antialiased glyph masks |
 | [pkg/audio](pkg/audio/README.md) | Spatial playback, offline stereo rendering, macOS output and Web Audio |
 | [pkg/capture](pkg/capture/) | Offline RGBA8 capture to H.264 MP4 with optional WAV audio |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |

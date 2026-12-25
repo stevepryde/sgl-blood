@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace font
+
+@derive(Copy)
+struct Point { x: f32 = 0.0, y: f32 = 0.0, flags: u8 = 1, last: bool = false }
+struct Glyph { points: Vec<Point>, advance: f32, lsb: f32, bounds: Extents }
+
+fn read_glyphs(loca: [u8], glyf: [u8], hmtx: [u8], kind: u64, count: u64, widths: u64) -> Vec<Glyph> fails { Error } {
+    need(hmtx, 2 * (widths + count))?
+    let offsets: Vec<u64> = []
+    for i in 0..=count {
+        let at = if kind == 0 { 2 * word(loca, 2 * i)? } else { long_word(loca, 4 * i)? }
+        if at > glyf.len || (i > 0 && at < offsets[i-1]) { fail .InvalidGlyph }
+        offsets.push(at)
+    }
+    // Charge every visit, including empty components. Depth alone doesn't
+    // bound a branching graph of references to the same child.
+    let budget = 4194304u64
+    let glyphs = Vec.with_capacity<Glyph>(count)
+    for i in 0..count {
+        let points: Vec<Point> = []
+        let source = decode(glyf, offsets, i, 0, mut points, mut budget)?
+        let advance = word(hmtx, 4 * std.num.min(source, widths - 1))?.to_f32()
+        let bearing = if source < widths { 4 * source + 2 } else { 2 * (widths + source) }
+        let lsb = signed(hmtx, bearing)?.to_f32()
+        // Assemble components in design coordinates before moving the whole
+        // outline to the horizontal origin supplied by the metrics source.
+        if offsets[source] != offsets[source+1] {
+            let shift = lsb - signed(glyf, offsets[source]+2)?.to_f32()
+            for p in mut points { p.x += shift }
+        }
+        let bounds = measure(points)
+        glyphs.push(Glyph { points: move points, advance, lsb, bounds })
+    }
+    move glyphs
+}
+
+fn next_byte(b: [u8], mut pos: u64) -> u8 fails { Error } {
+    need(b, pos + 1)?
+    pos += 1
+    b[pos-1]
+}
+fn next_word(b: [u8], mut pos: u64) -> u64 fails { Error } {
+    let value = word(b, pos)?
+    pos += 2
+    value
+}
+fn factor(b: [u8], mut pos: u64) -> f32 fails { Error } {
+    next_word(b, mut pos)?.to_i16().to_f32() / 16384.0
+}
+fn delta(b: [u8], mut pos: u64, flags: u8, short: u8, same: u8) -> f32 fails { Error } {
+    if flags & short != 0 {
+        let magnitude = next_byte(b, mut pos)?.to_f32()
+        return if flags & same != 0 { magnitude } else { -magnitude }
+    }
+    if flags & same != 0 { 0.0 } else { next_word(b, mut pos)?.to_i16().to_f32() }
+}
+
+fn simple(b: [u8], contours: u64, mut points: Vec<Point>, mut budget: u64) fails { Error } {
+    if contours == 0 && b.len == 10 { return }
+    let base = points.len()
+    let pos = 10u64
+    let count = 0u64
+    for _ in 0..contours {
+        let end = next_word(b, mut pos)?
+        if end < count { fail .InvalidGlyph }
+        count = end + 1
+    }
+    let instructions = next_word(b, mut pos)?
+    pos += instructions
+    need(b, pos)?
+    if count > budget || count + base > 65536 { fail .InvalidGlyph }
+    budget -= count
+    while points.len() < base + count {
+        let flags = next_byte(b, mut pos)?
+        let run = if flags & 8 != 0 { next_byte(b, mut pos)?.to_u64() + 1 } else { 1u64 }
+        if points.len() + run > base + count { fail .InvalidGlyph }
+        for _ in 0..run { points.push(Point { flags }) }
+    }
+    for i in 0..contours { points[base + word(b, 10 + 2*i)?].last = true }
+    let x = 0.0f32
+    let y = 0.0f32
+    for i in base..points.len() {
+        x += delta(b, mut pos, points[i].flags, 2, 16)?
+        points[i].x = x
+    }
+    for i in base..points.len() {
+        y += delta(b, mut pos, points[i].flags, 4, 32)?
+        points[i].y = y
+    }
+}
+
+@derive(Copy)
+struct Matrix { xx: f32 = 1.0, xy: f32 = 0.0, yx: f32 = 0.0, yy: f32 = 1.0 }
+fn Matrix.apply(m: Matrix, x: f32, y: f32) -> (f32, f32) {
+    (m.xx * x + m.yx * y, m.xy * x + m.yy * y)
+}
+fn matrix(b: [u8], mut pos: u64, flags: u64) -> Matrix fails { Error } {
+    let m = Matrix {}
+    match flags & 0xc8 {
+        0 => {},
+        8 => { m.xx = factor(b, mut pos)?; m.yy = m.xx },
+        64 => { m.xx = factor(b, mut pos)?; m.yy = factor(b, mut pos)? },
+        128 => {
+            m.xx = factor(b, mut pos)?
+            m.xy = factor(b, mut pos)?
+            m.yx = factor(b, mut pos)?
+            m.yy = factor(b, mut pos)?
+        },
+        _ => fail .InvalidGlyph,
+    }
+    m
+}
+
+fn decode(data: [u8], offsets: [u64], id: u64, depth: u64, mut points: Vec<Point>, mut budget: u64) -> u64 fails { Error } {
+    if depth > 16 || id + 1 >= offsets.len || budget == 0 { fail .InvalidGlyph }
+    budget -= 1
+    let b = data[offsets[id]..offsets[id+1]]
+    if b.len == 0 { return id }
+    need(b, 10)?
+    let contours = signed(b, 0)?
+    if contours >= 0 {
+        simple(b, contours.to_u64(), mut points, mut budget)?
+        return id
+    }
+    if contours != -1 { fail .InvalidGlyph }
+    let base = points.len()
+    let source = id
+    let pos = 10u64
+    let flags = 32u64
+    let instructions = false
+    while flags & 32 != 0 {
+        flags = next_word(b, mut pos)?
+        instructions = instructions || flags & 256 != 0
+        let child = next_word(b, mut pos)?
+        let wide = flags & 1 != 0
+        let a = if wide { next_word(b, mut pos)? } else { next_byte(b, mut pos)?.to_u64() }
+        let d = if wide { next_word(b, mut pos)? } else { next_byte(b, mut pos)?.to_u64() }
+        let m = matrix(b, mut pos, flags)?
+        let start = points.len()
+        let metrics = decode(data, offsets, child, depth + 1, mut points, mut budget)?
+        if flags & 512 != 0 { source = metrics }
+        let dx = 0.0f32
+        let dy = 0.0f32
+        if flags & 2 != 0 {
+            dx = if wide { a.to_i16().to_f32() } else { a.to_i8().to_f32() }
+            dy = if wide { d.to_i16().to_f32() } else { d.to_i8().to_f32() }
+            if flags & 0x800 != 0 {
+                if flags & 0x1000 != 0 { fail .InvalidGlyph }
+                let scaled = m.apply(dx, dy)
+                dx = scaled.0
+                dy = scaled.1
+            }
+        } else {
+            // Point numbers refer to explicit points, before implied midpoints.
+            if base + a >= start || start + d >= points.len() { fail .InvalidGlyph }
+            let p = points[start+d]
+            let anchor = m.apply(p.x, p.y)
+            dx = points[base+a].x - anchor.0
+            dy = points[base+a].y - anchor.1
+        }
+        for i in start..points.len() {
+            let p = points[i]
+            let q = m.apply(p.x, p.y)
+            points[i].x = q.0 + dx
+            points[i].y = q.1 + dy
+        }
+    }
+    if instructions {
+        let size = next_word(b, mut pos)?
+        need(b, pos + size)?
+    }
+    source
+}

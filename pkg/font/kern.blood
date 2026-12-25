@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace font
+
+struct Kerning {
+    legacy: Vec<u8> = []
+    gpos: Vec<u8> = []
+    pairs: Vec<Pair> = []
+}
+
+struct Pair {
+    lookup: u64, base: u64, coverage: u64, stride: u64, advance: Option<u64>
+    class1: u64 = 0, class2: u64 = 0, columns: u64 = 0
+}
+
+fn read_kerning(bytes: [u8], tables: [Table]) -> Kerning fails { Error } {
+    let k = Kerning {}
+    for t in tables {
+        if t.tag != 0x6b65726e && t.tag != 0x47504f53 { continue }
+        let b = bytes[t.start..t.end]
+        if b.len > 16777216 { fail .MalformedTable }
+        if t.tag == 0x6b65726e {
+            if word(b, 0)? != 0 { continue }
+            let count = word(b, 2)?
+            let at = 4u64
+            for _ in 0..count {
+                let len = word(b, at+2)?
+                let flags = word(b, at+4)?
+                if len < 6 { fail .MalformedTable }
+                need(b, at + len)?
+                if flags & 0xff07 == 1 {
+                    if len < 14 { fail .MalformedTable }
+                    let n = word(b, at+6)?
+                    if 14 + n*6 > len { fail .MalformedTable }
+                    for byte in b[at..at+len] { k.legacy.push(byte) }
+                }
+                at += len
+            }
+        } else {
+            read_lookups(b, mut k.pairs)?
+            if !k.pairs.is_empty() { k.gpos = b.to_vec() }
+        }
+    }
+    move k
+}
+
+fn read_lookups(b: [u8], mut pairs: Vec<Pair>) fails { Error } {
+    if word(b, 0)? != 1 { return }
+    let list = word(b, 8)?
+    if list < 10 { fail .MalformedTable }
+    let count = word(b, list)?
+    let list_end = list + 2 + 2*count
+    need(b, list_end)?
+    let budget = 4194304u64
+    for i in 0..count {
+        let lookup = list + word(b, list + 2 + 2*i)?
+        if lookup < list_end { fail .MalformedTable }
+        let kind = word(b, lookup)?
+        let n = word(b, lookup+4)?
+        let header = lookup + 6 + 2*n
+        if word(b, lookup+2)? & 16 != 0 { header += 2 }
+        need(b, header)?
+        if kind != 2 && kind != 9 { continue }
+        if n > budget { fail .MalformedTable }
+        budget -= n
+        for j in 0..n {
+            let base = lookup + word(b, lookup + 6 + 2*j)?
+            if base < header { fail .MalformedTable }
+            if kind == 9 {
+                if word(b, base)? != 1 { fail .MalformedTable }
+                let target = word(b, base+2)?
+                let offset = long_word(b, base+4)?
+                if offset < 8 { fail .MalformedTable }
+                base += offset
+                need(b, base+2)?
+                if target != 2 { continue }
+            }
+            if pairs.len() >= 16384 { fail .MalformedTable }
+            read_pair(b, base, i, mut pairs, mut budget)?
+        }
+    }
+}
+
+// Coverage and ClassDef share their format 2 range layout. Format 1
+// uses a sorted glyph list for coverage and a dense array for classes.
+fn validate_map(b: [u8], at: u64, classes: u64, mut budget: u64) -> u64 fails { Error } {
+    let kind = word(b, at)?
+    let n = word(b, at+2)?
+    if kind == 1 && classes != 0 { n = word(b, at+4)? }
+    if n > budget { fail .MalformedTable }
+    budget -= n
+    if kind == 1 {
+        if classes == 0 { need(b, at+4+2*n)? }
+        else {
+            for i in 0..n { if word(b, at+6+2*i)? >= classes { fail .MalformedTable } }
+        }
+        return n
+    }
+    if kind != 2 { fail .MalformedTable }
+    let total = 0u64
+    let previous = 0u64
+    for i in 0..n {
+        let pos = at + 4 + 6*i
+        let start = word(b, pos)?
+        let end = word(b, pos+2)?
+        let value = word(b, pos+4)?
+        if start < previous || start > end { fail .MalformedTable }
+        if classes == 0 && value != total { fail .MalformedTable }
+        if classes != 0 && value >= classes { fail .MalformedTable }
+        previous = end + 1
+        total += previous - start
+    }
+    total
+}
+
+fn value_size(format: u64) -> u64 {
+    let bytes = 0u64
+    for i in 0..16 { if format & (1u64 << i) != 0 { bytes += 2 } }
+    bytes
+}
+
+fn read_pair(b: [u8], base: u64, lookup: u64, mut pairs: Vec<Pair>, mut budget: u64) fails { Error } {
+    let kind = word(b, base)?
+    let coverage = base + word(b, base+2)?
+    let first = word(b, base+4)?
+    let second = word(b, base+6)?
+    let stride = value_size(first) + value_size(second)
+    let advance: Option<u64> = if first & 4 != 0 { .Some(value_size(first & 3)) } else { .None }
+    if coverage < base + 10 { fail .MalformedTable }
+    let count = validate_map(b, coverage, 0, mut budget)?
+    let pair = Pair { lookup, base, coverage, stride, advance }
+    if kind == 1 {
+        let n = word(b, base+8)?
+        if n != count || n > budget { fail .MalformedTable }
+        let header = base + 10 + 2*n
+        if coverage < header { fail .MalformedTable }
+        budget -= n
+        for i in 0..n {
+            let set = base + word(b, base + 10 + 2*i)?
+            if set < header { fail .MalformedTable }
+            let size = word(b, set)?
+            need(b, set + 2 + size * (stride + 2))?
+        }
+    } else if kind == 2 {
+        pair.class1 = base + word(b, base+8)?
+        pair.class2 = base + word(b, base+10)?
+        let rows = word(b, base+12)?
+        pair.columns = word(b, base+14)?
+        if rows == 0 || pair.columns == 0 { fail .MalformedTable }
+        let end = base + 16 + rows * pair.columns * stride
+        need(b, end)?
+        if pair.class1 < end || pair.class2 < end || coverage < end { fail .MalformedTable }
+        let _ = validate_map(b, pair.class1, rows, mut budget)?
+        let _ = validate_map(b, pair.class2, pair.columns, mut budget)?
+    } else { fail .MalformedTable }
+    pairs.push(pair)
+}
+
+// Lower bound on a sorted uint16 field in fixed-size records.
+fn lower_bound(b: [u8], at: u64, n: u64, step: u64, key: u64) -> u64 fails { Error } {
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if word(b, at + mid*step)? < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn position(b: [u8], at: u64, id: u64, class: bool) -> u64 fails { Error } {
+    let n = word(b, at+2)?
+    let absent = if class { 0u64 } else { 65536u64 }
+    if word(b, at)? == 1 {
+        if class {
+            if id < n || id - n >= word(b, at+4)? { return 0 }
+            return word(b, at+6+2*(id-n))?
+        }
+        let i = lower_bound(b, at+4, n, 2, id)?
+        if i == n || word(b, at+4+2*i)? != id { return absent }
+        return i
+    }
+    let i = lower_bound(b, at+6, n, 6, id)?
+    if i == n { return absent }
+    let start = word(b, at+4+6*i)?
+    if id < start { return absent }
+    let value = word(b, at+8+6*i)?
+    if class { value } else { value + (id-start) }
+}
+
+fn Pair.lookup_value(p: Pair, b: [u8], left: u64, right: u64) -> Option<i64> fails { Error } {
+    let index = position(b, p.coverage, left, false)?
+    if index == 65536 { return .None }
+    let pos = 0u64
+    if p.columns == 0 {
+        let set = p.base + word(b, p.base + 10 + 2*index)?
+        let n = word(b, set)?
+        let i = lower_bound(b, set+2, n, p.stride+2, right)?
+        let record = set + 2 + i * (p.stride+2)
+        if i == n || word(b, record)? != right { return .None }
+        pos = record + 2
+    } else {
+        let row = position(b, p.class1, left, true)?
+        let col = position(b, p.class2, right, true)?
+        pos = p.base + 16 + (row * p.columns + col) * p.stride
+    }
+    // Even a placement-only match consumes this lookup.
+    let .Some(offset) = p.advance else { return .Some(0) }
+    .Some(signed(b, pos + offset)?.to_i64())
+}
+
+fn adjustment(k: Kerning, left: u64, right: u64) -> i64 fails { Error } {
+    let sum = 0i64
+    let matched = 65536u64
+    for pair in k.pairs {
+        if pair.lookup == matched { continue }
+        if pair.lookup_value(k.gpos, left, right)? is .Some(value) {
+            matched = pair.lookup
+            sum += value
+        }
+    }
+    if matched != 65536 { return sum }
+    let b = k.legacy.view_of()
+    let at = 0u64
+    let key = left * 65536 + right
+    while at < b.len {
+        let lo = 0u64
+        let hi = word(b, at+6)?
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let pos = at + 14 + 6*mid
+            let pair = long_word(b, pos)?
+            if pair == key {
+                if word(b, at+4)? & 8 != 0 { sum = 0 }
+                sum += signed(b, pos+4)?.to_i64()
+                break
+            }
+            if pair < key { lo = mid + 1 } else { hi = mid }
+        }
+        at += word(b, at+2)?
+    }
+    sum
+}

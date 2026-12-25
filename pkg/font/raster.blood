@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace font
+
+fn midpoint(a: Point, b: Point) -> Point {
+    Point { x: (a.x+b.x)*0.5, y: (a.y+b.y)*0.5 }
+}
+
+// Walk the same closed paths for exact extrema and for drawing. A contour
+// with no explicit on-curve point starts halfway across the wraparound gap.
+fn walk(points: [Point], emit: (Point, Option<Point>, Point) -> () from { emit }) {
+    let first = 0u64
+    for i in 0..points.len {
+        if !points[i].last { continue }
+        let lo = first
+        let hi = i + 1
+        let start = points[lo]
+        if start.flags & 1 != 0 { lo += 1 }
+        else if points[i].flags & 1 != 0 { start = points[i]; hi -= 1 }
+        else { start = midpoint(points[i], start) }
+        let current = start
+        let control: Option<Point> = .None
+        for j in lo..hi {
+            let p = points[j]
+            if p.flags & 1 != 0 {
+                emit(current, control, p)
+                current = p
+                control = .None
+            } else {
+                if control is .Some(q) {
+                    let end = midpoint(q, p)
+                    emit(current, control, end)
+                    current = end
+                }
+                control = .Some(p)
+            }
+        }
+        emit(current, control, start)
+        first = i + 1
+    }
+}
+
+fn extremum(a: f32, b: f32, c: f32) -> f32 {
+    if (b <= a && b <= c) || (b >= a && b >= c) {
+        let d = (b - a) + (b - c)
+        if d != 0.0 { return a + (b - a) * ((b - a) / d) }
+    }
+    a
+}
+
+@derive(Copy)
+struct Extents { xmin: f32 = 0.0, ymin: f32 = 0.0, xmax: f32 = 0.0, ymax: f32 = 0.0 }
+
+fn measure(points: [Point]) -> Extents {
+    if points.len == 0 { return Extents {} }
+    let left = std.f32.INFINITY
+    let bottom = std.f32.INFINITY
+    let right = -std.f32.INFINITY
+    let top = -std.f32.INFINITY
+    walk(points) { a, control, c =>
+        let x = a.x
+        let y = a.y
+        if control is .Some(b) {
+            x = extremum(a.x, b.x, c.x)
+            y = extremum(a.y, b.y, c.y)
+        }
+        left = std.num.min(left, std.num.min(x, a.x))
+        right = std.num.max(right, std.num.max(x, a.x))
+        bottom = std.num.min(bottom, std.num.min(y, a.y))
+        top = std.num.max(top, std.num.max(y, a.y))
+    }
+    Extents { xmin: left, ymin: bottom, xmax: right, ymax: top }
+}
+
+const samples: u64 = 16
+
+@derive(Copy)
+struct Edge { first: u64, end: u64, x: f64, y: f64, slope: f64, sign: i32 }
+
+struct Canvas {
+    collect: bool, edges: Vec<Edge> = [], budget: u64 = 134217728
+    limit: u64 = 0, segments: u64 = 0
+}
+
+// Sample at the center of each strip, including only the lower endpoint
+// of an edge so that shared vertices are counted once.
+fn sample_index(y: f64, limit: u64) -> u64 {
+    std.num.clamp(std.f64.ceil(y * samples.to_f64() - 0.5), 0.0, limit.to_f64()).to_u64()
+}
+
+fn Canvas.line(mut canvas: Canvas, a: Point, b: Point) {
+    if a.y == b.y || canvas.budget == 0 { return }
+    let low = if a.y < b.y { a } else { b }
+    let high = if a.y < b.y { b } else { a }
+    let first = sample_index(low.y.to_f64(), canvas.limit)
+    let end = sample_index(high.y.to_f64(), canvas.limit)
+    if end == first { return }
+    if end-first >= canvas.budget || canvas.segments >= 1048576 { canvas.budget = 0; return }
+    canvas.budget -= end-first
+    canvas.segments += 1
+    if !canvas.collect { return }
+    let slope = (high.x.to_f64()-low.x.to_f64()) / (high.y.to_f64()-low.y.to_f64())
+    let sign = if a.y < b.y { 1i32 } else { -1i32 }
+    canvas.edges.push(Edge { first, end, x: low.x.to_f64(), y: low.y.to_f64(), slope, sign })
+}
+
+fn Canvas.quadratic(mut canvas: Canvas, a: Point, b: Point, c: Point, depth: u64) {
+    if canvas.budget == 0 { return }
+    canvas.budget -= 1
+    // Maximum deviation from the linearly parameterized chord is
+    // |(a-b) + (c-b)| / 4, at t = 1/2. Allow 0.0125 px.
+    let dx = (a.x - b.x) + (c.x - b.x)
+    let dy = (a.y - b.y) + (c.y - b.y)
+    if dx*dx + dy*dy <= 0.0025 || depth == 16 { canvas.line(a, c); return }
+    let ab = midpoint(a, b)
+    let bc = midpoint(b, c)
+    let mid = midpoint(ab, bc)
+    canvas.quadratic(a, ab, mid, depth + 1)
+    canvas.quadratic(mid, bc, c, depth + 1)
+}
+
+fn pixel(p: Point, m: Metrics, scale: f32) -> Point {
+    Point { x: p.x * scale - m.xmin.to_f32(), y: m.height.to_f32() + m.ymin.to_f32() - p.y * scale }
+}
+
+fn Canvas.flatten(mut canvas: Canvas, points: [Point], m: Metrics, scale: f32) {
+    canvas.limit = m.height.to_u64() * samples
+    walk(points) { start, control, end =>
+        let a = pixel(start, m, scale)
+        let c = pixel(end, m, scale)
+        if control is .Some(b) { canvas.quadratic(a, pixel(b, m, scale), c, 0) }
+        else { canvas.line(a, c) }
+    }
+}
+
+// Sum continuous X overlap only while the winding number is nonzero.
+fn Canvas.render(mut canvas: Canvas, m: Metrics) -> Vec<u8> {
+    let width = m.width.to_u64()
+    let pixels = Vec.with_capacity<u8>(width * m.height.to_u64())
+    let coverage = Vec.filled(width, 0.0f64)
+    canvas.edges.sort_by { a, b => a.first.cmp(b.first) }
+    let active: Vec<u64> = []
+    let hits: Vec<(f64, i32)> = []
+    let next = 0u64
+    for sample in 0..canvas.limit {
+        while next < canvas.edges.len() && canvas.edges[next].first == sample {
+            active.push(next)
+            next += 1
+        }
+        let y = (sample.to_f64() + 0.5) / samples.to_f64()
+        hits.clear()
+        let kept = 0u64
+        for i in 0..active.len() {
+            let index = active[i]
+            let e = canvas.edges[index]
+            if sample >= e.end { continue }
+            active[kept] = index
+            kept += 1
+            let x = std.num.clamp(e.x + (y-e.y)*e.slope, 0.0, width.to_f64())
+            hits.push((x, e.sign))
+        }
+        active.truncate(kept)
+        hits.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let winding = 0i32
+        let left = 0.0f64
+        for hit in hits {
+            if winding == 0 { left = hit.0 }
+            winding += hit.1
+            if winding != 0 || hit.0 <= left { continue }
+            for col in std.f64.floor(left).to_u64()..std.f64.ceil(hit.0).to_u64() {
+                let x = col.to_f64()
+                coverage[col] += std.num.min(hit.0, x+1.0) - std.num.max(left, x)
+            }
+        }
+        if (sample+1) % samples == 0 {
+            for col in 0..width {
+                pixels.push((coverage[col] * (255.0 / samples.to_f64()) + 0.5).to_u8())
+                coverage[col] = 0.0
+            }
+        }
+    }
+    move pixels
+}
