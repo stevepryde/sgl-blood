@@ -8,7 +8,9 @@ struct AmbientTargets {
 }
 struct BackdropPipeline { layer: Option<SkyLayerId>, targets: Vec<u32>, pipeline: u64, fused: bool }
 pub struct OpaqueStage {
+    priv draws: u64 = 0,
     priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv ao: AmbientTargets = AmbientTargets {},
+    priv previous_ao: Option<(AmbientTargets,StageHistory)> = .None,
     priv hilbert: u64, priv params: u64, priv temporal: u64, history: StageHistory = StageHistory {},
     priv ao_quality: AmbientOcclusionQuality = .Off, priv ao_radius: f32 = 0.0,
     priv next_quality: AmbientOcclusionQuality = .Off, priv next_radius: f32 = 0.0,
@@ -52,6 +54,7 @@ pub fn OpaqueStage.new(gpu: UploadContext) -> OpaqueStage needs { sgl.gpu.Driver
 }
 fn OpaqueStage.resize_ao(mut s: OpaqueStage, gpu: UploadContext, size: [u32;2], work_size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
     if s.ao.size == size && s.ao.work_size == work_size { return }
+    if s.previous_ao.is_some() { fail .InvalidFrame }
     let a = AmbientTargets {size,work_size}
     errdefer a.owned.release()
     let tex = a.owned.image(gpu,std.num.max(16u32,size[0]),std.num.max(16u32,size[1]),1,5,10,12)?
@@ -64,8 +67,9 @@ fn OpaqueStage.resize_ao(mut s: OpaqueStage, gpu: UploadContext, size: [u32;2], 
         a.charts[i] = a.owned.stage_image(gpu,size,1,14)?
     }
     s.programs.forget()
-    s.ao.owned.release()
-    s.ao = move a
+    let old = std.mem.replace(mut s.ao,move a)
+    // Initial scratch can be reused on retry. Only a replacement displaces an owner.
+    if old.pyramid != 0 { s.previous_ao = .Some((move old,s.history)) }
     s.history = StageHistory {}
 }
 pub fn OpaqueStage.ambient_occlusion(mut s: OpaqueStage, scene: Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
@@ -171,16 +175,26 @@ pub fn OpaqueStage.project(mut s: OpaqueStage, gpu: UploadContext, encoder: u64,
     s.programs.bind(d,pass,.WaterCaustics,"resolve",[input_binding(0,1,s.caustics_params),input_binding(1,8,s.flux),output_binding(2,25,5,s.caustics_volume)],KernelOptions {})?
     sgl.gpu.Driver.dispatch(pass,groups,groups,pool.layers)
 }
-pub fn OpaqueStage.settle(mut s: OpaqueStage, finished: bool) {
+pub fn OpaqueStage.settle(mut s: OpaqueStage, finished: bool) needs { sgl.gpu.Driver } {
     if finished && s.history.pending.is_some() {
         s.ao_quality = s.next_quality
         s.ao_radius = s.next_radius
     }
     s.history.settle(finished)
+    if s.previous_ao.take() is .Some(old) {
+        if finished { old.0.owned.release() }
+        else {
+            s.programs.forget()
+            s.ao.owned.release()
+            s.ao = move old.0
+            s.history = old.1
+        }
+    }
 }
 pub fn OpaqueStage.release(mut s: OpaqueStage) needs { sgl.gpu.Driver } {
     s.programs.release()
     s.ao.owned.release()
+    if s.previous_ao.take() is .Some(old) { old.0.owned.release() }
     s.regular.release()
     s.receiver.release()
     s.caustics.release()
@@ -188,6 +202,7 @@ pub fn OpaqueStage.release(mut s: OpaqueStage) needs { sgl.gpu.Driver } {
 }
 
 pub struct OpaqueBindings {
+    timestamp: TimestampPair = TimestampPair {},
     lit: u64, unlit: u64, positions: u64, lighting: u64 = 0, shadows: CameraShadows = .Maps,
     layer: Option<SkyLayerGroup> = .None, receiver: Option<MaterialId> = .None, water_lighting: u64 = 0,
     features: PipelineFeatures = PipelineFeatures {}
@@ -227,15 +242,22 @@ fn opaque_bytes(key: PipelineKey) -> u64 {
     }
     total
 }
+fn fused_fits(t: ViewTargets, tier: BindingTier, limit: u64) -> bool {
+    opaque_bytes(PipelineKey {pass:.Fused,tier,targets:t.options.layout,compact:t.options.compact,deferred_gi:t.options.deferred}) <= limit
+}
 pub fn OpaqueStage.encode(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
     t: ViewTargets, list: GpuDrawList, groups: OpaqueBindings, kind: GeometryPass, phase: DrawPhase) needs { sgl.gpu.Driver } fails { SceneError } {
-    if !(kind is .Depth | .GBuffer | .Fused | .Lighting) || phase == .Paired { fail .InvalidFrame }
     let limit = sgl.gpu.Driver.limit(scene.gpu.device,15)
-    let key = PipelineKey {pass:.Fused,tier:scene.layouts.tier,targets:t.options.layout,compact:t.options.compact,deferred_gi:t.options.deferred}
-    // Depth and fused are the two halves of the same frame. Substitute
-    // G-buffer and lighting together so AO still sees the geometry outputs.
-    let split = kind is .Depth | .Fused && opaque_bytes(key) > limit
-    key.pass = if split { if kind == .Depth { .GBuffer } else { .Lighting } } else { kind }
+    let pass = kind
+    if kind is .Depth | .Fused && !fused_fits(t,scene.layouts.tier,limit) {
+        pass = if kind == .Depth { .GBuffer } else { .Lighting }
+    }
+    s.encode_pass(scene,encoder,mut pipelines,t,list,groups,pass,phase,limit)?
+}
+fn OpaqueStage.encode_pass(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    t: ViewTargets, list: GpuDrawList, groups: OpaqueBindings, kind: GeometryPass, phase: DrawPhase, limit: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !(kind is .Depth | .GBuffer | .Fused | .Lighting) || phase == .Paired { fail .InvalidFrame }
+    let key = PipelineKey {pass:kind,tier:scene.layouts.tier,targets:t.options.layout,compact:t.options.compact,deferred_gi:t.options.deferred}
     let separate = false
     if key.pass is .GBuffer | .Lighting && opaque_bytes(key) > limit {
         if key.pass != .GBuffer || !key.targets.anisotropy { fail .DeviceLimit }
@@ -251,9 +273,16 @@ pub fn OpaqueStage.encode(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pi
 }
 fn OpaqueStage.render(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
     t: ViewTargets, list: GpuDrawList, groups: OpaqueBindings, key: PipelineKey, phase: DrawPhase) needs { sgl.gpu.Driver } fails { SceneError } {
-    let kind = key.pass
+    let ink = key.pass.outline()
+    let kind: GeometryPass = match key.pass {
+        .Outline => .GBuffer
+        .OutlineColor => .Lighting
+        .OutlineFused => .Fused
+        .OutlineAnisotropy => .Anisotropy
+        _ => key.pass
+    }
     let lit = kind is .Lighting | .Fused
-    let read_only = lit || kind == .Anisotropy
+    let read_only = key.state()[5] == 0
     let layout = key.targets
     let views = Vec.new<u64>()
     if kind is .GBuffer | .Fused {
@@ -271,18 +300,25 @@ fn OpaqueStage.render(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pipeli
     }
     if kind == .Anisotropy || (layout.anisotropy && kind is .GBuffer | .Fused) { views.push(t.anisotropy.view_id) }
     let ops = Vec.new<u32>()
-    for i in 0..views.len() { ops.push(flag(phase == .Late || (kind == .Lighting && i == 2),1)); ops.push(1) }
+    for i in 0..views.len() { ops.push(flag(ink || phase == .Late || (kind == .Lighting && i == 2),1)); ops.push(1) }
     let clears = [0.0f32;32]
-    let depth = [flag(read_only || phase == .Late,1),1,flag(read_only,1)]
-    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views,[],ops,clears[0..views.len()*4],t.depth.view_id,depth,0.0,0,0,std.u32.MAX,std.u32.MAX)
+    let depth = [flag(ink || read_only || phase == .Late,1),1,flag(read_only,1)]
+    let time = if ink || kind == .Anisotropy { TimestampPair {} } else { groups.timestamp }
+    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views,[],ops,clears[0..views.len()*4],t.depth.view_id,depth,0.0,0,time.query,time.start,time.end)
     if pass == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.end(pass)
     let binder = Binder.new(pass)
+    if ink {
+        draw_ink(scene,mut pipelines,mut binder,list,key,groups.lit)?
+        s.draws += binder.indirect_draws
+        return
+    }
     let draws = RasterDraws {pass:kind,frame:groups.lit,positions:groups.positions,targets:layout,
         receiver:if lit {groups.receiver} else {.None},water_lighting:groups.water_lighting,features:groups.features,
         compact:t.options.compact,deferred:t.options.deferred,shadows:if lit {groups.shadows} else {.Maps},lighting:if lit {groups.lighting} else {0}}
     draws.draw(scene,mut pipelines,mut binder,list,phase)?
     if read_only && list.late && phase == .Early { draws.draw(scene,mut pipelines,mut binder,list,.Late)? }
+    s.draws += binder.indirect_draws
     if lit {
         sgl.gpu.Driver.set_pipeline(pass,s.background(scene,key,groups.layer)?)
         sgl.gpu.Driver.set_group(pass,0,groups.unlit)
@@ -324,4 +360,45 @@ pub fn OpaqueStage.lighting(mut s: OpaqueStage, device: u64, mode: CameraShadows
     let group = s.regular.get(device,layout,words)?
     s.mode = mode
     group
+}
+
+// Replay the camera's indirect sets after AO. Keep the prepass ordering
+// and preserve pixels outside the expanded material silhouettes.
+fn OpaqueStage.ink(mut s: OpaqueStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
+    t: ViewTargets, list: GpuDrawList, groups: OpaqueBindings) needs { sgl.gpu.Driver } fails { SceneError } {
+    let limit = sgl.gpu.Driver.limit(scene.gpu.device,15)
+    let key = PipelineKey {pass:.OutlineFused,tier:scene.layouts.tier,targets:t.options.layout,
+        compact:t.options.compact,deferred_gi:t.options.deferred}
+    if opaque_bytes(key) <= limit { s.render(scene,encoder,mut pipelines,t,list,groups,key,.Early)?; return }
+    key.pass = .Outline
+    let separate = opaque_bytes(key) > limit
+    if separate { key.targets.anisotropy = false }
+    s.render(scene,encoder,mut pipelines,t,list,groups,key,.Early)?
+    if separate {
+        key.pass = .OutlineAnisotropy
+        s.render(scene,encoder,mut pipelines,t,list,groups,key,.Early)?
+    }
+    key.pass = .OutlineColor
+    key.targets = t.options.layout
+    s.render(scene,encoder,mut pipelines,t,list,groups,key,.Early)?
+}
+fn draw_ink(scene: Scene, mut pipelines: GeometryPipelines, mut binder: Binder, list: GpuDrawList,
+    key: PipelineKey, lit: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let gpu = scene.gpu
+    let temp = Handles {}
+    defer temp.release()
+    let layout = temp.keep(sgl.gpu.LAYOUT,outline_layout(gpu.device))?
+    let bindings = Vec.new<DrawBinding>()
+    for set in list.sets {
+        let material = scene.material(set.key.material)?
+        let .Some(ink) = material.values.outline else { bindings.push(DrawBinding {pipeline:0}); continue }
+        let data = OutlineInk {color:ink.color,width:ink.width,limits:[ink.min_pixels,ink.max_pixels]}
+        let params = temp.buffer(gpu,data.pack_bytes(),64)?
+        let group = temp.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,layout,
+            [20,1,scene.models.geometry.outlines.buffer,0,0,21,1,params,0,0]))?
+        let draw = RasterDraws {pass:key.pass,frame:lit,lighting:group,targets:key.targets,compact:key.compact,deferred:key.deferred_gi}
+        bindings.push(draw.binding(scene,mut pipelines,set.key,0)?)
+    }
+    list.draw(mut binder,.Early,bindings)?
+    if list.late { list.draw(mut binder,.Late,bindings)? }
 }

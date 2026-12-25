@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn ViewFrame.resolve(mut f: ViewFrame, r: Renderer, s: Scene, settings: Settings) -> EffectiveConfig needs { sgl.gpu.Driver } {
+    f.view.settle_stale()
+    let caps = ViewCapabilities {fsr:r.capabilities.fsr && f.view.aa.fsr_available(),capture:f.sample.is_some()}
+    let effective = EffectiveConfig.for_scene(settings,f.input,s,caps)
+    f.view.requested = ViewSizes.resolve(f.view.sizes.output,settings,f.view.scale,effective.fsr)
+    if !r.planning {
+        // Latch cuts before simulation or GI can fail, including skipped views.
+        f.view.retry_cut = f.view.retry_cut || f.input.camera_cut || f.view.last.is_none() ||
+            f.view.last != s.last_finished() || f.view.requested != f.view.sizes
+    }
+    move effective
+}
+fn ViewFrame.encode(mut f: ViewFrame, mut r: Renderer, s: Scene, encoder: u64, settings: Settings,
+    output: PostOutput, gi: SceneLight) needs { sgl.gpu.Driver } fails { SceneError } {
+    let input = f.input.clone()
+    let sizes = f.view.requested
+    let in_water = camera_water(s,input.camera,sizes.render)?.is_some()
+    let departure = f.view.committed_wet && !in_water
+    f.view.pending_wet = in_water
+    if !r.planning && departure { f.view.retry_cut = true }
+    input.camera_cut = input.camera_cut || f.view.retry_cut || departure || (r.planning && sizes != f.view.sizes)
+    let caps = ViewCapabilities {fsr:r.capabilities.fsr && f.view.aa.fsr_available(),capture:f.sample.is_some()}
+    let e = EffectiveConfig.for_scene(settings,input,s,caps)
+    let preview = f.view.history.begin(input,Jitter {},s.render_origin(),0.0)
+    let jitter = f.view.aa.prepare(s.gpu,sizes,e.temporal_mode(),preview)?
+    sizes.render = f.view.aa.render_size()
+    if e.fsr && !f.view.aa.fsr_available() { e.fsr = false; e.taa = true; e.antialiasing = .Taa }
+    f.view.requested = sizes
+    let frame = FrameContext.prepare(mut f.view.history,input,move e,sizes.render,sizes.output,s.render_origin(),jitter,0.0,s.light_grid(),gi.uniform.clone())
+    f.view.effect.prepare(s,input.hdr_effect)?
+    let pictures = f.view.pictures(mut r,s,encoder,input,settings,gi)?
+    f.timing.names.clear()
+    let diagnostics = settings.diagnostics
+    diagnostics.frame_probe = diagnostics.frame_probe && f.probe_buffer != 0
+    let drawn = f.view.raster.draw(mut r,s,encoder,mut f.timing,input,frame,sizes,gi,diagnostics,.None,[0.0;4])?
+    f.view.present(mut r,s,encoder,input,frame,drawn,output,settings.diagnostics,f.sample,f.probe_buffer,f.ray_buffer,pictures)?
+}
+fn View.present(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, frame: FrameContext, drawn: DrawnScene,
+    output: PostOutput, diagnostics: Diagnostics, sample: Option<CaptureSample>, probe_buffer: u64, ray_buffer: u64,
+    pictures: [PlanarPicture]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let gpu = s.gpu
+    let t = v.raster.targets
+    let views = v.raster.views
+    let e = frame.effective
+    let receivers = drawn.receivers
+    let probing = diagnostics.frame_probe && probe_buffer != 0
+    let probe: Option<FrameProbeStage> = if probing { v.raster.probe.take() } else { Option.None }
+    defer { if probing { v.raster.probe = move probe } }
+    let options = ReflectionOptions {receivers,visibility:drawn.visibility,ray_lit:drawn.lit,observe:diagnostics.ray_tracing && ray_buffer != 0,
+        capture_light:diagnostics.capture_dynamic_gi_light}
+    if sample is .Some(x) { options.capture_seed = .Some(x.seed) }
+    let covered = v.reflections.mark(s,encoder,frame,views,mut r.pipelines,drawn.lit,t,pictures,options)?
+    if e.screen_space != .Off && e.reflection_method == .Crystal {
+        if v.crystal.is_none() { v.crystal = .Some(PostFx.new(gpu,false)?) }
+        if v.crystal.take() is .Some(fx) {
+            defer v.crystal = .Some(move fx)
+            let _ = fx.prepare(t.sizes.render,frame.history.frames,frame.history.valid)
+            fx.begin(encoder,t,frame.history,receivers,.Some(covered))?
+        }
+    }
+    let fixed = v.exposure.prepare_fixed(gpu,input.exposure)
+    v.reflections.complete(s,encoder,frame,input,t,drawn.bindings,options)?
+    let transparent = TransparentOptions {receivers,volumes:drawn.volumes,exposure:fixed.view_id}
+    for picture in pictures { transparent.reflectors.push(picture.reflector) }
+    if v.reflections.incident() is .Some(incident) {
+        transparent.incident = incident
+        let _ = v.raster.transparent.encode(s,encoder,mut r.pipelines,frame,input,views,t,drawn.bindings,transparent)?
+        transparent.incident = 0
+    }
+    let resolved = v.reflections.resolve(s,encoder,frame,input,t,drawn.bindings,mut v.crystal,pictures,covered)?
+    if options.observe { v.reflections.observation.copy_totals(encoder,ray_buffer,0) }
+    transparent.reflections = resolved.unwrap_or(0)
+    if probe.take() is .Some(p) {
+        defer probe = .Some(move p)
+        if resolved is .Some(id) { p.observe(gpu,encoder,.SssrFiltered,ViewTarget {view_id:id,size:t.sizes.render},.None)? }
+        p.observe(gpu,encoder,.SssrComposed,t.composite,.Some(t.color.view_id))?
+    }
+    let water = v.raster.transparent.encode(s,encoder,mut r.pipelines,frame,input,views,t,drawn.bindings,transparent)?
+    v.raster.transparent.encode_heat(s,encoder,frame,t,t.composite,water)?
+    if probe.take() is .Some(p) { defer probe = .Some(move p); p.observe(gpu,encoder,.AtmosphereEffects,t.composite,.None)? }
+    let hdr = t.composite
+    v.hdr = .None
+    if sample is .Some(x) {
+        let .Some(sum) = v.accumulation.encode(gpu,encoder,hdr,x)? else { return }
+        hdr = sum
+        v.hdr = .Some(sum)
+    }
+    let ms = input.frame_time_ms
+    let exposure = v.exposure.encode(gpu,encoder,hdr,input.exposure,ms,frame.history.valid)?.view_id
+    if sample.is_none() {
+        let flags = v.aa.responsive(s,input,frame.uniform,false)
+        hdr = v.aa.encode(encoder,t,frame.history,receivers,flags,ms,exposure)?
+    }
+    hdr = v.effect.encode(gpu,encoder,t,hdr,receivers,exposure,frame.history.camera,frame.uniform.primary_sun)?
+    hdr = v.dof.encode(gpu,encoder,hdr,t.depth,input.camera.lens().w_axis.z,e.depth_of_field)?
+    hdr = v.blur.encode(gpu,encoder,hdr,t.depth,t.motion.view_id,frame.history,e.motion_blur)?
+    let presentation = Presentation.resolve(e,t.sizes,v.aa.active.mode,probing || diagnostics.capture_tone_target)
+    let tone = v.post.encode(gpu,encoder,hdr,exposure,input,presentation,output)?
+    v.outline.encode(s,encoder,mut r.pipelines,views,frame.view.uniform,input.outline,t.depth,output)?
+    if probe.take() is .Some(p) {
+        defer probe = .Some(move p)
+        p.observe(gpu,encoder,.ToneMapped,tone,.None)?
+        p.finish(encoder,probe_buffer)
+    }
+    v.stats = FrameStats {counters:v.raster.counters(),order:v.stats.order,history_valid:frame.history.valid,frames:frame.history.frames,
+        antialiasing:if presentation.smaa.is_some() {.Smaa} else {v.aa.active.mode},cascades:views.cascades.len(),pipelines:r.pipelines.count()}
+}

@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct RasterStages {
+    targets: ViewTargets = ViewTargets {}, views: FrameViews = FrameViews {}, bindings: ViewBindings = ViewBindings {},
+    cull: CullStage = CullStage {}, fog: FogStage = FogStage {}, transparent: TransparentStage = TransparentStage {},
+    lights: LightCullingStage, sky: SkyStage, opaque: OpaqueStage, shadows: ShadowsStage,
+    depth_started: bool = false, resized: Option<(ViewTargets,TargetBatch)> = .None, previous_shadows: Option<ShadowsStage> = .None,
+    probe: Option<FrameProbeStage> = .None, sky_prepared: bool = false, layer: Option<SkyBindings> = .None
+}
+fn RasterStages.new(gpu: UploadContext, settings: Settings) -> RasterStages needs { sgl.gpu.Driver } fails { SceneError } {
+    let cascade = std.num.min(settings.shadow_quality.resolve(settings.preset).cascade_size(),sgl.gpu.Driver.limit(gpu.device,0).to_u32()/2)
+    let lights = LightCullingStage.new(gpu)?
+    errdefer lights.release()
+    let sky = SkyStage.new(gpu)?
+    errdefer sky.release()
+    let opaque = OpaqueStage.new(gpu)?
+    errdefer opaque.release()
+    let shadows = ShadowsStage.new(gpu,cascade,2*cascade)?
+    RasterStages {lights:move lights,sky:move sky,opaque:move opaque,shadows:move shadows}
+}
+fn RasterStages.settle(mut a: RasterStages, submitted: bool) needs { sgl.gpu.Driver } {
+    a.sky_prepared = false
+    if a.probe.take() is .Some(p) { p.settle(submitted); a.probe = .Some(move p) }
+    a.cull.settle(submitted)
+    a.fog.settle(submitted)
+    a.transparent.settle(submitted)
+    a.lights.settle(submitted)
+    a.sky.settle(submitted)
+    a.opaque.settle(submitted)
+    a.shadows.settle(submitted)
+    if a.previous_shadows.take() is .Some(old) {
+        if submitted { old.release() }
+        else { a.shadows.release(); a.shadows = move old }
+    }
+    if a.resized.take() is .Some(change) {
+        if submitted { change.1.finish() }
+        else {
+            change.1.made.release()
+            a.targets = move change.0
+        }
+    } else if !submitted && a.depth_started {
+        // Undo the depth exchange so a retry sees the same submitted pair.
+        a.targets.swap_depth()
+        a.targets.finish_depth()
+    }
+    a.depth_started = false
+}
+fn RasterStages.release(mut a: RasterStages) needs { sgl.gpu.Driver } {
+    if a.resized.take() is .Some(change) { change.1.finish() }
+    if a.previous_shadows.take() is .Some(old) { old.release() }
+    if a.probe.take() is .Some(p) { p.release() }
+    a.bindings.release()
+    if a.layer.take() is .Some(layer) { layer.release() }
+    a.views.release()
+    a.targets.release()
+    a.cull.release()
+    a.fog.release()
+    a.transparent.release()
+    a.lights.release()
+    a.sky.release()
+    a.opaque.release()
+    a.shadows.release()
+}
+
+fn RasterStages.prepare_sky(mut a: RasterStages, s: Scene, encoder: u64, input: FrameInput,
+    uniform: FrameUniform) needs { sgl.gpu.Driver } fails { SceneError } {
+    if a.sky_prepared { return }
+    let gpu = s.gpu
+    let layer: Option<SkyLayerGroup> = .None
+    if a.layer.take() is .Some(old) { old.release() }
+    if input.environment is .Sky(sky) {
+        if sky.layer is .Some(custom) {
+            let b = SkyBindings.new(s,custom.id)?
+            errdefer b.release()
+            b.upload(gpu.queue,custom,uniform)?
+            layer = .Some(b.bindings())
+            a.layer = .Some(move b)
+        }
+        a.sky.encode(s,encoder,sky,input,layer)?
+    }
+    a.sky_prepared = true
+}
+struct DrawnScene { bindings: FrameBindings, lit: u64, receivers: bool, volumes: bool, visibility: u64 }
+fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u64, mut timing: GpuTiming, input: FrameInput,
+    frame: FrameContext, sizes: ViewSizes, light: SceneLight, diagnostics: Diagnostics,
+    exclude: Option<PlanarReflectorId>, plane: [f32;4]) -> DrawnScene needs { sgl.gpu.Driver } fails { SceneError } {
+    let gpu = s.gpu
+    let d = gpu.device
+    let e = frame.effective
+    let counts = s.materials.counts
+    let layout = GBufferTargets {coated:counts.coated > 0,anisotropy:counts.anisotropic > 0,
+        source_id:e.world_space != .Off || diagnostics.frame_probe || diagnostics.capture_source_id}
+    let options = TargetOptions {layout,deferred:e.deferred_gi,masks:e.taa || e.fsr,surface:counts.receivers > 0 || e.water,
+        volume:e.volume_paths,water:e.water}
+    a.opaque.draws = 0
+    a.cull.dispatches = 0
+    if a.targets.sizes != sizes || a.targets.options != options {
+        let previous = a.targets.clone()
+        let batch = a.targets.stage_resize(gpu,sizes,options)?
+        a.resized = .Some((move previous,move batch))
+    }
+    a.depth_started = a.targets.finished && a.targets.options.history
+    a.targets.begin_depth()
+    a.views.prepare(s,input,frame,exclude)?
+    a.fog.prepare(gpu,frame,input)?
+    if a.shadows.edge != e.atlas_size {
+        let replacement = ShadowsStage.new(gpu,e.cascade_size,e.atlas_size)?
+        a.previous_shadows = .Some(std.mem.replace(mut a.shadows,move replacement))
+    }
+    if input.environment is .Sky(_) { a.prepare_sky(s,encoder,input,frame.uniform)? }
+    let views = a.views
+    let t = a.targets
+    for slot in views.cascades { a.cull.encode(s,encoder,slot.list,CullOcclusion {},.Early,false)? }
+    a.shadows.encode(s,encoder,views,mut r.pipelines)?
+    a.shadows.local(s,encoder,views.frame.buffer,mut r.pipelines,input.visibility_mask,input.camera.eye)?
+    let lighting = ViewLighting {fog:a.fog.volume(),atlas:a.shadows.atlas,local_shadows:a.shadows.records.buffer,
+        directional:a.shadows.directional,gi:light.atlas,neutral_grid:r.neutral}
+    let layer: Option<SkyLayerGroup> = .None
+    let aerial = 0u64
+    if input.environment is .Sky(_) {
+        if a.layer is .Some(b) { layer = .Some(b.bindings()) }
+        lighting.sky = .Some((a.sky.sky_view,a.sky.environment))
+        aerial = a.sky.aerial
+        a.sky.copy_axes(encoder,views)
+    }
+    let bindings = FrameBindings.for_view(s,views,input.environment,lighting)
+    let lit = a.bindings.frame(d,s.layouts,s.samplers,bindings,true,0)?
+    if input.environment is .Map(_) {
+        if !a.sky_prepared { a.sky.map_axes(s,encoder,lit)? }
+        a.sky.copy_axes(encoder,views)
+    }
+    let unlit = a.bindings.frame(d,s.layouts,s.samplers,bindings,false,0)?
+    let positions = a.bindings.caster_group(d,s.layouts,s.models.geometry.positions.mirror.buffer)?
+    let disable = diagnostics.disable
+    let features = PipelineFeatures {normal_maps:!disable.normal_maps,bump_maps:!disable.bump_maps,
+        instance_emission:!disable.instance_emission,local_lights:e.local_lights,soft_shadows:e.shadow_filter == .Soft}
+    let groups = OpaqueBindings {lit,unlit,positions,layer,features}
+    let list = views.camera.list
+    let occlusion = CullOcclusion {previous:matrix_columns(frame.history.previous),current:matrix_columns(frame.history.stable),
+        flags:flag(e.occlusion_culling && frame.history.valid,1)}
+    a.cull.timestamp = timing.reserve("Cull")
+    a.cull.encode(s,encoder,list,occlusion,.Early,counts.outlined > 0)?
+    let limit = r.capabilities.attachment_bytes
+    let fused = e.fused && fused_fits(t,s.layouts.tier,limit)
+    if !fused { a.lights.encode(s,encoder,views.camera.uniform.buffer,views.clusters,.None)? }
+    let first: GeometryPass = if fused { .Depth } else { .GBuffer }
+    groups.timestamp = timing.reserve("Geometry")
+    a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,first,.Early,limit)?
+    if list.late {
+        a.cull.build_depth(s,encoder,t.depth)?
+        a.cull.timestamp = timing.reserve("Cull")
+        groups.timestamp = timing.reserve("Geometry")
+        a.cull.encode(s,encoder,list,occlusion,.Late,counts.outlined > 0)?
+        a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,first,.Late,limit)?
+    }
+    if e.occlusion_culling { a.cull.build_depth(s,encoder,t.depth)? }
+    a.lights.encode(s,encoder,views.camera.uniform.buffer,views.clusters,.Some(t.depth.view_id))?
+    let mask = 0u64
+    if frame.shadow.light is .Some(i) && e.contact_shadows != .Off {
+        let direction = vec3(frame.uniform.directional_lights[i].direction_to_light)
+        mask = a.shadows.contact(gpu,encoder,t.depth,frame.view.view_projection().mul_vec4(direction.extend(0.0)),e.contact_shadows)?
+        if mask != 0 { groups.shadows = .ContactMask; groups.lighting = a.opaque.lighting(d,.ContactMask,mask,0)? }
+    }
+    groups.receiver = a.opaque.project_water(s,encoder,frame,e.water_caustics)?
+    if groups.receiver.is_some() { groups.water_lighting = a.opaque.lighting(d,if mask == 0 {.WaterMaps} else {.WaterContactMask},mask,0)? }
+    let second: GeometryPass = if fused { .Fused } else { .Lighting }
+    groups.timestamp = timing.reserve("Lighting")
+    a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,second,.Early,limit)?
+    let visibility = if e.ambient_occlusion != .Off { a.opaque.ambient_occlusion(s,encoder,frame,t,e.ambient_occlusion,input.ambient_occlusion_radius)? } else { 0u64 }
+    if counts.outlined > 0 { a.opaque.ink(s,encoder,mut r.pipelines,t,list,groups)? }
+    a.fog.encode(s,encoder,frame,input,lit,t.depth.view_id,aerial,plane)?
+    if diagnostics.frame_probe {
+        if a.probe.is_none() { a.probe = .Some(FrameProbeStage.new(d)?) }
+        if a.probe.take() is .Some(p) {
+            defer a.probe = .Some(move p)
+            p.begin(encoder)
+            p.observe(gpu,encoder,.LitScene,t.color,.None)?
+            p.coverage(d,encoder,t.depth,t.source_id.view_id)?
+        }
+    }
+    let _ = a.transparent.encode_sprite_depth(s,encoder,input,views,t,unlit)?
+    let receivers = TransparentStage.encode_receivers(s,encoder,mut r.pipelines,frame,views,t,lit)?
+    let volumes = a.transparent.encode_volumes(s,encoder,mut r.pipelines,frame,views,t,lit)?
+    DrawnScene {bindings:move bindings,lit,receivers,volumes,visibility}
+}

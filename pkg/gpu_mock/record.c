@@ -19,12 +19,13 @@ typedef struct {
     uint64_t depth, resolve, query;
     uint32_t start, end, read_only, stencil_clear;
     float depth_clear;
+    uint32_t depth_load, dispatches;
 } Pass3D;
 typedef struct {
     uint32_t blend, mask, first, count, instances, clip[4];
     uint64_t indirect, offset;
     uint32_t indexed, stencil;
-    uint64_t pipeline, instances_buffer, positions, position_offset, position_bytes, indices, index_offset, index_bytes;
+    uint64_t pipeline, instances_buffer, positions, position_offset, position_bytes, indices, index_offset, index_bytes, frame_group;
 } Draw;
 typedef struct {
     uint32_t kind, refs, width, height, format, blend, mask, usage, cull;
@@ -41,6 +42,7 @@ typedef struct {
     uint64_t pipeline, group, indirect, offset, query;
     uint32_t start, end, x, y, z;
     uint64_t group1, group2, group3;
+    uint32_t copies;
 } Dispatch;
 typedef struct {
     uint64_t src, dst;
@@ -260,7 +262,11 @@ void sgl_set_group_dynamic(uint64_t pass, uint32_t slot, uint64_t group, const u
     logbook.offset_count = (uint32_t)count;
     if (count) memcpy(logbook.offsets, offsets, count * sizeof *offsets);
 }
-void sgl_set_group(uint64_t pass, uint32_t slot, uint64_t group) { live(group, 7); logbook.groups[logbook.passes-1] = group; }
+void sgl_set_group(uint64_t pass, uint32_t slot, uint64_t group) {
+    live(group, 7);
+    logbook.groups[logbook.passes-1] = group;
+    if (slot == 0) logbook.current.frame_group = group;
+}
 void sgl_vertex(uint64_t pass, uint32_t slot, uint64_t buffer) { live(buffer, 1); }
 void sgl_set_viewport(uint64_t pass, float x, float y, float w, float h, float min, float max) {
     memcpy(logbook.pass[logbook.passes-1].viewport, (float[]){x,y,w,h}, 4*sizeof(float));
@@ -288,12 +294,19 @@ uint32_t record_copies(void) { return logbook.copies; }
 void record_copy_region(uint32_t i, CopyRegion *out) { assert(i < logbook.copies); *out = logbook.copy[i]; }
 uint32_t record_clears(void) { return logbook.clears; }
 void record_clear(uint32_t i, Clear *out) { assert(i < logbook.clears); *out = logbook.clear[i]; }
-uint64_t record_bound(uint64_t id, uint32_t i) {
-    Resource *grp = live(id, 7);
+// Recorded commands retain their binding identities after the caller drops
+// its references. IDs are unique until the next recorder reset.
+uint64_t record_recorded_binding(uint64_t id, uint32_t i) {
+    assert(id && id <= logbook.created && logbook.objects[id].kind == 7);
+    Resource *grp = &logbook.objects[id];
     for (uint32_t k = 0; k < grp->entry_count; ++k) {
         if (grp->binding_nums[k] == i) return grp->bindings[k];
     }
     return 0;
+}
+uint64_t record_bound(uint64_t id, uint32_t i) {
+    live(id, 7);
+    return record_recorded_binding(id, i);
 }
 uint32_t record_view_dimension(uint64_t id) { return live(id,3)->dimension; }
 uint32_t record_view_layers(uint64_t id) { return live(id,3)->layers; }
@@ -368,6 +381,7 @@ void sgl_dispatch(uint64_t pass, uint32_t x, uint32_t y, uint32_t z) {
     assert(logbook.dispatches < 256 && logbook.compute.pipeline);
     Dispatch d = logbook.compute;
     d.x = x; d.y = y; d.z = z;
+    d.copies = logbook.copies;
     logbook.dispatch[logbook.dispatches++] = d;
 }
 void sgl_dispatch_indirect(uint64_t pass, uint64_t buffer, uint64_t offset) {
@@ -583,6 +597,8 @@ uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t vie
         if (resolves_len) extra->resolve = resolves[0];
     }
     extra->depth = depth_view;
+    extra->depth_load = depth_view ? depth_ops[0] : 0;
+    extra->dispatches = logbook.dispatches;
     extra->read_only = depth_view ? depth_ops[2] : 0;
     extra->stencil_clear = stencil_clear;
     extra->depth_clear = depth_clear;

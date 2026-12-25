@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Encode after render and before submission. Each face owns its uniforms
+// until the pass has been recorded. WebGPU retains encoded resources.
+fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    probe: LiveSpecularProbe, target: CaptureTargets, live: bool, first: u32, end: u32) needs { sgl.gpu.Driver } fails { SceneError } {
+    if first == end { return }
+    let gpu = s.gpu
+    let d = gpu.device
+    let mask = input.visibility_mask
+    let face_mask = if live { mask & (std.u32.MAX ^ probe.hidden_groups) } else { mask }
+    let casters = if live { Casters.All } else { Casters.Static }
+    let cascade = std.num.min(settings.shadow_quality.resolve(settings.preset).cascade_size(),r.capabilities.max_texture/2)
+    let shadows = ShadowsStage.new(gpu,cascade,cascade*2)?
+    defer shadows.release()
+    let shadow = FrameShadow.capture(input,probe.center,cascade,s.render_origin())
+    let gi = r.capture_light()
+    let uniform = frame_uniform(input,probe.center,shadow,.None,s.light_grid(),gi.uniform)
+    let resources = Handles {}
+    defer resources.release()
+    let frame = resources.buffer(gpu,uniform.pack_bytes(),64)?
+    let groups = ViewBindings.new()
+    defer groups.release()
+    for i in 0..shadow.cascades.list.len() {
+        let view = ViewData.shadow_cascade(view_matrix(shadow.cascades.list[i].clip_from_world))
+        let camera = resources.buffer(gpu,view.uniform.pack_bytes(),64)?
+        let group = groups.shadow_group(d,s.layouts,camera,frame,0,0)?
+        let pass = shadow_pass(encoder,shadows.layers[i])?
+        defer sgl.gpu.Driver.end(pass)
+        r.draw_capture(s,pass,view,mask,casters,.CaptureShadow,.CaptureShadow,group)?
+    }
+    shadows.local_casters(s,encoder,frame,mut r.pipelines,mask,probe.center,live)?
+    let lighting = ViewLighting {fog:r.neutral,atlas:shadows.atlas,local_shadows:shadows.records.buffer,
+        directional:shadows.directional,gi:gi.atlas,neutral_grid:r.neutral}
+    let sky = SkyStage.new(gpu)?
+    defer sky.release()
+    let layer: Option<SkyLayerGroup> = .None
+    let custom: Option<SkyBindings> = .None
+    defer { if custom.take() is .Some(b) { b.release() } }
+    let source = compose([.Backdrop])
+    let layouts = [s.layouts.unlit].to_vec()
+    if input.environment is .Sky(env) {
+        if env.layer is .Some(l) {
+            let b = SkyBindings.new(s,l.id)?
+            errdefer b.release()
+            b.upload(gpu.queue,l,uniform)?
+            layer = .Some(b.bindings())
+            layouts.push(b.bindings().layout)
+            source = sky_layer_program(.Backdrop,s.sky.get_view(l.id)?.validated.source)
+            custom = .Some(move b)
+        }
+        sky.encode(s,encoder,env,input,layer)?
+        lighting.sky = .Some((sky.sky_view,sky.environment))
+    }
+    let shader = resources.keep(sgl.gpu.SHADER,sgl.gpu.Driver.shader(d,source))?
+    let backdrop = resources.keep(sgl.gpu.PIPELINE,sgl.gpu.Driver.pipeline_3d(d,shader,layouts,"backdrop_vs","backdrop_fs",
+        [5,0,15],[1,0,0,0,6,0,6,0,0,0],"",[]))?
+    for i in first.to_u64()..end.to_u64() {
+        let view = ViewData.probe_face(probe.center,i.to_u32())
+        let views = FrameViews {}
+        defer views.release()
+        views.camera.set(gpu,view)?
+        views.clusters.list(s,Frustum.new(view_matrix(view.uniform.view),view_matrix(view.uniform.projection),math.Mat4.IDENTITY,[0.0;2]),true)?
+        let bindings = FrameBindings.for_view(s,views,input.environment,lighting)
+        bindings.frame = frame
+        let lit = groups.frame(d,s.layouts,s.samplers,bindings,true,0)?
+        let unlit = groups.frame(d,s.layouts,s.samplers,bindings,false,0)?
+        let pass = sgl.gpu.Driver.begin_render_3d(encoder,[target.faces[i]],[],[0,1],[0.0f32;4],
+            target.probe_depth.view_id,[0,1,0],0.0,0,0,std.u32.MAX,std.u32.MAX)
+        if pass == 0 { fail .GpuAllocation }
+        defer sgl.gpu.Driver.end(pass)
+        r.draw_capture(s,pass,view,face_mask,casters,.ProbeFace,.ProbeCapture,lit)?
+        sgl.gpu.Driver.set_pipeline(pass,backdrop)
+        sgl.gpu.Driver.set_group(pass,0,unlit)
+        if layer is .Some(l) { sgl.gpu.Driver.set_group(pass,1,l.group) }
+        sgl.gpu.Driver.draw_vertices(pass,0,3)
+    }
+}
+fn Renderer.capture_light(r: Renderer) -> SceneLight {
+    if r.previous_gi is .Some(previous) && previous.1.committed is .Some(p) {
+        return SceneLight {atlas:previous.1.atlases[p.output].view_id,uniform:p.placement.uniform.clone()}
+    }
+    if r.gi is .Some(g) && g.committed is .Some(p) {
+        return SceneLight {atlas:g.atlases[p.output].view_id,uniform:p.placement.uniform.clone()}
+    }
+    SceneLight {atlas:r.neutral}
+}
+fn Renderer.draw_capture(mut r: Renderer, s: Scene, pass: u64, view: ViewData, mask: u32,
+    casters: Casters, population: Population, kind: GeometryPass, group: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let drawn = DrawInstances {}
+    defer drawn.release()
+    let list = DrawList {}
+    list.build(mut drawn,s,view,DrawOptions {population,mask,casters})?
+    drawn.upload(s.gpu)?
+    let draws = RasterDraws {pass:kind,frame:group}
+    let bindings = Vec.new<DrawBinding>()
+    for b in list.batches { bindings.push(draws.binding(s,mut r.pipelines,b.key,0)?) }
+    let binder = Binder.new(pass)
+    list.draw(mut binder,drawn,bindings)?
+    if s.scatter.slots.len() == 0 { return }
+    let scatter = IndirectRuns {}
+    defer scatter.release()
+    let eye = math.Vec3.new(view.uniform.eye[0],view.uniform.eye[1],view.uniform.eye[2])
+    scatter.scatter(s,view,DrawOptions {population,mask,casters},eye)?
+    if scatter.runs.is_empty() { return }
+    let temp = Handles {}
+    defer temp.release()
+    let groups = ViewBindings.new()
+    defer groups.release()
+    if kind == .CaptureShadow {
+        draws.pass = .DirectionalShadow
+        draws.positions = groups.caster_group(s.gpu.device,s.layouts,s.models.geometry.positions.mirror.buffer)?
+    }
+    let sb = Vec.new<DrawBinding>()
+    for i in 0..scatter.runs.len() {
+        let run = scatter.runs[i]
+        let .Some(sid) = run.scatter else { sb.push(DrawBinding {pipeline:0}); continue }
+        let .Some(slot) = s.scatter.slots.find(sid.index,sid.generation) else { sb.push(DrawBinding {pipeline:0}); continue }
+        let placements = s.scatter.slots.values[slot].records.buffer
+        let objects = temp.scatter_group_at(s,run.material,placements,scatter.parameters(),i*256,64)?
+        let key = raster_key(s,run.material,run.mirrored)?
+        sb.push(draws.binding(s,mut r.pipelines,key,objects)?)
+    }
+    scatter.draw(mut binder,s,sb)?
+}
+fn Renderer.check_capture(r: Renderer, s: Scene, encoder: u64) fails { SceneError } {
+    if encoder == 0 || r.pending.is_none() || r.pending != s.frame.open || !s.frame.prepared { fail .InvalidFrame }
+}
+pub fn Renderer.bake_probe(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    probe: LiveSpecularProbe) -> ProbePrefilterStage needs { sgl.gpu.Driver } fails { SceneError } {
+    r.check_capture(s,encoder)?
+    probe.check(s.gpu)?
+    let capture = CaptureTargets.new()
+    defer capture.release()
+    capture.resize(s.gpu.device,probe.face_size,[0;2])?
+    let filter = ProbePrefilterStage.new(s.gpu,probe.face_size)?
+    errdefer filter.release()
+    r.faces(s,encoder,input,settings,probe,capture,false,0,6)?
+    filter.encode(s.gpu.device,encoder,capture,s.samplers.trilinear)?
+    move filter
+}
+struct RefreshFlight {
+    id: LiveSpecularProbeId, origin: [f64;3], probe: LiveSpecularProbe, capture: CaptureTargets,
+    filter: ProbePrefilterStage, faces: u32 = 0, pending: Option<u32> = .None
+}
+fn RefreshFlight.release(mut flight: RefreshFlight) needs { sgl.gpu.Driver } {
+    flight.capture.release()
+    flight.filter.release()
+}
+fn RefreshFlight.new(s: Scene, id: LiveSpecularProbeId) -> RefreshFlight needs { sgl.gpu.Driver } fails { SceneError } {
+    let probe = s.live_specular_probe(id)?.to_owned()
+    let capture = CaptureTargets.new()
+    errdefer capture.release()
+    capture.resize(s.gpu.device,probe.face_size,[0;2])?
+    let filter = ProbePrefilterStage.new(s.gpu,probe.face_size)?
+    RefreshFlight {id,origin:s.render_origin(),probe:move probe,capture:move capture,filter:move filter}
+}
+pub fn Renderer.refresh_specular_probe(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    id: LiveSpecularProbeId, pace: ProbeRefreshPace) -> ProbeRefresh needs { sgl.gpu.Driver } fails { SceneError } {
+    r.check_capture(s,encoder)?
+    let i = s.probes.resolve(id)?
+    if r.refresh.take() is .Some(old) {
+        if (try s.probes.resolve(old.id)) is .Err(_) || s.render_origin() != old.origin { old.release() }
+        else { r.refresh = .Some(move old) }
+    }
+    if r.refresh.is_none() { r.refresh = .Some(RefreshFlight.new(s,id)?) }
+    let .Some(f) = r.refresh.take() else { fail .InvalidFrame }
+    defer {
+        if f.faces == 0 && f.pending.is_none() { f.release() }
+        else { r.refresh = .Some(move f) }
+    }
+    if f.id != id || f.pending.is_some() { return .Waiting }
+    let end = if pace == .FacePerCall {std.num.min(6u32,f.faces+1)} else {6u32}
+    r.faces(s,encoder,input,settings,f.probe,f.capture,true,f.faces,end)?
+    if pace != .Whole && f.faces != 6 { f.pending = .Some(end); return .InFlight }
+    f.filter.encode(s.gpu.device,encoder,f.capture,s.samplers.trilinear)?
+    let n = s.probes.baked.len()
+    f.filter.copy_to(encoder,s.probes.texture,(n+i).to_u32(),(n+s.probes.live.len()).to_u32())?
+    f.pending = .Some(7)
+    .Published
+}
+fn Renderer.settle_refresh(mut r: Renderer, mut s: Scene, submitted: bool) needs { sgl.gpu.Driver } {
+    let .Some(f) = r.refresh.take() else { return }
+    f.filter.settle(submitted)
+    if f.pending.take() is .Some(next) && submitted {
+        if next == 7 {
+            if (try s.probes.resolve(f.id)) is .Ok(i) {
+                s.probes.live.values[i].pixels.clear()
+                s.probes.live.values[i].dirty = false
+                s.probes.live.values[i].captured = .Some(f.probe.center)
+            }
+            f.release()
+            return
+        }
+        f.faces = next
+    }
+    if f.faces == 0 { f.release() } else { r.refresh = .Some(move f) }
+}

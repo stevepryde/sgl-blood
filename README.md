@@ -3,7 +3,8 @@
 A game imports the packages it needs and owns its window or canvas, frame
 loop and submission. This workspace contains [deterministic simulation utilities](pkg/core/README.md),
 [2D and 3D physics](pkg/physics/README.md),
-the [2D canvas](pkg/r2d/README.md), the [Velox renderer](pkg/velox/README.md),
+the [2D canvas](pkg/r2d/README.md), the [retained 3D renderer](pkg/r3d/README.md)
+([sgl.r3d contract](specs/r3d.md)), the [Velox renderer](pkg/velox/README.md),
 [screen-space reflections and temporal antialiasing](pkg/post_fx/README.md),
 [FSR 3.1.4 upscaling](pkg/fidelity/README.md)
 and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
@@ -22,6 +23,7 @@ and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkou
 | [pkg/audio](pkg/audio/README.md) | Spatial playback, offline stereo rendering, macOS output and Web Audio |
 | [pkg/capture](pkg/capture/) | Offline RGBA8 capture to H.264 MP4 with optional WAV audio |
 | [pkg/r2d](pkg/r2d/README.md) | 2D assets, sprites, text, UI, lights, shadows and GPU rendering |
+| [pkg/r3d](pkg/r3d/README.md) | `sgl.r3d` retained scenes, animation, multi-view rendering, reflections, capture and readback |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/post_fx](pkg/post_fx/README.md) | Shared frame context, blue noise, screen-space reflections and temporal antialiasing |
 | [pkg/fidelity](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 upscaling on Core WebGPU |
@@ -36,6 +38,7 @@ and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkou
 | [specs/audio.md](specs/audio.md) | Clip lifetime, spatial mixing and playback behavior |
 | [specs/capture.md](specs/capture.md) | Frame layout, audio muxing and encoder lifetime |
 | [specs/r2d.md](specs/r2d.md) | Canvas rendering, texture updates, lighting and capture |
+| [specs/r3d.md](specs/r3d.md) | Retained 3D frame lifecycle, view ordering, probes and output formats |
 | [specs/post_fx.md](specs/post_fx.md) | Camera layout, frame continuity, reflection and history inputs |
 | [specs/fidelity.md](specs/fidelity.md) | Upscaler inputs, temporal history, shared views and recording |
 | [specs/velox.md](specs/velox.md) | Renderer behavior and ownership contract |

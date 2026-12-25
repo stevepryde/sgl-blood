@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn Renderer.settle(mut r: Renderer, mut s: Scene, mut views: [ViewFrame], submit: bool) -> bool needs { sgl.gpu.Driver } {
+    let .Some(attempt) = r.pending else { return false }
+    if r.scene_key != s.identity { return false }
+    let matches = s.frame.open == .Some(attempt)
+    if submit && matches {
+        for id in r.recorded {
+            let found = for f in views { if f.view.id == id && f.view.attempted == .Some(attempt) { break true } } else { false }
+            if !found { return false }
+        }
+    }
+    if r.planning && matches { s.abandon(); s.frame.open = .None }
+    // A submitted intermediate sample advances only the HDR mean. All
+    // scene simulation and exposure state advances once per completed shot.
+    let intermediate = submit && matches && views.len == 1 && views[0].sample is .Some(x) && x.index+1 < x.count
+    let finished = r.prepare.settle(mut s,submit && matches && !intermediate)
+    if s.frame.open == .Some(attempt) { let _ = s.discard_frame(attempt) }
+    let commit = submit && matches && finished && !intermediate
+    if intermediate && finished { views[0].view.accumulation.settle(true) }
+    for f in mut views { if f.view.attempted == .Some(attempt) { f.view.settle(commit) } }
+    r.deform.settle(commit)
+    r.settle_refresh(mut s,commit)
+    // A later sample borrows the first submission's atlas. Keep it on
+    // cancellation so retrying that sample uses the same illumination.
+    let retry = !commit && views.len == 1 && views[0].sample is .Some(x) && x.index > 0
+    if !(intermediate && finished) && !retry { r.settle_gi(commit) }
+    if r.saved.take() is .Some(old) {
+        if commit { old.release() }
+        else {
+            if r.gi.take() is .Some(g) { g.release() }
+            if r.refresh.take() is .Some(f) { f.release() }
+            r.light_scene = old.scene
+            r.gi_tier = old.tier
+            r.gi = move old.gi
+            r.refresh = move old.refresh
+        }
+    }
+    r.active.with_mutex { mut token => token = 0 }
+    r.pending = .None
+    r.recorded.clear()
+    matches && (!submit || finished)
+}
+fn Renderer.settle_gi(mut r: Renderer, commit: bool) needs { sgl.gpu.Driver } {
+    if r.gi.take() is .Some(g) { g.settle(commit); r.gi = .Some(move g) }
+    if r.previous_gi.take() is .Some(previous) {
+        if commit { previous.1.release() }
+        else {
+            if r.gi.take() is .Some(current) { current.release() }
+            r.gi_tier = .Some(previous.0)
+            r.gi = .Some(move previous.1)
+        }
+    }
+}
+pub fn Renderer.finish_frame(mut r: Renderer, mut s: Scene, mut views: [ViewFrame]) -> bool needs { sgl.gpu.Driver } {
+    r.settle(mut s,mut views,true)
+}
+pub fn Renderer.discard_frame(mut r: Renderer, mut s: Scene, mut views: [ViewFrame]) -> bool needs { sgl.gpu.Driver } {
+    r.settle(mut s,mut views,false)
+}
+pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [ViewFrame]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if encoder == 0 || views.len == 0 || s.gpu.device != r.gpu.device || s.gpu.queue != r.gpu.queue { fail .InvalidFrame }
+    validate_views(r,s,views)?
+    if r.pending.is_some() {
+        if r.scene_key != s.identity { fail .InvalidFrame }
+        let _ = r.discard_frame(mut s,mut views)
+    }
+    if r.scene_key != s.identity {
+        r.pipelines.release()
+        r.scene_key = s.identity
+    }
+    let continuation = views[0].sample is .Some(x) && x.index > 0
+    if !continuation && r.gi is .Some(g) && g.pending.is_some() {
+        if r.planning { fail .InvalidFrame }
+        r.settle_gi(false)
+    }
+    let attempt = s.begin_frame()
+    r.pending = .Some(attempt)
+    r.active.with_mutex { mut token => token = attempt }
+    errdefer { let _ = r.discard_frame(mut s,mut views) }
+    if r.light_scene != s.identity {
+        if r.light_scene != 0 {
+            r.saved = .Some(SceneLighting {scene:r.light_scene,gi:r.gi.take(),tier:r.gi_tier.take(),refresh:r.refresh.take()})
+        }
+        r.light_scene = s.identity
+    }
+    let primary = views[0].settings
+    let input = views[0].input.clone()
+    let effective = views[0].resolve(r,s,primary)
+    let sizes = views[0].view.requested
+    s.set_ray_time(input.elapsed_seconds)?
+    let reflections = effective.world_space
+    let mask = input.visibility_mask
+    for i in 1..views.len {
+        let settings = views[i].settings
+        settings.diagnostics.disable = primary.diagnostics.disable
+        let secondary = views[i].resolve(r,s,settings)
+        if secondary.world_space == .All || reflections == .Off { reflections = secondary.world_space }
+        mask |= views[i].input.visibility_mask
+    }
+    s.set_ray_consumers(effective.dynamic_gi.is_some(),reflections)
+    s.set_ray_visibility_mask(mask)
+    // Scene preparation and water shading share the primary camera’s quality.
+    let ocean = s.options.ocean
+    s.options.ocean = primary.ocean
+    defer s.options.ocean = ocean
+    r.ocean.encode(mut s,encoder,input.camera,sizes.render)?
+    r.water.encode(mut s,encoder)?
+    r.prepare.encode(mut s,encoder,input.camera,sizes.render)?
+    for f in mut views { f.view.shown = shown_planes(s,f)? }
+    let order = view_order(s,views)?
+    let baked = r.producers.encode(mut s,encoder)?
+    MipChainsStage.refresh_from(mut s,encoder,baked)?
+    r.deform.encode(s,encoder)?
+    for index in order {
+        views[index].view.attempted = .Some(attempt)
+        views[index].view.previous_stats = views[index].view.stats
+        r.recorded.push(views[index].view.id)
+        views[index].view.stats = FrameStats {order:r.recorded.len()-1}
+    }
+    let gi = if continuation {
+        if effective.dynamic_gi.is_none() { SceneLight {atlas:r.neutral} }
+        else if r.gi is .Some(g) && g.pending is .Some(p) && r.gi_tier == effective.dynamic_gi {
+            SceneLight {atlas:g.atlas(),uniform:p.placement.uniform.clone()}
+        } else { fail .InvalidFrame }
+    } else { r.illuminate(s,encoder,input,effective,sizes,mut views[0].view.raster)? }
+    for index in order {
+        let output = destination(s,views[index])?
+        let settings = views[index].settings
+        settings.diagnostics.disable = primary.diagnostics.disable
+        settings.ocean = primary.ocean
+        settings.dynamic_gi = primary.dynamic_gi.resolve(primary.preset)
+        views[index].encode(mut r,s,encoder,settings,output,gi)?
+        if !r.planning && views[index].output is .RenderTexture(id) { s.sources.targets.drawn(id)? }
+    }
+}
+struct SceneLight { atlas: u64, uniform: VoxelGiUniform = VoxelGiUniform {} }
+fn Renderer.illuminate(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, e: EffectiveConfig,
+    sizes: ViewSizes, mut raster: RasterStages) -> SceneLight needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(tier) = e.dynamic_gi else { return SceneLight {atlas:r.neutral} }
+    if r.gi_tier != e.dynamic_gi {
+        let next = DynamicGiStage.new(s.gpu.device,tier)?
+        if r.gi.take() is .Some(old) { r.previous_gi = .Some((r.gi_tier.unwrap_or(tier),move old)) }
+        r.gi = .Some(move next)
+        r.gi_tier = .Some(tier)
+    }
+    let .Some(g) = r.gi.take() else { fail .InvalidFrame }
+    defer r.gi = .Some(move g)
+    let placement = g.placement(s,input.camera.eye)?
+    let uniform = placement.uniform.clone()
+    let history = ViewHistory {}
+    let context = FrameContext.prepare(mut history,input,e.clone(),sizes.render,sizes.output,s.render_origin(),Jitter {},0.0,s.light_grid(),uniform.clone())
+    let views = FrameViews {}
+    defer views.release()
+    views.frame.replace_bytes(s.gpu,context.uniform.pack_bytes(),64,FrameUniform.BYTE_SIZE)?
+    let light = ViewLighting {fog:r.neutral,atlas:raster.shadows.atlas,local_shadows:0,directional:raster.shadows.directional,
+        gi:r.neutral,neutral_grid:r.neutral}
+    if input.environment is .Map(_) {
+        views.camera.set(s.gpu,context.view)?
+        views.clusters.tiles(s,context.view,sizes.render,e.local_lights)?
+        raster.shadows.records.upload(s.gpu,128,LocalShadowRecord.BYTE_SIZE)?
+        light.local_shadows = raster.shadows.records.buffer
+    }
+    let bindings = FrameBindings.for_view(s,views,input.environment,light)
+    if input.environment is .Sky(_) {
+        raster.prepare_sky(s,encoder,input,context.uniform)?
+        raster.sky.copy_axes(encoder,views)
+    } else if input.environment is .Map(_) {
+        let lit = raster.bindings.frame(s.gpu.device,s.layouts,s.samplers,bindings,true,0)?
+        raster.sky.map_axes(s,encoder,lit)?
+        raster.sky_prepared = true
+        raster.sky.copy_axes(encoder,views)
+    }
+    g.encode(s,encoder,move placement,bindings,input.visibility_mask,e.local_lights)?
+    SceneLight {atlas:g.atlas(),uniform:move uniform}
+}

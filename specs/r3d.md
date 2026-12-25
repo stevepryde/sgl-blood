@@ -1,0 +1,135 @@
+# Retained 3D rendering contract
+
+[sgl.r3d](../pkg/r3d/README.md) records WebGPU work through `sgl.gpu.Driver`.
+The game owns the device, queue, encoders, external targets, submission,
+completion and mapping. Supply a matching device and queue throughout.
+Use physical pixels, a right-handed camera and reversed depth in [0, 1].
+The perspective helper puts the near plane at 1 and infinity at 0.
+
+## Ownership and inputs
+
+- A `Scene` owns content, GPU registries, binding layouts, samplers and
+  submitted simulation state. Handles belong to their registry and include
+  a generation. Removing an object invalidates its handle. Detach users
+  before removing a referenced resource.
+- A `Renderer` owns shared stages and a geometry pipeline cache. A `View`
+  belongs to its creating renderer. Each camera needs its own view and
+  temporal history. A Blood `ViewFrame` owns the view and borrows the
+  external output through handles. Keep these owners alive across frames.
+- Check positive dimensions against the device limits. A view has output,
+  scene and render sizes. FSR can reduce the render size below the scene
+  size. Unsupported FSR falls back to TAA where the lens permits it.
+  A dispatch failure uses the current composite and disables further FSR
+  attempts on that view. Resize outside an open attempt.
+- Register game WGSL through the scene. Declare ordered input kinds and
+  pass parameter bytes matching the validated layout. The driver validates
+  source, bindings and entry points through the WGSL adapter. Changes to
+  shader inputs invalidate dependent pipeline specializations.
+
+## One submission
+
+1. Apply edits and supply a nonempty list of views. The first supplies
+   the simulation camera, time, GI quality and diagnostic layer switches.
+   Its `Settings.ocean` controls ocean simulation and water shading for
+   every view. `SceneOptions.ocean` applies to standalone scene preparation
+   outside the renderer. Each view supplies its camera, visibility mask and output.
+2. Call `Renderer.render` once. It opens one scene attempt, prepares
+   simulations and uploads, records ray producers, mip chains, deformation
+   and GI, and encodes the views. Queue writes precede submission. Submit
+   before writing the next frame's inputs.
+3. After submitting, call `finish_frame` with the same scene and views.
+   This commits scene history, simulation buffers and the views that ran.
+   A stale attempt cannot finish a newer frame. A missing rendered view
+   prevents completion. Keep the full list until settlement.
+4. On cancellation drop the encoder and call `discard_frame`. Recording
+   errors roll back the opened attempt. A new render supersedes a pending
+   attempt on the same scene. A skipped view restarts when it returns.
+   A cut, explicit reset, size change, scene switch or departure from
+   visible water restarts history. A reset survives cancellation until
+   submission. Planning never requests a reset. A superseded view omitted
+   from the next list rolls back on reuse, resize, reset or release.
+   Discarded frames never become the previous camera or advance exposure,
+   sample count or submitted simulation state.
+5. Use `compile` outside an attempt with a disposable encoder. Blood
+   creates pipelines synchronously for the shared stages, reachable
+   camera views, visible planar reflections and presentation passes.
+   Explicit probe baking, live refresh and prefiltering are separate
+   calls and compile on first use. Planning another scene preserves the
+   current scene’s submitted GI atlas and partially refreshed cube.
+   Discard that encoder. The pass preserves submitted history and queued
+   transient content. `Compilation.pipelines` counts cached geometry
+   pipelines. `CompilePlan.step` supports budgeted geometry jobs.
+
+## View dependencies and passes
+
+A render texture is a scene-owned RGBA8 sRGB target. Match its size and
+format. Two views cannot write the same render texture. The first view and
+external outputs always run. A secondary texture producer runs only if
+reachable from those views through visible emissive screens, including
+screens visible in planar pictures. Render producers before consumers.
+Within a feedback cycle use list order after outside dependencies. A
+picture that has yet to render supplies its previous contents.
+
+For each camera, prepare lists, shadows, sky and fog bindings. Cull and
+record depth and lighting, including the late occlusion phase when active.
+When the fused layout exceeds the device budget, cull decals against sky
+depth before the split G-buffer. Refine the light list against opaque depth.
+Apply ambient occlusion and material outlines, integrate fog and measure
+opaque coverage. Write masked sprite depth and motion before the receiver
+and volume passes, then resolve reflections. Complete the incident source before tracing Crystal or Velvet
+and the optional portable world path. Composite transparency and heat
+before exposure, temporal processing, HDR effects, depth of field, motion
+blur, presentation and the output-resolution selection outline.
+
+A planar receiver names a scene plane. Only a visible front-facing plane
+of a perspective view gets a picture. Use at most 255 distinct planes in
+scene order. Crop the mirrored lens to the receiver bounds, use an
+oblique near plane, exclude the receiver and stop at HDR composite.
+Reflected views do not recurse.
+
+Record probe work after rendering, before submission. Capture six faces
+about one center using capture visibility and the last submitted GI atlas
+when available. Bakes use static geometry and static shadows. Live captures
+include moving geometry. Hidden groups affect live faces only. Shadows use
+the original visibility mask. Discarding a first refresh frees the slot.
+Later cancellations keep the submitted faces for retry.
+Prefilter seven levels. A live refresh may record all work together,
+separate filtering, or advance one face per call. Only a submitted final
+copy publishes the cube. Rebuilding the array invalidates GPU-only images
+that have no saved CPU copy.
+
+## Capture, inspection and readback
+
+- `CaptureSession` owns a dedicated scene and renderer. Evaluate samples
+  in index order and submit each independently. A new sequence starts at
+  zero. Keep the first sample’s GI atlas across the shutter and through
+  retries. An intermediate submission advances only the HDR mean. The final
+  sample resolves to linear RGBA16F before exposure and presentation and
+  commits the scene. Discard and retry the same index on cancellation.
+  Warmup records one single-sample preview per supplied encoder.
+- A frame probe uses a host-provided 640-byte staging buffer. Decode
+  completed data with `FrameProbeReport.read`. Ray totals use
+  `RAY_TOTAL_BYTES` and `RayWork.read`. Requested totals are cleared when
+  tracing is inactive. Geometry statistics require a prepared camera list.
+  Use separate buffers for
+  in-flight attempts. Timestamp pairs are optional. Resolve after GPU
+  completion on Metal and convert ticks using the host's nanoseconds per
+  tick. Overlapping intervals contribute only time beyond the last end.
+- Read single-sample textures with copy-source usage. Rows round up to
+  256 bytes. Map the staging buffer after submission. `read.decode(output,bytes)`
+  checks the format and dimensions against the source and reports
+  `FormatMismatch` or `DimensionMismatch`. `read.decode_hdr(bytes)` requires
+  an RGBA16F source. Output decoding
+  returns tightly packed opaque sRGB RGBA8 from RGBA8, BGRA8, RGB10A2 or
+  RGBA16F. Specify whether stored RGB already has the sRGB transfer.
+  HDR decoding preserves four linear half-float channels as f32. Unmap
+  before releasing the staging buffer. The host owns PNG file I/O.
+
+## Platform limits
+
+Protect external glTF directories against concurrent symlink replacement
+or load self-contained bytes ([#6](https://github.com/stevepryde/sgl-blood/issues/6)).
+Hardware ray queries and acceleration structures remain tracked in
+[#7](https://github.com/stevepryde/sgl-blood/issues/7). The portable path
+uses scene BVHs. Disable ray data consistently on both scene and models to
+omit them.

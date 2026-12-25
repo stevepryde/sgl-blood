@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct PlanarReflectionStats { reflector: PlanarReflectorId, size: [u32;2], cascades: u64 }
+struct ShownPlane {
+    id: PlanarReflectorId, plane: math.Vec4, clip: math.Vec4, camera: Camera, bounds: ReflectionRect,
+    crop: ReflectionCrop, transmitting: bool, opaque: bool
+}
+fn shown_planes(s: Scene, f: ViewFrame) -> Vec<ShownPlane> fails { SceneError } {
+    let shown = Vec.new<ShownPlane>()
+    let .Some(scale) = f.settings.planar_reflections.scale() else { return move shown }
+    let camera = f.input.camera
+    if !is_perspective(camera.projection) { return move shown }
+    let size = f.view.requested.render
+    let full = size
+    for i in 0..2 { full[i] = std.f32.ceil(size[i].to_f32()*scale).to_u32() }
+    let vp = camera.projection.mul(camera.view)
+    let margin = math.Vec2.new(2.0/size[0].to_f32(),2.0/size[1].to_f32())
+    let tested = Vec.new<PlanarReflectorId>()
+    for surface in s.surfaces.mirrors {
+        if shown.len() == 255 { break }
+        let id = surface.name.reflector
+        if tested.contains(id) { continue }
+        tested.push(id)
+        let d = s.planar_reflector(id)?
+        let n = d.normal.normalize_or_zero()
+        let plane = n.extend(-n.dot(d.origin))
+        let allowance = plane.dot(camera.eye.extend(1.0))-0.00000762939453*std.num.max(1.0f32,std.num.max(std.num.max(camera.eye.abs().x,std.num.max(camera.eye.abs().y,camera.eye.abs().z)),std.f32.abs(plane.w)))
+        if allowance <= 0.0 { continue }
+        let transmitting = false
+        let opaque = false
+        let retreat = 0.0f32
+        let bounds = ReflectionRect {min:math.Vec2.ONE,max:math.Vec2.splat(-1.0)}
+        for other in s.surfaces.mirrors {
+            if other.name.reflector != id || !other.enabled(f.input.visibility_mask) { continue }
+            let .Some(b) = projected_bounds(vp.mul(other.pose),other.bounds,margin) else { continue }
+            bounds.min = bounds.min.min(b.rect.min)
+            bounds.max = bounds.max.max(b.rect.max)
+            if other.name.displacement is .Some(delta) {
+                transmitting = true
+                retreat = std.num.max(retreat,delta*other.pose.transpose().mul_vec4(n.extend(0.0)).truncate().length())
+            } else { opaque = true }
+        }
+        if !transmitting && !opaque { continue }
+        let needed = ReflectionRect {min:math.Vec2.new(-bounds.max.x,bounds.min.y),max:math.Vec2.new(-bounds.min.x,bounds.max.y)}
+        let held: Option<[u32;2]> = .None
+        for old in f.view.mirrors { if old.id == id { held = .Some(old.picture.raster.targets.sizes.render) } }
+        let crop = needed.crop(full,held)
+        let .Some(reflected) = reflected_camera(camera,plane,crop.rect) else { continue }
+        let clip = plane
+        if !opaque { clip.w += std.num.min(allowance,d.clip_margin.unwrap_or(retreat)) }
+        let .Some(projection) = oblique(reflected.unclipped,reflected.camera.view,clip) else { continue }
+        let eye = reflected.camera.clone()
+        eye.projection = projection
+        shown.push(ShownPlane {id,plane,clip,camera:move eye,bounds,crop,transmitting,opaque})
+    }
+    move shown
+}
+fn auxiliary_settings(settings: Settings) -> Settings {
+    let x = settings
+    if x.planar_reflections != .Full { x.shadow_quality = .Low; x.fog_quality = .Low }
+    x.antialiasing = .Off
+    x.ambient_occlusion = .Off
+    x.screen_space_reflections = .Off
+    x.world_space_reflections = .Off
+    x.planar_reflections = .Off
+    x.occlusion_culling = false
+    x.contact_shadows = .Off
+    x.heat_distortion = false
+    x.diagnostics.frame_probe = false
+    x
+}
+// Separate camera buffers are essential even when every picture is
+// recorded on the same encoder. Queue writes precede the entire submission.
+struct AuxiliaryView {
+    raster: RasterStages, source: ReflectionsStage, exposure: ExposureStage
+}
+fn AuxiliaryView.new(gpu: UploadContext, settings: Settings) -> AuxiliaryView needs { sgl.gpu.Driver } fails { SceneError } {
+    let raster = RasterStages.new(gpu,settings)?
+    errdefer raster.release()
+    let source = ReflectionsStage.new(gpu)?
+    errdefer source.release()
+    let exposure = ExposureStage.new(gpu)?
+    AuxiliaryView {raster:move raster,source:move source,exposure:move exposure}
+}
+fn AuxiliaryView.release(mut a: AuxiliaryView) needs { sgl.gpu.Driver } {
+    a.source.release()
+    a.raster.release()
+    a.exposure.release()
+}
+fn AuxiliaryView.settle(mut a: AuxiliaryView, submitted: bool) needs { sgl.gpu.Driver } {
+    a.raster.settle(submitted)
+    a.source.settle(submitted)
+    a.exposure.settle(submitted)
+}
+fn AuxiliaryView.encode(mut a: AuxiliaryView, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput,
+    settings: Settings, size: [u32;2], gi: SceneLight, exclude: Option<PlanarReflectorId>, clip: [f32;4]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let history = ViewHistory {}
+    let e = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+    let frame = FrameContext.prepare(mut history,input,move e,size,size,s.render_origin(),Jitter {},0.0,s.light_grid(),gi.uniform.clone())
+    let sizes = ViewSizes {render:size,scene:size,output:size}
+    let timing = GpuTiming {}
+    let d = a.raster.draw(mut r,s,encoder,mut timing,input,frame,sizes,gi,settings.diagnostics,exclude,clip)?
+    let t = a.raster.targets
+    a.source.complete(s,encoder,frame,input,t,d.bindings,ReflectionOptions {receivers:d.receivers})?
+    if exclude.is_some() {
+        let fixed = a.exposure.prepare_fixed(s.gpu,input.exposure)
+        let options = TransparentOptions {receivers:d.receivers,volumes:d.volumes,exposure:fixed.view_id,reflected_depth:true}
+        let _ = a.raster.transparent.encode(s,encoder,mut r.pipelines,frame,input,a.raster.views,t,d.bindings,options)?
+    }
+}
+struct MirrorView { id: PlanarReflectorId, picture: AuxiliaryView, idle: u32 = 0, used: bool = false, submitted: Option<PlanarReflectionStats> = .None }
+fn MirrorView.stats(m: MirrorView) -> PlanarReflectionStats {
+    PlanarReflectionStats {reflector:m.id,size:m.picture.raster.targets.sizes.render,cascades:m.picture.raster.views.cascades.len()}
+}
+fn View.pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    gi: SceneLight) -> Vec<PlanarPicture> needs { sgl.gpu.Driver } fails { SceneError } {
+    let pictures = Vec.new<PlanarPicture>()
+    let options = auxiliary_settings(settings)
+    for p in v.shown {
+        let index = for i in 0..v.mirrors.len() { if v.mirrors[i].id == p.id { break i } } else { v.mirrors.len() }
+        if index == v.mirrors.len() { v.mirrors.push(MirrorView {id:p.id,picture:AuxiliaryView.new(s.gpu,options)?}) }
+        let reflected = input.clone()
+        reflected.camera = p.camera.clone()
+        reflected.hdr_effect = .None
+        reflected.outline = .None
+        v.mirrors[index].used = true
+        v.mirrors[index].picture.encode(mut r,s,encoder,reflected,options,p.crop.size,gi,.Some(p.id),[p.clip.x,p.clip.y,p.clip.z,p.clip.w])?
+        let t = v.mirrors[index].picture.raster.targets
+        let .Some(inverse) = p.camera.projection.mul(p.camera.view).try_inverse() else { fail .InvalidFrame }
+        pictures.push(PlanarPicture {reflector:p.id,transmitting:p.transmitting,opaque:p.opaque,color:t.composite.view_id,
+            depth:t.depth.view_id,picture_from_world:p.camera.lens().mul(p.camera.view),world_from_picture:inverse,
+            plane:p.plane,bounds:p.bounds,fade:p.crop.fade})
+    }
+    move pictures
+}
+pub fn View.planar_reflections(v: View) -> Vec<PlanarReflectionStats> {
+    let stats = Vec.new<PlanarReflectionStats>()
+    for m in v.mirrors {
+        if m.idle == 0 && m.submitted is .Some(picture) { stats.push(picture) }
+    }
+    move stats
+}

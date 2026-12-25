@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub enum ReadbackError { UnsupportedFormat, FormatMismatch, DimensionMismatch, InvalidExtent, InvalidTexture, DeviceLimit, Allocation, ShortBuffer, Png }
+pub struct OutputFrame { width: u32, height: u32, rgba8: Vec<u8> }
+pub struct HdrFrame { width: u32, height: u32, rgba: Vec<f32> }
+pub linear struct Readback { buffer: u64, bytes: u64, pitch: u32, priv format: sgl.gpu.TextureFormat, priv size: [u32;2] }
+
+fn pixel_stride(format: sgl.gpu.TextureFormat) -> u64 fails { ReadbackError } {
+    match format {
+        .Rgba16Float => 8
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgb10a2Unorm => 4
+        _ => { fail .UnsupportedFormat }
+    }
+}
+pub fn row_pitch(width: u32, format: sgl.gpu.TextureFormat) -> u32 fails { ReadbackError } {
+    let bytes = width.to_u64()*pixel_stride(format)?
+    if bytes == 0 || bytes > 0xffffff00 { fail .InvalidExtent }
+    ((bytes+255)/256*256).to_u32()
+}
+pub fn Readback.encode(device: u64, encoder: u64, source: ViewTarget) -> Readback needs { sgl.gpu.Driver } fails { ReadbackError } {
+    if source.samples != 1 || source.texture == 0 || encoder == 0 { fail .InvalidTexture }
+    let w = source.size[0]
+    let h = source.size[1]
+    let pitch = row_pitch(w,source.format)?
+    if h == 0 { fail .InvalidExtent }
+    let bytes = pitch.to_u64()*h.to_u64()
+    if bytes > sgl.gpu.Driver.limit(device,1) || std.num.max(w,h).to_u64() > sgl.gpu.Driver.limit(device,0) { fail .DeviceLimit }
+    let buffer = sgl.gpu.Driver.buffer(device,bytes,9)
+    if buffer == 0 { fail .Allocation }
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,source.texture,0,0,0,0,w,h,buffer,0,pitch,h)
+    Readback {buffer,bytes,pitch,format:source.format,size:source.size}
+}
+pub fn Readback.decode(r: Readback, expected: PostOutput, bytes: [u8]) -> OutputFrame fails { ReadbackError } {
+    if expected.target.format != r.format { fail .FormatMismatch }
+    if expected.target.size != r.size { fail .DimensionMismatch }
+    expected.decode(bytes)?
+}
+pub fn Readback.decode_hdr(r: Readback, bytes: [u8]) -> HdrFrame fails { ReadbackError } {
+    if r.format != .Rgba16Float { fail .FormatMismatch }
+    decode_hdr_bytes(bytes,r.size)?
+}
+pub fn Readback.release(move r: Readback) needs { sgl.gpu.Driver } {
+    let Readback {buffer,..} = move r
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,buffer)
+}
+fn mapped_pitch(bytes: [u8], size: [u32;2], format: sgl.gpu.TextureFormat) -> u64 fails { ReadbackError } {
+    let pitch = row_pitch(size[0],format)?.to_u64()
+    if size[1] == 0 { fail .InvalidExtent }
+    if bytes.len < pitch*(size[1].to_u64()-1)+size[0].to_u64()*pixel_stride(format)? { fail .ShortBuffer }
+    pitch
+}
+fn half_at(bytes: [u8], i: u64) -> f32 { f16_to_f32(bytes[i].to_u16() | (bytes[i+1].to_u16()<<8)) }
+fn output_channel(bytes: [u8], i: u64, channel: u64, format: sgl.gpu.TextureFormat) -> f32 {
+    match format {
+        .Rgba16Float => half_at(bytes,i+channel*2)
+        .Rgb10a2Unorm => {
+            let word = bytes[i].to_u32() | (bytes[i+1].to_u32()<<8) | (bytes[i+2].to_u32()<<16) | (bytes[i+3].to_u32()<<24)
+            ((word>>(channel.to_u32()*10)) & 1023).to_f32()/1023.0
+        }
+        .Bgra8Unorm | .Bgra8UnormSrgb => bytes[i+2-channel].to_f32()/255.0
+        _ => bytes[i+channel].to_f32()/255.0
+    }
+}
+// An sRGB attachment applies its own transfer. Linear attachments may
+// instead receive encoded values from the presentation shader.
+pub fn PostOutput.decode(output: PostOutput, bytes: [u8]) -> OutputFrame fails { ReadbackError } {
+    let format = output.target.format
+    let encoded = output.encodes_srgb || format is .Rgba8UnormSrgb | .Bgra8UnormSrgb
+    decode_output_bytes(bytes,output.target.size,format,encoded)?
+}
+pub fn decode_output_bytes(bytes: [u8], size: [u32;2], format: sgl.gpu.TextureFormat, stored_srgb: bool) -> OutputFrame fails { ReadbackError } {
+    let pitch = mapped_pitch(bytes,size,format)?
+    let stride = pixel_stride(format)?
+    let out = Vec.new<u8>()
+    for y in 0..size[1].to_u64() {
+        for x in 0..size[0].to_u64() {
+            for c in 0..3 {
+                let v = output_channel(bytes,y*pitch+x*stride,c,format)
+                if !(v > 0.0) { out.push(0) }
+                else if v >= 1.0 { out.push(255) }
+                else { out.push(((if stored_srgb {v} else {linear_to_srgb(v)})*255.0+0.5).to_u8()) }
+            }
+            out.push(255)
+        }
+    }
+    OutputFrame {width:size[0],height:size[1],rgba8:move out}
+}
+pub fn decode_hdr_bytes(bytes: [u8], size: [u32;2]) -> HdrFrame fails { ReadbackError } {
+    let pitch = mapped_pitch(bytes,size,.Rgba16Float)?
+    let out = Vec.new<f32>()
+    for y in 0..size[1].to_u64() {
+        for x in 0..size[0].to_u64()*4 { out.push(half_at(bytes,y*pitch+x*2)) }
+    }
+    HdrFrame {width:size[0],height:size[1],rgba:move out}
+}
+pub fn OutputFrame.encode_png(frame: OutputFrame) -> Vec<u8> fails { ReadbackError } {
+    let .Ok(png) = try image.png_encode(image.Image {w:frame.width,h:frame.height,pixels:frame.rgba8.clone()}) else { fail .Png }
+    move png
+}

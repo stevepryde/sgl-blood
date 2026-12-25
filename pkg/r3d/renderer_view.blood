@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub enum ViewOutput { External(PostOutput), RenderTexture(RenderTextureId) }
+pub linear struct ViewFrame {
+    view: View, input: FrameInput, settings: Settings, output: ViewOutput,
+    timing: GpuTiming = GpuTiming {}, probe_buffer: u64 = 0, ray_buffer: u64 = 0, priv sample: Option<CaptureSample> = .None
+}
+pub fn ViewFrame.new(move view: View, move input: FrameInput, settings: Settings, output: ViewOutput) -> ViewFrame {
+    ViewFrame {view:move view,input:move input,settings,output}
+}
+pub fn ViewFrame.release(move f: ViewFrame) needs { sgl.gpu.Driver } {
+    let ViewFrame {view,..} = move f
+    View.release(move view)
+}
+pub fn release_views(move views: Vec<ViewFrame>) needs { sgl.gpu.Driver } {
+    for f in move views { ViewFrame.release(move f) }
+}
+pub linear struct View {
+    priv owner: u64, priv id: u64, priv gpu: UploadContext, priv format: sgl.gpu.TextureFormat,
+    priv sizes: ViewSizes, priv scale: f32, priv history: ViewHistory = ViewHistory {},
+    priv active: std.sync.Shared<std.sync.Mutex<u64>>, priv requested: ViewSizes,
+    priv attempted: Option<u64> = .None, priv last: Option<u64> = .None,
+    priv aa: AntialiasingStage, priv raster: RasterStages, priv reflections: ReflectionsStage,
+    priv crystal: Option<PostFx> = .None, priv exposure: ExposureStage, priv effect: HdrEffectStage = HdrEffectStage {},
+    priv dof: DepthOfFieldStage = DepthOfFieldStage {}, priv blur: MotionBlurStage = MotionBlurStage {},
+    priv outline: OutlineStage = OutlineStage {}, priv post: PostStage = PostStage {},
+    priv accumulation: AccumulateStage = AccumulateStage {},
+    priv shown: Vec<ShownPlane> = [], priv mirrors: Vec<MirrorView> = [],
+    priv retry_cut: bool = false, priv committed_wet: bool = false, priv pending_wet: bool = false,
+    priv previous_stats: FrameStats = FrameStats {},
+    priv hdr: Option<ViewTarget> = .None, priv stats: FrameStats = FrameStats {}
+}
+pub fn View.new(r: Renderer, gpu: UploadContext, format: sgl.gpu.TextureFormat, size: [u32;2], scale: f32,
+    settings: Settings) -> View needs { sgl.gpu.Driver } fails { SceneError } {
+    if gpu.device != r.gpu.device || gpu.queue != r.gpu.queue || (try pixel_stride(format)) is .Err(_) { fail .InvalidFrame }
+    let sizes = checked_sizes(gpu,size,scale,settings,r.capabilities.fsr)?
+    let raster = RasterStages.new(gpu,settings)?
+    errdefer raster.release()
+    let reflections = ReflectionsStage.new(gpu)?
+    errdefer reflections.release()
+    let exposure = ExposureStage.new(gpu)?
+    View {owner:r.identity,active:r.active.share(),requested:sizes,id:std.sync.next_unique_id(),gpu,format,sizes,scale,raster:move raster,reflections:move reflections,
+        aa:AntialiasingStage.new(),exposure:move exposure}
+}
+fn checked_sizes(gpu: UploadContext, size: [u32;2], scale: f32, settings: Settings, fsr: bool) -> ViewSizes needs { sgl.gpu.Driver } fails { SceneError } {
+    frame_extent(gpu.device,size)?
+    if positive_scale(scale) == 0.0 { fail .InvalidFrame }
+    ViewSizes.resolve(size,settings,scale,fsr && settings.antialiasing.resolve(settings.preset) == .Fsr3)
+}
+pub fn View.resize(mut v: View, size: [u32;2], scale: f32, settings: Settings) needs { sgl.gpu.Driver } fails { SceneError } {
+    v.settle_stale()
+    if v.attempted.is_some() { fail .InvalidFrame }
+    let sizes = checked_sizes(v.gpu,size,scale,settings,GraphicsDevice.probe(v.gpu.device).fsr && v.aa.fsr_available())?
+    if sizes != v.sizes { v.reset_history() }
+    v.sizes = sizes
+    v.requested = sizes
+    v.scale = scale
+}
+pub fn View.antialiasing_in_effect(v: View, settings: Settings) -> Antialiasing needs { sgl.gpu.Driver } {
+    let mode = settings.antialiasing.resolve(settings.preset)
+    if mode == .Fsr3 && (!fsr_supported(v.gpu.device) || !v.aa.fsr_available()) { .Taa } else { mode }
+}
+pub fn View.occlusion_culling_in_effect(v: View, settings: Settings) -> bool needs { sgl.gpu.Driver } {
+    settings.occlusion_culling && !settings.diagnostics.disable.culling && sgl.gpu.Driver.limit(v.gpu.device,4) >= 4
+}
+pub fn View.render_size(v: View) -> [u32;2] { v.sizes.render }
+pub fn View.scene_size(v: View) -> [u32;2] { v.sizes.scene }
+pub fn View.stats(v: View) -> FrameStats { v.stats }
+fn View.settle_stale(mut v: View) needs { sgl.gpu.Driver } {
+    if v.attempted is .Some(id) {
+        let active = v.active.with_mutex { mut token => token }
+        if id != active { v.settle(false) }
+    }
+}
+pub fn View.reset_history(mut v: View) needs { sgl.gpu.Driver } {
+    v.settle_stale()
+    v.retry_cut = true
+}
+fn View.settle(mut v: View, submit: bool) needs { sgl.gpu.Driver } {
+    if v.attempted.take() is .Some(attempt) && submit { v.last = .Some(attempt); v.raster.targets.finish_depth() }
+    if submit { v.retry_cut = false; v.sizes = v.requested; v.committed_wet = v.pending_wet }
+    else { v.stats = v.previous_stats; v.requested = v.sizes }
+    v.pending_wet = false
+    let i = 0u64
+    while i < v.mirrors.len() {
+        if v.mirrors[i].used {
+            v.mirrors[i].picture.settle(submit)
+            v.mirrors[i].used = false
+            if submit {
+                v.mirrors[i].idle = 0
+                v.mirrors[i].submitted = .Some(v.mirrors[i].stats())
+            }
+        } else if submit { v.mirrors[i].idle += 1 }
+        if v.mirrors[i].idle >= 120 || v.mirrors[i].submitted.is_none() {
+            v.mirrors[i].picture.release()
+            if (try v.mirrors.swap_remove(i)) is .Err(_) { break }
+        } else { i += 1 }
+    }
+    v.history.settle(submit)
+    v.raster.settle(submit)
+    v.aa.settle(submit)
+    v.reflections.settle(submit)
+    if v.crystal.take() is .Some(c) {
+        c.settle(submit)
+        if !submit { c.forget_inputs() }
+        v.crystal = .Some(move c)
+    }
+    v.exposure.settle(submit)
+    v.effect.settle(submit)
+    v.dof.settle(submit)
+    v.blur.settle(submit)
+    v.outline.settle(submit)
+    v.post.settle(submit)
+    v.accumulation.settle(submit)
+}
+pub fn View.release(move v: View) needs { sgl.gpu.Driver } {
+    v.settle_stale()
+    let View {active,aa,raster,reflections,crystal,exposure,effect,dof,blur,outline,post,accumulation,mirrors,..} = move v
+    active.release_mutex()
+    for m in mut mirrors { m.picture.release() }
+    AntialiasingStage.release(move aa)
+    if crystal.take() is .Some(c) { PostFx.release(move c) }
+    reflections.release()
+    exposure.release()
+    effect.release()
+    dof.release()
+    blur.release()
+    outline.release()
+    post.release()
+    accumulation.release()
+    raster.release()
+}

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "readback strips padding and exports opaque sRGB PNG with swizzled channels" {
+    let bytes = Vec.filled(260,0u8)
+    bytes[0] = 40; bytes[1] = 80; bytes[2] = 20
+    bytes[256] = 128; bytes[257] = 64; bytes[258] = 255
+    let image_data = decode_output_bytes(bytes,[1,2],.Bgra8UnormSrgb,true)?
+    assert image_data.rgba8 == [20u8,80,40,255,255,64,128,255].to_vec()
+    let decoded = image.decode(image_data.encode_png()?,image.Caps {max_pixels:2})?
+    assert decoded.w == 1 && decoded.h == 2 && decoded.pixels == image_data.rgba8
+    let linear = decode_output_bytes([128,0,255,0],[1,1],.Rgba8Unorm,false)?
+    assert linear.rgba8 == [188u8,0,255,255].to_vec()
+    let packed = decode_output_bytes([255,3,8,192],[1,1],.Rgb10a2Unorm,true)?
+    assert packed.rgba8 == [255u8,128,0,255].to_vec()
+}
+test "readback preserves linear HDR range and alpha and clamps exceptional values only for display" {
+    let pixels = [0u8,56,0,64,0,188,0,52,0,126,0,124,0,252,0,60]
+    let hdr = decode_hdr_bytes(pixels,[2,1])?
+    assert hdr.rgba[0] == 0.5 && hdr.rgba[1] == 2.0 && hdr.rgba[2] == -1.0 && hdr.rgba[3] == 0.25
+    assert hdr.rgba[4].is_nan()
+    let display = decode_output_bytes(pixels,[2,1],.Rgba16Float,false)?
+    assert display.rgba8 == [188u8,255,0,255,0,255,0,255].to_vec()
+    assert (try decode_hdr_bytes(pixels,[1,2])) is .Err(.ShortBuffer)
+    assert (try row_pitch(std.u32.MAX,.Rgba16Float)) is .Err(.InvalidExtent)
+    assert (try row_pitch(10,.Depth32Float)) is .Err(.UnsupportedFormat)
+    assert (try decode_output_bytes([],[1,0],.Rgba8Unorm,true)) is .Err(.InvalidExtent)
+}
+test "readback staging obeys buffer limits and encodes a row aligned texture copy" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(4096)
+        let h = Handles {}
+        errdefer h.release()
+        let target = h.frame_target(UploadContext {device:1,queue:2},[65,3],.Rgba8Unorm,17)?
+        sgl.gpu_mock.Record.limit(1,1535)
+        match try Readback.encode(1,1,target) {
+            .Ok(r) => { Readback.release(move r); assert false }
+            .Err(e) => { assert e is .DeviceLimit }
+        }
+        sgl.gpu_mock.Record.limit(1,1536)
+        let read = Readback.encode(1,1,target)?
+        errdefer Readback.release(move read)
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(0,mut copy)
+        assert copy.pitch == 512 && copy.rows == 3 && copy.w == 65 && copy.src == target.texture && copy.dst == read.buffer
+        let wrong = target
+        wrong.format = .Bgra8Unorm
+        let bytes = Vec.filled(read.bytes,0u8)
+        assert (try read.decode(PostOutput.texture(wrong),bytes)) is .Err(.FormatMismatch)
+        assert (try read.decode_hdr(bytes)) is .Err(.FormatMismatch)
+        wrong = target
+        wrong.size = [66,3]
+        assert (try read.decode(PostOutput.texture(wrong),bytes)) is .Err(.DimensionMismatch)
+        bytes[0] = 255
+        assert read.decode(PostOutput.texture(target),bytes)?.rgba8[0] == 255
+        Readback.release(move read)
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "readback frame diagnostics distinguish coverage and non-finite examples" {
+    let data = Vec.filled(640,0u8)
+    data[96] = 17; data[100] = 2; data[104] = 34; data[108] = 10
+    data[128+4] = 1; data[128+32] = 22; data[128+124] = 1
+    let report = FrameProbeReport.read(data)?
+    assert report.geometry == 17 && report.unidentified == 2 && report.first_missing == [34,10]
+    assert report.points.len() == 1 && report.points[0].point is .SssrFiltered
+    assert report.points[0].first_nonfinite is .Some(p) && p.position == [22,0]
+}
+test "renderer timing counts overlapping passes once and drops stale query data" {
+    let timing = GpuTiming {query:17,capacity:8}
+    timing.begin_frame(5)
+    for name in ["Cull","Geometry","Geometry","Lighting"] { let _ = timing.reserve(name) }
+    let .Some(frame) = timing.decode([100,140,130,180,175,210,230,228],1000.0,110) else { assert false; return }
+    assert frame.passes.len() == 2 && frame.passes[0].ms == 0.03 && frame.passes[1].ms == 0.07
+    assert frame.total_ms == 0.1 && frame.last == 210
+    assert timing.decode([100,140,130,180,175,210,230,228],1000.0,210).is_none()
+}

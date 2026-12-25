@@ -5,6 +5,102 @@ GPU creation and shader validation use `sgl.gpu.Driver`. File entry points
 use `std.sys.Fs`. Applications
 that already have bytes can import assets without providing a filesystem.
 
+## Rendering a frame (Layer 6)
+
+Start with the [3D rendering contract](../../specs/r3d.md). Keep one
+`Scene` for the world, one `Renderer` for shared stages, and one `View`
+per camera. A `ViewFrame` owns its view so the same list can carry camera
+history across submissions. The host supplies an `UploadContext`, a
+single-sample `ViewTarget` and a command encoder. This excerpt uses
+unqualified names from `sgl.r3d`.
+
+```blood
+let scene = Scene.new(gpu,SceneOptions {})?
+errdefer Scene.release(move scene)
+let renderer = Renderer.new(gpu)?
+errdefer Renderer.release(move renderer)
+let settings = Settings.default()
+let views = Vec.new<ViewFrame>()
+errdefer release_views(move views)
+let view = View.new(renderer,gpu,target.format,target.size,1.0,settings)?
+views.push(ViewFrame.new(move view,FrameInput.new(move camera),settings,
+    .External(PostOutput.texture(target))))
+
+// Populate the scene and update views[0].input for this frame.
+renderer.render(mut scene,encoder,mut views)?
+// Submit the encoder on gpu.queue before committing the frame.
+let finished = renderer.finish_frame(mut scene,mut views)
+
+// At shutdown, after settling the final frame.
+release_views(move views)
+Renderer.release(move renderer)
+Scene.release(move scene)
+```
+
+If submission is cancelled, drop the encoder and call
+`renderer.discard_frame(mut scene,mut views)`. A false finish means the
+attempt was superseded or the scene or views did not match. Keep all
+rendered views through settlement. A recording failure rolls back the
+attempt. Rendering again supersedes a pending attempt on the same scene.
+Resize with `views[0].view.resize(size,scale,settings)?` between attempts.
+Replace the external target too. Use `reset_history()` on a camera cut.
+
+- The first view drives simulation and GI. Its `Settings.ocean` selects
+  ocean quality for all cameras, including water shading. Standalone scene
+  preparation uses `SceneOptions.ocean`. Add cameras with
+  `.RenderTexture(id)` to feed emissive screens. Match the scene texture's
+  size and use `.Rgba8UnormSrgb`. The renderer orders visible producers
+  before consumers and skips unreachable ones. Use `view.stats()` for
+  order, history, active AA, cascades and camera geometry counters.
+- `renderer.compile(mut scene,encoder,mut views)?` creates pipelines
+  synchronously. Use a separate encoder and discard it. Compilation
+  covers shared stages, reachable cameras, visible mirrors and presentation.
+  Probe baking, live refresh and prefiltering compile on first use.
+  Planning preserves submitted history, GI and any paced refresh in progress.
+  View and renderer errors use `SceneError`.
+- Register planar receivers on the scene. The renderer records clipped
+  mirror views automatically. `planar_reflections()` reports the last
+  submitted pictures.
+  Between render and submission, call `bake_probe` for an owned prefiltered
+  cube or `refresh_specular_probe` for a live scene slot. Repeat a paced
+  refresh on subsequent frames until `.Published`. Finish that frame to
+  commit the copy. Bakes include static geometry and shadows. Live
+  refreshes include moving objects and hide groups only in the faces,
+  keeping their shadows. Release a baked cube after its last use.
+- For optional diagnostics, set `ViewFrame.probe_buffer` or `ray_buffer`
+  and the corresponding diagnostic switch. Decode completed bytes using
+  `FrameProbeReport.read` or `RayWork.read`. Supply a query set and query
+  capacity in `ViewFrame.timing` for camera culling, geometry and lighting.
+  Call `begin_frame` before recording and `decode` with resolved ticks
+  and the device timestamp period before reusing that timing slot.
+
+### Offline capture and pixel readback
+
+Create `CaptureSession.new(gpu,options,output,settings,move input)?` and
+populate its independent `scene`. Each `warmup` records one preview.
+Before starting a sequence, `compile(encoder,request,move input,settings)?`
+can prepare the first camera sample and the display passes on a disposable
+encoder. Keep GI settings fixed across samples. They share the first atlas.
+For each sample, call `capture(encoder,request,index,move input,settings)?`
+with the same request and consecutive indices starting at zero. Submit
+and call `finish_frame()` for each sample. On cancellation call
+`discard_frame()` and retry that index. The final sample returns the
+linear HDR mean as a borrowed target and records exposure and presentation.
+End with `CaptureSession.release(move session)`.
+
+To save pixels, create the texture with copy-source usage and include the
+texture handle in the target. Record `Readback.encode(gpu.device,encoder,target)?`
+after drawing, then submit and map `read.buffer` for `read.bytes` bytes.
+Pass the padded mapped bytes to `read.decode(output,bytes)?` with the
+`PostOutput` used for rendering. The readback checks format and dimensions.
+For raw bytes without a readback owner use
+`decode_output_bytes(bytes,target.size,target.format,stored_srgb)?`.
+Set `stored_srgb` when the texture already contains sRGB-encoded values.
+Use `frame.rgba8` directly or call `frame.encode_png()?`. For the HDR mean,
+use `read.decode_hdr(bytes)?` to preserve linear float RGBA.
+Unmap on the host and call `Readback.release(move read)`. Both native and
+WebAssembly hosts use the same decoders.
+
 ## Loading a scene
 
 ```blood
@@ -22,7 +118,7 @@ fn read_model(bytes: [u8]) -> sgl.r3d.Asset fails { sgl.r3d.Error } {
   opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.22
   lacks descriptor-relative `openat` traversal in `std.sys.Fs`. A concurrent
   writer can swap a parent directory for a symlink between the checks and
-  open (TOCTOU). Use a directory protected against concurrent changes or
+  open ([#6](https://github.com/stevepryde/sgl-blood/issues/6)). Use a directory protected against concurrent changes or
   load self-contained bytes with `load_slice`.
 - `LoadBudget` tracks source bytes and decoded bytes separately. Each cap
   defaults to 4 GiB natively and 1 GiB on WebAssembly. These limits cover
