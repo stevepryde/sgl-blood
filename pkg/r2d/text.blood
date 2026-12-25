@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+pub const GLYPH_PAGE_SIZE: u32 = 512
+pub const MAX_GLYPH_PAGE_SIZE: u32 = 8192
+pub const MAX_RING_WIDTH: f32 = 64.0
+pub const MAX_BAKED_OUTLINE_PX: f32 = 4.0
+
+@derive(Copy, Eq)
+pub enum TextChannel { World, Screen }
+@derive(Copy, Eq)
+pub enum HAlign { Left, Center, Right }
+@derive(Copy, Eq)
+pub enum VAlign { Top, Center, Bottom }
+@derive(Copy)
+pub struct Outline { width: f32, color: [f32; 4] = [0.0,0.0,0.0,1.0] }
+@derive(Copy)
+pub struct Shadow { offset: math.Vec2, spread: f32, color: [f32; 4] = [0.0,0.0,0.0,1.0] }
+pub struct TextStyle {
+    px: f32, color: [f32; 4], outline: Option<Outline> = .None, shadow: Option<Shadow> = .None
+}
+pub fn TextStyle.new(px: f32, color: [f32; 4]) -> TextStyle { TextStyle { px, color } }
+pub fn TextStyle.with_outline(t: TextStyle, width: f32) -> TextStyle {
+    TextStyle { outline: .Some(Outline { width }), ..t }
+}
+pub fn TextStyle.with_shadow(t: TextStyle, offset: math.Vec2, spread: f32) -> TextStyle {
+    TextStyle { shadow: .Some(Shadow { offset, spread }), ..t }
+}
+pub enum TextError { Io(str, std.sys.IoError), Font(font.Error) }
+
+@derive(Copy, Eq, Hash)
+struct GlyphKey { c: u32, px: u32, width: u32, scale: u32 }
+@derive(Copy)
+struct GlyphBitmap { page: u64, x: u32, y: u32, w: u32, h: u32, xmin: f32, ymin: f32, ring: Option<u32> }
+fn GlyphBitmap.cell(b: GlyphBitmap, pad: u32) -> Rect {
+    Rect.new((b.x-pad).to_f32(), (b.y-pad).to_f32(), (b.w+2*pad).to_f32(), (b.h+2*pad).to_f32())
+}
+@derive(Copy)
+struct GlyphSlot { bitmap: Option<GlyphBitmap> = .None, advance: f32, index: u16 }
+@derive(Copy)
+struct Shaped { kern: f32, slot: GlyphSlot }
+@derive(Copy)
+struct Placed { bitmap: GlyphBitmap, pos: math.Vec2, split: bool }
+@derive(Copy)
+struct LineStyle {
+    pivot: math.Vec2, angle: f32, scale: f32, z: f32, channel: TextChannel, clip: Option<Rect>
+}
+struct Quad {
+    page: u64, src: Rect, center: math.Vec2, line: LineStyle, color: [f32; 4], underlay: Option<Underlay>
+}
+@derive(Copy)
+struct Dirty { x0: u32, y0: u32, x1: u32, y1: u32 }
+struct GlyphPage {
+    side: u32, dedicated: bool, packer: ShelfPacker, pixels: Vec<u8>, dirty: Option<Dirty> = .None,
+    handle: Option<Handle<Texture>> = .None, last_used: u64
+}
+pub struct TextRenderer {
+    priv face: font.Font, priv pages: Vec<GlyphPage>, priv glyphs: Map<GlyphKey,GlyphSlot>,
+    priv queued: Vec<Quad>, priv shaped: Vec<Shaped>, priv placed: Vec<Placed>,
+    priv changed: Vec<Handle<Texture>>, priv clip: Option<Rect> = .None,
+    priv pixel_scale: f32 = 1.0, priv frame: u64 = 0
+}
+
+pub fn TextRenderer.new(bytes: [u8]) -> TextRenderer fails { TextError } {
+    let face = match try font.Font.from_bytes(bytes,font.Settings { scale: 84.0 }) {
+        .Ok(f) => move f, .Err(e) => { fail .Font(e) }
+    }
+    TextRenderer { face: move face, pages: [], glyphs: Map.new<GlyphKey,GlyphSlot>(),
+                   queued: [], shaped: [], placed: [], changed: [] }
+}
+pub fn TextRenderer.load(path: str) -> TextRenderer needs { std.sys.Fs } fails { TextError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => TextRenderer.new(bytes)?,
+        .Err(e) => { fail .Io(path.clone(),move e) }
+    }
+}
+pub fn TextRenderer.set_pixel_scale(mut r: TextRenderer, scale: f32) {
+    if scale.is_finite() { r.pixel_scale = std.num.max(scale,0.25) }
+}
+pub fn TextRenderer.set_clip(mut r: TextRenderer, clip: Option<Rect>) { r.clip = clip }
+pub fn TextRenderer.page_count(r: TextRenderer) -> u64 { r.pages.len() }
+pub fn TextRenderer.line_height(r: TextRenderer, px: f32) -> f32 {
+    if r.face.horizontal_line_metrics(px) is .Some(m) { return m.ascent - m.descent }
+    px
+}
+pub fn TextRenderer.ascent(r: TextRenderer, px: f32) -> f32 {
+    if r.face.horizontal_line_metrics(px) is .Some(m) { return m.ascent }
+    px * 0.8
+}
+fn drawable(px: f32) -> bool { px > 0.0 && px.is_finite() }
+pub fn TextRenderer.measure(r: TextRenderer, text: str, px: f32) -> math.Vec2 {
+    if !drawable(px*r.pixel_scale) { return math.Vec2.ZERO }
+    let width = 0.0f32
+    let prev: Option<u16> = .None
+    for c in text.chars() {
+        let index = r.face.lookup_glyph_index(c)
+        if prev is .Some(p) { width += r.face.horizontal_kern_indexed(p,index,px) ?? 0.0 }
+        width += r.face.metrics_indexed(index,px).advance_width
+        prev = .Some(index)
+    }
+    math.Vec2.new(width,r.line_height(px))
+}
+
+// Both the baked mask and the fallback quads use the same concentric samples.
+fn ring_offsets(width: f32, emit: (math.Vec2) -> ()) {
+    if !width.is_finite() { return }
+    let radius = std.num.min(width, MAX_RING_WIDTH)
+    while radius > 0.25 {
+        let n = std.num.max(std.f32.ceil(std.f32.TAU*radius/2.0),8.0).to_u64()
+        for i in 0..n {
+            let (s,c) = std.f32.sin_cos(std.f32.TAU*i.to_f32()/n.to_f32())
+            emit(math.Vec2.new(c,s).scale(radius))
+        }
+        radius -= 2.0
+    }
+}
+fn ring_shifts(width: f32, scale: f32, emit: (i32,i32) -> ()) {
+    ring_offsets(width) { o =>
+        emit(std.f32.ceil(o.x*scale-0.5).to_i32(),std.f32.ceil(o.y*scale-0.5).to_i32())
+    }
+}
+fn ring_pad(width: f32, scale: f32) -> u32 {
+    let pad = 0i32
+    ring_shifts(width,scale) { x,y =>
+        pad = std.num.max(pad,std.num.max(std.num.max(x,-x),std.num.max(y,-y)))
+    }
+    pad.to_u32()
+}
+
+fn page_bytes(side: u32) -> u64 { side.to_u64()*side.to_u64()*4 }
+fn GlyphPage.mark(mut p: GlyphPage, x: u32, y: u32, w: u32, h: u32) {
+    let d = p.dirty ?? Dirty { x0: x, y0: y, x1: x+w, y1: y+h }
+    p.dirty = .Some(Dirty { x0: std.num.min(d.x0,x), y0: std.num.min(d.y0,y),
+                            x1: std.num.max(d.x1,x+w), y1: std.num.max(d.y1,y+h) })
+}
+fn GlyphPage.reset(mut p: GlyphPage, side: u32, frame: u64) {
+    p.side = side
+    p.pixels.clear()
+    p.pixels.resize_u8(page_bytes(side),0)
+    p.packer = ShelfPacker.new(side,side)
+    p.last_used = frame
+    p.dirty = .Some(Dirty { x0: 0, y0: 0, x1: side, y1: side })
+}
+fn TextRenderer.place(mut r: TextRenderer, w: u32, h: u32) -> (u64,u32,u32) {
+    let need = std.num.max(w,h) + PADDING
+    let dedicated = need > GLYPH_PAGE_SIZE
+    let stale = r.pages.len()
+    let oldest = r.frame
+    for i in 0..r.pages.len() {
+        if r.pages[i].dedicated != dedicated { continue }
+        if !dedicated {
+            if r.pages[i].packer.insert(w,h) is .Some((x,y)) {
+                r.pages[i].last_used = r.frame
+                return (i,x,y)
+            }
+        }
+        // Pages touched by any line this frame are pinned until end_frame.
+        if r.pages[i].last_used < oldest {
+            stale = i
+            oldest = r.pages[i].last_used
+        }
+    }
+    let side = std.num.max(need,GLYPH_PAGE_SIZE)
+    if stale < r.pages.len() {
+        r.glyphs.retain { _,slot =>
+            if slot.bitmap is .Some(b) { b.page != stale } else { true }
+        }
+        r.pages[stale].reset(side,r.frame)
+    } else {
+        r.pages.push(GlyphPage { side, dedicated, packer: ShelfPacker.new(side,side),
+                                pixels: Vec.filled(page_bytes(side),0u8), last_used: r.frame })
+    }
+    let (x,y) = r.pages[stale].packer.insert(w,h) ?? (0,0)
+    (stale,x,y)
+}
+
+fn put_alpha(mut p: GlyphPage, x: u64, y: u64, a: u8) {
+    let i = (y*p.side.to_u64()+x)*4
+    p.pixels[i] = 255
+    p.pixels[i+1] = 255
+    p.pixels[i+2] = 255
+    p.pixels[i+3] = a
+}
+fn bake_mask(mut p: GlyphPage, b: GlyphBitmap, coverage: [u8], width: f32, scale: f32, pad: u32) {
+    let cw = (b.w+2*pad).to_u64()
+    let ch = (b.h+2*pad).to_u64()
+    let uncovered = Vec.filled(cw*ch,1.0f32)
+    ring_shifts(width,scale) { dx,dy =>
+        let x = (pad.to_i32()+dx).to_u64()
+        let y = (pad.to_i32()+dy).to_u64()
+        for row in 0..b.h.to_u64() {
+            for col in 0..b.w.to_u64() {
+                let a = coverage[row*b.w.to_u64()+col].to_f32()/255.0
+                uncovered[(row+y)*cw+col+x] *= 1.0-a
+            }
+        }
+    }
+    let ox = (b.x-pad).to_u64()+cw
+    let oy = (b.y-pad).to_u64()
+    for row in 0..ch {
+        for col in 0..cw {
+            put_alpha(mut p,ox+col,oy+row,std.f32.round((1.0-uncovered[row*cw+col])*255.0).to_u8())
+        }
+    }
+}
+fn TextRenderer.glyph(mut r: TextRenderer, c: u32, px: f32, width: f32) -> GlyphSlot {
+    let scale = if width > 0.0 { r.pixel_scale } else { 0.0f32 }
+    let key = GlyphKey { c, px: px.to_bits(), width: width.to_bits(), scale: scale.to_bits() }
+    if r.glyphs.lookup(key) is .Some(slot) { return slot }
+    let index = r.face.lookup_glyph_index(c)
+    let m = r.face.metrics_indexed(index,px)
+    let w = m.width
+    let h = m.height
+    if w == 0 || h == 0 || std.num.max(w,h) >= MAX_GLYPH_PAGE_SIZE {
+        return GlyphSlot { advance: m.advance_width, index }
+    }
+    let pad = ring_pad(width,scale)
+    let cw = w + 2*pad
+    let ch = h + 2*pad
+    let cells = if width > 0.0 { 2*cw } else { cw }
+    if width > 0.0 && std.num.max(cells,ch)+PADDING > GLYPH_PAGE_SIZE {
+        let plain = r.glyph(c,px,0.0)
+        r.glyphs.insert(key,plain)
+        return plain
+    }
+    let (_,coverage) = r.face.rasterize_indexed(index,px)
+    let (page,x,y) = r.place(cells,ch)
+    let b = GlyphBitmap { page, x: x+pad, y: y+pad, w, h, xmin: m.xmin.to_f32(), ymin: m.ymin.to_f32(),
+                          ring: if width > 0.0 { .Some(pad) } else { .None } }
+    for row in 0..h.to_u64() {
+        for col in 0..w.to_u64() {
+            put_alpha(mut r.pages[page],b.x.to_u64()+col,b.y.to_u64()+row,coverage[row*w.to_u64()+col])
+        }
+    }
+    if width > 0.0 { bake_mask(mut r.pages[page],b,coverage,width,scale,pad) }
+    r.pages[page].mark(x,y,cells,ch)
+    let slot = GlyphSlot { bitmap: .Some(b), advance: m.advance_width, index }
+    r.glyphs.insert(key,slot)
+    slot
+}
+
+fn TextRenderer.shape(mut r: TextRenderer, text: str, style: TextStyle, angle: f32) {
+    let width = 0.0f32
+    if style.outline is .Some(o) {
+        let w = std.num.min(o.width,MAX_RING_WIDTH)
+        if angle == 0.0 && o.color[3] == 1.0 && o.width.is_finite() && w > 0.25 && w*r.pixel_scale <= MAX_BAKED_OUTLINE_PX {
+            width = w
+        }
+    }
+    let px = style.px*r.pixel_scale
+    let prev: Option<u16> = .None
+    r.shaped.clear()
+    for c in text.chars() {
+        let slot = r.glyph(c,px,width)
+        if slot.bitmap is .Some(b) { r.pages[b.page].last_used = r.frame }
+        let kern = if prev is .Some(p) { r.face.horizontal_kern_indexed(p,slot.index,px) ?? 0.0 } else { 0.0f32 }
+        r.shaped.push(Shaped { kern, slot })
+        prev = .Some(slot.index)
+    }
+}
+
+fn TextRenderer.layout(mut r: TextRenderer, top_left: math.Vec2, px: f32, snap: bool) {
+    let s = r.pixel_scale
+    let baseline = top_left.y + r.ascent(px*s)/s
+    let pen = top_left.x
+    let inked = std.f32.NEG_INFINITY
+    r.placed.clear()
+    for glyph in r.shaped {
+        pen += glyph.kern/s
+        if glyph.slot.bitmap is .Some(b) {
+            let x = pen + b.xmin/s
+            let y = baseline - b.ymin/s - b.h.to_f32()/s
+            if snap { x = std.f32.round(x*s)/s; y = std.f32.round(y*s)/s }
+            // An underlay covering earlier ink has to join the separate outline pass.
+            let split = if b.ring is .Some(pad) { x - pad.to_f32()/s < inked } else { false }
+            inked = std.num.max(inked,x+b.w.to_f32()/s)
+            r.placed.push(Placed { bitmap: b, pos: math.Vec2.new(x,y), split })
+        }
+        pen += glyph.slot.advance/s
+    }
+}
+fn enqueue(mut out: Vec<Quad>, line: LineStyle, glyph: Placed, src: Rect,
+           offset: math.Vec2, color: [f32; 4], underlay: Option<Underlay>) {
+    let b = glyph.bitmap
+    let half = math.Vec2.new(b.w.to_f32()/line.scale,b.h.to_f32()/line.scale).scale(0.5)
+    let local = glyph.pos.add(offset).add(half)
+    let center = if line.angle == 0.0 { local } else { line.pivot.add(rotate(local.sub(line.pivot),line.angle)) }
+    out.push(Quad { page: b.page, src, center, line, color, underlay })
+}
+
+fn queue_line(mut out: Vec<Quad>, placed: [Placed], line: LineStyle, style: TextStyle) {
+    if style.shadow is .Some(shadow) {
+        ring_offsets(shadow.spread) { o =>
+            for g in placed { enqueue(mut out,line,g,g.bitmap.cell(0),shadow.offset.add(o),shadow.color,.None) }
+        }
+        for g in placed { enqueue(mut out,line,g,g.bitmap.cell(0),shadow.offset,shadow.color,.None) }
+    }
+    if style.outline is .Some(outline) {
+        ring_offsets(outline.width) { o =>
+            for g in placed {
+                if g.bitmap.ring.is_none() { enqueue(mut out,line,g,g.bitmap.cell(0),o,outline.color,.None) }
+            }
+        }
+        for g in placed {
+            if !g.split { continue }
+            let cell = g.bitmap.cell(g.bitmap.ring ?? 0)
+            let shift = math.Vec2.new(cell.size().x,0.0)
+            let mask = Rect { min: cell.min.add(shift), max: cell.max.add(shift) }
+            enqueue(mut out,line,g,mask,math.Vec2.ZERO,outline.color,.None)
+        }
+    }
+    for g in placed {
+        if !g.split {
+            if g.bitmap.ring is .Some(pad) {
+                if style.outline is .Some(o) {
+                    let cell = g.bitmap.cell(pad)
+                    let under = Underlay { offset: math.Vec2.new(cell.size().x,0.0), color: o.color }
+                    enqueue(mut out,line,g,cell,math.Vec2.ZERO,style.color,.Some(under))
+                    continue
+                }
+            }
+        }
+        enqueue(mut out,line,g,g.bitmap.cell(0),math.Vec2.ZERO,style.color,.None)
+    }
+}
+fn TextRenderer.submit(mut r: TextRenderer, top_left: math.Vec2, pivot: math.Vec2, angle: f32,
+                       style: TextStyle, z: f32, channel: TextChannel) {
+    r.layout(top_left,style.px,angle == 0.0)
+    let line = LineStyle { pivot, angle, scale: r.pixel_scale, z, channel, clip: r.clip }
+    queue_line(mut r.queued,r.placed,line,style)
+}
+pub fn TextRenderer.draw(mut r: TextRenderer, text: str, top_left: math.Vec2, style: TextStyle, z: f32, channel: TextChannel) {
+    r.draw_rotated(text,top_left,math.Vec2.ZERO,0.0,style,z,channel)
+}
+pub fn TextRenderer.draw_rotated(mut r: TextRenderer, text: str, top_left: math.Vec2, pivot: math.Vec2,
+                                 rotation: f32, style: TextStyle, z: f32, channel: TextChannel) {
+    if !rotation.is_finite() || !drawable(style.px*r.pixel_scale) { return }
+    r.shape(text,style,rotation)
+    r.submit(top_left,pivot,rotation,style,z,channel)
+}
+pub fn TextRenderer.draw_in_rect(mut r: TextRenderer, text: str, rect: Rect, h_align: HAlign, v_align: VAlign,
+                                style: TextStyle, z: f32, channel: TextChannel) {
+    let s = r.pixel_scale
+    if !drawable(style.px*s) { return }
+    r.shape(text,style,0.0)
+    // Scaling by a power of two preserves the measured advances exactly.
+    let size = if (s.to_bits() & 0x7fffff) == 0 {
+        let width = 0.0f32
+        for glyph in r.shaped { width += glyph.kern/s; width += glyph.slot.advance/s }
+        math.Vec2.new(width,r.line_height(style.px))
+    } else { r.measure(text,style.px) }
+    let space = rect.size().sub(size)
+    let x = match h_align {
+        .Left => rect.min.x, .Center => rect.min.x+space.x*0.5, .Right => rect.max.x-size.x
+    }
+    let y = match v_align {
+        .Top => rect.min.y, .Center => rect.min.y+space.y*0.5, .Bottom => rect.max.y-size.y
+    }
+    r.submit(math.Vec2.new(x,y),math.Vec2.ZERO,0.0,style,z,channel)
+}
+
+fn publish_page(p: GlyphPage, dirty: Dirty, mut assets: Assets<Texture>) -> Handle<Texture> {
+    if p.handle is .Some(h) {
+        let found = assets.get_mut(h) { mut texture =>
+            if texture.width == p.side && texture.height == p.side && texture.rgba.len() == p.pixels.len() {
+                let stride = p.side.to_u64()*4
+                let count = (dirty.x1-dirty.x0).to_u64()*4
+                for y in dirty.y0..dirty.y1 {
+                    let start = y.to_u64()*stride+dirty.x0.to_u64()*4
+                    texture.rgba.copy_from_slice(start,p.pixels,start,count)
+                }
+            } else {
+                texture.width = p.side
+                texture.height = p.side
+                texture.rgba.clear()
+                texture.rgba.append_copy(p.pixels)
+            }
+        }
+        if found { return h }
+    }
+    // Allocate an unused path in the owning table, even for multiple renderers.
+    let id = assets.len()
+    let path = "sgl://glyph-page/$id"
+    while assets.by_path(path).is_some() { id += 1; path = "sgl://glyph-page/$id" }
+    assets.insert(path,Texture { width: p.side, height: p.side, rgba: p.pixels.clone() })
+}
+
+pub fn TextRenderer.end_frame(mut r: TextRenderer, mut assets: Assets<Texture>, mut list: DrawList) -> [Handle<Texture>] from { r } {
+    r.changed.clear()
+    for p in mut r.pages {
+        if p.dirty is .Some(d) {
+            let h = publish_page(p,d,mut assets)
+            p.handle = .Some(h)
+            p.dirty = .None
+            r.changed.push(h)
+        }
+    }
+    for q in r.queued {
+        let .Some(texture) = r.pages[q.page].handle else { continue }
+        let line = q.line
+        let item = SpriteInstance {
+            texture, src: .Some(q.src), pos: q.center, rot: line.angle, scale: math.Vec2.splat(1.0/line.scale),
+            color: q.color, underlay: q.underlay, z: line.z, clip: line.clip
+        }
+        if line.channel == .Screen { list.screen.push(move item) } else { list.world.push(move item) }
+    }
+    r.queued.clear()
+    r.frame += 1
+    r.changed.view_of()
+}

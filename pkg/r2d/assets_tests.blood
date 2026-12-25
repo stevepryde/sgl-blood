@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+fn test_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: 2, h: 1, pixels: [230,1,0,64, 0,255,0,255] })?
+}
+
+test "disk textures preserve straight alpha and server caches the first load" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("sprites")?
+        std.sys.Fs.write("sprites/a.png",test_png()?)?
+        let server = AssetServer.with_root("sprites")
+        let h = server.load_texture("a.png")?
+        std.sys.Fs.write("sprites/a.png",[1,2,3])?
+        let same = server.load_texture("a.png")?
+        assert h == same
+        let .Some(img) = server.textures.get(h) else { assert false; return }
+        assert img.width == 2 && img.height == 1 && img.rgba[0] == 230 && img.rgba[3] == 64
+        assert (try Texture.load("sprites/a.png")) is .Err(.Image(_,_))
+        assert (try server.load_bytes("absent")) is .Err(.Io(_,_))
+    }
+}
+
+test "replacing a slot updates all handles and mutable access edits only that slot" {
+    let a = Assets.new<u32>()
+    let h = a.insert("a",42)
+    let b = a.insert("b",43)
+    let _ = a.insert("a",50)
+    assert a.insert("./a", 50) == h
+    let map = Map.new<Handle<u32>, u64>()
+    map.insert(h, 7)
+    map.insert(b, 9)
+    assert map.lookup(h) == .Some(7) && map.lookup(b) == .Some(9)
+    assert a.get_mut(h) { mut v => v += 1 }
+    let .Some(first) = a.get(h) else { assert false; return }
+    let .Some(second) = a.get(b) else { assert false; return }
+    assert a.len() == 2 && first == 51 && second == 43
+    let empty = Assets.new<u32>()
+    assert empty.get(b).is_none()
+    let textures = Assets.new<Texture>()
+    let white = white_texture(mut textures)
+    let again = white_texture(mut textures)
+    assert white == again && textures.len() == 1
+    let .Some(img) = textures.get(again) else { assert false; return }
+    assert img.rgba.len() == 4
+    for channel in img.rgba { assert channel == 255 }
+}
+
+const FRAME_A: str = r#"{"frame":{"x":0,"y":0,"w":1,"h":1},"duration":80}"#
+const FRAME_B: str = r#"{"frame":{"x":1,"y":0,"w":1,"h":1},"duration":120}"#
+
+fn sheet_source(frames: str, tags: str) -> str {
+    "{\"frames\":$frames,\"meta\":{\"size\":{\"w\":2,\"h\":1},\"frameTags\":$tags}}"
+}
+fn sheet_for(frames: str, tags: str) -> AsepriteSheet fails { AsepriteError } {
+    let textures = Assets.new<Texture>()
+    AsepriteSheet.parse(sheet_source(frames,tags),white_texture(mut textures))?
+}
+test "bundled sheet finds sibling PNG in dotted directory and sorts hash by final digits" {
+    provide { std.sys.MemFs } {
+        let bundle = AssetBundle.new()
+        let json = sheet_source("{\"hero 0.1\":$FRAME_B,\"hero 00.png\":$FRAME_A}", "[]")
+        let _ = bundle.insert("v.1/hero",std.bytes.of_str(json))
+        let _ = bundle.insert("v.1/hero.png",test_png()?)
+        let server = AssetServer.from_bundle(move bundle)
+        let sheet = AsepriteSheet.load(mut server,"v.1/hero")?
+        assert sheet.frames[0].duration_ms == 80 && sheet.frames[1].x == 1
+        assert sheet.frame(2).is_none() && sheet.frame_size() == (1,1)
+        assert server.textures.get(sheet.texture).is_some()
+        assert (try server.load_bytes("unknown")) is .Err(.Missing(_))
+    }
+}
+test "hash key errors distinguish missing digits, duplicate and non-contiguous indices" {
+    let single = sheet_for("{\"single\":$FRAME_A}","[]")?
+    assert single.frames[0].duration_ms == 80
+    assert (try sheet_for("{\"a\":$FRAME_A,\"1\":$FRAME_B}","[]")) is .Err(.FrameKey(_))
+    assert (try sheet_for("{\"a 0\":$FRAME_A,\"b0.png\":$FRAME_B}","[]")) is .Err(.DuplicateFrameIndex(0))
+    assert (try sheet_for("{\"0\":$FRAME_A,\"3\":$FRAME_B}","[]")) is .Err(.MissingFrameIndex { expected: 1, found: 3 })
+    assert (try sheet_for("[]","[]")) is .Err(.NoFrames)
+    assert (try sheet_for("null","[]")) is .Err(.FramesShape)
+}
+test "frame coordinates cannot overflow and inclusive tag endpoints must exist" {
+    let outside = r#"[{"frame":{"x":4294967295,"y":0,"w":2,"h":1},"duration":1}]"#
+    assert (try sheet_for(outside,"[]")) is .Err(.FrameOutsideSheet { .. })
+    for tags in [r#"[{"name":"bad","from":1,"to":0}]"#,r#"[{"name":"bad","from":0,"to":2}]"#] {
+        assert (try sheet_for("[$FRAME_A,$FRAME_B]",tags)) is .Err(.TagRange { .. })
+    }
+}
+test "array export preserves direction, sequence helpers play inclusive ranges" {
+    let tags = r#"[{"name":"a","from":1,"to":2},{"name":"b","from":0,"to":2,"direction":"PingPong_Reverse"},{"name":"c","from":0,"to":0,"direction":"Odd"}]"#
+    let sheet = sheet_for("[$FRAME_A,$FRAME_B,$FRAME_A]",tags)?
+    assert sheet.tags[0].dir is .Forward
+    assert sheet.tags[2].dir == .Other("odd")
+    let order: Vec<u64> = [2,1,0,1]
+    assert sheet.tags[1].frame_order() == order
+    let b = sgl.core.AnimationSequence.builder()
+    b.play_tags(sheet,["a","b"],0.5)?
+    let seq = sgl.core.SequenceBuilder.build(move b)?
+    let rng = sgl.core.Rng.from_seed(42)
+    assert seq.current_frame() == .Some(1)
+    assert !seq.tick(1.0,mut rng) && seq.current_frame() == .Some(0)
+}
+
+test "missing tags, invalid JSON records and unknown tag references" {
+    let assets = Assets.new<Texture>()
+    let white = white_texture(mut assets)
+    let json = "{\"frames\":[$FRAME_A],\"meta\":{\"size\":{\"w\":1,\"h\":1}}}"
+    let sheet = AsepriteSheet.parse(json,white)?
+    assert sheet.tags.is_empty()
+    let b = sgl.core.AnimationSequence.builder()
+    assert (try b.play_tag(sheet,"run",1.0)) is .Err(.UnknownTag(_))
+    assert (try AsepriteSheet.parse("$json {}",white)) is .Err(.Json(_))
+    assert (try sheet_for("[{}]","[]")) is .Err(.Json(_))
+    assert (try sheet_for("{}","[]")) is .Err(.NoFrames)
+}
+
+test "ping pong skips turnaround duplicates and single-frame tags stay single" {
+    let tags = r#"[{"name":"out","from":0,"to":2,"direction":"pingpong"},{"name":"back","from":1,"to":2,"direction":"reverse"},{"name":"one","from":0,"to":0,"direction":"pingpong"}]"#
+    let sheet = sheet_for("[$FRAME_A,$FRAME_B,$FRAME_A]",tags)?
+    let ping: Vec<u64> = [0,1,2,1]
+    let back: Vec<u64> = [2,1]
+    let one: Vec<u64> = [0]
+    assert sheet.tags[0].frame_order() == ping && sheet.tags[1].frame_order() == back
+    assert sheet.tags[2].frame_order() == one
+}

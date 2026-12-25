@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+@derive(Copy, Eq)
+pub struct AseFrame { x: u32, y: u32, w: u32, h: u32, duration_ms: u32 }
+@derive(Eq)
+pub enum AseDirection { Forward, Reverse, Pingpong, PingpongReverse, Other(str) }
+pub struct AseTag { name: str, from: u64, to: u64, dir: AseDirection }
+pub struct AsepriteSheet {
+    frames: Vec<AseFrame>, tags: Vec<AseTag>, sheet_size: (u32, u32), texture: Handle<Texture>
+}
+pub enum AsepriteError {
+    Asset(AssetError), Utf8, Json(str), FramesShape, NoFrames, FrameKey(str),
+    DuplicateFrameIndex(u64), MissingFrameIndex { expected: u64, found: u64 },
+    FrameOutsideSheet { index: u64, frame: AseFrame, sheet_size: (u32, u32) },
+    UnknownTag(str), TagRange { name: str, from: u64, to: u64, frames: u64 }
+}
+
+fn direction(raw: str) -> AseDirection {
+    let d = std.text.ascii_lower_str(raw)
+    match d {
+        "forward" => .Forward, "reverse" => .Reverse,
+        "pingpong" => .Pingpong, "pingpong_reverse" => .PingpongReverse,
+        _ => .Other(move d)
+    }
+}
+pub fn AseTag.frame_order(t: AseTag) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let rev = (t.dir is .Reverse) || (t.dir is .PingpongReverse)
+    if t.from > t.to { return order }
+    for i in 0..(t.to - t.from) { order.push(if rev { t.to - i } else { t.from + i }) }
+    order.push(if rev { t.from } else { t.to })
+    if (t.dir is .Pingpong) || (t.dir is .PingpongReverse) {
+        for i in 1..(t.to - t.from) { order.push(if rev { t.from + i } else { t.to - i }) }
+    }
+    order
+}
+
+fn key_index(key: str) -> Option<u64> {
+    let end = key.len()
+    if end == 0 { return .None }
+    if !std.text.is_ascii_digit(key.byte(end - 1)) {
+        end = (try std.text.rfind(key, ".")).ok() ?? end
+    }
+    let start = end
+    while start > 0 && std.text.is_ascii_digit(key.byte(start - 1)) { start -= 1 }
+    if start == end { return .None }
+    (try std.num.parse_u64(key[start..end])).ok()
+}
+@derive(Copy, std.Json)
+struct FrameBox { x: u32, y: u32, w: u32, h: u32 }
+@derive(Copy, std.Json)
+struct RawFrame { frame: FrameBox, duration: u32 }
+fn decode_frame(c: std.json.Cursor) -> AseFrame fails { std.json.Bad } {
+    let raw = c.decode<RawFrame>()?
+    let f = raw.frame
+    AseFrame { x: f.x, y: f.y, w: f.w, h: f.h, duration_ms: raw.duration }
+}
+@derive(Copy)
+struct IndexedFrame { index: u64, frame: AseFrame }
+
+fn decode_frames(mut c: std.json.Cursor) -> Vec<AseFrame> fails { std.json.Bad, AsepriteError } {
+    let frames: Vec<AseFrame> = []
+    match c.kind()? {
+        .Array => {
+            while c.next_elem()? is .Some(item) { frames.push(decode_frame(item)?) }
+        },
+        .Object => {
+            let indexed: Vec<IndexedFrame> = []
+            while c.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                let frame = decode_frame(field.value)?
+                let index = 0u64
+                let rest = c
+                if !indexed.is_empty() || rest.next_field()?.is_some() {
+                    let .Some(i) = key_index(key) else { fail .FrameKey(move key) }
+                    index = i
+                }
+                indexed.push(IndexedFrame { index, frame })
+            }
+            indexed.sort_by { a, b => a.index.cmp(b.index) }
+            for i in 1..indexed.len() {
+                if indexed[i-1].index == indexed[i].index { fail .DuplicateFrameIndex(indexed[i].index) }
+            }
+            for pair in indexed {
+                if pair.index != frames.len() {
+                    fail .MissingFrameIndex { expected: frames.len(), found: pair.index }
+                }
+                frames.push(pair.frame)
+            }
+        },
+        _ => { fail .FramesShape }
+    }
+    if frames.is_empty() { fail .NoFrames }
+    frames
+}
+
+fn parse_sheet(bytes: [u8], texture: Handle<Texture>) -> AsepriteSheet fails { std.json.Bad, AsepriteError } {
+    let docs = std.json.Cursor.new(bytes)
+    let .Some(doc) = docs.next_doc()? else { fail .Json("empty sheet") }
+    let meta = doc.field("meta")?
+    let size = meta.field("size")?
+    let w = size.field("w")?.decode<u32>()?
+    let h = size.field("h")?.decode<u32>()?
+    let items = doc.field("frames")?
+    let frames = decode_frames(mut items)?
+    for index in 0..frames.len() {
+        let f = frames[index]
+        if f.x > w || f.y > h || f.w > w - f.x || f.h > h - f.y {
+            fail .FrameOutsideSheet { index, frame: f, sheet_size: (w,h) }
+        }
+    }
+    let tags: Vec<AseTag> = []
+    if meta.get_field("frameTags")? is .Some(arr) {
+        let entries = arr
+        while entries.next_elem()? is .Some(item) {
+            let name = item.field("name")?.as_str()?
+            let from = item.field("from")?.as_u64()?
+            let to = item.field("to")?.as_u64()?
+            if from > to || to >= frames.len() { fail .TagRange { name: move name, from, to, frames: frames.len() } }
+            let dir = if item.get_field("direction")? is .Some(d) { direction(d.as_str()?) } else { AseDirection.Forward }
+            tags.push(AseTag { name: move name, from, to, dir: move dir })
+        }
+    }
+    if !docs.at_end() { fail .Json("trailing data") }
+    AsepriteSheet { frames: move frames, tags: move tags, sheet_size: (w,h), texture }
+}
+pub fn AsepriteSheet.parse(json: str, texture: Handle<Texture>) -> AsepriteSheet fails { AsepriteError } {
+    try { parse_sheet(json, texture)? } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at, field: move field, expected: move expected, found }
+            fail .Json(bad.format())
+        },
+        _ => ?
+    }
+}
+pub fn AsepriteSheet.load(mut server: AssetServer, rel: str) -> AsepriteSheet needs { std.sys.Fs } fails { AsepriteError } {
+    let bytes = match try server.load_bytes(rel) {
+        .Ok(v) => move v, .Err(e) => { fail .Asset(move e) }
+    }
+    let .Ok(json) = try std.text.from_utf8(bytes) else { fail .Utf8 }
+    let start = if (try std.text.rfind(rel, "/")) is .Ok(i) { i + 1 } else { 0u64 }
+    let end = start + ((try std.text.rfind(rel[start..rel.len()], ".")).ok() ?? (rel.len() - start))
+    let path = "${rel[0..end]}.png"
+    match try server.load_texture(path) {
+        .Ok(h) => AsepriteSheet.parse(json, h)?, .Err(e) => { fail .Asset(move e) }
+    }
+}
+pub fn AsepriteSheet.frame(s: AsepriteSheet, i: u64) -> Option<AseFrame> { s.frames.get_cloned(i) }
+pub fn AsepriteSheet.tag(s: AsepriteSheet, name: str) -> Option<view AseTag> {
+    for t in s.tags { if t.name == name { return .Some(t) } }
+    .None
+}
+pub fn AsepriteSheet.frame_size(s: AsepriteSheet) -> (u32,u32) {
+    if s.frames.is_empty() { return (0,0) }
+    (s.frames[0].w, s.frames[0].h)
+}
+
+// Like the Rust builder, these play the inclusive range at a uniform cadence.
+// For directional playback pass tag.frame_order() to play_frames instead.
+pub trait SequenceTags {
+    fn play_tag(mut b: Self, sheet: AsepriteSheet, name: str, duration: f32) fails { AsepriteError }
+    fn play_tags(mut b: Self, sheet: AsepriteSheet, names: [str], duration: f32) fails { AsepriteError }
+}
+impl SequenceTags for sgl.core.SequenceBuilder {
+    fn play_tag(mut b: sgl.core.SequenceBuilder, sheet: AsepriteSheet, name: str, duration: f32) fails { AsepriteError } {
+        let .Some(t) = sheet.tag(name) else { fail .UnknownTag(name.clone()) }
+        b.play_frame_range(t.from,t.to,duration)
+    }
+    fn play_tags(mut b: sgl.core.SequenceBuilder, sheet: AsepriteSheet, names: [str], duration: f32) fails { AsepriteError } {
+        for name in names { b.play_tag(sheet,name,duration)? }
+    }
+}
