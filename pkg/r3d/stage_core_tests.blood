@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn stage_dispatch(i: u32) -> sgl.gpu_mock.Dispatch needs { sgl.gpu_mock.Record } {
+    let cmd = sgl.gpu_mock.Dispatch {}
+    sgl.gpu_mock.Record.dispatch(i,mut cmd)
+    move cmd
+}
+fn stage_sizes(size: [u32;2]) -> ViewSizes { ViewSizes {render:size,scene:size,output:size} }
+test "stage core discarded simulation reuses the committed list and deformation reads prepared records" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let pool = s.add_particle_pool(ParticlePool.new(100,[math.Vec3.ZERO,math.Vec3.ONE]))?
+        s.step_particle_pool(pool,0.1,[ParticleBurst {count:77,position:math.Vec3.ZERO,velocity:math.Vec3.Y,spread:0.0}])?
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let _ = s.add_instance(InstanceState.new(model),.Moving)?
+        let prepare = PrepareStage.new()
+        let deform = DeformStage.new()
+        let first = s.particle_pool(pool)?.states[0]
+        for submit in [false,true] {
+            let _ = s.begin_frame()
+            let before = sgl.gpu_mock.Record.dispatches()
+            prepare.encode(mut s,1,test_camera(math.Vec3.ZERO),[32;2])?
+            if !submit {
+                let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+                sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+                assert (try deform.encode(s,1)) is .Err(.GpuAllocation)
+                assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+            }
+            deform.encode(s,1)?
+            assert sgl.gpu_mock.Record.dispatches() == before+3
+            let emit = stage_dispatch(before)
+            let simulate = stage_dispatch(before+1)
+            let skin = stage_dispatch(before+2)
+            assert emit.x == 2 && emit.pipeline != simulate.pipeline
+            assert sgl.gpu_mock.Record.bound(emit.group,1) == first && sgl.gpu_mock.Record.bound(emit.group,2) == s.particle_pool(pool)?.states[1]
+            assert simulate.indirect == s.particle_pool(pool)?.dispatch[0]
+            assert skin.x == 1 && sgl.gpu_mock.Record.bound(skin.group,0) == s.models.geometry.source.mirror.buffer
+            assert sgl.gpu_mock.Record.bound(skin.group,1) == s.instances.work.dispatches.buffer
+            assert prepare.settle(mut s,submit)
+            deform.settle(submit)
+            assert s.particle_pool(pool)?.pending != submit
+        }
+        prepare.release()
+        deform.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage core batches four material chains and refreshes odd procedural emission down to one texel" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let m = MipChainsStage.new(1)?
+        let h = Handles {}
+        let textures = Vec.new<u64>()
+        for _ in 0..5 { textures.push(h.image(gpu,5,3,1,3,1,20)?) }
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try m.encode(1,1,textures,.Rgba8Unorm,3)) is .Err(.GpuAllocation)
+        m.settle(false)
+        m.encode(1,1,textures,.Rgba8Unorm,3)?
+        assert sgl.gpu_mock.Record.passes() == 4
+        let p = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(0,mut p)
+        assert p.targets == 4 && p.draws == 1
+        sgl.gpu_mock.Record.pass(3,mut p)
+        assert p.targets == 1 && p.draws == 1
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = view_place(mut s,model,-2.0)?
+        mock_program(16,false)
+        let bake = s.add_ray_emission_shader("struct RayEmissionParams { gain:vec4f } fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {return p.gain.rgb;}",[5,3])?
+        s.set_procedural_ray_emission(mat,.Some(bake))?
+        for i in 0..3 {
+            let submit = i != 0
+            let attempt = s.begin_frame()
+            s.prepare_frame()?
+            let before = sgl.gpu_mock.Record.dispatches()
+            MipChainsStage.refresh(mut s,1)?
+            assert sgl.gpu_mock.Record.dispatches()-before == (if i == 2 {0} else {4})
+            if submit { assert s.finish_frame(attempt) } else { assert s.discard_frame(attempt) }
+            m.settle(submit)
+        }
+        m.release()
+        h.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage core Hi-Z culling follows early and late indirect offsets and includes scatter and tiled lights" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-3.0)?
+        let _ = s.add_scatter(model,[ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(0.0,0.0,-5.0)))])?
+        let light = Light.default()
+        light.position.z = -3.0
+        let _ = s.add_light(light)?
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([128;2]),TargetOptions {})?
+        let v = test_view()
+        let slot = ViewSlot {}
+        slot.set(gpu,v)?
+        let c = v.camera_cull(std.u32.MAX,true)
+        slot.list.prepare(s,c.clone(),true,.None)?
+        slot.list.prepare_scatter(s,c,[math.Vec3.ZERO;2])?
+        let stage = CullStage.new()
+        for size in [[0u32,0],[0,16],[16,0]] {
+            assert (try stage.build_depth(s,1,ViewTarget {size})) is .Err(.InvalidFrame)
+        }
+        stage.build_depth(s,1,t.depth)?
+        assert sgl.gpu_mock.Record.dispatches() == 2 && stage_dispatch(0).x == 4
+        let old = stage.pyramid
+        let b = slot.list.bindings()
+        for phase in [DrawPhase.Early,.Late] {
+            let before = sgl.gpu_mock.Record.dispatches()
+            stage.encode(s,1,slot.list,CullOcclusion {},phase,false)?
+            assert sgl.gpu_mock.Record.dispatches() == before+4
+            let instances = stage_dispatch(before)
+            let sections = stage_dispatch(before+2)
+            assert sgl.gpu_mock.Record.bound(instances.group,10) == old && sections.indirect == b.dispatch
+            assert sgl.gpu_mock.Record.bound(stage_dispatch(before+3).group,7) == slot.list.scatter[0].instances()
+            if phase == .Late {
+                assert instances.indirect == b.dispatch && instances.offset == 12 && sections.offset == 24
+                assert sgl.gpu_mock.Record.bound(sections.group,7) == b.late_regions
+            } else { assert instances.x == 1 && sections.offset == 0 && sgl.gpu_mock.Record.bound(sections.group,7) == b.regions }
+        }
+        let clusters = Clusters {}
+        clusters.tiles(s,v,[128;2],true)?
+        let lights = LightCullingStage.new(gpu)?
+        let before = sgl.gpu_mock.Record.dispatches()
+        lights.encode(s,1,slot.uniform.buffer,clusters,.Some(t.depth.view_id))?
+        assert sgl.gpu_mock.Record.dispatches() == before+1
+        let tiles = stage_dispatch(before)
+        assert sgl.gpu_mock.Record.bound(tiles.group,1) == t.depth.view_id && sgl.gpu_mock.Record.bound(tiles.group,4) == clusters.buffer()
+        assert tiles.x*CLUSTER_TILE_SIZE == 128
+        lights.settle(false)
+        lights.encode(s,1,slot.uniform.buffer,clusters,.None)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(before+1).group,1) != t.depth.view_id
+        lights.settle(true)
+        t.resize(gpu,stage_sizes([65,32]),TargetOptions {})?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+        assert (try stage.build_depth(s,1,t.depth)) is .Err(.GpuAllocation)
+        assert stage.pyramid == old && sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        stage.settle(false)
+        stage.build_depth(s,1,t.depth)?
+        assert stage.pyramid != old && sgl.gpu_mock.Record.mip_count(stage.pyramid) == 7
+        stage.settle(true)
+        stage.release()
+        lights.release()
+        clusters.release()
+        slot.release()
+        t.release()
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

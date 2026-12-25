@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "stage lighting constructors roll back allocations before a failed view" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:1}
+        sgl.gpu_mock.Record.fail_at(2)
+        assert (try OpaqueStage.new(gpu)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+        assert (try LightCullingStage.new(gpu)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+8)
+        assert (try SkyStage.new(gpu)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+9)
+        assert (try ShadowsStage.new(gpu,128,256)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+5)
+        assert (try ProbePrefilterStage.new(gpu,64)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+12)
+        assert (try DynamicGiStage.new(1,.Medium)) is .Err(.GpuAllocation)
+        sgl.gpu_mock.Record.limit(13,16)
+        assert (try SkyStage.new(gpu)) is .Err(.DeviceLimit)
+        sgl.gpu_mock.Record.limit(1,64)
+        assert (try OpaqueStage.new(gpu)) is .Err(.DeviceLimit)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting sky submission controls LUT and layer reuse" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = SkyStage.new(gpu)?
+        let sky = Sky.default()
+        sky.aerial_perspective = 0.0
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        stage.encode(s,1,sky,input,.None)?
+        let n = sgl.gpu_mock.Record.dispatches()
+        assert stage_dispatch(0).x == 16 && stage_dispatch(1).x == 32 && stage_dispatch(2).x == 25
+        assert stage_dispatch(4).z == 6 && sgl.gpu_mock.Record.copies() == 9
+        stage.settle(false)
+        stage.encode(s,1,sky,input,.None)?
+        assert sgl.gpu_mock.Record.dispatches() == n*2
+        stage.settle(true)
+        stage.encode(s,1,sky,input,.None)?
+        assert sgl.gpu_mock.Record.dispatches() == n*2
+        stage.settle(true)
+        sky.mie = 2.0
+        stage.encode(s,1,sky,input,.None)?
+        stage.settle(false)
+        sky.mie = 1.0
+        let retry = sgl.gpu_mock.Record.dispatches()
+        stage.encode(s,1,sky,input,.None)?
+        assert sgl.gpu_mock.Record.dispatches() == retry+n && stage_dispatch(retry+4).z == 6
+        stage.settle(true)
+        let aerial = sgl.gpu_mock.Record.dispatches()
+        sky.aerial_perspective = 1.0
+        input.directional_lights[0] = .Some(DirectionalLight.default())
+        stage.encode(s,1,sky,input,.None)?
+        assert stage_dispatch(aerial).x == 25 && sgl.gpu_mock.Record.bound(stage_dispatch(aerial+1).group,10) == stage.aerial
+        stage.settle(true)
+        mock_program(16,false)
+        let layer = SkyLayer {id:s.add_sky_layer(SKY_LAYER_IDENTITY)?,parameters:[5;96]}
+        let bindings = SkyBindings.new(s,layer.id)?
+        bindings.upload(gpu.queue,layer,FrameUniform {})?
+        sky.layer = .Some(layer)
+        let start = sgl.gpu_mock.Record.dispatches()
+        stage.encode(s,1,sky,input,.Some(bindings.bindings()))?
+        assert stage_dispatch(start+1).group1 == bindings.group
+        stage.settle(false)
+        sky.layer = .None
+        let restore = sgl.gpu_mock.Record.dispatches()
+        stage.encode(s,1,sky,input,.None)?
+        assert stage_dispatch(restore+5).z == 6
+        stage.settle(true)
+        bindings.release()
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting probe writes seven six-face levels within the destination array" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let capture = CaptureTargets.new()
+        capture.resize(1,64,[0,0])?
+        let probe = ProbePrefilterStage.new(gpu,64)?
+        let before = sgl.gpu_mock.Record.dispatches()
+        probe.encode(1,1,capture,s.samplers.trilinear)?
+        assert sgl.gpu_mock.Record.dispatches() == before+13
+        let last = stage_dispatch(before+12)
+        assert last.x == 1 && last.z == 6 && sgl.gpu_mock.Record.mip(sgl.gpu_mock.Record.bound(last.group,2)) == 6
+        assert stage_dispatch(before).pipeline != last.pipeline
+        let temp = Handles {}
+        let dst = temp.image(gpu,64,64,12,7,5,6)?
+        let copies = sgl.gpu_mock.Record.copies()
+        assert (try probe.copy_to(1,dst,2,2)) is .Err(.InvalidFrame)
+        assert (try probe.copy_to(1,dst,std.u32.MAX-1,std.u32.MAX)) is .Err(.InvalidFrame)
+        assert sgl.gpu_mock.Record.copies() == copies
+        probe.copy_to(1,dst,1,2)?
+        let blit = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(sgl.gpu_mock.Record.copies()-1,mut blit)
+        assert blit.dst == dst && blit.dst_layer == 6 && blit.w == 1 && blit.layers == 6
+        probe.settle(false)
+        probe.encode(1,1,capture,s.samplers.trilinear)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group,0) == probe.cube
+        probe.settle(true)
+        probe.release()
+        temp.release()
+        capture.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic volume" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-3.0)?
+        let field = s.add_water_field(WaterBasin {resolution:8,extent:8.0},[])?
+        let receiver = s.models.get_view(model)?.meshes[0].material
+        s.set_water_caustics(.Some(WaterCaustics {field,receiver,origin:math.Vec3.ZERO,extent:8.0,depths:[1.0,2.0]}))?
+        let _ = s.begin_frame()
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        input.directional_lights[0] = .Some(sun)
+        let size = [48u32,32]
+        let prepare = PrepareStage.new()
+        let history = ViewHistory {}
+        let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+        let frame = FrameContext.prepare(mut history,input,move config,size,size,s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+        let views = FrameViews {}
+        prepare.frame(mut s,1,input,frame,mut views,.None)?
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes(size),TargetOptions {})?
+        let pipelines = GeometryPipelines.new()
+        let stage = OpaqueStage.new(gpu)?
+        let bindings = ViewBindings.new()
+        let positions = bindings.caster_group(1,s.layouts,s.models.geometry.positions.mirror.buffer)?
+        let h = Handles {}
+        let volume = h.volume(1,[1;3],1)?
+        let neutral = h.sampled(volume,5,1,1,0)?
+        let local = h.stage_buffer(1,144,128)?
+        let atlas = h.sampled(h.image(gpu,8,8,1,1,6,20)?,2,1,1,0)?
+        let directional = h.sampled(h.image(gpu,8,8,4,1,6,20)?,2,4,1,0)?
+        let lighting = ViewLighting {fog:neutral,atlas,local_shadows:local,directional,gi:neutral,neutral_grid:neutral}
+        let f = FrameBindings.for_view(s,views,input.environment,lighting)
+        let lit = bindings.frame(1,s.layouts,s.samplers,f,true,0)?
+        let unlit = bindings.frame(1,s.layouts,s.samplers,f,false,0)?
+        let groups = OpaqueBindings {lit,unlit,positions}
+        let cull = CullStage.new()
+        cull.encode(s,1,views.camera.list,CullOcclusion {},.Early,false)?
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Depth,.Early)?
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Fused,.Early)?
+        let pass = sgl.gpu_mock.Pass {}
+        let extra = sgl.gpu_mock.Pass3D {}
+        sgl.gpu_mock.Record.pass_3d(0,mut extra)
+        assert extra.depth == t.depth.view_id && extra.depth_clear == 0.0 && extra.read_only == 0
+        sgl.gpu_mock.Record.pass(1,mut pass)
+        assert pass.view_id == t.normal.view_id && pass.targets == 6 && pass.draws >= 2
+        sgl.gpu_mock.Record.pass_3d(1,mut extra)
+        assert extra.read_only == 1
+        let draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(1,0,mut draw)
+        assert draw.indirect == views.camera.list.bindings().draws && draw.pipeline != 0
+        sgl.gpu_mock.Record.draw(1,pass.draws-1,mut draw)
+        assert draw.count == 3 && draw.indirect == 0
+        let start = sgl.gpu_mock.Record.dispatches()
+        let ao = stage.ambient_occlusion(s,1,frame,t,.High,1.0)?
+        assert sgl.gpu_mock.Record.dispatches() == start+4 && sgl.gpu_mock.Record.bound(stage_dispatch(start+3).group,6) == ao
+        stage.settle(false)
+        assert stage.ambient_occlusion(s,1,frame,t,.High,1.0)? == ao
+        stage.settle(true)
+        frame.history.valid = true
+        let next = stage.ambient_occlusion(s,1,frame,t,.High,1.0)?
+        assert next != ao && sgl.gpu_mock.Record.bound(stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group,4) == ao
+        stage.settle(true)
+        let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,1.0)?
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 1
+        stage.settle(true)
+        let _ = stage.ambient_occlusion(s,1,frame,t,.High,1.0)?
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 1
+        stage.settle(false)
+        let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,1.0)?
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 0
+        stage.settle(true)
+        let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,0.0)?
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 1
+        stage.settle(true)
+        let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,0.005)?
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 0
+        stage.settle(true)
+        groups.receiver = stage.project_water(s,1,frame,.Low)?
+        assert groups.receiver == .Some(receiver)
+        let simulate = stage_dispatch(sgl.gpu_mock.Record.dispatches()-2)
+        assert sgl.gpu_mock.Record.bound(simulate.group,3) == s.water_body(field)?.surface.buffer
+        let resolve = stage_dispatch(sgl.gpu_mock.Record.dispatches()-1)
+        assert resolve.z == 4 && sgl.gpu_mock.Record.bound(resolve.group,2) == stage.caustics_volume
+        groups.water_lighting = stage.lighting(1,.WaterMaps,0,0)?
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Lighting,.Early)?
+        assert sgl.gpu_mock.Record.bound(groups.water_lighting,CAUSTICS_VOLUME) == stage.caustics_volume
+        sgl.gpu_mock.Record.pass(2,mut pass)
+        assert pass.targets == 3 && pass.draws >= 2
+        // The uncoated layout fits exactly at 42 bytes, including the
+        // eight-byte WebGPU charge for RGBA8 F0.
+        for budget in [42u64,41] {
+            sgl.gpu_mock.Record.limit(15,budget)
+            let first = sgl.gpu_mock.Record.passes()
+            stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Depth,.Early)?
+            sgl.gpu_mock.Record.pass(first,mut pass)
+            assert pass.targets == (if budget == 42 {0} else {4})
+        }
+        sgl.gpu_mock.Record.limit(15,32)
+        t.resize(gpu,stage_sizes(size),TargetOptions {layout:GBufferTargets {coated:true,anisotropy:true,source_id:true}})?
+        let split = sgl.gpu_mock.Record.passes()
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Depth,.Early)?
+        if views.camera.list.late { stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Depth,.Late)? }
+        let aniso = sgl.gpu_mock.Record.passes()-1
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Fused,.Early)?
+        sgl.gpu_mock.Record.pass(split,mut pass)
+        assert pass.targets == 4 && pass.view_id == t.normal.view_id
+        sgl.gpu_mock.Record.pass(aniso,mut pass)
+        sgl.gpu_mock.Record.pass_3d(aniso,mut extra)
+        assert extra.read_only == 1 && pass.targets == 1 && pass.view_id == t.anisotropy.view_id && pass.draws > 0
+        sgl.gpu_mock.Record.pass(aniso+1,mut pass)
+        assert pass.targets == 4 && pass.view_id == t.color.view_id && pass.draws >= 2
+        sgl.gpu_mock.Record.limit(15,40)
+        let inline = sgl.gpu_mock.Record.passes()
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.GBuffer,.Early)?
+        sgl.gpu_mock.Record.pass(inline,mut pass)
+        assert pass.targets == 5 && sgl.gpu_mock.Record.passes() == inline+1
+        t.resize(gpu,stage_sizes([64,48]),TargetOptions {})?
+        let resized = stage.ambient_occlusion(s,1,frame,t,.Low,1.0)?
+        assert resized != next && stage.history.pending is .Some(run) && run.count == 0
+        stage.release()
+        cull.release()
+        pipelines.release()
+        bindings.release()
+        h.release()
+        views.release()
+        t.release()
+        assert prepare.settle(mut s,true)
+        prepare.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "stage lighting cascades indexed casters local atlas contact and portable traced shadow history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let masked = section_model(mut s,false)?
+        let values = SurfaceMaterial.default()
+        values.alpha = .Mask {cutoff:0.5}
+        let material = s.models.get_view(masked)?.meshes[0].material
+        s.set_material(material,AssetMaterial.default(),values,[])?
+        let _ = view_place(mut s,masked,-4.0)?
+        let model = section_model(mut s,false)?
+        let _ = view_place(mut s,model,-3.0)?
+        let single = view_model(mut s,false)?
+        let _ = view_place(mut s,single,-2.0)?
+        let _ = s.add_scatter(single,[ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(0.0,0.0,-2.0)))])?
+        let light = Light.default()
+        light.range = 10.0
+        light.casts_shadow = true
+        light.shadow_opacity = 1.0
+        let id = s.add_light(light)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        sun.shadow = .Some(DirectionalShadow {distance:40.0,cascades:2})
+        input.directional_lights[0] = .Some(sun)
+        let attempt = s.begin_frame()
+        s.prepare_view(input.camera,[128;2])?
+        let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+        let history = ViewHistory {}
+        let frame = FrameContext.prepare(mut history,input,move config,[128;2],[128;2],s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+        let views = FrameViews {}
+        views.prepare(s,input,frame,.None)?
+        let stage = ShadowsStage.new(gpu,128,384)?
+        let pipelines = GeometryPipelines.new()
+        let cull = CullStage.new()
+        for slot in views.cascades { cull.encode(s,1,slot.list,CullOcclusion {},.Early,false)? }
+        stage.encode(s,1,views,mut pipelines)?
+        assert sgl.gpu_mock.Record.passes() == 2
+        let p = sgl.gpu_mock.Pass {}
+        let indexed = false
+        let pulled = false
+        for i in 0..2 {
+            sgl.gpu_mock.Record.pass(i.to_u32(),mut p)
+            for j in 0..p.draws.to_u64() {
+                let draw = sgl.gpu_mock.Draw {}
+                sgl.gpu_mock.Record.draw(i.to_u32(),j.to_u32(),mut draw)
+                if draw.indexed != 0 && draw.indices == s.shadows.indices.buffer { indexed = true }
+                if draw.indirect == views.cascades[i].list.bindings().draws { pulled = true }
+            }
+        }
+        assert indexed && pulled
+        let masked_caster = false
+        let paired = false
+        for key in pipelines.cache.keys_view() {
+            if key.pass == .DirectionalShadow && key.class == .Masked { masked_caster = true }
+            if key.pass == .PairedShadow { assert key.class == .Opaque; paired = true }
+        }
+        assert masked_caster && paired
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        assert sgl.gpu_mock.Record.passes() == 4
+        sgl.gpu_mock.Record.pass(2,mut p)
+        assert p.draws > 0
+        let copy_draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(3,0,mut copy_draw)
+        assert copy_draw.count == 3 && copy_draw.indirect == 0
+        stage.settle(false)
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        assert sgl.gpu_mock.Record.passes() == 6
+        stage.settle(true)
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        assert sgl.gpu_mock.Record.passes() == 7
+        stage.settle(true)
+        light.position.x = 1.0
+        s.set_light(id,light)?
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        stage.settle(false)
+        light.position.x = 0.0
+        s.set_light(id,light)?
+        let restore = sgl.gpu_mock.Record.passes()
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        assert sgl.gpu_mock.Record.passes() == restore+2
+        stage.settle(true)
+        let target = sgl.gpu_mock.Pass3D {}
+        sgl.gpu_mock.Record.pass_3d(restore,mut target)
+        assert target.depth == stage.static_view
+        sgl.gpu_mock.Record.pass_3d(6,mut target)
+        assert target.depth == stage.attachment && sgl.gpu_mock.Record.view_dimension(stage.atlas) == 2
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([128;2]),TargetOptions {})?
+        let previous = 0u64
+        for quality in [ContactShadows.Short,.Medium,.Long] {
+            let mask = stage.contact(gpu,1,t.depth,math.Vec4.new(1.0,0.0,0.0,0.0),quality)?
+            let wave = stage_dispatch(sgl.gpu_mock.Record.dispatches()-1)
+            assert wave.x == 256 && sgl.gpu_mock.Record.bound(wave.group,1) == mask && wave.pipeline != previous
+            previous = wave.pipeline
+        }
+        let h = Handles {}
+        let neutral = h.sampled(h.volume(1,[1;3],1)?,5,1,1,0)?
+        let lighting = ViewLighting {fog:neutral,atlas:stage.atlas,local_shadows:stage.records.buffer,directional:stage.directional,gi:neutral,neutral_grid:neutral}
+        let f = FrameBindings.for_view(s,views,input.environment,lighting)
+        let bindings = ViewBindings.new()
+        let lit = bindings.frame(1,s.layouts,s.samplers,f,true,0)?
+        let sky = SkyStage.new(gpu)?
+        sky.map_axes(s,1,lit)?
+        let axes = stage_dispatch(sgl.gpu_mock.Record.dispatches()-1)
+        assert axes.group == lit && sgl.gpu_mock.Record.bound(axes.group1,0) == sky.axes
+        sky.release()
+        let opaque = OpaqueStage.new(gpu)?
+        sgl.gpu_mock.Record.limit(2,32768)
+        let oversized = stage.assign(.Some(0),[])
+        assert (try stage.traced(s,1,frame,t,lit,oversized,.High)) is .Err(.DeviceLimit)
+        stage.settle(false)
+        sgl.gpu_mock.Record.limit(2,16777216)
+        for i in 0..3 {
+            let table = if i == 2 { stage.assign(.Some(0),[id]) } else { stage.assign(.Some(0),[]) }
+            assert table.restart == (if i == 2 {2} else {1})
+            let before = sgl.gpu_mock.Record.dispatches()
+            let output = stage.traced(s,1,frame,t,lit,table,if i == 2 {.Low} else {.High})?
+            let group = opaque.lighting(1,.ShadowMask,output,stage.slots)?
+            assert sgl.gpu_mock.Record.bound(group,SHADOW_MASK_MASK) == output && sgl.gpu_mock.Record.bound(group,SHADOW_MASK_SLOTS) == stage.slots
+            let trace = stage_dispatch(before)
+            assert trace.group == lit && trace.group1 == s.instances.objects.group && trace.group3 != 0
+            assert sgl.gpu_mock.Record.bound(trace.group3,0) == t.depth.view_id && trace.x == 8 && trace.y == 16
+            assert sgl.gpu_mock.Record.dispatches()-before == (if i == 2 {5} else {6})
+            let filter = stage_dispatch(before+2)
+            assert filter.indirect != 0 && sgl.gpu_mock.Record.bound(stage_dispatch(sgl.gpu_mock.Record.dispatches()-1).group,4) == output
+            assert stage.history.pending is .Some(run) && run.current == (if i == 2 {1} else {0})
+            stage.settle(i != 0)
+        }
+        let other = s.add_light(light)?
+        let reordered = stage.assign(.Some(0),[other,id])
+        assert reordered.lights[0][1] == id.index && reordered.lights[0][2] == other.index && reordered.restart == 4
+        stage.settle(false)
+        let retry = stage.assign(.Some(1),[other])
+        assert retry.lights[0][1] == other.index && retry.restart == 3
+        t.resize(gpu,stage_sizes([96;2]),TargetOptions {})?
+        let old = stage.trace.layers
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+        assert (try stage.traced(s,1,frame,t,lit,retry,.High)) is .Err(.GpuAllocation)
+        assert stage.trace.layers == old
+        stage.settle(false)
+        let held = sgl.gpu_mock.Record.released()
+        for _ in 0..119 { stage.settle(true) }
+        assert sgl.gpu_mock.Record.released() == held
+        stage.settle(true)
+        assert sgl.gpu_mock.Record.released() > held && stage.trace.layers == 0
+        let resumed = stage.assign(.Some(0),[])
+        let _ = stage.traced(s,1,frame,t,lit,resumed,.High)?
+        assert stage.history.pending is .Some(run) && run.count == 0
+        stage.settle(true)
+        let ranked = [id,other,s.add_light(light)?,s.add_light(light)?]
+        let full = stage.assign(.Some(0),ranked)
+        let _ = stage.traced(s,1,frame,t,lit,full,.High)?
+        stage.settle(true)
+        for _ in 0..119 { stage.settle(true) }
+        let sun_only = stage.assign(.Some(0),[])
+        let _ = stage.traced(s,1,frame,t,lit,sun_only,.High)?
+        let before_idle = sgl.gpu_mock.Record.released()
+        stage.settle(true)
+        assert sgl.gpu_mock.Record.released() > before_idle
+        assert stage.trace.words[0].index != 0 && stage.trace.words[1].index == 0
+        opaque.release()
+        bindings.release()
+        h.release()
+        stage.release()
+        pipelines.release()
+        cull.release()
+        t.release()
+        views.release()
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting voxel GI rebuilds entering slabs and edited bricks and preserves submitted atlas on discard" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-2.0)?
+        let stage = DynamicGiStage.new(1,.Medium)?
+        let h = Handles {}
+        let neutral_tex = h.volume(1,[1;3],1)?
+        let neutral = h.sampled(neutral_tex,5,1,1,0)?
+        let views = FrameViews {}
+        let history = ViewHistory {}
+        for i in 0..6 {
+            if i == 5 {
+                let state = InstanceState.new(model)
+                state.pose = math.Mat4.from_translation(math.Vec3.new(1.0,0.0,-2.0))
+                s.set_instance(id,state)?
+            }
+            let eye = if i < 2 || i == 3 {math.Vec3.ZERO} else {math.Vec3.new(1.5,0.0,0.0)}
+            let input = FrameInput.new(test_camera(eye))
+            let attempt = s.begin_frame()
+            s.prepare_view(input.camera,[64;2])?
+            let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+            let placement = stage.placement(s,eye)?
+            let frame = FrameContext.prepare(mut history,input,move config,[64;2],[64;2],s.render_origin(),Jitter {},1.0,.None,placement.uniform.clone())
+            views.prepare(s,input,frame,.None)?
+            let lighting = ViewLighting {fog:neutral,atlas:0,local_shadows:0,directional:0,gi:neutral,neutral_grid:neutral}
+            let f = FrameBindings.for_view(s,views,input.environment,lighting)
+            let old = stage.atlas()
+            let start = sgl.gpu_mock.Record.dispatches()
+            stage.encode(s,1,move placement,f,input.visibility_mask,true)?
+            let next = stage.atlas()
+            assert next != old && sgl.gpu_mock.Record.view_dimension(next) == 5 && sgl.gpu_mock.Record.mip_count(next) == 5
+            if i == 0 {
+                assert stage.dirty_bricks == 256
+                assert stage_dispatch(start).group1 == s.instances.objects.group
+                let triangles = stage_dispatch(start+2)
+                assert triangles.indirect != 0 && stage_dispatch(start+4).offset == 16
+            } else if i == 1 { assert stage.dirty_bricks == 0 }
+            else if i == 3 { assert stage.dirty_bricks == 256 }
+            else if i != 5 { assert stage.dirty_bricks == 16 }
+            else { assert stage.dirty_bricks > 0 && stage.dirty_bricks < 256 }
+            let last = sgl.gpu_mock.Record.dispatches()-1
+            assert stage_dispatch(last-3).indirect != 0 && stage_dispatch(last-3).group1 != 0
+            assert sgl.gpu_mock.Record.mip(sgl.gpu_mock.Record.bound(stage_dispatch(last).group,2)) == 3
+            let submit = i != 2
+            stage.settle(submit)
+            history.settle(submit)
+            if submit { assert s.finish_frame(attempt) } else { assert s.discard_frame(attempt) }
+            assert stage.atlas() == (if submit {next} else {old})
+        }
+        stage.release()
+        h.release()
+        views.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting local shadow atlas omits inactive and singular lights and masks unreachable faces" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let light = Light.default()
+        light.casts_shadow = true
+        light.intensity = 0.0
+        let id = s.add_light(light)?
+        let stage = ShadowsStage.new(gpu,64,96)?
+        let pipelines = GeometryPipelines.new()
+        stage.local(s,1,0,mut pipelines,0,math.Vec3.ZERO)?
+        light.intensity = 1.0
+        for angle in [0.0f32,std.f32.from_bits(1)] {
+            light.shape = .Spot {direction:math.Vec3.Z,inner_angle:0.0,outer_angle:angle,radius:0.0}
+            s.set_light(id,light)?
+            stage.local(s,1,0,mut pipelines,0,math.Vec3.ZERO)?
+            assert sgl.gpu_mock.Record.word(stage.records.buffer,31) == 0
+        }
+        assert sgl.gpu_mock.Record.passes() == 0
+        light.shape = .Spot {direction:math.Vec3.Z,inner_angle:0.0,outer_angle:0.9,radius:0.0}
+        s.set_light(id,light)?
+        stage.local(s,1,0,mut pipelines,0,math.Vec3.ZERO)?
+        assert sgl.gpu_mock.Record.word(stage.records.buffer,33) == 31
+        stage.settle(true)
+        light.shape = .Rect {direction:math.Vec3.NEG_X,width_axis:math.Vec3.Y,width:1.0,height:1.0}
+        s.set_light(id,light)?
+        stage.local(s,1,0,mut pipelines,0,math.Vec3.ZERO)?
+        assert sgl.gpu_mock.Record.word(stage.records.buffer,33) == 62
+        stage.settle(true)
+        light.shape = .Spot {direction:math.Vec3.Z,inner_angle:0.0,outer_angle:0.4,radius:0.0}
+        s.set_light(id,light)?
+        stage.local(s,1,0,mut pipelines,0,math.Vec3.ZERO)?
+        assert sgl.gpu_mock.Record.word(stage.records.buffer,31) == LOCAL_SHADOW_SPOT
+        assert sgl.gpu_mock.Record.word(stage.records.buffer,28) == 1.0f32.to_bits()
+        stage.settle(true)
+        stage.release()
+        pipelines.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting voxel GI fully rebuilds across opposite extreme camera origins" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = DynamicGiStage.new(1,.Low)?
+        let h = Handles {}
+        let neutral = h.sampled(h.volume(1,[1;3],1)?,5,1,1,0)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let attempt = s.begin_frame()
+        s.prepare_view(input.camera,[64;2])?
+        let views = FrameViews {}
+        let history = ViewHistory {}
+        let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+        let frame = FrameContext.prepare(mut history,input,move config,[64;2],[64;2],s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+        views.prepare(s,input,frame,.None)?
+        let lighting = ViewLighting {fog:neutral,atlas:0,local_shadows:0,directional:0,gi:neutral,neutral_grid:neutral}
+        let f = FrameBindings.for_view(s,views,input.environment,lighting)
+        for x in [-1152921504606846976.0f64,1152921504606846976.0,-1152921504606846976.0] {
+            let world = [x,0.0,0.0]
+            let .Some(placement) = stage.grid.placement(world,world) else { assert false; return }
+            stage.encode(s,1,move placement,f,input.visibility_mask,false)?
+            assert stage.dirty_bricks == 192
+            stage.settle(true)
+        }
+        assert s.finish_frame(attempt)
+        stage.release()
+        h.release()
+        views.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

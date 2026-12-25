@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct SkyStage {
+    priv owned: Handles, priv programs: StagePrograms = StagePrograms {}, priv uniform: u64, priv aerial_params: u64,
+    priv atlas: u64, priv output: u64, priv scratch: u64, priv input: u64, priv steps: Vec<u64>,
+    priv layer_committed: bool = false, priv layer_pending: bool = false,
+    priv committed: Vec<u8> = [], priv pending: Vec<u8> = [],
+    transmittance: u64, multiple: u64, sky_view: u64, aerial: u64, environment: u64, axes: u64
+}
+pub fn SkyStage.new(gpu: UploadContext) -> SkyStage needs { sgl.gpu.Driver } fails { SceneError } {
+    let owned = Handles {}
+    errdefer owned.release()
+    let uniform = owned.stage_buffer(gpu.device,SkyUniform.BYTE_SIZE,72)?
+    let aerial_params = owned.stage_buffer(gpu.device,96,72)?
+    let transmittance = owned.stage_image(gpu,[256,128],1,5)?
+    let multiple = owned.stage_image(gpu,[32,32],1,5)?
+    let sky_view = owned.stage_image(gpu,[400,200],1,5)?
+    let volume = owned.volume(gpu.device,[AERIAL_SIDE,AERIAL_SIDE,AERIAL_SLICES],1)?
+    let aerial = owned.sampled(volume,5,1,1,0)?
+    let axes = owned.stage_buffer(gpu.device,96,132)?
+    let spec = Atlas {cube:128}
+    let size = spec.size()
+    let atlas = owned.image(gpu,size[0],size[1],1,1,5,13)?
+    let scratch = owned.image(gpu,size[0],size[1],1,1,5,6)?
+    let input = owned.sampled(scratch,2,1,1,0)?
+    let output = owned.sampled(atlas,1,1,1,0)?
+    let environment = owned.sampled(atlas,2,1,1,0)?
+    let steps = Vec.new<u64>()
+    for i in 0..spec.levels().to_u64() { steps.push(owned.buffer(gpu,spec.step(i.to_u32(),0).pack_bytes(),64)?) }
+    SkyStage {owned:move owned,uniform,aerial_params,atlas,output,scratch,input,steps:move steps,transmittance,multiple,sky_view,aerial,environment,axes}
+}
+pub fn SkyStage.encode(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, input: FrameInput, layer: Option<SkyLayerGroup>) needs { sgl.gpu.Driver } fails { SceneError } {
+    let camera = input.camera
+    let capture = KernelOptions {}
+    if sky.layer is .Some(effect) {
+        let .Some(bindings) = layer else { fail .InvalidFrame }
+        if effect.id != bindings.id { fail .InvalidFrame }
+        capture.layer = .Some(effect.id)
+        capture.layer_source = scene.sky.get_view(effect.id)?.validated.source.clone()
+        capture.after = StageSet {layout:bindings.layout,group:bindings.group}
+    }
+    let gpu = scene.gpu
+    let d = gpu.device
+    let sampler = scene.samplers.linear
+    let bytes = SkyUniform.of(sky,input.directional_lights,camera.eye).pack_bytes()
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let changed = s.committed != bytes
+    let tables = s.committed.is_empty() || s.committed[0..32] != bytes[0..32]
+    // These outputs are single buffered. Only a completed encode and
+    // successful settlement can certify their contents again.
+    let capture_environment = changed || sky.layer.is_some() || s.layer_committed
+    if capture_environment || sky.aerial_perspective > 0.0 { s.committed.clear() }
+    // Queue writes survive a discarded command encoder. Restore the submitted sky on retry.
+    sgl.gpu.Driver.write(gpu.queue,s.uniform,bytes)
+    if tables {
+        let pass = passes.group(0,0)?
+        s.programs.run(d,pass,.SkyTransmittance,"transmittance_lut_main",[input_binding(0,1,s.uniform),output_binding(4,13,5,s.transmittance)],[16,8])?
+        s.programs.run(d,pass,.SkyMultiscattering,"multiscattering_lut_main",
+            [input_binding(0,1,s.uniform),input_binding(1,5,s.transmittance),input_binding(3,3,sampler),output_binding(4,13,5,s.multiple)],[32,32])?
+    }
+    let inputs = [input_binding(0,1,s.uniform),input_binding(1,5,s.transmittance),input_binding(2,5,s.multiple),input_binding(3,3,sampler)]
+    if changed {
+        let view = inputs.to_vec()
+        view.push(output_binding(4,13,5,s.sky_view))
+        s.programs.run(d,passes.group(0,0)?,.SkyView,"sky_view_lut_main",view,[25,13])?
+    }
+    if sky.aerial_perspective > 0.0 {
+        let .Some(inverse) = camera.view.try_inverse() else { fail .InvalidFrame }
+        let data = Vec.new<u8>()
+        for column in matrix_columns(inverse) { write_floats(mut data,column) }
+        write_floats(mut data,froxel_projection(camera.projection))
+        write_floats(mut data,[sky.aerial_perspective,0.0,0.0,0.0])
+        sgl.gpu.Driver.write(gpu.queue,s.aerial_params,data)
+        let volume = inputs.to_vec()
+        volume.push(input_binding(9,1,s.aerial_params))
+        volume.push(output_binding(10,25,5,s.aerial))
+        s.programs.run(d,passes.group(0,0)?,.SkyAerialView,"aerial_view_lut_main",volume,[4,4])?
+    }
+    // Layer programs can read time even with an unchanged atmosphere.
+    if capture_environment {
+        let pass = passes.group(0,0)?
+        s.programs.bind(d,pass,.SkyEnvironment,"sky_environment_capture",[input_binding(0,1,s.uniform),input_binding(3,3,sampler),
+            input_binding(5,1,s.steps[0]),input_binding(6,5,s.sky_view),output_binding(8,13,5,s.output),input_binding(9,8,s.axes)],capture)?
+        sgl.gpu.Driver.dispatch(pass,1,1,1)
+        sgl.gpu.Driver.dispatch(pass,16,16,6)
+        let spec = Atlas {cube:128}
+        let size = spec.size()
+        // The portable driver copies whole mip layers. Snapshot all previous
+        // levels before writing the next six faces back into the atlas.
+        for i in 1..s.steps.len() {
+            passes.finish()
+            sgl.gpu.Driver.copy_texture(encoder,s.atlas,0,0,s.scratch,0,0,size[0],size[1],1)
+            let filter = passes.group(0,0)?
+            s.programs.bind(d,filter,.SkyEnvironment,"sky_environment_filter",
+                [input_binding(3,3,sampler),input_binding(5,1,s.steps[i]),input_binding(7,6,s.input),output_binding(8,13,5,s.output)],KernelOptions {})?
+            let side = (spec.level(i.to_u32()).size+7)/8
+            sgl.gpu.Driver.dispatch(filter,side,side,6)
+        }
+    }
+    s.layer_pending = sky.layer.is_some()
+    s.pending = move bytes
+}
+pub fn SkyStage.map_axes(mut s: SkyStage, scene: Scene, encoder: u64, lit: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    s.programs.bind(scene.gpu.device,pass,.SkyMap,"map_axes",[input_binding(0,8,s.axes)],
+        KernelOptions {before:StageSet {layout:scene.layouts.lit,group:lit}})?
+    s.committed.clear()
+    s.pending.clear()
+    sgl.gpu.Driver.dispatch(pass,1,1,1)
+}
+// FrameUniform.diffuse_sky contains six vec4 values starting at byte 752.
+pub fn SkyStage.copy_axes(s: SkyStage, encoder: u64, views: FrameViews) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.copy_buffer(encoder,s.axes,0,views.frame.buffer,752,96)
+}
+pub fn SkyStage.settle(mut s: SkyStage, finished: bool) {
+    if finished { s.layer_committed = s.layer_pending; s.committed = std.mem.replace(mut s.pending,[]) } else { s.pending.clear() }
+}
+pub fn SkyStage.release(mut s: SkyStage) needs { sgl.gpu.Driver } { s.programs.release(); s.owned.release() }

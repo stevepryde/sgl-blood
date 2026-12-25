@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct PrepareStage { priv programs: StagePrograms = StagePrograms {}, priv attempt: Option<u64> = .None }
+pub fn PrepareStage.new() -> PrepareStage { PrepareStage {} }
+// The frame context already contains the resolved camera, quality and
+// history. Prepare the shared scene before materializing its per-view lists.
+pub fn PrepareStage.frame(mut p: PrepareStage, mut scene: Scene, encoder: u64, input: FrameInput, context: FrameContext,
+    mut views: FrameViews, exclude: Option<PlanarReflectorId>) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(attempt) = scene.frame.open else { fail .InvalidFrame }
+    p.attempt = .Some(attempt)
+    scene.set_ray_time(input.elapsed_seconds)?
+    scene.set_ray_consumers(context.effective.dynamic_gi.is_some(),context.effective.world_space)
+    scene.set_ray_visibility_mask(input.visibility_mask)
+    let size = context.view.uniform.viewport
+    p.encode(mut scene,encoder,input.camera,[size[0].to_u32(),size[1].to_u32()])?
+    views.prepare(scene,input,context,exclude)?
+}
+pub fn PrepareStage.encode(mut p: PrepareStage, mut scene: Scene, encoder: u64, camera: Camera, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(attempt) = scene.frame.open else { fail .InvalidFrame }
+    p.attempt = .Some(attempt)
+    scene.prepare_view(camera,size)?
+    let device = scene.gpu.device
+    for pool in scene.particles.pools.values {
+        if !pool.advancing { continue }
+        let current = pool.committed
+        let next = 1-current
+        let entries = [input_binding(0,1,pool.uniform),input_binding(1,2,pool.states[current]),input_binding(2,8,pool.states[next]),
+            input_binding(3,8,pool.dispatch[next]),input_binding(4,2,pool.bursts)].to_vec()
+        let field = pool.desc.velocity_field.is_some()
+        if pool.desc.velocity_field is .Some(id) { entries.push(input_binding(5,18,scene.resources.get_view(id)?.handle)) }
+        let extended = flag(pool.appearance != 0,1)
+        let lanes = PARTICLES_LANES
+        let options = KernelOptions {constants:"PARTICLE_LANES=$lanes\nextended_appearance=$extended\n"}
+        sgl.gpu.Driver.clear_buffer(encoder,pool.states[next],0,4)
+        sgl.gpu.Driver.clear_buffer(encoder,pool.dispatch[next],0,4)
+        let passes = ComputeGroups.new(encoder,0)
+        defer passes.finish()
+        let pass = passes.group(0,0)?
+        if pool.params.count > 0 {
+            p.programs.bind(device,pass,.ParticleSimulation,if field {"emit_field"} else {"emit"},entries,options)?
+            sgl.gpu.Driver.dispatch(pass,(pool.params.count+lanes-1)/lanes,1,1)
+        }
+        p.programs.bind(device,pass,.ParticleSimulation,if field {"simulate_field"} else {"simulate"},entries,options)?
+        sgl.gpu.Driver.dispatch_indirect(pass,pool.dispatch[current],0)
+    }
+}
+pub fn PrepareStage.settle(mut p: PrepareStage, mut scene: Scene, finished: bool) -> bool needs { sgl.gpu.Driver } {
+    let .Some(attempt) = p.attempt.take() else { return false }
+    if finished { scene.finish_frame(attempt) } else { scene.discard_frame(attempt) }
+}
+pub fn PrepareStage.release(mut p: PrepareStage) needs { sgl.gpu.Driver } { p.programs.release(); p.attempt = .None }

@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct ShadowOwners { sun: Option<u64> = .None, local: [Option<LightId>;15] = [.None;15] }
+
+pub struct ShadowsStage {
+    priv static_key: Vec<u8> = [], priv next_static: Vec<u8> = [], static_atlas: u64,
+    priv previous: ShadowOwners = ShadowOwners {}, priv pending: ShadowOwners = ShadowOwners {},
+    priv paths: Option<TracePaths> = .None, priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv bindings: ViewBindings = ViewBindings {},
+    directional: u64, priv layers: [u64;4], atlas: u64, priv attachment: u64, priv static_view: u64, priv edge: u32,
+    priv copy_pipeline: u64, priv copy_group: u64, records: Mirror = Mirror {},
+    priv params: u64, contact_mask: ViewTarget = ViewTarget {},
+    slots: u64, priv trace_params: u64, priv trace: TracedTargets = TracedTargets {},
+    history: StageHistory = StageHistory {}
+}
+pub fn ShadowsStage.new(gpu: UploadContext, cascade: u32, atlas_size: u32) -> ShadowsStage needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = gpu.device
+    let h = Handles {}
+    errdefer h.release()
+    let tex = h.image(gpu,cascade,cascade,4,1,6,20)?
+    let directional = h.sampled(tex,2,4,1,0)?
+    let layers = [0u64;4]
+    for i in 0..4 { layers[i] = h.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view(tex,i.to_u32(),1))? }
+    let target = h.image(gpu,atlas_size,atlas_size,1,1,6,20)?
+    let atlas = h.sampled(target,2,1,1,0)?
+    let attachment = h.sampled(target,1,1,1,0)?
+    let cache = h.image(gpu,atlas_size,atlas_size,1,1,6,20)?
+    let static_view = h.sampled(cache,1,1,1,0)?
+    let static_atlas = h.sampled(cache,2,1,1,0)?
+    let layout = h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(d,[0,2,11,0]))?
+    let copy_group = h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,layout,[0,3,static_view,0,0]))?
+    let shader = sgl.gpu.Driver.shader(d,compose([.LocalShadowCopy]))
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let copy_pipeline = h.keep(sgl.gpu.PIPELINE,sgl.gpu.Driver.pipeline_3d(d,shader,[layout],"fullscreen_vs","copy_fs",[],[1,0,0,0,6,1,5,0,0,0],"",[]))?
+    let params = h.stage_buffer(d,32,72)?
+    let slots = h.stage_buffer(d,ShadowMaskSlots.BYTE_SIZE,72)?
+    let trace_params = h.stage_buffer(d,304,72)?
+    ShadowsStage {owned:move h,directional,layers,atlas,attachment,static_view,static_atlas,edge:atlas_size,copy_group,copy_pipeline,params,slots,trace_params}
+}
+pub fn ShadowsStage.encode(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, mut pipelines: GeometryPipelines) needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = scene.gpu.device
+    let positions = s.bindings.caster_group(d,scene.layouts,scene.models.geometry.positions.mirror.buffer)?
+    for i in 0..views.cascades.len() {
+        let slot = views.cascades[i]
+        let frame = s.bindings.shadow_group(d,scene.layouts,slot.uniform.buffer,views.frame.buffer,0,0)?
+        let pass = shadow_pass(encoder,s.layers[i])?
+        defer sgl.gpu.Driver.end(pass)
+        let binder = Binder.new(pass)
+        let draws = RasterDraws {pass:.DirectionalShadow,frame,positions}
+        draws.draw(scene,mut pipelines,mut binder,slot.list,.Early)?
+        draws.pass = .PairedShadow
+        draws.draw(scene,mut pipelines,mut binder,slot.list,.Paired)?
+        draws.pass = .CaptureShadow
+        let bindings = Vec.new<DrawBinding>()
+        for run in slot.indexed.runs {
+            bindings.push(draws.binding(scene,mut pipelines,raster_key(scene,run.material,run.mirrored)?,0)?)
+        }
+        slot.indexed.draw(mut binder,scene,bindings)?
+    }
+}
+struct ShadowFace { origin: [u32;2], position: math.Vec3, range: f32, view: ViewData, camera: u64 }
+// In face coordinates, fold the two transverse components into y >= z >= 0.
+// The nearest ray lies inside the pyramid, on a side, or on its corner.
+fn nearest_face_cos(x: f32, y: f32, z: f32) -> f32 {
+    if x >= y { return 1.0 }
+    let m = 0.5f32*(x+y)
+    if m >= z { return std.f32.sqrt(2.0*m*m+z*z) }
+    (x+y+z)/std.f32.sqrt(3.0)
+}
+fn shadow_faces(light: Light) -> u32 {
+    if !local_shadow_eligible(light) || light.intensity <= 0.0 || light.color == [0.0;3] { return 0 }
+    let normal = math.Vec3.ZERO
+    let reach = 0.0f32
+    match light.shape {
+        .Point {..} => return 63
+        .Spot {direction,outer_angle,..} => {
+            normal = direction.normalize_or_zero()
+            if outer_angle <= 0.7853982 {
+                let view = ViewData.spot_shadow(light.position,normal,outer_angle,light.range)
+                // Blood math substitutes identity for a degenerate perspective.
+                let projection = view_matrix(view.uniform.projection)
+                return flag(outer_angle >= std.f32.MIN_POSITIVE && is_perspective(projection) && view.view_projection().is_finite(),1)
+            }
+            reach = std.f32.cos(outer_angle)
+        }
+        .Rect {direction,..} => { normal = direction.normalize_or_zero() }
+    }
+    let d = array3(normal)
+    let mask = 0u32
+    for j in 0..6 {
+        let axis = j/2
+        let x = if j%2 == 0 { d[axis] } else { -d[axis] }
+        let a = std.f32.abs(d[(axis+1)%3])
+        let b = std.f32.abs(d[(axis+2)%3])
+        let hit = if light.shape is .Rect {..} { x+a+b > 0.0 }
+            else { nearest_face_cos(x,std.num.max(a,b),std.num.min(a,b)) >= reach }
+        if hit { mask |= 1u32 << j.to_u32() }
+    }
+    mask
+}
+pub fn ShadowsStage.local(mut s: ShadowsStage, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines, mask: u32, eye: math.Vec3) needs { sgl.gpu.Driver } fails { SceneError } {
+    let gpu = scene.gpu
+    let lights = scene.lights.slots
+    let count = 0u32
+    let masks = Vec.new<u32>()
+    for light in lights.values {
+        let faces = shadow_faces(light)
+        masks.push(faces)
+        if faces == 0 { continue }
+        count += if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u32} else {6u32}
+    }
+    let across = 1u32
+    while across*across < count { across += 1 }
+    let side = s.edge/across
+    if side == 0 { fail .DeviceLimit }
+    let temp = Handles {}
+    defer temp.release()
+    let key = Vec.new<u8>()
+    for revision in [scene.instances.static_edits.revision,scene.instances.origin.revision,scene.materials.revision,scene.models.revision] {
+        key.push_u64_le(revision)
+    }
+    key.push_u32_le(mask)
+    if scene.scatter.slots.len() > 0 { write_floats(mut key,array3(eye)) }
+    let faces = Vec.new<ShadowFace>()
+    let records = Vec.new<u8>()
+    let slot = 0u32
+    for i in 0..lights.record_count() {
+        let rec = LocalShadowRecord {}
+        if i < lights.locations.len() && lights.locations[i].generation != 0 {
+            let dense = lights.locations[i].dense
+            let light = lights.values[dense]
+            rec.faces = masks[dense]
+            if rec.faces != 0 {
+                rec.kind = LOCAL_SHADOW_CUBE
+                rec.near = LOCAL_SHADOW_NEAR
+                rec.size = side.to_f32()/s.edge.to_f32()
+                rec.texel_scale = 2.0/side.to_f32()
+                rec.layers = 1
+                let n = 6u64
+                if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {
+                    n = 1
+                    rec.kind = LOCAL_SHADOW_SPOT
+                    rec.texel_scale *= std.f32.tan(outer_angle)
+                }
+                for j in 0..n {
+                    let index = slot
+                    slot += 1
+                    let origin = [index%across*side,index/across*side]
+                    for k in 0..2 { rec.corners[j/2][j%2*2+k] = origin[k].to_f32()/s.edge.to_f32() }
+                    if (rec.faces & (1u32 << j.to_u32())) == 0 { continue }
+                    key.push_u32_le(index)
+                    key.push_u32_le(side)
+                    let view = ViewData.local_shadow_face(j.to_u32(),light.position,light.range)
+                    if n == 1 && light.shape is .Spot {direction,outer_angle,..} {
+                        view = ViewData.spot_shadow(light.position,direction.normalize_or_zero(),outer_angle,light.range)
+                        rec.clip_from_world = view.uniform.view_projection
+                    }
+                    let bytes = view.uniform.pack_bytes()
+                    key.push_bytes(bytes)
+                    let camera = temp.buffer(gpu,bytes,64)?
+                    faces.push(ShadowFace {origin,position:light.position,range:light.range,view:move view,camera})
+                }
+            }
+        }
+        rec.write_bytes(mut records)
+    }
+    s.records.replace_bytes(gpu,records,128,LocalShadowRecord.BYTE_SIZE)?
+    if faces.is_empty() { return }
+    // Time-dependent coverage must be drawn again even if no geometry moved.
+    let reuse = key == s.static_key && scene.materials.counts.moving == 0 && scene.sources.shaders.surfaces.len() == 0
+    s.next_static = move key
+    for static_layer in [true,false] {
+        if reuse && static_layer { continue }
+        if static_layer { s.static_key.clear() }
+        let pass = shadow_pass(encoder,if static_layer {s.static_view} else {s.attachment})?
+        defer sgl.gpu.Driver.end(pass)
+        if !static_layer {
+            sgl.gpu.Driver.set_pipeline(pass,s.copy_pipeline)
+            sgl.gpu.Driver.set_group(pass,0,s.copy_group)
+            sgl.gpu.Driver.draw_vertices(pass,0,3)
+        }
+        let binder = Binder.new(pass)
+        for face in faces {
+            let drawn = DrawInstances {}
+            defer drawn.release()
+            let list = DrawList {}
+            list.build(mut drawn,scene,face.view,DrawOptions {population:.LocalShadow,mask,position:face.position,range:face.range,
+                casters:if static_layer {.Static} else {.Moving}})?
+            let scatter = static_layer && scene.scatter.slots.len() != 0
+            if list.batches.is_empty() && !scatter { continue }
+            if !list.batches.is_empty() { drawn.upload(gpu)? }
+            let origin = face.origin
+            sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
+            sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
+            let frame = s.bindings.shadow_group(gpu.device,scene.layouts,face.camera,frame_buffer,0,0)?
+            let draws = RasterDraws {pass:.LocalShadow,frame}
+            let bindings = Vec.new<DrawBinding>()
+            for batch in list.batches { bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
+            list.draw(mut binder,drawn,bindings)?
+            if scatter { local_scatter(scene,face,draws,mut pipelines,mut binder,mask,eye)? }
+        }
+    }
+}
+// Local scatter vertices read the placement directly by instance index.
+// Each handedness spans a contiguous range in the population buffer.
+fn local_scatter(scene: Scene, face: ShadowFace, draws: RasterDraws, mut pipelines: GeometryPipelines, mut binder: Binder,
+    mask: u32, eye: math.Vec3) needs { sgl.gpu.Driver } fails { SceneError } {
+    let temp = Handles {}
+    defer temp.release()
+    let geo = scene.models.geometry
+    for population in scene.scatter.slots.values {
+        if !within_light(population.bounds,face.position,face.range) || !face.view.frustum(math.Mat4.IDENTITY).reaches(population.bounds) { continue }
+        let model = scene.models.get_view(population.model)?
+        for mesh in model.meshes {
+            let material = scene.materials.get_view(mesh.material)?
+            let group = material.values.visibility_group
+            if !material.casts_shadow || (mask & group) != group || mesh.indices.len() == 0 { continue }
+            let bytes = Vec.new<u8>()
+            for _ in 0..2 { write_floats(mut bytes,array3(eye)); bytes.push_u32_le(0) }
+            bytes.resize_u8(60,0)
+            bytes.push_u32_le(mesh.address)
+            let params = temp.buffer(scene.gpu,bytes,128)?
+            let objects = temp.scatter_group(scene,mesh.material,population.records.buffer,params)?
+            binder.vertex(0,geo.positions.mirror.buffer,12*mesh.positions.start,12*mesh.vertex_count.to_u64())
+            binder.index(geo.indices.mirror.buffer,4*mesh.indices.start,4*mesh.indices.len())
+            let split = population.split
+            for mirrored in [false,true] {
+                let first = if mirrored { split } else { 0u32 }
+                let end = if mirrored { population.placements.len().to_u32() } else { split }
+                if first == end { continue }
+                let key = raster_key(scene,mesh.material,mirrored)?
+                if binder.bind(draws.binding(scene,mut pipelines,key,objects)?) {
+                    sgl.gpu.Driver.draw(binder.pass,1,mesh.indices.len().to_u32(),end-first,first)
+                }
+            }
+        }
+    }
+}
+pub fn ShadowsStage.contact(mut s: ShadowsStage, gpu: UploadContext, encoder: u64, depth: ViewTarget, projected: math.Vec4,
+    quality: ContactShadows) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if quality == .Off { return 0 }
+    let root: ShaderModule = match quality { .Short => ShaderModule.ContactShadowsShort, .Medium => .ContactShadowsMedium, _ => .ContactShadowsLong }
+    let size = depth.size
+    let x = projected.x.to_f64()*size[0].to_f64()*0.5
+    let y = -projected.y.to_f64()*size[1].to_f64()*0.5
+    let w = projected.w.to_f64()
+    let span = std.num.max(std.f64.abs(x),std.f64.abs(y))
+    let near = span < 1048576.0*std.f64.abs(w)
+    if !near && span == 0.0 { return 0 }
+    let light = if near { [x/w+size[0].to_f64()*0.5,y/w+size[1].to_f64()*0.5,projected.z.to_f64()/w,if w > 0.0 {1.0f64} else {-1.0}] }
+        else { [x/span,y/span,projected.z.to_f64()/span,0.0] }
+    let data = Vec.new<u8>()
+    for v in size { data.push_u32_le(v) }
+    let waves = [0u32;2]
+    for i in 0..2 {
+        let minor = if i == 0 { std.f64.abs(x) <= std.f64.abs(y) } else { std.f64.abs(y) < std.f64.abs(x) }
+        let start = if near { std.f64.floor(-light[i]/256.0)-1.0 } else if minor && light[i] > 0.0 { -1.0f64 } else { 0.0 }
+        let end = if near { std.f64.ceil((size[i].to_f64()-light[i])/256.0)+2.0 }
+            else { std.f64.ceil(size[i].to_f64()/256.0)+flag(light[i] < 0.0,1).to_f64() }
+        data.push_u32_le((((start*256.0).to_i64()+4294967296).to_u64() & 0xffffffff).to_u32())
+        waves[i] = (end-start).to_u32()
+    }
+    for v in light { data.push_u32_le(v.to_f32().to_bits()) }
+    sgl.gpu.Driver.write(gpu.queue,s.params,data)
+    let batch = TargetBatch {device:gpu.device}
+    let mask = try { batch.fit(s.contact_mask,size,.Rgba8Unorm,1,sgl.gpu.TEX_STORAGE_BINDING,true)? } catch { e => { batch.made.release(); fail move e } }
+    batch.finish()
+    s.contact_mask = mask
+    let clear = sgl.gpu.Driver.begin_render_3d(encoder,[mask.view_id],[],[0,1],[1.0f32;4],0,[],0.0,0,0,std.u32.MAX,std.u32.MAX)
+    if clear == 0 { fail .GpuAllocation }
+    sgl.gpu.Driver.end(clear)
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    s.programs.bind(gpu.device,pass,root,"contact_shadows",[input_binding(0,11,depth.view_id),output_binding(1,13,1,mask.view_id),input_binding(2,1,s.params)],KernelOptions {})?
+    sgl.gpu.Driver.dispatch(pass,256,waves[0],waves[1])
+    mask.view_id
+}
+// Preserve lane identity across changes in priority. Reusing the same
+// scene index after deletion still restarts that lane's temporal filter.
+pub fn ShadowsStage.assign(mut s: ShadowsStage, sun: Option<u64>, ranked: [LightId]) -> ShadowMaskSlots {
+    let next = ShadowOwners {sun}
+    let keys = [SHADOW_MASK_EMPTY;16]
+    let restart = 0u32
+    if sun.is_some() {
+        keys[0] = SHADOW_MASK_DIRECTIONAL
+        if sun != s.previous.sun { restart = 1 }
+    }
+    for i in 0..15 {
+        if s.previous.local[i] is .Some(id) {
+            for light in ranked {
+                if light == id { next.local[i] = .Some(id); break }
+            }
+        }
+    }
+    for light in ranked {
+        let held = false
+        let free = 15u64
+        for i in 0..15 {
+            if next.local[i] == .Some(light) { held = true; break }
+            if free == 15 && next.local[i].is_none() { free = i }
+        }
+        if held { continue }
+        if free == 15 { break }
+        next.local[free] = .Some(light)
+        restart |= 1u32 << (free+1).to_u32()
+    }
+    for i in 0..15 { if next.local[i] is .Some(id) { keys[i+1] = id.index } }
+    s.pending = move next
+    ShadowMaskSlots.new(keys,restart)
+}
+pub fn ShadowsStage.settle(mut s: ShadowsStage, finished: bool) needs { sgl.gpu.Driver } {
+    if finished && s.trace.layers != 0 {
+        if s.trace.active == 0 { s.trace.idle += 1 } else { s.trace.idle = 0 }
+        if s.trace.idle >= TRACE_IDLE_FRAMES {
+            s.drop_trace()
+        } else {
+            for i in 0..4 {
+                if s.trace.words[i].index == 0 { continue }
+                if (s.trace.active & (1u32 << i.to_u32())) != 0 { s.trace.words[i].idle = 0; continue }
+                s.trace.words[i].idle += 1
+                if s.trace.words[i].idle >= TRACE_IDLE_FRAMES {
+                    s.programs.forget()
+                    s.trace.words[i].owned.release()
+                    s.trace.words[i] = TraceWord {}
+                }
+            }
+        }
+    }
+    s.trace.active = 0
+    s.history.settle(finished)
+    let next = std.mem.replace(mut s.pending,ShadowOwners {})
+    let key = std.mem.replace(mut s.next_static,[])
+    if finished { s.previous = move next; s.static_key = move key }
+}
+pub fn ShadowsStage.release(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
+    s.bindings.release()
+    s.programs.release()
+    s.records.release()
+    if s.paths.take() is .Some(paths) { TracePaths.release(move paths) }
+    s.trace.release()
+    s.contact_mask.release()
+    s.contact_mask = ViewTarget {}
+    s.owned.release()
+}
+
+const TRACE_IDLE_FRAMES: u32 = 120
+struct TraceWord {
+    owned: Handles = Handles {}, idle: u32 = 0,
+    index: u64 = 0, metadata: u64 = 0, moments: [u64;2] = [0;2], history: [u64;2] = [0;2]
+}
+struct TracedTargets {
+    full: [u32;2] = [0;2], size: [u32;2] = [0;2], owned: Handles = Handles {}, depth: [u64;2] = [0;2], layers: u64 = 0,
+    tiles: u64 = 0, normals: u64 = 0, scratch: u64 = 0, denoised: u64 = 0, groups: u64 = 0, filter_tiles: u64 = 0,
+    active: u32 = 0, idle: u32 = 0, words: [TraceWord;4] = [TraceWord {},TraceWord {},TraceWord {},TraceWord {}]
+}
+fn TracedTargets.release(mut t: TracedTargets) needs { sgl.gpu.Driver } {
+    for word in mut t.words { word.owned.release() }
+    t.owned.release()
+}
+fn ShadowsStage.drop_trace(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
+    s.programs.forget()
+    if s.paths.take() is .Some(paths) { paths.forget_inputs(); s.paths = .Some(move paths) }
+    s.trace.release()
+    s.trace = TracedTargets {}
+    s.history = StageHistory {}
+}
+fn TracedTargets.new(gpu: UploadContext, size: [u32;2]) -> TracedTargets needs { sgl.gpu.Driver } fails { SceneError } {
+    let t = TracedTargets {size}
+    errdefer t.owned.release()
+    let d = gpu.device
+    let depth = t.owned.image(gpu,size[0],size[1],2,1,10,12)?
+    t.layers = t.owned.sampled(depth,2,2,1,0)?
+    for i in 0..2 { t.depth[i] = t.owned.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view(depth,i.to_u32(),1))? }
+    t.tiles = t.owned.stage_image(gpu,[(size[0]+7)/8,(size[1]+3)/4],4,21)?
+    t.normals = t.owned.stage_image(gpu,size,1,5)?
+    t.scratch = t.owned.stage_image(gpu,size,4,14)?
+    t.denoised = t.owned.stage_buffer(d,size[0].to_u64()*size[1].to_u64()*16,128)?
+    t.groups = t.owned.stage_buffer(d,64,392)?
+    let grid = view_grid(size,8)
+    t.filter_tiles = t.owned.stage_buffer(d,(1+grid[0].to_u64()*grid[1].to_u64())*16,136)?
+    move t
+}
+fn TracedTargets.hold(mut t: TracedTargets, gpu: UploadContext, word: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if t.words[word].index != 0 { return }
+    let h = Handles {}
+    errdefer h.release()
+    let data = Vec.new<u8>()
+    data.push_u32_le(word.to_u32())
+    let w = TraceWord {index:h.buffer(gpu,data,64)?,metadata:h.stage_image(gpu,view_grid(t.size,8),1,21)?}
+    for i in 0..2 {
+        w.moments[i] = h.stage_image(gpu,t.size,3,5)?
+        w.history[i] = h.stage_image(gpu,t.size,4,14)?
+    }
+    w.owned = move h
+    t.words[word] = move w
+}
+fn trace_uniform(frame: FrameContext, full: [u32;2], reduced: [u32;2], run: StageRun, active: u32, words: u32) -> Vec<u8> {
+    let data = Vec.new<u8>()
+    let v = frame.view.uniform
+    let prev = v.view
+    if run.count != 0 && frame.history.previous_camera is .Some(old) { prev = matrix_columns(old.view) }
+    for matrix in [v.inverse_view_projection,v.view,prev] { for column in matrix { write_floats(mut data,column) } }
+    for size in [full,reduced] {
+        let x = size[0].to_f32()
+        let y = size[1].to_f32()
+        write_floats(mut data,[x,y,1.0/x,1.0/y])
+    }
+    write_floats(mut data,[v.eye[0],v.eye[1],v.eye[2],1.0])
+    let p = v.projection
+    let unpack = [0.0f32;4]
+    if p[0][2] == 0.0 && p[1][2] == 0.0 && p[0][3] == 0.0 && p[1][3] == 0.0 {
+        unpack = [-p[3][3],p[3][2],-p[2][3],p[2][2]]
+    }
+    write_floats(mut data,unpack)
+    let seed = frame.history.frames
+    for u in [run.count,seed,flag(p[2][3] == -1.0 && p[3][3] == 0.0,1),run.current] { data.push_u32_le(u) }
+    write_floats(mut data,history_jitter(frame.history))
+    for u in sobol2(seed) { data.push_u32_le(u) }
+    for u in [active,words,frame.shadow.light.unwrap_or(2).to_u32(),0] { data.push_u32_le(u) }
+    move data
+}
+pub fn ShadowsStage.traced(mut s: ShadowsStage, scene: Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
+    lit: u64, table: ShadowMaskSlots, quality: RayTracedShadowQuality) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let gpu = scene.gpu
+    let d = gpu.device
+    let size = view_grid(t.sizes.render,2)
+    let active = 0u32
+    let words = 0u32
+    let arguments = Vec.new<u8>()
+    for i in 0..4 {
+        for j in 0..4 {
+            if table.lights[i][j] != SHADOW_MASK_EMPTY {
+                active |= 1u32 << (4*i+j).to_u32()
+                words |= 1u32 << i.to_u32()
+            }
+        }
+        for v in [0u32,0,1,0] { arguments.push_u32_le(v) }
+    }
+    if words == 0 { return 0 }
+    if s.trace.full != t.sizes.render {
+        let replacement = TracedTargets.new(gpu,size)?
+        s.drop_trace()
+        replacement.full = t.sizes.render
+        s.trace = move replacement
+    }
+    for i in 0..4 {
+        if (words & (1u32 << i.to_u32())) != 0 { s.trace.hold(gpu,i)? }
+    }
+    s.trace.active = words
+    let run = s.history.begin(frame.history,frame.history.visibility_changed)
+    let cur = run.current.to_u64()
+    let a = s.trace
+    sgl.gpu.Driver.write(gpu.queue,s.slots,table.pack_bytes())
+    sgl.gpu.Driver.write(gpu.queue,s.trace_params,trace_uniform(frame,t.sizes.render,size,run,active,words))
+    sgl.gpu.Driver.write(gpu.queue,a.groups,arguments)
+    sgl.gpu.Driver.clear_buffer(encoder,a.filter_tiles,0,16)
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let paths = match s.paths.take() {
+        .Some(existing) => move existing
+        .None => TracePaths.composed(d,scene.layouts,compose_trace([.SceneRaysPortable,.TracedShadowsTrace],false),
+            [0,4,11,0,1,4,10,0,2,4,10,0,3,4,1,0,4,4,1,0,5,4,24,10,6,4,24,21,7,4,13,5])?
+    }
+    try { paths.dispatch(pass,TraceDispatch {entry:"traced_shadow_rays",lit,scene:scene.instances.objects.group,
+        constants:if active == 1 {"trace_directional_only=1\n"} else {""},grid:[(size[0]+7)/8,(size[1]+3)/4],
+        resources:[0,3,t.depth.view_id,0,0,1,3,t.normal.view_id,0,0,2,3,t.f0.view_id,0,0,3,1,s.trace_params,0,0,
+            4,1,s.slots,0,0,5,3,a.layers,0,0,6,3,a.tiles,0,0,7,3,a.normals,0,0]})? } catch { e => { TracePaths.release(move paths); fail move e } }
+    s.paths = .Some(move paths)
+    for i in 0..4 {
+        if (words & (1u32 << i.to_u32())) == 0 { continue }
+        let w = a.words[i]
+        let one = ((active >> (i*4).to_u32()) & 15) == 1
+        let classify: ShaderModule = if one {ShaderModule.TracedDenoiseTileclassificationOne} else {.TracedDenoiseTileclassificationFour}
+        s.programs.run(d,pass,classify,"traced_denoise_tile_classification",[
+            input_binding(0,11,t.depth.view_id),input_binding(1,10,a.normals),input_binding(2,20,a.tiles),input_binding(3,6,w.moments[1-cur]),input_binding(4,20,w.history[1-cur]),
+            input_binding(5,10,a.depth[1-cur]),input_binding(6,10,t.motion.view_id),input_binding(7,1,s.trace_params),input_binding(8,1,s.slots),output_binding(9,13,21,w.metadata),
+            output_binding(10,24,14,a.scratch),output_binding(11,24,5,w.moments[cur]),input_binding(12,10,a.depth[cur]),input_binding(13,1,w.index),input_binding(14,3,scene.samplers.linear),
+            output_binding(15,24,14,w.history[cur]),input_binding(16,8,a.denoised),input_binding(17,8,a.filter_tiles),input_binding(18,8,a.groups)],view_grid(size,8))?
+        let filter: ShaderModule = if one {ShaderModule.TracedDenoiseFilterOne} else {.TracedDenoiseFilterFour}
+        let count = if quality == .Low {2u64} else {3u64}
+        for j in 0..count {
+            let step = 1u32 << j.to_u32()
+            let last = flag(j+1 == count,1)
+            let pair = [a.scratch,w.history[cur]]
+            s.programs.bind(d,pass,filter,"traced_denoise_filter",[input_binding(1,10,a.normals),input_binding(2,12,w.metadata),
+                input_binding(3,20,pair[j%2]),input_binding(4,1,s.trace_params),output_binding(5,24,14,pair[1-j%2]),input_binding(6,8,a.denoised),
+                input_binding(7,10,a.depth[cur]),input_binding(8,1,w.index),input_binding(9,2,a.filter_tiles)],
+                KernelOptions {constants:"filter_step=$step\nfilter_final=$last\n"})?
+            sgl.gpu.Driver.dispatch_indirect(pass,a.groups,i*16)
+        }
+    }
+    s.programs.run(d,pass,.TracedShadowsUpsample,"traced_shadow_upsample",[input_binding(0,2,a.denoised),input_binding(1,10,a.depth[cur]),
+        input_binding(2,11,t.depth.view_id),input_binding(3,1,s.trace_params),output_binding(4,24,1,t.shadow_mask.view_id),input_binding(5,1,s.slots),
+        input_binding(6,10,t.normal.view_id)],view_grid(t.sizes.render,8))?
+    t.shadow_mask.view_id
+}

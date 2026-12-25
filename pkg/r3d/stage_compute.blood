@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Each stage owns a separate cache. Derive both wire descriptors from
+// one binding list so a resource cannot drift from its layout slot.
+@derive(Copy)
+struct StageBinding { slot: u32, kind: u32, resource: u64, format: u32 = 0 }
+fn input_binding(slot: u32, kind: u32, resource: u64) -> StageBinding { StageBinding {slot,kind,resource} }
+fn output_binding(slot: u32, kind: u32, format: u32, resource: u64) -> StageBinding { StageBinding {slot,kind,format,resource} }
+struct StageProgram {
+    root: ShaderModule, entry: str, constants: str, layer: Option<SkyLayerId>, half: bool, layouts: Vec<u64>, kernel: ViewKernel
+}
+struct StagePrograms { programs: Vec<StageProgram> = [] }
+fn StagePrograms.forget(mut p: StagePrograms) needs { sgl.gpu.Driver } {
+    for item in mut p.programs { item.kernel.group.release() }
+}
+fn StagePrograms.release(mut p: StagePrograms) needs { sgl.gpu.Driver } {
+    for item in mut p.programs { item.kernel.release() }
+    p.programs.clear()
+}
+@derive(Copy)
+struct StageSet { layout: u64 = 0, group: u64 = 0 }
+struct KernelOptions {
+    layer: Option<SkyLayerId> = .None, layer_source: str = "",
+    constants: str = "", half: bool = false, before: StageSet = StageSet {}, after: StageSet = StageSet {}
+}
+fn StagePrograms.select(mut p: StagePrograms, device: u64, root: ShaderModule, entry: str, bindings: [StageBinding],
+    o: KernelOptions) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let layouts = [o.before.layout,o.after.layout]
+    for i in 0..p.programs.len() {
+        let k = p.programs[i]
+        if k.root == root && k.layer == o.layer && k.entry == entry && k.constants == o.constants && k.half == o.half && k.layouts.view_of() == layouts { return i }
+    }
+    let words = Vec.new<u32>()
+    for b in bindings { words.push(b.slot); words.push(4); words.push(b.kind); words.push(b.format) }
+    let source = if o.layer.is_some() { sky_layer_program(root,o.layer_source) }
+        else if root == .Voxelize { compose_trace([root],false) } else { compose_precision([root],o.half) }
+    let shader = sgl.gpu.Driver.shader(device,source)
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let layout = sgl.gpu.Driver.layout_ex(device,words)
+    if layout == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
+    let groups = Vec.new<u64>()
+    if o.before.layout != 0 { groups.push(o.before.layout) }
+    groups.push(layout)
+    if o.after.layout != 0 { groups.push(o.after.layout) }
+    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(device,shader,groups,entry,o.constants)
+    if pipeline == 0 { fail .GpuAllocation }
+    p.programs.push(StageProgram {root,layer:o.layer,entry:entry.clone(),constants:o.constants.clone(),half:o.half,layouts:layouts.to_vec(),kernel:ViewKernel {layout,pipeline}})
+    p.programs.len()-1
+}
+fn StagePrograms.bind(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
+    bindings: [StageBinding], o: KernelOptions) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = p.select(device,root,entry,bindings,o)?
+    let words = Vec.new<u64>()
+    for b in bindings {
+        let kind = match b.kind { 1 | 2 | 8 => 1u64, 3 | 4 | 9 => 2, _ => 3 }
+        group_entry(mut words,b.slot,kind,b.resource)
+    }
+    let group = p.programs[i].kernel.bind(device,words)?
+    sgl.gpu.Driver.set_compute_pipeline(pass,p.programs[i].kernel.pipeline)
+    if o.before.layout != 0 { sgl.gpu.Driver.set_compute_group(pass,0,o.before.group) }
+    sgl.gpu.Driver.set_compute_group(pass,flag(o.before.layout != 0,1),group)
+    if o.after.layout != 0 { sgl.gpu.Driver.set_compute_group(pass,1,o.after.group) }
+}
+fn StagePrograms.run(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
+    bindings: [StageBinding], grid: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
+    p.bind(device,pass,root,entry,bindings,KernelOptions {})?
+    sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
+}
+fn Handles.stage_buffer(mut h: Handles, device: u64, bytes: u64, usage: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let limit = if (usage & 128) != 0 { storage_limit(device) } else { sgl.gpu.Driver.limit(device,1) }
+    if bytes > limit { fail .DeviceLimit }
+    h.keep(sgl.gpu.BUFFER,sgl.gpu.Driver.buffer(device,bytes,usage))?
+}
+fn Handles.stage_view(mut h: Handles, texture: u64, dim: u32, layers: u32, mip: u32, count: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    h.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view_ex(texture,dim,0,layers,mip,count,0,0))?
+}
+fn Handles.stage_image(mut h: Handles, gpu: UploadContext, size: [u32;2], layers: u32, format: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let tex = h.image(gpu,size[0],size[1],layers,1,format,12)?
+    h.sampled(tex,if layers == 1 {1} else {2},layers,1,0)?
+}
+fn Handles.volume(mut h: Handles, device: u64, size: [u32;3], levels: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let limit = sgl.gpu.Driver.limit(device,13)
+    for extent in size { if extent.to_u64() > limit { fail .DeviceLimit } }
+    h.keep(sgl.gpu.TEXTURE,sgl.gpu.Driver.texture_3d(device,size[0],size[1],size[2],levels,5,12))?
+}
+fn stage_levels(edge: u32) -> u32 {
+    let n = edge
+    let levels = 0u32
+    while n > 0 { levels += 1; n >>= 1 }
+    levels
+}

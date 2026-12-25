@@ -1,0 +1,3510 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// stages/shadows/contact/contact_reads_short.wgsl
+priv const STAGE_SHADOWS_CONTACT_CONTACT_READS_SHORT: str = r#"// The contact shadow stage's read steps at Settings::contact_shadows Short
+// (Godot b130438's READ_COUNT 2, one of its shadow_length modes): each
+// pixel tests 63 pixels toward the light.
+const READ_COUNT:i32=2;
+"#
+
+// stages/shadows/contact/contact_reads_medium.wgsl
+priv const STAGE_SHADOWS_CONTACT_CONTACT_READS_MEDIUM: str = r#"// The contact shadow stage's read steps at Settings::contact_shadows Medium
+// (Godot b130438's READ_COUNT 3, one of its shadow_length modes): each
+// pixel tests 127 pixels toward the light.
+const READ_COUNT:i32=3;
+"#
+
+// stages/shadows/contact/contact_reads_long.wgsl
+priv const STAGE_SHADOWS_CONTACT_CONTACT_READS_LONG: str = r#"// The contact shadow stage's read steps at Settings::contact_shadows Long
+// (Godot b130438's READ_COUNT 4, one of its shadow_length modes): each
+// pixel tests 191 pixels toward the light.
+const READ_COUNT:i32=4;
+"#
+
+// stages/shadows/contact/contact.wgsl
+priv const STAGE_SHADOWS_CONTACT_CONTACT: str = r#"// Screen-space contact shadows for the directional light with the frame's
+// cascades (the architecture's Contact shadows): one compute pass over the
+// opaque depth at the render size, in waves of WAVE_SIZE (256) pixels along
+// the light's direction on screen.
+//
+// Each 64-thread workgroup owns 4 consecutive pixels per thread, amortising
+// the 64/128/192-pixel reach overhang across 256 shaded pixels while
+// preserving the exact 63/127/191-pixel reach (READ_COUNT comes from
+// contact_reads_*.wgsl). Aligned 128-bit loads from DepthData4 share each
+// quad across all 4 pixels; interior rays bypass per-texel bounds checks;
+// sky, out-of-bounds and superseded pixels exit before the march; hard-shadow
+// occlusion exits before the soft march; Medium/Long build an exact sliding
+// 16-sample min/max hierarchy (neutralising EDGE_SKIP) to skip non-occluding
+// blocks; and the `light.z == 0` perspective path uses a uniform scalar
+// threshold across the march loop to keep live VGPRs low.
+//
+// Ports Godot b130438 servers/rendering/renderer_rd/shaders/effects/
+// screen_space_contact_shadows.glsl, MIT (src/LICENSE-godot.txt), derived
+// from Bend Studio's screen-space shadows (bend_sss_gpu.h, bend_sss_cpu.h),
+// Copyright 2023 Sony Interactive Entertainment, licensed under the Apache
+// License, Version 2.0 (src/LICENSE-bend-screen-space-shadows.txt).
+//
+// Every loop's bound is a named compile-time constant no buffer's contents
+// can raise (AR-12): the rare past-light overhang fallback runs
+// PIXELS_PER_THREAD (4) iterations; Short's march runs FADE_QUADS - 2 (11)
+// iterations; Medium/Long's hierarchy runs (BLOCK_END - 2) / SUB_BLOCK_QUADS
+// (6 Medium, 10 Long) outer iterations of SUB_BLOCK_QUADS (4) inner
+// iterations plus FADE_QUADS - BLOCK_END (3) tail iterations.
+
+struct ContactParams {
+    screen_size: vec2<i32>,
+    // The first wave's offset from the light's screen position, in pixels.
+    light_offset: vec2<i32>,
+    // The light's pixel position, depth and w's sign, or its direction on
+    // screen with w 0 where its rays are parallel there.
+    light_coordinate: vec4<f32>,
+}
+
+@group(0) @binding(0) var depth_buffer: texture_depth_2d;
+@group(0) @binding(1) var output_shadow: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> params: ContactParams;
+
+const THREADS_PER_GROUP: i32 = 64;
+const PIXELS_PER_THREAD: i32 = 4;
+const WAVE_SIZE: i32 = THREADS_PER_GROUP * PIXELS_PER_THREAD;
+// Godot's 64-pixel reach unit so Short/Medium/Long remain 63/127/191 pixels.
+const REACH_UNIT: i32 = 64;
+const SAMPLE_COUNT: i32 = (READ_COUNT - 1) * REACH_UNIT - 1;
+const HARD_SHADOW_SAMPLES: i32 = 4;
+const FADE_OUT_SAMPLES: i32 = 8;
+// First test of the 4-test step that holds the first fading test
+// (52 Short, 116 Medium, 180 Long; always SAMPLE_COUNT - 11).
+const FADE_STEP: i32 = HARD_SHADOW_SAMPLES + (SAMPLE_COUNT - FADE_OUT_SAMPLES - HARD_SHADOW_SAMPLES) / 4 * 4;
+const FADE_QUADS: i32 = FADE_STEP / 4;
+// Extra quads past WAVE_SIZE needed for the reach overhang: 16/32/48 quads.
+const EXTRA_QUADS: i32 = (READ_COUNT - 1) * (REACH_UNIT / PIXELS_PER_THREAD);
+const TOTAL_QUADS: i32 = THREADS_PER_GROUP + EXTRA_QUADS;
+
+// Sliding min/max hierarchy over 4-quad (16-sample) windows for Medium/Long.
+// Short (11 interior quads) runs the direct branchless loop with one barrier.
+const SUB_BLOCK_QUADS: i32 = 4;
+const USE_HIERARCHY: bool = FADE_QUADS >= 20;
+const MM_LEN: i32 = select(1, TOTAL_QUADS, USE_HIERARCHY);
+const BLOCK_END: i32 = 2 + ((FADE_QUADS - 2) / SUB_BLOCK_QUADS) * SUB_BLOCK_QUADS;
+
+// Reverse-Z
+const DEPTH_NEAR: f32 = 1.0;
+const DEPTH_FAR: f32 = 0.0;
+const Z_SIGN: f32 = -1.0;
+
+const BILINEAR_THRESHOLD: f32 = 0.02;
+// Bend's `edge_skip` sentinel under `IgnoreEdgePixels`.
+const EDGE_SKIP: f32 = 1e20;
+// Godot's rendering/lights_and_shadows/contact_shadow/surface_thickness
+// default.
+const SURFACE_THICKNESS: f32 = 0.01;
+
+// Compile-time constant fade weights for the 11 samples [FADE_STEP, SAMPLE_COUNT):
+// SAMPLE_COUNT - FADE_OUT_SAMPLES == FADE_STEP + 3 for all three levels.
+const FADE_SCALE: f32 = 0.75 / f32(FADE_OUT_SAMPLES + 1);
+const FADE_W0: vec4<f32> = vec4(0.0, 0.0, 0.0, 1.0 * FADE_SCALE);
+const FADE_W1: vec4<f32> = vec4(2.0 * FADE_SCALE, 3.0 * FADE_SCALE, 4.0 * FADE_SCALE, 5.0 * FADE_SCALE);
+const FADE_W2: vec4<f32> = vec4(6.0 * FADE_SCALE, 7.0 * FADE_SCALE, 8.0 * FADE_SCALE, 0.0);
+
+var<workgroup> DepthData4: array<vec4<f32>, TOTAL_QUADS>;
+var<workgroup> QuadMM: array<vec2<f32>, MM_LEN>;
+var<workgroup> BlockMM: array<vec2<f32>, MM_LEN>;
+
+// The opaque depth at `pixel`; the far depth outside the target, as
+// Godot's border sampler returns.
+fn contact_depth(pixel: vec2<i32>) -> f32 {
+    if any(pixel < vec2(0)) || any(pixel >= params.screen_size) {
+        return DEPTH_FAR;
+    }
+    return textureLoad(depth_buffer, pixel, 0);
+}
+
+// Per-quad (min, max) over finite non-sentinel encoded depths so EDGE_SKIP
+// and past-light sentinels never inflate the bounding interval.
+fn quad_minmax(q: vec4<f32>) -> vec2<f32> {
+    let valid = abs(q) < vec4(EDGE_SKIP * 0.5);
+    let qlo = select(vec4(1e30), q, valid);
+    let qhi = select(vec4(-1e30), q, valid);
+    return vec2(
+        min(min(qlo.x, qlo.y), min(qlo.z, qlo.w)),
+        max(max(qhi.x, qhi.y), max(qhi.z, qhi.w)),
+    );
+}
+
+struct RaySetup {
+    x_major_axis: bool,
+    group_start: vec2<f32>,
+    group_end: vec2<f32>,
+    dist_origin: f32,
+    dist_step: f32,
+    main_axis_ratio: f32,
+}
+
+fn ray_pos(start: vec2<f32>, end: vec2<f32>, k: i32, converging: f32) -> vec2<f32> {
+    let step_k = select(f32(k), f32(WAVE_SIZE - 1 - k), converging > 0.0);
+    return mix(start, end, step_k * (1.0 / f32(WAVE_SIZE)));
+}
+
+fn setup_converging_ray(light: vec4<f32>, converging: f32, group_id: i32, group_offset: vec2<i32>) -> RaySetup {
+    let light_xy = floor(light.xy) + 0.5;
+    let light_xy_fraction = light.xy - light_xy;
+
+    var xy = group_offset * WAVE_SIZE + params.light_offset;
+    let sign_xy = vec2<i32>(sign(vec2<f32>(xy)));
+    let horizontal = abs(xy.y) > abs(xy.x) || xy.x == xy.y;
+    let axis = select(vec2(0, sign_xy.x), vec2(-sign_xy.y, 0), horizontal);
+
+    xy += axis * group_id;
+    let xy_f = vec2<f32>(xy);
+
+    let x_major_axis = abs(xy_f.x) > abs(xy_f.y);
+    let main_axis = select(xy_f.y, xy_f.x, x_major_axis);
+
+    var ma_light_frac = select(light_xy_fraction.y, light_xy_fraction.x, x_major_axis);
+    ma_light_frac = select(ma_light_frac, -ma_light_frac, main_axis > 0.0);
+
+    let main_axis_start = abs(main_axis) + ma_light_frac;
+    let main_axis_end = max(main_axis_start - f32(WAVE_SIZE), 0.0);
+    let ratio = main_axis_end / main_axis_start;
+
+    let group_start = xy_f + light_xy;
+    let group_end = mix(light.xy, group_start, ratio);
+
+    var dist_origin: f32;
+    var dist_step: f32;
+    if converging > 0.0 {
+        dist_origin = main_axis_start - f32(WAVE_SIZE - 1);
+        dist_step = 1.0;
+    } else {
+        dist_origin = main_axis_start;
+        dist_step = -1.0;
+    }
+
+    return RaySetup(x_major_axis, group_start, group_end, dist_origin, dist_step, ratio);
+}
+
+fn setup_orthogonal_ray(light: vec4<f32>, group_id: i32, group_offset: vec2<i32>) -> RaySetup {
+    var xy = group_offset * WAVE_SIZE + params.light_offset;
+    let horizontal = abs(light.x) > abs(light.y);
+    let axis = select(vec2(1, 0), vec2(0, 1), horizontal);
+    xy += axis * group_id;
+    let group_start = vec2<f32>(xy);
+    let group_end = group_start + f32(WAVE_SIZE) * light.xy;
+    return RaySetup(horizontal, group_start, group_end, 0.0, 1.0, 0.0);
+}
+
+struct NextRay {
+    valid: bool,
+    group_start: vec2<f32>,
+    group_end: vec2<f32>,
+}
+
+// Computes the adjacent converging ray that may supersede pixels on this ray
+// (Bend/Godot deterministic tie-breaker). Inside a wave away from the
+// diagonal seam, shifting `group_start` by `axis` and re-mixing with the
+// unchanged `main_axis_ratio` matches `setup_converging_ray(group_id + 1)`.
+fn setup_next_ray(
+    light: vec4<f32>,
+    converging: f32,
+    group_id: i32,
+    group_offset: vec2<i32>,
+    num_waves: vec2<i32>,
+    cur: RaySetup,
+) -> NextRay {
+    let xy0 = group_offset * WAVE_SIZE + params.light_offset;
+    let sign_xy = vec2<i32>(sign(vec2<f32>(xy0)));
+    let horizontal = abs(xy0.y) > abs(xy0.x) || xy0.x == xy0.y;
+    let axis = select(vec2(0, sign_xy.x), vec2(-sign_xy.y, 0), horizontal);
+    let at_edge = group_id == WAVE_SIZE - 1;
+
+    var nstart: vec2<f32>;
+    var nend: vec2<f32>;
+    if !at_edge && !(xy0.x == -xy0.y && group_id == 0) {
+        nstart = cur.group_start + vec2<f32>(axis);
+        nend = mix(light.xy, nstart, cur.main_axis_ratio);
+    } else {
+        let next_id = select(group_id + 1, 0, at_edge);
+        let next_offset = select(group_offset, group_offset + axis, at_edge);
+        if any(next_offset < vec2(0)) || any(next_offset >= num_waves) {
+            return NextRay(false, vec2(0.0), vec2(0.0));
+        }
+        if all(next_offset * WAVE_SIZE + params.light_offset == vec2(0)) {
+            return NextRay(false, vec2(0.0), vec2(0.0));
+        }
+        let nr = setup_converging_ray(light, converging, next_id, next_offset);
+        nstart = nr.group_start;
+        nend = nr.group_end;
+    }
+
+    if any(max(nstart, nend) < vec2(0.0)) || any(min(nstart, nend) > vec2<f32>(params.screen_size)) {
+        return NextRay(false, vec2(0.0), vec2(0.0));
+    }
+    return NextRay(true, nstart, nend);
+}
+
+fn encode_depth(d0: f32, d1: f32, step_distance: f32, converging: f32, light_z: f32) -> f32 {
+    let thickness_scale = abs(DEPTH_FAR - d0);
+    let use_point_filter = abs(d0 - d1) > thickness_scale * BILINEAR_THRESHOLD;
+    if use_point_filter {
+        return EDGE_SKIP;
+    }
+    let shadow_depth = d0 + abs(d0 - d1) * Z_SIGN;
+    if converging != 0.0 {
+        return (shadow_depth - light_z) / step_distance;
+    }
+    return shadow_depth - light_z * step_distance;
+}
+
+fn fetch_depths(read_i: vec2<i32>, bias: i32, x_major_axis: bool) -> vec2<f32> {
+    let neighbor_offset = select(vec2(bias, 0), vec2(0, bias), x_major_axis);
+    return vec2(contact_depth(read_i), contact_depth(read_i + neighbor_offset));
+}
+
+fn fetch_depths_in_bounds(read_i: vec2<i32>, bias: i32, x_major_axis: bool) -> vec2<f32> {
+    let neighbor_offset = select(vec2(bias, 0), vec2(0, bias), x_major_axis);
+    return vec2(
+        textureLoad(depth_buffer, read_i, 0),
+        textureLoad(depth_buffer, read_i + neighbor_offset, 0),
+    );
+}
+
+fn read_pair(
+    pos_a: vec2<f32>,
+    dist_a: f32,
+    pos_b: vec2<f32>,
+    dist_b: f32,
+    x_major_axis: bool,
+    converging: f32,
+    light_z: f32,
+) -> vec4<f32> {
+    let read_a = vec2<i32>(floor(pos_a));
+    let read_b = vec2<i32>(floor(pos_b));
+    let bias_a = select(-1, 1, fract(select(pos_a.x, pos_a.y, x_major_axis)) > 0.5);
+    let bias_b = select(-1, 1, fract(select(pos_b.x, pos_b.y, x_major_axis)) > 0.5);
+    let da = fetch_depths(read_a, bias_a, x_major_axis);
+    let db = fetch_depths(read_b, bias_b, x_major_axis);
+    return vec4(
+        encode_depth(da.x, da.y, dist_a, converging, light_z),
+        da.x,
+        encode_depth(db.x, db.y, dist_b, converging, light_z),
+        db.x,
+    );
+}
+
+fn read_pair_in_bounds(
+    pos_a: vec2<f32>,
+    dist_a: f32,
+    pos_b: vec2<f32>,
+    dist_b: f32,
+    x_major_axis: bool,
+    converging: f32,
+    light_z: f32,
+) -> vec4<f32> {
+    let read_a = vec2<i32>(floor(pos_a));
+    let read_b = vec2<i32>(floor(pos_b));
+    let bias_a = select(-1, 1, fract(select(pos_a.x, pos_a.y, x_major_axis)) > 0.5);
+    let bias_b = select(-1, 1, fract(select(pos_b.x, pos_b.y, x_major_axis)) > 0.5);
+    let da = fetch_depths_in_bounds(read_a, bias_a, x_major_axis);
+    let db = fetch_depths_in_bounds(read_b, bias_b, x_major_axis);
+    return vec4(
+        encode_depth(da.x, da.y, dist_a, converging, light_z),
+        da.x,
+        encode_depth(db.x, db.y, dist_b, converging, light_z),
+        db.x,
+    );
+}
+
+fn write_zero_pixels(mask: u32, start: vec2<f32>, end: vec2<f32>, base_k: i32, converging: f32) {
+    if (mask & 1u) != 0u {
+        textureStore(output_shadow, vec2<i32>(floor(ray_pos(start, end, base_k, converging))), vec4(0.0, 0.0, 0.0, 1.0));
+    }
+    if (mask & 2u) != 0u {
+        textureStore(output_shadow, vec2<i32>(floor(ray_pos(start, end, base_k + 1, converging))), vec4(0.0, 0.0, 0.0, 1.0));
+    }
+    if (mask & 4u) != 0u {
+        textureStore(output_shadow, vec2<i32>(floor(ray_pos(start, end, base_k + 2, converging))), vec4(0.0, 0.0, 0.0, 1.0));
+    }
+    if (mask & 8u) != 0u {
+        textureStore(output_shadow, vec2<i32>(floor(ray_pos(start, end, base_k + 3, converging))), vec4(0.0, 0.0, 0.0, 1.0));
+    }
+}
+
+fn finish_pixel_fma(
+    is_live: bool,
+    write_xy: vec2<i32>,
+    hard_shadow: f32,
+    sv_rotated: vec4<f32>,
+    s0: vec4<f32>,
+    s1: vec4<f32>,
+    s2: vec4<f32>,
+    neg_ds: vec4<f32>,
+    sd: vec4<f32>,
+) {
+    if !is_live {
+        return;
+    }
+    var sv = sv_rotated;
+    sv = min(sv, abs(fma(s0, neg_ds, sd)) + FADE_W0);
+    sv = min(sv, abs(fma(s1, neg_ds, sd)) + FADE_W1);
+    let d2 = abs(fma(s2, neg_ds, sd)) + FADE_W2;
+    sv = min(sv, vec4(d2.xyz, 1.0));
+    sv = clamp(sv * 2.0 - 1.0, vec4(0.0), vec4(1.0));
+    let shadow = min(hard_shadow, dot(sv, vec4(0.25)));
+    textureStore(output_shadow, write_xy, vec4(shadow, 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn contact_shadows(
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(local_invocation_id) local_invocation_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+) {
+    let group_id = i32(workgroup_id.x);
+    let thread_id = i32(local_invocation_id.x);
+    let group_offset = vec2<i32>(workgroup_id.yz);
+    let light = params.light_coordinate;
+    let converging = -(light.w);
+
+    // The wave at the light's own pixel has no march: write it lit once.
+    if converging != 0.0 && all(group_offset * WAVE_SIZE + params.light_offset == vec2(0)) {
+        let light_pixel = vec2<i32>(floor(light.xy));
+        if group_id == 0 && thread_id == 0 && all(light_pixel >= vec2(0)) && all(light_pixel < params.screen_size) {
+            textureStore(output_shadow, light_pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
+
+    var ray: RaySetup;
+    if converging != 0.0 {
+        ray = setup_converging_ray(light, converging, group_id, group_offset);
+    } else {
+        ray = setup_orthogonal_ray(light, group_id, group_offset);
+    }
+
+    // Groups entirely offscreen exit early (uniform control flow).
+    let ray_lo = min(ray.group_start, ray.group_end);
+    let ray_hi = max(ray.group_start, ray.group_end);
+    let screen_f = vec2<f32>(params.screen_size);
+    if any(ray_hi < vec2(0.0)) || any(ray_lo > screen_f) {
+        return;
+    }
+
+    // Phase 1: Each thread reads its 4 primary consecutive pixels into one
+    // aligned vec4 in DepthData4. Interior rays skip per-texel bounds checks.
+    let base_k = thread_id * PIXELS_PER_THREAD;
+    let in_bounds = all(ray_lo >= vec2(1.0)) && all(ray_hi <= screen_f - vec2(2.0));
+    var q0: vec4<f32>;
+    var d_depths: vec4<f32>;
+    {
+        let pos0 = ray_pos(ray.group_start, ray.group_end, base_k, converging);
+        let pos1 = ray_pos(ray.group_start, ray.group_end, base_k + 1, converging);
+        let pos2 = ray_pos(ray.group_start, ray.group_end, base_k + 2, converging);
+        let pos3 = ray_pos(ray.group_start, ray.group_end, base_k + 3, converging);
+        let d0 = ray.dist_origin + f32(base_k) * ray.dist_step;
+        var p01: vec4<f32>;
+        var p23: vec4<f32>;
+        if in_bounds {
+            p01 = read_pair_in_bounds(pos0, d0, pos1, d0 + ray.dist_step, ray.x_major_axis, converging, light.z);
+            p23 = read_pair_in_bounds(pos2, d0 + 2.0 * ray.dist_step, pos3, d0 + 3.0 * ray.dist_step, ray.x_major_axis, converging, light.z);
+        } else {
+            p01 = read_pair(pos0, d0, pos1, d0 + ray.dist_step, ray.x_major_axis, converging, light.z);
+            p23 = read_pair(pos2, d0 + 2.0 * ray.dist_step, pos3, d0 + 3.0 * ray.dist_step, ray.x_major_axis, converging, light.z);
+        }
+        q0 = vec4(p01.x, p01.z, p23.x, p23.z);
+        d_depths = vec4(p01.y, p01.w, p23.y, p23.w);
+    }
+    DepthData4[thread_id] = q0;
+    if USE_HIERARCHY {
+        QuadMM[thread_id] = quad_minmax(q0);
+    }
+
+    // Phase 2: First EXTRA_QUADS (16/32/48) threads read the reach overhang
+    // past WAVE_SIZE into DepthData4[64 .. 64 + EXTRA_QUADS].
+    if thread_id < EXTRA_QUADS {
+        let ek = WAVE_SIZE + thread_id * PIXELS_PER_THREAD;
+        let ep0 = ray_pos(ray.group_start, ray.group_end, ek, converging);
+        let ep3 = ray_pos(ray.group_start, ray.group_end, ek + 3, converging);
+        let ed0 = ray.dist_origin + f32(ek) * ray.dist_step;
+        let ed3 = ray.dist_origin + f32(ek + 3) * ray.dist_step;
+        let ov_lo = min(ep0, ep3);
+        let ov_hi = max(ep0, ep3);
+        var eq = vec4(EDGE_SKIP);
+        if light.z == 0.0 && (any(ov_hi < vec2(-1.0)) || any(ov_lo > screen_f)) {
+            eq = vec4(0.0);
+        } else if ed0 > 0.0 && ed3 > 0.0 {
+            let ep1 = ray_pos(ray.group_start, ray.group_end, ek + 1, converging);
+            let ep2 = ray_pos(ray.group_start, ray.group_end, ek + 2, converging);
+            var e01: vec4<f32>;
+            var e23: vec4<f32>;
+            if all(ov_lo >= vec2(1.0)) && all(ov_hi <= screen_f - vec2(2.0)) {
+                e01 = read_pair_in_bounds(ep0, ed0, ep1, ed0 + ray.dist_step, ray.x_major_axis, converging, light.z);
+                e23 = read_pair_in_bounds(ep2, ed0 + 2.0 * ray.dist_step, ep3, ed3, ray.x_major_axis, converging, light.z);
+            } else {
+                e01 = read_pair(ep0, ed0, ep1, ed0 + ray.dist_step, ray.x_major_axis, converging, light.z);
+                e23 = read_pair(ep2, ed0 + 2.0 * ray.dist_step, ep3, ed3, ray.x_major_axis, converging, light.z);
+            }
+            eq = vec4(e01.x, e01.z, e23.x, e23.z);
+        } else {
+            // Rare tile straddling the light's own pixel: test each overhang sample individually.
+            // AR-12: bounded by PIXELS_PER_THREAD (4).
+            for (var j: i32 = 0; j < PIXELS_PER_THREAD; j++) {
+                let ed = ray.dist_origin + f32(ek + j) * ray.dist_step;
+                if ed > 0.0 {
+                    let ep = ray_pos(ray.group_start, ray.group_end, ek + j, converging);
+                    let ri = vec2<i32>(floor(ep));
+                    let bias = select(-1, 1, fract(select(ep.x, ep.y, ray.x_major_axis)) > 0.5);
+                    let d = fetch_depths(ri, bias, ray.x_major_axis);
+                    let s = encode_depth(d.x, d.y, ed, converging, light.z);
+                    if j == 0 {
+                        eq.x = s;
+                    } else if j == 1 {
+                        eq.y = s;
+                    } else if j == 2 {
+                        eq.z = s;
+                    } else {
+                        eq.w = s;
+                    }
+                }
+            }
+        }
+        DepthData4[THREADS_PER_GROUP + thread_id] = eq;
+        if USE_HIERARCHY {
+            QuadMM[THREADS_PER_GROUP + thread_id] = quad_minmax(eq);
+        }
+    }
+
+    workgroupBarrier();
+
+    // Sliding 4-quad (16-sample) min/max blocks for Medium/Long.
+    if USE_HIERARCHY {
+        let a = QuadMM[thread_id];
+        let b = QuadMM[thread_id + 1];
+        let c = QuadMM[thread_id + 2];
+        let d = QuadMM[thread_id + 3];
+        BlockMM[thread_id] = vec2(min(min(a.x, b.x), min(c.x, d.x)), max(max(a.y, b.y), max(c.y, d.y)));
+        if thread_id < EXTRA_QUADS - 3 {
+            let i = THREADS_PER_GROUP + thread_id;
+            let a2 = QuadMM[i];
+            let b2 = QuadMM[i + 1];
+            let c2 = QuadMM[i + 2];
+            let d2 = QuadMM[i + 3];
+            BlockMM[i] = vec2(min(min(a2.x, b2.x), min(c2.x, d2.x)), max(max(a2.y, b2.y), max(c2.y, d2.y)));
+        }
+        workgroupBarrier();
+    }
+
+    // Phase 3: Compute compact 4-bit live mask (filtering sky, out-of-bounds,
+    // and superseded pixels) before the march so wxy0..wxy3 stay out of
+    // live registers across the loop.
+    var live: u32 = 0u;
+    {
+        let wxy0 = vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k, converging)));
+        let wxy1 = vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 1, converging)));
+        let wxy2 = vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 2, converging)));
+        let wxy3 = vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 3, converging)));
+        var a0 = d_depths.x > DEPTH_FAR && all(wxy0 >= vec2(0)) && all(wxy0 < params.screen_size);
+        var a1 = d_depths.y > DEPTH_FAR && all(wxy1 >= vec2(0)) && all(wxy1 < params.screen_size);
+        var a2 = d_depths.z > DEPTH_FAR && all(wxy2 >= vec2(0)) && all(wxy2 < params.screen_size);
+        var a3 = d_depths.w > DEPTH_FAR && all(wxy3 >= vec2(0)) && all(wxy3 < params.screen_size);
+        if !(a0 || a1 || a2 || a3) {
+            return;
+        }
+        if converging != 0.0 {
+            let nr = setup_next_ray(light, converging, group_id, group_offset, vec2<i32>(num_workgroups.yz), ray);
+            if nr.valid {
+                if a0 && all(vec2<i32>(floor(ray_pos(nr.group_start, nr.group_end, base_k, converging))) == wxy0) {
+                    a0 = false;
+                }
+                if a1 && all(vec2<i32>(floor(ray_pos(nr.group_start, nr.group_end, base_k + 1, converging))) == wxy1) {
+                    a1 = false;
+                }
+                if a2 && all(vec2<i32>(floor(ray_pos(nr.group_start, nr.group_end, base_k + 2, converging))) == wxy2) {
+                    a2 = false;
+                }
+                if a3 && all(vec2<i32>(floor(ray_pos(nr.group_start, nr.group_end, base_k + 3, converging))) == wxy3) {
+                    a3 = false;
+                }
+            }
+        }
+        live = u32(a0) | (u32(a1) << 1u) | (u32(a2) << 2u) | (u32(a3) << 3u);
+    }
+    if live == 0u {
+        return;
+    }
+
+    let d_dists = vec4(ray.dist_origin) + (vec4(f32(base_k)) + vec4(0.0, 1.0, 2.0, 3.0)) * ray.dist_step;
+    let d_thick = max(abs(vec4(DEPTH_FAR) - d_depths), vec4(1e-30));
+    var d_scales: vec4<f32>;
+    var d_starts: vec4<f32>;
+    if converging != 0.0 {
+        d_scales = (1.0 / SURFACE_THICKNESS) * d_dists / d_thick;
+        if light.z == 0.0 {
+            d_starts = vec4(1.0 / SURFACE_THICKNESS - Z_SIGN);
+        } else {
+            d_starts = ((d_depths - vec4(light.z)) / d_dists) * d_scales - vec4(Z_SIGN);
+        }
+    } else {
+        d_scales = (10.0 / SURFACE_THICKNESS) / d_thick;
+        if light.z == 0.0 {
+            d_starts = vec4(10.0 / SURFACE_THICKNESS - Z_SIGN);
+        } else {
+            d_starts = (d_depths - vec4(light.z) * d_dists) * d_scales - vec4(Z_SIGN);
+        }
+    }
+
+    let neg_ds0 = vec4(-d_scales.x);
+    let neg_ds1 = vec4(-d_scales.y);
+    let neg_ds2 = vec4(-d_scales.z);
+    let neg_ds3 = vec4(-d_scales.w);
+    let sd_u = vec4(select(10.0 / SURFACE_THICKNESS - Z_SIGN, 1.0 / SURFACE_THICKNESS - Z_SIGN, converging != 0.0));
+    let sd0 = select(vec4(d_starts.x), sd_u, light.z == 0.0);
+    let sd1 = select(vec4(d_starts.y), sd_u, light.z == 0.0);
+    let sd2 = select(vec4(d_starts.z), sd_u, light.z == 0.0);
+    let sd3 = select(vec4(d_starts.w), sd_u, light.z == 0.0);
+
+    // Phase 4: HARD_SHADOW_SAMPLES (4) from q0 (in registers) and q1.
+    let q1 = DepthData4[thread_id + 1];
+    let hd0 = abs(fma(vec4(q0.yzw, q1.x), neg_ds0, sd0));
+    let hd1 = abs(fma(vec4(q0.zw, q1.xy), neg_ds1, sd1));
+    let hd2 = abs(fma(vec4(q0.w, q1.xyz), neg_ds2, sd2));
+    let hd3 = abs(fma(q1, neg_ds3, sd3));
+
+    let h_vec = clamp(
+        vec4(
+            min(min(hd0.x, hd0.y), min(hd0.z, hd0.w)),
+            min(min(hd1.x, hd1.y), min(hd1.z, hd1.w)),
+            min(min(hd2.x, hd2.y), min(hd2.z, hd2.w)),
+            min(min(hd3.x, hd3.y), min(hd3.z, hd3.w)),
+        ) * 2.0 - 1.0,
+        vec4(0.0),
+        vec4(1.0),
+    );
+    // Exact early-out for pixels already fully shadowed by the 4 hard samples.
+    let hz = h_vec == vec4(0.0);
+    let hz_mask = live & (u32(hz.x) | (u32(hz.y) << 1u) | (u32(hz.z) << 2u) | (u32(hz.w) << 3u));
+    if hz_mask != 0u {
+        write_zero_pixels(hz_mask, ray.group_start, ray.group_end, base_k, converging);
+        live &= ~hz_mask;
+        if live == 0u {
+            return;
+        }
+    }
+    // Pack the 4 hard-shadow values (destined for 8-bit Rgba8Unorm) into one u32
+    // to free 3 VGPRs across the march loop.
+    let h_packed = pack4x8unorm(h_vec);
+
+    // Phase 5: Unfaded averaged march in global (k & 3) buckets.
+    let m1_0 = abs(fma(q1, neg_ds0, sd0));
+    let m1_1 = abs(fma(q1, neg_ds1, sd1));
+    let m1_2 = abs(fma(q1, neg_ds2, sd2));
+    var sv0 = min(vec4(1.0), vec4(1.0, m1_0.yzw));
+    var sv1 = min(vec4(1.0), vec4(1.0, 1.0, m1_1.zw));
+    var sv2 = min(vec4(1.0), vec4(1.0, 1.0, 1.0, m1_2.w));
+    var sv3 = vec4(1.0);
+
+    if USE_HIERARCHY {
+        let abs_s = max(abs(d_scales), vec4(1e-30));
+        let ref_d = d_starts / d_scales;
+        let inv_s = vec4(1.0) / abs_s;
+        let live_v = vec4<bool>((live & 1u) != 0u, (live & 2u) != 0u, (live & 4u) != 0u, (live & 8u) != 0u);
+        let lo_v = select(vec4(1e30), ref_d - inv_s, live_v);
+        let hi_v = select(vec4(-1e30), ref_d + inv_s, live_v);
+        let lo = min(min(lo_v.x, lo_v.y), min(lo_v.z, lo_v.w));
+        let hi = max(max(hi_v.x, hi_v.y), max(hi_v.z, hi_v.w));
+
+        if light.z == 0.0 {
+            // AR-12: bounded by BLOCK_END (26 Medium, 42 Long) in steps of SUB_BLOCK_QUADS (4).
+            for (var dq: i32 = 2; dq < BLOCK_END; dq += SUB_BLOCK_QUADS) {
+                let bm = BlockMM[thread_id + dq];
+                if bm.y >= lo && bm.x <= hi {
+                    // AR-12: bounded by SUB_BLOCK_QUADS (4).
+                    for (var j: i32 = 0; j < SUB_BLOCK_QUADS; j++) {
+                        let s = DepthData4[thread_id + dq + j];
+                        sv0 = min(sv0, abs(fma(s, neg_ds0, sd_u)));
+                        sv1 = min(sv1, abs(fma(s, neg_ds1, sd_u)));
+                        sv2 = min(sv2, abs(fma(s, neg_ds2, sd_u)));
+                        sv3 = min(sv3, abs(fma(s, neg_ds3, sd_u)));
+                    }
+                }
+            }
+            // AR-12: bounded by FADE_QUADS (29 Medium, 45 Long).
+            for (var dq: i32 = BLOCK_END; dq < FADE_QUADS; dq++) {
+                let s = DepthData4[thread_id + dq];
+                sv0 = min(sv0, abs(fma(s, neg_ds0, sd_u)));
+                sv1 = min(sv1, abs(fma(s, neg_ds1, sd_u)));
+                sv2 = min(sv2, abs(fma(s, neg_ds2, sd_u)));
+                sv3 = min(sv3, abs(fma(s, neg_ds3, sd_u)));
+            }
+        } else {
+            // AR-12: bounded by BLOCK_END (26 Medium, 42 Long) in steps of SUB_BLOCK_QUADS (4).
+            for (var dq: i32 = 2; dq < BLOCK_END; dq += SUB_BLOCK_QUADS) {
+                let bm = BlockMM[thread_id + dq];
+                if bm.y >= lo && bm.x <= hi {
+                    // AR-12: bounded by SUB_BLOCK_QUADS (4).
+                    for (var j: i32 = 0; j < SUB_BLOCK_QUADS; j++) {
+                        let s = DepthData4[thread_id + dq + j];
+                        sv0 = min(sv0, abs(fma(s, neg_ds0, sd0)));
+                        sv1 = min(sv1, abs(fma(s, neg_ds1, sd1)));
+                        sv2 = min(sv2, abs(fma(s, neg_ds2, sd2)));
+                        sv3 = min(sv3, abs(fma(s, neg_ds3, sd3)));
+                    }
+                }
+            }
+            // AR-12: bounded by FADE_QUADS (29 Medium, 45 Long).
+            for (var dq: i32 = BLOCK_END; dq < FADE_QUADS; dq++) {
+                let s = DepthData4[thread_id + dq];
+                sv0 = min(sv0, abs(fma(s, neg_ds0, sd0)));
+                sv1 = min(sv1, abs(fma(s, neg_ds1, sd1)));
+                sv2 = min(sv2, abs(fma(s, neg_ds2, sd2)));
+                sv3 = min(sv3, abs(fma(s, neg_ds3, sd3)));
+            }
+        }
+    } else {
+        // Short reach: 11 interior quads, direct branchless loop.
+        // AR-12: bounded by FADE_QUADS (13 Short).
+        for (var dq: i32 = 2; dq < FADE_QUADS; dq++) {
+            let s = DepthData4[thread_id + dq];
+            sv0 = min(sv0, abs(fma(s, neg_ds0, sd0)));
+            sv1 = min(sv1, abs(fma(s, neg_ds1, sd1)));
+            sv2 = min(sv2, abs(fma(s, neg_ds2, sd2)));
+            sv3 = min(sv3, abs(fma(s, neg_ds3, sd3)));
+        }
+    }
+
+    // Tail unfaded samples from fq0 = DepthData4[thread_id + FADE_QUADS].
+    let fq0 = DepthData4[thread_id + FADE_QUADS];
+    let mf0 = abs(fma(fq0, neg_ds0, sd0));
+    let mf1 = abs(fma(fq0, neg_ds1, sd1));
+    let mf2 = abs(fma(fq0, neg_ds2, sd2));
+    let mf3 = abs(fma(fq0, neg_ds3, sd3));
+    sv0 = min(sv0, vec4(mf0.x, 1.0, 1.0, 1.0));
+    sv1 = min(sv1, vec4(mf1.xy, 1.0, 1.0));
+    sv2 = min(sv2, vec4(mf2.xyz, 1.0));
+    sv3 = min(sv3, mf3);
+
+    // Phase 6: Fade-out samples [FADE_STEP, SAMPLE_COUNT) from fq0..fq3.
+    let fq1 = DepthData4[thread_id + FADE_QUADS + 1];
+    let fq2 = DepthData4[thread_id + FADE_QUADS + 2];
+    let fq3 = DepthData4[thread_id + FADE_QUADS + 3];
+    let hs = unpack4x8unorm(h_packed);
+
+    finish_pixel_fma(
+        (live & 1u) != 0u,
+        vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k, converging))),
+        hs.x,
+        sv0.yzwx,
+        vec4(fq0.yzw, fq1.x),
+        vec4(fq1.yzw, fq2.x),
+        vec4(fq2.yzw, 0.0),
+        neg_ds0,
+        sd0,
+    );
+    finish_pixel_fma(
+        (live & 2u) != 0u,
+        vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 1, converging))),
+        hs.y,
+        sv1.zwxy,
+        vec4(fq0.zw, fq1.xy),
+        vec4(fq1.zw, fq2.xy),
+        vec4(fq2.zw, fq3.x, 0.0),
+        neg_ds1,
+        sd1,
+    );
+    finish_pixel_fma(
+        (live & 4u) != 0u,
+        vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 2, converging))),
+        hs.z,
+        sv2.wxyz,
+        vec4(fq0.w, fq1.xyz),
+        vec4(fq1.w, fq2.xyz),
+        vec4(fq2.w, fq3.xy, 0.0),
+        neg_ds2,
+        sd2,
+    );
+    finish_pixel_fma(
+        (live & 8u) != 0u,
+        vec2<i32>(floor(ray_pos(ray.group_start, ray.group_end, base_k + 3, converging))),
+        hs.w,
+        sv3,
+        fq1,
+        fq2,
+        vec4(fq3.xyz, 0.0),
+        neg_ds3,
+        sd3,
+    );
+}
+"#
+
+// stages/shadows/local/copy.wgsl
+priv const STAGE_SHADOWS_LOCAL_COPY: str = r#"// A local-light shadow face's static layer, copied into the frame's atlas
+// texel for texel: the two atlases share one layout. Depth textures copy only
+// whole, so each face's copy is a draw over its viewport (fullscreen_vs),
+// as HDRP blits its cached shadow atlas.
+@group(0) @binding(0) var static_layers:texture_depth_2d;
+@fragment fn copy_fs(@builtin(position) position:vec4<f32>)->@builtin(frag_depth) f32 {
+ return textureLoad(static_layers,vec2<i32>(position.xy),0);
+}
+"#
+
+// stages/shadows/traced/ffx_denoiser_shadows_util.wgsl
+priv const STAGE_SHADOWS_TRACED_FFX_DENOISER_SHADOWS_UTIL: str = r#"// Ports AMD FidelityFX Denoiser d7dfecbabe7b9523b14e7b067216e06b86e8d189,
+// ffx-shadows-dnsr/ffx_denoiser_shadows_util.h, to WGSL, with upstream's
+// names and order (src/LICENSE-amd-fidelityfx-denoiser.txt):
+/**********************************************************************
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+********************************************************************/
+// Changed: translated to WGSL.
+
+fn FFX_DNSR_Shadows_RoundedDivide(value:u32,divisor:u32)->u32 {
+ return (value+divisor-1u)/divisor;
+}
+
+fn FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(pixel_pos:vec2<u32>)->vec2<u32> {
+ return vec2(pixel_pos.x/8u,pixel_pos.y/4u);
+}
+
+fn FFX_DNSR_Shadows_LinearTileIndex(tile_index:vec2<u32>,screen_width:u32)->u32 {
+ return tile_index.y*FFX_DNSR_Shadows_RoundedDivide(screen_width,8u)+tile_index.x;
+}
+
+fn FFX_DNSR_Shadows_GetBitMaskFromPixelPosition(pixel_pos:vec2<u32>)->u32 {
+ let lane_index=(pixel_pos.y%4u)*8u+(pixel_pos.x%8u);
+ return 1u<<lane_index;
+}
+
+const TILE_META_DATA_CLEAR_MASK:u32=1u;
+const TILE_META_DATA_LIGHT_MASK:u32=2u;
+
+// From ffx_a.h
+
+fn FFX_DNSR_Shadows_BitfieldExtract(src:u32,off:u32,bits:u32)->u32 {
+ let mask=(1u<<bits)-1u;
+ return (src>>off)&mask;
+}
+fn FFX_DNSR_Shadows_BitfieldInsert(src:u32,ins:u32,bits:u32)->u32 {
+ let mask=(1u<<bits)-1u;
+ return (ins&mask)|(src&(~mask));
+}
+
+//  LANE TO 8x8 MAPPING
+//  ===================
+//  00 01 08 09 10 11 18 19
+//  02 03 0a 0b 12 13 1a 1b
+//  04 05 0c 0d 14 15 1c 1d
+//  06 07 0e 0f 16 17 1e 1f
+//  20 21 28 29 30 31 38 39
+//  22 23 2a 2b 32 33 3a 3b
+//  24 25 2c 2d 34 35 3c 3d
+//  26 27 2e 2f 36 37 3e 3f
+fn FFX_DNSR_Shadows_RemapLane8x8(lane:u32)->vec2<u32> {
+ return vec2(FFX_DNSR_Shadows_BitfieldInsert(FFX_DNSR_Shadows_BitfieldExtract(lane,2u,3u),lane,1u),FFX_DNSR_Shadows_BitfieldInsert(FFX_DNSR_Shadows_BitfieldExtract(lane,3u,3u),FFX_DNSR_Shadows_BitfieldExtract(lane,1u,2u),2u));
+}
+"#
+
+// stages/shadows/traced/ffx_denoiser_shadows_tileclassification.wgsl
+priv const STAGE_SHADOWS_TRACED_FFX_DENOISER_SHADOWS_TILECLASSIFICATION: str = r#"// Ports AMD FidelityFX Denoiser d7dfecbabe7b9523b14e7b067216e06b86e8d189,
+// ffx-shadows-dnsr/ffx_denoiser_shadows_tileclassification.h, to WGSL,
+// with upstream's names and order (src/LICENSE-amd-fidelityfx-denoiser.txt):
+/**********************************************************************
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+********************************************************************/
+// Changed: translated to WGSL, out parameters as returned structs. The
+// thread group's all-true takes the workgroup fallback alone (28–45), its
+// count an atomic that the threads voting false set by atomicOr, where
+// upstream's each store 1 to a plain integer at once, which WGSL holds a
+// data race, and read through workgroupUniformLoad, which WGSL needs before
+// the branches whose barriers follow and which synchronises the group
+// itself, so upstream's barrier before the read is not kept; subgroups are
+// a measured specialisation later. QuadReadAcrossX and QuadReadAcrossY read the 2×2 quad's
+// neighbours through workgroup memory, WGSL having no quad operations
+// without subgroups, so GetClosestVelocity takes the thread's place in the
+// group. The velocity is the surface's motion in UV already, the current
+// position less the previous, so GetClosestVelocity returns it unscaled
+// where upstream converts from NDC. IsDisoccluded compares linear depths in
+// the previous view directly, as the stage keeps its previous depth linear
+// (FFX_DNSR_Shadows_GetPreviousLinearDepth and
+// FFX_DNSR_Shadows_ReadPreviousLinearDepth stand in for the reprojection
+// matrix and the previous depth buffer), so FFX_DNSR_Shadows_GetLinearDepth,
+// which only IsDisoccluded calls, is dropped with the inverse projection it
+// reads (FFX_DNSR_Shadows_GetProjectionInverse). The depth the pixel's
+// surface is expected to have had is the caller's, given the surface, where
+// upstream reprojects its current point through the camera
+// (ReprojectionMatrix), which holds for a still surface alone and rejects
+// the moments of one the camera follows; a surface without one (on or
+// behind the previous camera), which the caller says beside the depth
+// (FFX_DNSR_Shadows_PreviousLinearDepth), is disoccluded, where a depth of
+// 0 or less stood for none: an orthographic camera's near plane may lie
+// behind it, and the receivers between the two hold negative depths, which
+// then never kept their moments. The tolerance is a share of a length the
+// caller gives for the depth (FFX_DNSR_Shadows_GetDepthToleranceScale),
+// where upstream divides the difference by the depth: the depth's
+// magnitude where upstream's assumption holds, a perspective projection,
+// whose pixels span a length that grows with it, and the view's extent
+// under an orthographic one, whose depth is the distance from the camera's
+// plane, which its picture does not depend on (D-136). The two depths are
+// still compared as they are, so a surface behind the camera's plane is
+// not one as far in front of it. The view vector the tolerance widens by
+// is the caller's too (FFX_DNSR_Shadows_GetViewDirection), where upstream
+// takes it toward the eye (FFX_DNSR_Shadows_GetEye), which an orthographic
+// camera's rays do not meet at (D-134).
+// The previous moments are read where the history is, at history_uv
+// (FFX_DNSR_Shadows_ReadPreviousMomentsBuffer), where upstream loads them
+// at the texel it falls in (history_pos, dropped), which holds them still
+// under a motion of less than half a texel a frame (D-147).
+// IsDisoccluded's z_alignment is kept within [0, 1] (D-118), which
+// upstream leaves open (116–117): a shading normal facing away from the
+// view takes 1 - dot(view, N) to 2 and its eighth power to 256, so the
+// depth tolerance, meant to end at 10% of the depth edge on, reached 231%
+// at a dot of -0.5 and 23 times the depth at -1, under which no surface
+// revealed behind another is disoccluded; and a normal a rounding longer
+// than 1 that faces the view takes it below 0, where WGSL leaves pow
+// undefined. A pixel's surface reaches the callbacks that read its depth,
+// velocity, normals and expected depth as one value the caller reads once
+// (FFX_DNSR_Shadows_ReadSurface, from the depth
+// FFX_DNSR_Shadows_ReadReceiverDepth reads before the group's skips, which
+// IsShadowReciever takes), where upstream hands each callback the pixel
+// and each reads the caller's textures again (D-118). The loops' literal bounds
+// are named (AR-12). The caller's lanes (traced_denoise_lanes_*.wgsl: the
+// FfxDnsr* types) are the slots classified together, a lane each, where
+// upstream classifies one light a dispatch: the tile masks, the region's
+// search, the local neighbourhood, the moments and the history are per
+// lane, and the depth, velocity, normals and disocclusion, which upstream
+// computes again for every light, once; a lane whose tile upstream would
+// skip is computed with the rest and takes the values upstream's skip
+// writes, and the group skips only when every lane would, the lanes'
+// all-true votes being bits of one atomic word, so that no lane's vote
+// overwrites another's. With one lane this is upstream's classification of
+// one light. A group every lane skips also takes what upstream's filter
+// passes write a cleared tile (FFX_DNSR_Shadows_WriteClearedResults, the
+// caller's, from ClearTargets), so that the caller may run those passes
+// over the other groups alone. The caller supplies the FFX_DNSR_Shadows_*
+// callbacks upstream's host shader does.
+
+const FFX_DNSR_SHADOWS_LOG2_E:f32=1.4426950408889634;
+const FFX_DNSR_SHADOWS_REGION_COLS:u32=3u;
+const FFX_DNSR_SHADOWS_REGION_ROWS:u32=6u;
+const FFX_DNSR_SHADOWS_REGION_TILES:u32=FFX_DNSR_SHADOWS_REGION_COLS*FFX_DNSR_SHADOWS_REGION_ROWS;
+
+var<workgroup> g_FFX_DNSR_Shadows_false_count:atomic<u32>;
+fn FFX_DNSR_Shadows_ThreadGroupAllTrue(group_index:u32,val:bool)->bool {
+ if group_index==0u {
+  atomicStore(&g_FFX_DNSR_Shadows_false_count,0u);
+ }
+ workgroupBarrier();
+ if !val {
+  atomicOr(&g_FFX_DNSR_Shadows_false_count,1u);
+ }
+ return workgroupUniformLoad(&g_FFX_DNSR_Shadows_false_count)==0u;
+}
+
+// The 3×6 tile masks around the 8×8 group, loaded cooperatively once by the
+// first 18 threads and reused by region classification, local neighborhood
+// filtering, and the center tile lookup.
+var<workgroup> g_FFX_DNSR_Shadows_tiles:array<FfxDnsrUint,FFX_DNSR_SHADOWS_REGION_TILES>;
+// Uniform region flags packed by thread 0: low 4 bits = all_in_light, bits 4..7 = all_in_shadow.
+var<workgroup> g_FFX_DNSR_Shadows_region_flags:u32;
+
+// The lanes' moments: mean, variance and temporal sample count.
+struct FFX_DNSR_Shadows_Moments {
+ m:FfxDnsrFloat,
+ s:FfxDnsrFloat,
+ count:FfxDnsrFloat,
+}
+
+struct FFX_DNSR_Shadows_SpatialRegion {
+ all_in_light:FfxDnsrBool,
+ all_in_shadow:FfxDnsrBool,
+}
+
+fn FFX_DNSR_Shadows_SearchSpatialRegion(group_index:u32,gid:vec2<u32>)->FFX_DNSR_Shadows_SpatialRegion {
+ let base_tile=vec2<i32>(FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(gid*vec2(8u,8u)));
+ let dimensions=FFX_DNSR_Shadows_GetBufferDimensions();
+ let tiles=vec2<i32>(vec2(FFX_DNSR_Shadows_RoundedDivide(dimensions.x,8u),FFX_DNSR_Shadows_RoundedDivide(dimensions.y,4u)));
+ if group_index<FFX_DNSR_SHADOWS_REGION_TILES {
+  let col=i32(group_index%FFX_DNSR_SHADOWS_REGION_COLS)-FFX_DNSR_SHADOWS_REGION_COLUMNS;
+  let row=i32(group_index/FFX_DNSR_SHADOWS_REGION_COLS)-FFX_DNSR_SHADOWS_REGION_ROWS_ABOVE;
+  let tile_index=vec2<u32>(clamp(base_tile+vec2(col,row),vec2(0),tiles-1));
+  g_FFX_DNSR_Shadows_tiles[group_index]=FFX_DNSR_Shadows_ReadRaytracedShadowMask(tile_index);
+ }
+ workgroupBarrier();
+ if group_index==0u {
+  var combined_or_mask=FfxDnsrUint(0u);
+  var combined_and_mask=FfxDnsrUint(0xFFFFFFFFu);
+  for (var idx=0u;idx<FFX_DNSR_SHADOWS_REGION_TILES;idx++) {
+   let shadow_mask=g_FFX_DNSR_Shadows_tiles[idx];
+   combined_or_mask=combined_or_mask|shadow_mask;
+   combined_and_mask=combined_and_mask&shadow_mask;
+  }
+  let light_bits=ffx_dnsr_bool_bits(combined_and_mask==FfxDnsrUint(0xFFFFFFFFu));
+  let shadow_bits=ffx_dnsr_bool_bits(combined_or_mask==FfxDnsrUint(0u));
+  g_FFX_DNSR_Shadows_region_flags=light_bits|(shadow_bits<<4u);
+ }
+ let flags=workgroupUniformLoad(&g_FFX_DNSR_Shadows_region_flags);
+ return FFX_DNSR_Shadows_SpatialRegion(ffx_dnsr_bits_bool(flags),ffx_dnsr_bits_bool(flags>>4u));
+}
+
+fn FFX_DNSR_Shadows_IsDisoccluded(did:vec2<u32>,surface:FFX_DNSR_Shadows_Surface,depth:f32,velocity:vec2<f32>)->bool {
+ let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
+ let uv=(vec2<f32>(did)+.5)*texel_size;
+ let ndc=(2.*uv-1.)*vec2(1.,-1.);
+ let previous_uv=uv-velocity;
+
+ var is_disoccluded=true;
+ if all(previous_uv>vec2(0.)) && all(previous_uv<vec2(1.)) {
+  // Read the center values
+  let normal=FFX_DNSR_Shadows_ReadNormals(surface);
+
+  // Under perspective (depth_motion != 0), every point along the camera ray
+  // through `ndc` at positive depth shares the same unit vector toward the
+  // eye, and previous linear depth comes from `surface.linear_depth + motion.z`
+  // without needing `world_position` at the surface's exact depth.
+  let unproject_z=select(depth,1.,traced.depth_motion!=0u);
+  let homogeneous=FFX_DNSR_Shadows_GetViewProjectionInverse()*vec4(ndc,unproject_z,1.);
+  let world_position=homogeneous.xyz/homogeneous.w;
+  let view_direction=FFX_DNSR_Shadows_GetViewDirection(world_position);
+  // Kept within [0, 1], which upstream leaves open (the header, D-118).
+  let z_align1=saturate(1.-dot(view_direction,normal));
+  let z_align2=z_align1*z_align1;
+  let z_align4=z_align2*z_align2;
+  let z_alignment=z_align4*z_align4;
+
+  // Calculate the depth difference on the previous frame's jittered depth grid
+  // while keeping history_uv on the stable unjittered grid.
+  let linear_depth=FFX_DNSR_Shadows_GetPreviousLinearDepth(surface,world_position); // get linear depth
+  let previous_depth_uv=previous_uv+FFX_DNSR_Shadows_GetJitterDelta();
+  let depth_difference=FFX_DNSR_Shadows_PreviousDepthDifference(previous_depth_uv,linear_depth.depth);
+
+  // Resolve into the disocclusion mask, the tolerance a share of the
+  // caller's length for the depth (the header).
+  let depth_tolerance=mix(1e-2,1e-1,z_alignment)*FFX_DNSR_Shadows_GetDepthToleranceScale(linear_depth.depth);
+  is_disoccluded=!linear_depth.known || depth_difference>=depth_tolerance;
+ }
+
+ return is_disoccluded;
+}
+
+// The 2×2 quads' linear depths and velocities, exchanged across x and then y, as
+// QuadReadAcrossX and QuadReadAcrossY read them.
+var<workgroup> g_FFX_DNSR_Shadows_quad_depth:array<f32,64>;
+var<workgroup> g_FFX_DNSR_Shadows_quad_velocity:array<vec2<f32>,64>;
+
+fn FFX_DNSR_Shadows_GetClosestVelocity(surface:FFX_DNSR_Shadows_Surface,gtid:vec2<u32>,linear_depth:f32)->vec2<f32> {
+ var closest_velocity=FFX_DNSR_Shadows_ReadVelocity(surface);
+ var closest_depth=linear_depth;
+
+ let lane=gtid.y*8u+gtid.x;
+ g_FFX_DNSR_Shadows_quad_depth[lane]=closest_depth;
+ g_FFX_DNSR_Shadows_quad_velocity[lane]=closest_velocity;
+ workgroupBarrier();
+ var new_depth=g_FFX_DNSR_Shadows_quad_depth[lane^1u];
+ var new_velocity=g_FFX_DNSR_Shadows_quad_velocity[lane^1u];
+ // Smaller linear depth is nearer to the camera; sky holds TRACED_SKY_DEPTH.
+ if new_depth<closest_depth {
+  closest_depth=new_depth;
+  closest_velocity=new_velocity;
+ }
+
+ workgroupBarrier();
+ g_FFX_DNSR_Shadows_quad_depth[lane]=closest_depth;
+ g_FFX_DNSR_Shadows_quad_velocity[lane]=closest_velocity;
+ workgroupBarrier();
+ new_depth=g_FFX_DNSR_Shadows_quad_depth[lane^8u];
+ new_velocity=g_FFX_DNSR_Shadows_quad_velocity[lane^8u];
+ if new_depth<closest_depth {
+  closest_depth=new_depth;
+  closest_velocity=new_velocity;
+ }
+
+ return closest_velocity;
+}
+
+const KERNEL_RADIUS:i32=8;
+// The loops' bounds upstream writes as literals (AR-12): the tiles about a
+// group's that SearchSpatialRegion reads, from two rows above to three
+// below and a column each side; and the pixels of a tile's row, whose
+// bits HorizontalNeighborhood weighs either side of the centre.
+const FFX_DNSR_SHADOWS_REGION_ROWS_ABOVE:i32=2;
+const FFX_DNSR_SHADOWS_REGION_ROWS_BELOW:i32=3;
+const FFX_DNSR_SHADOWS_REGION_COLUMNS:i32=1;
+const FFX_DNSR_SHADOWS_TILE_ROW:i32=8;
+// Upstream's kernel weight exp(-3 i² / (KERNEL_RADIUS + 1)²), normalised
+// by the sum over the kernel, which upstream's compiler folds once
+// ("Statically initialize kernel_weights_sum"): constants here, which
+// WGSL evaluates, where a loop in the function would run on every call.
+const FFX_DNSR_SHADOWS_KERNEL_EXPONENT:f32=-3./f32((KERNEL_RADIUS+1)*(KERNEL_RADIUS+1));
+const FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM:f32=1.+2.*(
+ exp(1.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(4.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(9.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(16.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(25.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(36.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(49.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)+
+ exp(64.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)
+);
+const FFX_DNSR_SHADOWS_KERNEL_WEIGHTS=array<f32,KERNEL_RADIUS+1>(
+ 1./FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(1.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(4.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(9.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(16.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(25.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(36.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(49.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+ exp(64.*FFX_DNSR_SHADOWS_KERNEL_EXPONENT)/FFX_DNSR_SHADOWS_KERNEL_WEIGHTS_SUM,
+);
+fn FFX_DNSR_Shadows_KernelWeight(i:f32)->f32 {
+ return FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[u32(i)];
+}
+
+fn FFX_DNSR_Shadows_AccumulateMoments(value:FfxDnsrFloat,weight:f32,moments:ptr<function,FfxDnsrFloat>) {
+ // We get value from the horizontal neighborhood calculations. Thus, it's both mean and variance due to using one sample per pixel
+ *moments+=value*weight;
+}
+
+// The horizontal part of a 17x17 local neighborhood kernel, reading its
+// three horizontal tiles from the group's 3×6 LDS cache.
+fn FFX_DNSR_Shadows_HorizontalNeighborhood(did:vec2<i32>,gid_x:u32,lds_row:u32)->FfxDnsrFloat {
+ let dimensions=FFX_DNSR_Shadows_GetBufferDimensions();
+
+ // Prevent vertical out of bounds access
+ if (did.y<0) || (did.y>=i32(dimensions.y)) {
+  return FfxDnsrFloat(0.);
+ }
+
+ let is_first_tile_in_row=gid_x==0u;
+ let is_last_tile_in_row=gid_x==(FFX_DNSR_Shadows_RoundedDivide(dimensions.x,8u)-1u);
+ let row_base=lds_row*FFX_DNSR_SHADOWS_REGION_COLS;
+
+ let left_tile=select(g_FFX_DNSR_Shadows_tiles[row_base],FfxDnsrUint(0u),is_first_tile_in_row);
+ let center_tile=g_FFX_DNSR_Shadows_tiles[row_base+1u];
+ let right_tile=select(g_FFX_DNSR_Shadows_tiles[row_base+2u],FfxDnsrUint(0u),is_last_tile_in_row);
+
+ // Construct a single uint with the lowest 17bits containing the horizontal part of the local neighborhood.
+
+ // First extract the 8 bits of our row in each of the neighboring tiles
+ let row_base_index=(u32(did.y)%4u)*8u;
+ let left=(left_tile>>FfxDnsrUint(row_base_index))&FfxDnsrUint(0xFFu);
+ let center=(center_tile>>FfxDnsrUint(row_base_index))&FfxDnsrUint(0xFFu);
+ let right=(right_tile>>FfxDnsrUint(row_base_index))&FfxDnsrUint(0xFFu);
+
+ // Combine them into a single mask containting [left, center, right] from least significant to most significant bit
+ var neighborhood=left|(center<<FfxDnsrUint(8u))|(right<<FfxDnsrUint(16u));
+
+ // Make sure our pixel is at bit position 9 to get the highest contribution from the filter kernel
+ let bit_index_in_row=u32(did.x)%8u;
+ neighborhood=(neighborhood>>FfxDnsrUint(bit_index_in_row))&FfxDnsrUint(0x1FFFFu);
+
+ if ffx_dnsr_all(neighborhood==FfxDnsrUint(0u)) {
+  return FfxDnsrFloat(0.);
+ }
+ if ffx_dnsr_all(neighborhood==FfxDnsrUint(0x1FFFFu)) {
+  return FfxDnsrFloat(1.);
+ }
+
+ var moment=select(FfxDnsrFloat(0.),FfxDnsrFloat(FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[0u]),(neighborhood&FfxDnsrUint(1u<<u32(FFX_DNSR_SHADOWS_TILE_ROW)))!=FfxDnsrUint(0u));
+ for (var d=1u;d<=u32(FFX_DNSR_SHADOWS_TILE_ROW);d++) {
+  let left_hit=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),(neighborhood&FfxDnsrUint(1u<<(u32(FFX_DNSR_SHADOWS_TILE_ROW)-d)))!=FfxDnsrUint(0u));
+  let right_hit=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),(neighborhood&FfxDnsrUint(1u<<(u32(FFX_DNSR_SHADOWS_TILE_ROW)+d)))!=FfxDnsrUint(0u));
+  moment+=(left_hit+right_hit)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[d];
+ }
+
+ return moment;
+}
+
+var<workgroup> g_FFX_DNSR_Shadows_neighborhood:array<array<FfxDnsrFloat,24>,8>;
+
+fn FFX_DNSR_Shadows_ComputeLocalNeighborhood(did:vec2<i32>,gtid:vec2<i32>,gid_x:u32)->FfxDnsrFloat {
+ var local_neighborhood=FfxDnsrFloat(0.);
+ let tile_subrow=u32(gtid.y)>>2u;
+
+ let upper=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y-8),gid_x,tile_subrow);
+ let center=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y),gid_x,2u+tile_subrow);
+ let lower=FFX_DNSR_Shadows_HorizontalNeighborhood(vec2(did.x,did.y+8),gid_x,4u+tile_subrow);
+
+ g_FFX_DNSR_Shadows_neighborhood[gtid.x][gtid.y]=upper;
+ g_FFX_DNSR_Shadows_neighborhood[gtid.x][gtid.y+8]=center;
+ g_FFX_DNSR_Shadows_neighborhood[gtid.x][gtid.y+16]=lower;
+
+ workgroupBarrier();
+
+ // First combine the own values.
+ // KERNEL_RADIUS pixels up is own upper and KERNEL_RADIUS pixels down is own lower value
+ local_neighborhood+=center*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[0u]+(upper+lower)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[u32(KERNEL_RADIUS)];
+
+ // Then read the neighboring values.
+ for (var i=1;i<KERNEL_RADIUS;i++) {
+  let upper_value=g_FFX_DNSR_Shadows_neighborhood[gtid.x][8+gtid.y-i];
+  let lower_value=g_FFX_DNSR_Shadows_neighborhood[gtid.x][8+gtid.y+i];
+  local_neighborhood+=(upper_value+lower_value)*FFX_DNSR_SHADOWS_KERNEL_WEIGHTS[u32(i)];
+ }
+
+ return local_neighborhood;
+}
+
+fn FFX_DNSR_Shadows_WriteTileMetaData(gid:vec2<u32>,gtid:vec2<u32>,is_cleared:FfxDnsrBool,all_in_light:FfxDnsrBool) {
+ if all(gtid==vec2(0u)) {
+  let light_mask=select(FfxDnsrUint(0u),FfxDnsrUint(TILE_META_DATA_LIGHT_MASK),all_in_light);
+  let clear_mask=select(FfxDnsrUint(0u),FfxDnsrUint(TILE_META_DATA_CLEAR_MASK),is_cleared);
+  let mask=light_mask|clear_mask;
+  FFX_DNSR_Shadows_WriteMetadata(gid,mask);
+ }
+}
+
+fn FFX_DNSR_Shadows_ClearTargets(did:vec2<u32>,gtid:vec2<u32>,gid:vec2<u32>,shadow_value:FfxDnsrFloat,is_shadow_receiver:bool,all_in_light:FfxDnsrBool) {
+ FFX_DNSR_Shadows_WriteTileMetaData(gid,gtid,FfxDnsrBool(true),all_in_light);
+ FFX_DNSR_Shadows_WriteReprojectionResults(did,shadow_value,FfxDnsrFloat(0.)); // mean, variance
+ FFX_DNSR_Shadows_WriteClearedResults(did,shadow_value);
+
+ let temporal_sample_count=select(0.,1.,is_shadow_receiver);
+ FFX_DNSR_Shadows_WriteMoments(did,shadow_value,FfxDnsrFloat(0.),FfxDnsrFloat(temporal_sample_count)); // mean, variance, temporal sample count
+}
+
+fn FFX_DNSR_Shadows_TileClassification(group_index:u32,gid:vec2<u32>) {
+ let gtid=FFX_DNSR_Shadows_RemapLane8x8(group_index); // Make sure we can use the QuadReadAcross intrinsics to access a 2x2 region.
+ let did=gid*8u+gtid;
+
+ let receiver_depth=FFX_DNSR_Shadows_ReadReceiverDepth(did);
+ let is_shadow_receiver=FFX_DNSR_Shadows_IsShadowReciever(receiver_depth);
+
+ let skip_sky=FFX_DNSR_Shadows_ThreadGroupAllTrue(group_index,!is_shadow_receiver);
+ if skip_sky {
+  // We have to set all resources of the tile we skipped to sensible values as neighboring active denoiser tiles might want to read them.
+  FFX_DNSR_Shadows_ClearTargets(did,gtid,gid,FfxDnsrFloat(0.),is_shadow_receiver,FfxDnsrBool(false));
+  return;
+ }
+
+ let region=FFX_DNSR_Shadows_SearchSpatialRegion(group_index,gid);
+ let all_in_light=region.all_in_light;
+ let all_in_shadow=region.all_in_shadow;
+ let shadow_value=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),all_in_light); // Either all_in_light or all_in_shadow must be true, otherwise we would not skip the tile.
+
+ // `region` is already uniform across the workgroup (computed from the
+ // group's 3×6 tile region), so `skip_tile` needs no second reduction.
+ let skip_tile=all_in_light|all_in_shadow;
+ if ffx_dnsr_all(skip_tile) {
+  // We have to set all resources of the tile we skipped to sensible values as neighboring active denoiser tiles might want to read them.
+  FFX_DNSR_Shadows_ClearTargets(did,gtid,gid,shadow_value,is_shadow_receiver,all_in_light);
+  return;
+ }
+
+ // The slots whose tile is skipped as cleared, the rest not.
+ FFX_DNSR_Shadows_WriteTileMetaData(gid,gtid,skip_tile,skip_tile&all_in_light);
+
+ let surface=FFX_DNSR_Shadows_ReadSurface(did,receiver_depth);
+ let depth=FFX_DNSR_Shadows_ReadDepth(surface);
+ let velocity=FFX_DNSR_Shadows_GetClosestVelocity(surface,gtid,receiver_depth); // Must happen before we deactivate lanes
+ let local_neighborhood=FFX_DNSR_Shadows_ComputeLocalNeighborhood(vec2<i32>(did),vec2<i32>(gtid),gid.x);
+
+ let texel_size=FFX_DNSR_Shadows_GetInvBufferDimensions();
+ let uv=(vec2<f32>(did)+.5)*texel_size;
+ let history_uv=uv-velocity;
+
+ let shadow_tile=g_FFX_DNSR_Shadows_tiles[(2u+(gtid.y>>2u))*FFX_DNSR_SHADOWS_REGION_COLS+1u];
+
+ var moments_m=FfxDnsrFloat(0.);
+ var moments_s=FfxDnsrFloat(0.);
+ var moments_count=FfxDnsrFloat(0.);
+ var variance=FfxDnsrFloat(0.);
+ var shadow_clamped=FfxDnsrFloat(0.);
+ if is_shadow_receiver { // do not process sky pixels
+  let hit_light=(shadow_tile&FfxDnsrUint(FFX_DNSR_Shadows_GetBitMaskFromPixelPosition(did)))!=FfxDnsrUint(0u);
+  let shadow_current=select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),hit_light);
+
+  // Perform moments and variance calculations
+  {
+   let is_disoccluded=FFX_DNSR_Shadows_IsDisoccluded(did,surface,depth,velocity);
+   var previous_moments=FFX_DNSR_Shadows_Moments(FfxDnsrFloat(0.),FfxDnsrFloat(0.),FfxDnsrFloat(0.)); // Can't trust previous moments on disocclusion
+   if !is_disoccluded {
+    previous_moments=FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv);
+   }
+
+   let old_m=previous_moments.m;
+   let old_s=previous_moments.s;
+   let sample_count=previous_moments.count+1.;
+   let new_m=old_m+(shadow_current-old_m)/sample_count;
+   let new_s=old_s+(shadow_current-old_m)*(shadow_current-new_m);
+
+   variance=select(FfxDnsrFloat(1.),new_s/(sample_count-1.),sample_count>FfxDnsrFloat(1.));
+   moments_m=new_m;
+   moments_s=new_s;
+   moments_count=sample_count;
+  }
+
+  // Retrieve local neighborhood and reproject
+  {
+   let mean=local_neighborhood;
+   var spatial_variance=local_neighborhood;
+
+   spatial_variance=max(spatial_variance-mean*mean,FfxDnsrFloat(0.));
+
+   // Compute the clamping bounding box
+   let std_deviation=sqrt(spatial_variance);
+   let nmin=mean-.5*std_deviation;
+   let nmax=mean+.5*std_deviation;
+
+   // Clamp reprojected sample to local neighborhood
+   let shadow_previous=select(FFX_DNSR_Shadows_ReadHistory(history_uv),shadow_current,FFX_DNSR_Shadows_IsFirstFrame());
+
+   shadow_clamped=clamp(shadow_previous,nmin,nmax);
+
+   // Reduce history weighting
+   let sigma=20.;
+   let temporal_discontinuity=(shadow_previous-mean)/max(.5*std_deviation,FfxDnsrFloat(.001));
+   let sample_counter_damper=exp2(-temporal_discontinuity*temporal_discontinuity*(FFX_DNSR_SHADOWS_LOG2_E/sigma));
+   // Downweight the same samples in the squared-deviation sum. Keeping
+   // their full sum with a nearly zero count can overflow the half-float
+   // variance and spread a false shadow through the spatial filters.
+   moments_s*=sample_counter_damper;
+   moments_count*=sample_counter_damper;
+
+   // Boost variance on first frames
+   let boosted=moments_count<FfxDnsrFloat(16.);
+   let variance_boost=max(16.-moments_count,FfxDnsrFloat(1.));
+   variance=select(variance,max(variance,spatial_variance)*variance_boost,boosted);
+  }
+
+  // Perform the temporal blend
+  let history_weight=sqrt(max(8.-moments_count,FfxDnsrFloat(0.))/8.);
+  shadow_clamped=mix(shadow_clamped,shadow_current,mix(FfxDnsrFloat(.05),FfxDnsrFloat(1.),history_weight));
+ }
+
+ // Output the results of the temporal pass, the skipped slots' as
+ // upstream's skip writes them.
+ let skipped_count=select(0.,1.,is_shadow_receiver);
+ FFX_DNSR_Shadows_WriteReprojectionResults(did,select(shadow_clamped,shadow_value,skip_tile),select(variance,FfxDnsrFloat(0.),skip_tile));
+ FFX_DNSR_Shadows_WriteMoments(did,select(moments_m,shadow_value,skip_tile),select(moments_s,FfxDnsrFloat(0.),skip_tile),select(moments_count,FfxDnsrFloat(skipped_count),skip_tile));
+}
+"#
+
+// stages/shadows/traced/ffx_denoiser_shadows_filter.wgsl
+priv const STAGE_SHADOWS_TRACED_FFX_DENOISER_SHADOWS_FILTER: str = r#"// Ports AMD FidelityFX Denoiser d7dfecbabe7b9523b14e7b067216e06b86e8d189,
+// ffx-shadows-dnsr/ffx_denoiser_shadows_filter.h, to WGSL, with upstream's
+// names and order (src/LICENSE-amd-fidelityfx-denoiser.txt):
+/**********************************************************************
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+********************************************************************/
+// Changed: translated to WGSL, out parameters as returned structs, and
+// float16_t values as f32, which pack2x16float and unpack2x16float pack in
+// the group's memory as upstream's PackFloat16 and UnpackFloat16 do. The
+// input arrives packed as the caller keeps it and stays so in the group's
+// memory, where upstream packs it there; the caller's
+// FFX_DNSR_Shadows_UnpackInput unpacks it. The tile's metadata reaches
+// every thread of the group through workgroupUniformLoad, which WGSL needs
+// before the branch whose barrier follows; the caller's
+// FFX_DNSR_Shadows_ReadTileMetaData takes the thread, so that one thread
+// of the group reads it for all. The centre's depth, and by it whether the
+// centre receives shadows, come from the group's memory once its threads
+// have filled it, where upstream reads both again from the caller (225
+// and 229), two of a thread's fourteen loads (D-118). The caller reads linear depth,
+// so the depth is not linearised through the inverse projection, and a
+// sky neighbour, and the centre, are skipped, where upstream weighs them
+// by zero; a neighbour is the sky where the caller says so of its depth
+// (FFX_DNSR_Shadows_IsShadowReciever), where upstream tests its projected
+// depth against 0 and 1, which a linear depth's sign does not say: behind
+// an orthographic camera's plane a receiver's is negative (D-134). A pass
+// writes no cleared tile, where upstream's every pass but its second of
+// three does: the caller dispatches the pass over the tiles with a lane
+// that is not cleared alone, and its tile classification writes a cleared
+// tile's values for the passes (#1079), so FilterSoftShadowsPass always
+// filters and always has results to write. The loops' literal bounds are
+// named (AR-12).
+// The caller's lanes (traced_denoise_lanes_*.wgsl: the FfxDnsr* types) are
+// the slots filtered together, a lane each, where upstream filters one
+// light a dispatch: the input, the shadow similarity, the sums and the
+// results are per lane, and the depth, normals and their weights, which
+// upstream loads and computes again for every light, once; a lane whose
+// tile is cleared is computed with the rest and takes the cleared tile's
+// values.
+// With one lane this is upstream's filter of one light. The caller
+// supplies the FFX_DNSR_Shadows_* callbacks upstream's host shader does,
+// and FFX_DNSR_Shadows_UnpackInput.
+
+var<workgroup> g_FFX_DNSR_Shadows_shared_input:array<array<FfxDnsrUint,16>,16>;
+var<workgroup> g_FFX_DNSR_Shadows_shared_depth:array<array<f32,16>,16>;
+var<workgroup> g_FFX_DNSR_Shadows_shared_normals_xy:array<array<u32,16>,16>;
+var<workgroup> g_FFX_DNSR_Shadows_shared_normals_zw:array<array<u32,16>,16>;
+
+fn FFX_DNSR_Shadows_PackFloat16(v:vec2<f32>)->u32 {
+ return pack2x16float(v);
+}
+
+fn FFX_DNSR_Shadows_UnpackFloat16(a:u32)->vec2<f32> {
+ return unpack2x16float(a);
+}
+
+// The lanes' filter inputs: mean and variance.
+struct FFX_DNSR_Shadows_Input {
+ mean:FfxDnsrFloat,
+ variance:FfxDnsrFloat,
+}
+
+const FFX_DNSR_SHADOWS_LOG2_E:f32=1.4426950408889634;
+// Generic fallback loop bound (AR-12) for any non-standard step size.
+const FFX_DNSR_SHADOWS_MAX_TILE_LOADS:u32=4u;
+
+fn FFX_DNSR_Shadows_LoadInputFromGroupSharedMemory(idx:vec2<i32>)->FFX_DNSR_Shadows_Input {
+ return FFX_DNSR_Shadows_UnpackInput(g_FFX_DNSR_Shadows_shared_input[idx.y][idx.x]);
+}
+
+fn FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(idx:vec2<i32>)->FfxDnsrFloat {
+ return FFX_DNSR_Shadows_UnpackVariance(g_FFX_DNSR_Shadows_shared_input[idx.y][idx.x]);
+}
+
+fn FFX_DNSR_Shadows_LoadDepthFromGroupSharedMemory(idx:vec2<i32>)->f32 {
+ return g_FFX_DNSR_Shadows_shared_depth[idx.y][idx.x];
+}
+
+fn FFX_DNSR_Shadows_LoadNormalsFromGroupSharedMemory(idx:vec2<i32>)->vec3<f32> {
+ var normals:vec3<f32>;
+ let xy=FFX_DNSR_Shadows_UnpackFloat16(g_FFX_DNSR_Shadows_shared_normals_xy[idx.y][idx.x]);
+ normals.x=xy.x;
+ normals.y=xy.y;
+ normals.z=FFX_DNSR_Shadows_UnpackFloat16(g_FFX_DNSR_Shadows_shared_normals_zw[idx.y][idx.x]).x;
+ return normals;
+}
+
+fn FFX_DNSR_Shadows_StoreInGroupSharedMemory(idx:vec2<i32>,normals:vec3<f32>,input:FfxDnsrUint,depth:f32) {
+ g_FFX_DNSR_Shadows_shared_input[idx.y][idx.x]=input;
+ g_FFX_DNSR_Shadows_shared_depth[idx.y][idx.x]=depth;
+ g_FFX_DNSR_Shadows_shared_normals_xy[idx.y][idx.x]=FFX_DNSR_Shadows_PackFloat16(normals.xy);
+ g_FFX_DNSR_Shadows_shared_normals_zw[idx.y][idx.x]=FFX_DNSR_Shadows_PackFloat16(vec2(normals.z,0.));
+}
+
+struct FFX_DNSR_Shadows_Loaded {
+ normals:vec3<f32>,
+ input:FfxDnsrUint,
+ depth:f32,
+}
+
+fn FFX_DNSR_Shadows_LoadTexel(p_raw:vec2<i32>,dims_max:vec2<i32>)->FFX_DNSR_Shadows_Loaded {
+ let p=clamp(p_raw,vec2(0),dims_max);
+ return FFX_DNSR_Shadows_Loaded(
+  FFX_DNSR_Shadows_ReadNormals(p),
+  FFX_DNSR_Shadows_ReadInput(p),
+  FFX_DNSR_Shadows_ReadDepth(p),
+ );
+}
+
+fn FFX_DNSR_Shadows_InitializeGroupSharedMemory(gid:vec2<u32>,gtid_in:vec2<u32>,stepsize:u32) {
+ let dims_max=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
+ let lane=gtid_in.y*8u+gtid_in.x;
+ if stepsize==1u {
+  // 10×10 = 100 texels: all 64 threads load the 2D-coalesced 8×8 center
+  // [1..8]×[1..8]; threads 0..35 load the 1-texel halo in parallel.
+  let origin=vec2<i32>(gid*8u)-vec2(1);
+  let l0=vec2<i32>(gtid_in)+vec2(1);
+  let loaded0=FFX_DNSR_Shadows_LoadTexel(origin+l0,dims_max);
+  let has1=lane<36u;
+  var l1=vec2(0);
+  var loaded1=loaded0;
+  if has1 {
+   if lane<10u {
+    l1=vec2<i32>(i32(lane),0);
+   } else if lane<20u {
+    l1=vec2<i32>(i32(lane-10u),9);
+   } else if lane<28u {
+    l1=vec2<i32>(0,i32(lane-19u));
+   } else {
+    l1=vec2<i32>(9,i32(lane-27u));
+   }
+   loaded1=FFX_DNSR_Shadows_LoadTexel(origin+l1,dims_max);
+  }
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(l0,loaded0.normals,loaded0.input,loaded0.depth);
+  if has1 {
+   FFX_DNSR_Shadows_StoreInGroupSharedMemory(l1,loaded1.normals,loaded1.input,loaded1.depth);
+  }
+ } else if stepsize==2u {
+  // 12×12 = 144 texels: all 64 threads load the 2D-coalesced 8×8 center
+  // [2..9]×[2..9], plus top/bottom 12×2 strips and left 2×8 strip (64
+  // threads), and threads 0..15 load the right 2×8 strip.
+  let origin=vec2<i32>(gid*8u)-vec2(2);
+  let l0=vec2<i32>(gtid_in)+vec2(2);
+  var l1:vec2<i32>;
+  if lane<12u {
+   l1=vec2<i32>(i32(lane),0);
+  } else if lane<24u {
+   l1=vec2<i32>(i32(lane-12u),1);
+  } else if lane<36u {
+   l1=vec2<i32>(i32(lane-24u),10);
+  } else if lane<48u {
+   l1=vec2<i32>(i32(lane-36u),11);
+  } else {
+   let t=lane-48u;
+   l1=vec2<i32>(i32(t&1u),i32((t>>1u)+2u));
+  }
+  let loaded0=FFX_DNSR_Shadows_LoadTexel(origin+l0,dims_max);
+  let loaded1=FFX_DNSR_Shadows_LoadTexel(origin+l1,dims_max);
+  let has2=lane<16u;
+  var l2=vec2(0);
+  var loaded2=loaded0;
+  if has2 {
+   l2=vec2<i32>(i32((lane&1u)+10u),i32((lane>>1u)+2u));
+   loaded2=FFX_DNSR_Shadows_LoadTexel(origin+l2,dims_max);
+  }
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(l0,loaded0.normals,loaded0.input,loaded0.depth);
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(l1,loaded1.normals,loaded1.input,loaded1.depth);
+  if has2 {
+   FFX_DNSR_Shadows_StoreInGroupSharedMemory(l2,loaded2.normals,loaded2.input,loaded2.depth);
+  }
+ } else if stepsize==4u {
+  // 16×16 = 256 texels: issue all 4 coalesced 8×8 quadrant loads in parallel.
+  let did=vec2<i32>(gid*8u+gtid_in)-4;
+  let gtid=vec2<i32>(gtid_in);
+  let loaded0=FFX_DNSR_Shadows_LoadTexel(did,dims_max);
+  let loaded1=FFX_DNSR_Shadows_LoadTexel(did+vec2(8,0),dims_max);
+  let loaded2=FFX_DNSR_Shadows_LoadTexel(did+vec2(0,8),dims_max);
+  let loaded3=FFX_DNSR_Shadows_LoadTexel(did+vec2(8,8),dims_max);
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(gtid,loaded0.normals,loaded0.input,loaded0.depth);
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(gtid+vec2(8,0),loaded1.normals,loaded1.input,loaded1.depth);
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(gtid+vec2(0,8),loaded2.normals,loaded2.input,loaded2.depth);
+  FFX_DNSR_Shadows_StoreInGroupSharedMemory(gtid+vec2(8,8),loaded3.normals,loaded3.input,loaded3.depth);
+ } else {
+  let halo=i32(stepsize);
+  let origin=vec2<i32>(gid*8u)-vec2(halo);
+  let tile_dim=8u+2u*stepsize;
+  let tile_texels=tile_dim*tile_dim;
+  for (var i=0u;i<FFX_DNSR_SHADOWS_MAX_TILE_LOADS;i++) {
+   let idx=lane+i*64u;
+   if idx>=tile_texels {
+    break;
+   }
+   let local=vec2<i32>(i32(idx%tile_dim),i32(idx/tile_dim));
+   let loaded=FFX_DNSR_Shadows_LoadTexel(origin+local,dims_max);
+   FFX_DNSR_Shadows_StoreInGroupSharedMemory(local,loaded.normals,loaded.input,loaded.depth);
+  }
+ }
+}
+
+fn FFX_DNSR_Shadows_GetNormalSimilarity(x1:vec3<f32>,x2:vec3<f32>)->f32 {
+ let d=saturate(dot(x1,x2));
+ let d2=d*d;
+ let d4=d2*d2;
+ let d8=d4*d4;
+ let d16=d8*d8;
+ return d16*d16;
+}
+
+// The caller's depth is linear already (see the header), where upstream
+// linearises a projected depth through the inverse projection.
+fn FFX_DNSR_Shadows_GetLinearDepth(did:vec2<u32>,depth:f32)->f32 {
+ return depth;
+}
+
+// The filters' radius in steps, upstream's literal k (AR-12).
+const FFX_DNSR_SHADOWS_FILTER_RADIUS:i32=1;
+
+fn FFX_DNSR_Shadows_FetchFilteredVarianceFromGroupSharedMemory(pos:vec2<i32>)->FfxDnsrFloat {
+ let v_center=FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos);
+ let v_card=FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(-1,0))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(1,0))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(0,-1))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(0,1));
+ let v_diag=FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(-1,-1))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(1,-1))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(-1,1))
+  +FFX_DNSR_Shadows_LoadVarianceFromGroupSharedMemory(pos+vec2(1,1));
+ return v_center*.25+v_card*.125+v_diag*.0625;
+}
+
+struct FFX_DNSR_Shadows_Sums {
+ weight_sum:FfxDnsrFloat,
+ mean_sum:FfxDnsrFloat,
+ variance_sum:FfxDnsrFloat,
+}
+
+fn FFX_DNSR_Shadows_DenoiseFromGroupSharedMemory(did:vec2<u32>,gtid:vec2<u32>,depth:f32,stepsize:u32)->FFX_DNSR_Shadows_Sums {
+ // Load our center sample
+ let shadow_center=FFX_DNSR_Shadows_LoadInputFromGroupSharedMemory(vec2<i32>(gtid));
+ let normal_center=FFX_DNSR_Shadows_LoadNormalsFromGroupSharedMemory(vec2<i32>(gtid));
+
+ var weight_sum=FfxDnsrFloat(1.);
+ var mean_sum=shadow_center.mean;
+ var variance_sum=shadow_center.variance;
+
+ let variance=FFX_DNSR_Shadows_FetchFilteredVarianceFromGroupSharedMemory(vec2<i32>(gtid));
+ let inv_depth_sigma=-FFX_DNSR_SHADOWS_LOG2_E/FFX_DNSR_Shadows_GetDepthSimilaritySigma();
+ let inv_shadow_sigma=FfxDnsrFloat(-FFX_DNSR_SHADOWS_LOG2_E)*inverseSqrt(max(variance+1e-9,FfxDnsrFloat(0.)));
+ let depth_center=FFX_DNSR_Shadows_GetLinearDepth(did,depth); // linearize the depth value
+
+ // Iterate filter kernel (radius 1: |x|, |y| in {0, 1}, weights 1 and 2/3)
+ let k=FFX_DNSR_SHADOWS_FILTER_RADIUS;
+
+ for (var y=-k;y<=k;y++) {
+  let ky=select(1.,2./3.,y!=0);
+  for (var x=-k;x<=k;x++) {
+   // Should we process this sample?
+   let step=vec2(x,y)*i32(stepsize);
+   let gtid_idx=vec2<i32>(gtid)+step;
+   let did_idx=vec2<i32>(did)+step;
+
+   var depth_neigh=FFX_DNSR_Shadows_LoadDepthFromGroupSharedMemory(gtid_idx);
+
+   // Zero weight for sky pixels, by the caller's reading of the depth it
+   // gives them, and the centre, already summed.
+   if (x==0 && y==0) || !FFX_DNSR_Shadows_IsShadowReciever(depth_neigh) {
+    continue;
+   }
+
+   let normal_neigh=FFX_DNSR_Shadows_LoadNormalsFromGroupSharedMemory(gtid_idx);
+   let shadow_neigh=FFX_DNSR_Shadows_LoadInputFromGroupSharedMemory(gtid_idx);
+
+   // Fetch our filtering values
+   depth_neigh=FFX_DNSR_Shadows_GetLinearDepth(vec2<u32>(max(did_idx,vec2(0))),depth_neigh);
+
+   // Evaluate the edge-stopping function: combine the depth and shadow
+   // exponentials into a single exp2 call per neighbor.
+   let kw=select(1.,2./3.,x!=0)*ky;
+   let w_geom=kw*FFX_DNSR_Shadows_GetNormalSimilarity(normal_center,normal_neigh);
+   let w=w_geom*exp2(abs(depth_center-depth_neigh)*inv_depth_sigma+abs(shadow_center.mean-shadow_neigh.mean)*inv_shadow_sigma);
+
+   // Accumulate the filtered sample
+   mean_sum+=w*shadow_neigh.mean;
+   variance_sum+=w*w*shadow_neigh.variance;
+   weight_sum+=w;
+  }
+ }
+ return FFX_DNSR_Shadows_Sums(weight_sum,mean_sum,variance_sum);
+}
+
+fn FFX_DNSR_Shadows_ApplyFilterWithPrecache(gid:vec2<u32>,did:vec2<u32>,gtid_in:vec2<u32>,stepsize:u32)->FFX_DNSR_Shadows_Input {
+ var weight_sum=FfxDnsrFloat(1.);
+ var mean_sum=FfxDnsrFloat(0.);
+ var variance_sum=FfxDnsrFloat(0.);
+
+ FFX_DNSR_Shadows_InitializeGroupSharedMemory(gid,gtid_in,stepsize);
+ workgroupBarrier();
+ // The centre's depth, which says whether it receives shadows, from the
+ // group's memory, where the thread that loaded it put it.
+ let gtid=gtid_in+vec2(stepsize); // Center threads in groupshared memory
+ let depth=FFX_DNSR_Shadows_LoadDepthFromGroupSharedMemory(vec2<i32>(gtid));
+ let needs_denoiser=FFX_DNSR_Shadows_IsShadowReciever(depth);
+ if needs_denoiser {
+  let sums=FFX_DNSR_Shadows_DenoiseFromGroupSharedMemory(did,gtid,depth,stepsize);
+  weight_sum=sums.weight_sum;
+  mean_sum=sums.mean_sum;
+  variance_sum=sums.variance_sum;
+ }
+
+ let mean=mean_sum/weight_sum;
+ let variance=variance_sum/(weight_sum*weight_sum);
+ return FFX_DNSR_Shadows_Input(mean,variance);
+}
+
+struct FFX_DNSR_Shadows_TileMetaData {
+ is_cleared:FfxDnsrBool,
+ all_in_light:FfxDnsrBool,
+}
+
+fn FFX_DNSR_Shadows_ReadTileMetaDataOf(gid:vec2<u32>,gtid:vec2<u32>)->FFX_DNSR_Shadows_TileMetaData {
+ let meta_data=FFX_DNSR_Shadows_ReadTileMetaData(gid,gtid);
+ return FFX_DNSR_Shadows_TileMetaData((meta_data&FfxDnsrUint(TILE_META_DATA_CLEAR_MASK))!=FfxDnsrUint(0u),(meta_data&FfxDnsrUint(TILE_META_DATA_LIGHT_MASK))!=FfxDnsrUint(0u));
+}
+
+// The lanes' filtered mean and variance of pixel `did` of tile `gid`, one
+// with a lane that is not cleared; a cleared lane's are its tile's value
+// and no variance.
+fn FFX_DNSR_Shadows_FilterSoftShadowsPass(gid:vec2<u32>,gtid:vec2<u32>,did:vec2<u32>,stepsize:u32)->FFX_DNSR_Shadows_Input {
+ let meta_data=FFX_DNSR_Shadows_ReadTileMetaDataOf(gid,gtid);
+
+ let cleared=FFX_DNSR_Shadows_Input(select(FfxDnsrFloat(0.),FfxDnsrFloat(1.),meta_data.all_in_light),FfxDnsrFloat(0.));
+ let filtered=FFX_DNSR_Shadows_ApplyFilterWithPrecache(gid,did,gtid,stepsize);
+ return FFX_DNSR_Shadows_Input(
+  select(filtered.mean,cleared.mean,meta_data.is_cleared),
+  select(filtered.variance,cleared.variance,meta_data.is_cleared),
+ );
+}
+"#
+
+// stages/shadows/traced/traced_denoise_common.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_DENOISE_COMMON: str = r#"// Shared by the ray-traced shadow stage's denoiser passes
+// (traced_denoise_tileclassification.wgsl, traced_denoise_filter.wgsl):
+// the layout of the denoiser's scratch, which both write and read, and
+// their reading of the tracing pixels' depth and normals for AMD's
+// callbacks, from the copies the trace writes at the tracing resolution,
+// where AMD's sample reads its full G-buffer: the linear depth of the
+// full-resolution pixel each tracing pixel stands for (traced_texel_pixel),
+// where Wicked Engine's denoiser reads pixel 2q's (2ff1d9e
+// rtshadow_denoise_tileclassificationCS.hlsl and
+// rtshadow_denoise_filterCS.hlsl, `texture_depth[did * 2]`), and the
+// shading normals, as Wicked's denoiser reads its half-resolution normals
+// copy. Reads `denoise_half_depth` and `denoise_normal`, which each pass's
+// bindings declare.
+// Tracing pixel `p`'s linear depth as the trace records it: its receiver's,
+// of either sign, or the sky's (TRACED_SKY_DEPTH) for the sky and unlit
+// pixels. Whether it receives shadows is traced_holds_receiver of that
+// depth, every pixel but the sky and the unlit, so a pass that has read a
+// pixel's depth reads nothing more to know it.
+fn traced_denoise_linear_depth(p:vec2<u32>)->f32 {
+ return textureLoad(denoise_half_depth,min(p,vec2<u32>(traced.reduced.xy)-1u),0).x;
+}
+// Tracing pixel `p`'s record in the trace's normals: its shading normal,
+// and in the fourth component the pixel of its block it stands for
+// (traced_texel_pixel).
+fn traced_denoise_record(p:vec2<u32>)->vec4<f32> {
+ return textureLoad(denoise_normal,min(p,vec2<u32>(traced.reduced.xy)-1u),0);
+}
+fn traced_denoise_normal(record:vec4<f32>)->vec3<f32> {
+ return record.xyz;
+}
+// A texel of the denoiser's scratch (denoise.rs `Targets::scratch` /
+// `WordTargets::history`): four R32Uint layers, one per slot of the word,
+// each holding pack2x16float(mean, variance). One-lane programs touch only
+// layer 0 (4 bytes/texel).
+struct TracedDenoiseScratch {
+ mean:FfxDnsrFloat,
+ variance:FfxDnsrFloat,
+}
+fn traced_denoise_pack(mean_lanes:FfxDnsrFloat,variance_lanes:FfxDnsrFloat)->FfxDnsrUint {
+ return ffx_dnsr_pack_scratch(mean_lanes,variance_lanes);
+}
+fn traced_denoise_unpack(words:FfxDnsrUint)->TracedDenoiseScratch {
+ return TracedDenoiseScratch(ffx_dnsr_unpack_mean(words),ffx_dnsr_unpack_variance(words));
+}
+// The filter passes' tile list (denoise.rs `Targets::filter_tiles`), which
+// the tile classification fills and the filter passes read: the tiles
+// listed for each word of the slot table, a count a word, then each word's
+// entries, an 8×8 group each, its column in the low half and its row in
+// the high; and the passes' indirect dispatch over a word's entries
+// (`Targets::filter_groups`, four words a slot-table word: the workgroups
+// across, down and deep, and padding), in rows of TRACED_FILTER_ROW
+// workgroups, so that a list longer than a dispatch's dimension holds is
+// dispatched whole.
+const TRACED_FILTER_ROW:u32=64u;
+// The 8×8 groups of the tracing resolution, across and down.
+fn traced_filter_grid()->vec2<u32> {
+ return (vec2<u32>(traced.reduced.xy)+7u)/8u;
+}
+// Where word `word`'s entries begin in the list.
+fn traced_filter_entries(word:u32)->u32 {
+ let grid=traced_filter_grid();
+ return SHADOW_MASK_LAYERS+word*grid.x*grid.y;
+}
+"#
+
+// stages/shadows/traced/traced_denoise_lanes_four.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_DENOISE_LANES_FOUR: str = r#"// The ray-traced shadow denoiser's lanes (denoise.rs `Shape`): the slots
+// of a word one invocation of AMD's port filters
+// (ffx_denoiser_shadows_*.wgsl), a lane each of its values. Four here: the
+// word's four slots, a texel's channels.
+// traced_denoise_lanes_one.wgsl holds the other count; a program takes
+// one of them.
+alias FfxDnsrFloat=vec4<f32>;
+alias FfxDnsrUint=vec4<u32>;
+alias FfxDnsrBool=vec4<bool>;
+// Each lane's bit in a word of the group's votes.
+const FFX_DNSR_LANE_BITS:FfxDnsrUint=vec4(1u,2u,4u,8u);
+fn ffx_dnsr_all(lanes:FfxDnsrBool)->bool {
+ return all(lanes);
+}
+fn ffx_dnsr_or(lanes:FfxDnsrUint)->u32 {
+ return lanes.x|lanes.y|lanes.z|lanes.w;
+}
+// The lanes from a texel's channels, the word's slot s in channel s.
+fn ffx_dnsr_uint(texel:vec4<u32>)->FfxDnsrUint {
+ return texel;
+}
+fn ffx_dnsr_float(texel:vec4<f32>)->FfxDnsrFloat {
+ return texel;
+}
+fn ffx_dnsr_bool(texel:vec4<bool>)->FfxDnsrBool {
+ return texel;
+}
+// A texel's channels from the lanes.
+fn ffx_dnsr_uint_texel(lanes:FfxDnsrUint)->vec4<u32> {
+ return lanes;
+}
+fn ffx_dnsr_float_texel(lanes:FfxDnsrFloat)->vec4<f32> {
+ return lanes;
+}
+fn ffx_dnsr_bool_bits(lanes:FfxDnsrBool)->u32 {
+ return ffx_dnsr_or(select(vec4(0u),FFX_DNSR_LANE_BITS,lanes));
+}
+fn ffx_dnsr_bits_bool(bits:u32)->FfxDnsrBool {
+ return (vec4(bits)&FFX_DNSR_LANE_BITS)!=vec4(0u);
+}
+const FFX_DNSR_LANE_COUNT:u32=4u;
+fn ffx_dnsr_pack_scratch(mean:FfxDnsrFloat,variance:FfxDnsrFloat)->FfxDnsrUint {
+ return vec4(
+  pack2x16float(vec2(mean.x,variance.x)),
+  pack2x16float(vec2(mean.y,variance.y)),
+  pack2x16float(vec2(mean.z,variance.z)),
+  pack2x16float(vec2(mean.w,variance.w)),
+ );
+}
+fn ffx_dnsr_unpack_mean(words:FfxDnsrUint)->FfxDnsrFloat {
+ return vec4(
+  unpack2x16float(words.x).x,
+  unpack2x16float(words.y).x,
+  unpack2x16float(words.z).x,
+  unpack2x16float(words.w).x,
+ );
+}
+fn ffx_dnsr_unpack_variance(words:FfxDnsrUint)->FfxDnsrFloat {
+ return vec4(
+  unpack2x16float(words.x).y,
+  unpack2x16float(words.y).y,
+  unpack2x16float(words.z).y,
+  unpack2x16float(words.w).y,
+ );
+}
+"#
+
+// stages/shadows/traced/traced_denoise_lanes_one.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_DENOISE_LANES_ONE: str = r#"// The ray-traced shadow denoiser's lanes (traced_denoise_lanes_four.wgsl):
+// one here, the word's first slot, a texel's first channel, the others
+// zero; AMD's port then runs as upstream, a light an invocation.
+alias FfxDnsrFloat=f32;
+alias FfxDnsrUint=u32;
+alias FfxDnsrBool=bool;
+const FFX_DNSR_LANE_BITS:FfxDnsrUint=1u;
+fn ffx_dnsr_all(lanes:FfxDnsrBool)->bool {
+ return lanes;
+}
+fn ffx_dnsr_or(lanes:FfxDnsrUint)->u32 {
+ return lanes;
+}
+fn ffx_dnsr_uint(texel:vec4<u32>)->FfxDnsrUint {
+ return texel.x;
+}
+fn ffx_dnsr_float(texel:vec4<f32>)->FfxDnsrFloat {
+ return texel.x;
+}
+fn ffx_dnsr_bool(texel:vec4<bool>)->FfxDnsrBool {
+ return texel.x;
+}
+fn ffx_dnsr_uint_texel(lanes:FfxDnsrUint)->vec4<u32> {
+ return vec4(lanes,0u,0u,0u);
+}
+fn ffx_dnsr_float_texel(lanes:FfxDnsrFloat)->vec4<f32> {
+ return vec4(lanes,0.,0.,0.);
+}
+fn ffx_dnsr_bool_bits(lanes:FfxDnsrBool)->u32 {
+ return u32(lanes);
+}
+fn ffx_dnsr_bits_bool(bits:u32)->FfxDnsrBool {
+ return (bits&1u)!=0u;
+}
+const FFX_DNSR_LANE_COUNT:u32=1u;
+fn ffx_dnsr_pack_scratch(mean:FfxDnsrFloat,variance:FfxDnsrFloat)->FfxDnsrUint {
+ return pack2x16float(vec2(mean,variance));
+}
+fn ffx_dnsr_unpack_mean(word:FfxDnsrUint)->FfxDnsrFloat {
+ return unpack2x16float(word).x;
+}
+fn ffx_dnsr_unpack_variance(word:FfxDnsrUint)->FfxDnsrFloat {
+ return unpack2x16float(word).y;
+}
+"#
+
+// stages/shadows/traced/traced_denoise_tileclassification.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_DENOISE_TILECLASSIFICATION: str = r#"// The ray-traced shadow stage's denoiser, its first pass (the
+// architecture's Ray-traced shadows): AMD's tile classification over one
+// word's slots (`denoise_word`, the mask's layer), in one invocation, a
+// slot a lane of the program's lanes (traced_denoise_lanes_*.wgsl). Group
+// 0 is the pass's own, a chain's targets and word.
+//
+// Ports Wicked Engine 2ff1d9e's rtshadow_denoise_tileclassificationCS.hlsl
+// (MIT, src/LICENSE-wicked.txt): the callbacks AMD's
+// ffx_denoiser_shadows_tileclassification.h takes, over the stage's
+// targets, under INVERTED_DEPTH_RANGE. Changed at the port boundary: the
+// slots in one invocation, a slot a lane of the port's values
+// (ffx_denoiser_shadows_tileclassification.wgsl), where Wicked dispatches
+// each with its index pushed (rtshadow_denoise_lightindex), so the tile
+// masks, metadata and history hold the four slots in one texel's
+// channels, a lane's its own, and one lane leaves the others zero; every
+// word that holds a light is classified, by a chain of its own targets,
+// where Wicked denoises its first four lights and blends the others
+// temporally (D-101);
+// depth and motion are the G-buffer's at the pixel each tracing pixel
+// stands for (traced_texel_pixel; Wicked's reads at did * 2), its normals the trace's
+// half-resolution copy, as Wicked's (traced_denoise_common.wgsl), each
+// read once a pixel (FFX_DNSR_Shadows_Surface, D-118), where Wicked's
+// callbacks each load what they need; the
+// previous depth is the stage's own, linear, and the depth a pixel's
+// surface is expected to have had there is its own (traced_previous_depth:
+// its linear depth plus the G-buffer's depth motion), where Wicked's
+// reprojects its current point through the camera alone
+// (FFX_DNSR_Shadows_GetReprojectionMatrix), which rejects the moments of a
+// surface the camera follows in every frame it travels along its view
+// axis by more than about 1% of the surface's depth; a pixel the trace found
+// nothing lit at reads as the sky, as the trace records it; AMD's kernel
+// weights are constants (ffx_denoiser_shadows_tileclassification.wgsl);
+// a slot's first frame is the stage's history restarting or the slot's
+// light changing (ShadowMaskSlots.restart), whose previous moments read as
+// zero, as Wicked clears its resources on its first frame; the history is
+// sampled bilinearly from the scratch's two packed halves a lane
+// (traced_denoise_common.wgsl), where Wicked keeps it in R16G16 and
+// samples it through a linear sampler; the previous moments are read
+// where the history is, their mean and spread by Catmull-Rom and their
+// count bilinearly (FFX_DNSR_Shadows_ReadPreviousMomentsBuffer, D-147),
+// where Wicked loads the texel the history's point falls in;
+// the moments are kept in RGBA16F, a layer a moment (mean, variance and
+// temporal sample count) and a slot a channel, a lane its own, where Wicked
+// keeps R11G11B10 a light (D-146); and the filter passes run over the
+// groups this pass lists alone, those with a lane that is not cleared
+// (FFX_DNSR_Shadows_WriteMetadata, #1079), where Wicked's run over every
+// group and skip a cleared one in each: a group whose every lane is
+// cleared takes here what those passes wrote it, its value in the filtered
+// history the next frame reads and in the denoised visibility
+// (FFX_DNSR_Shadows_WriteClearedResults).
+@group(0) @binding(0) var denoise_depth:texture_depth_2d;
+// The tracing pixels' packed shading normals and block indices the trace writes.
+@group(0) @binding(1) var denoise_normal:texture_2d<f32>;
+// Every word's tile masks, a layer a word.
+@group(0) @binding(2) var denoise_tiles:texture_2d_array<u32>;
+@group(0) @binding(3) var denoise_moments_previous:texture_2d_array<f32>;
+@group(0) @binding(4) var denoise_history:texture_2d_array<u32>;
+@group(0) @binding(5) var denoise_previous_depth:texture_2d<f32>;
+@group(0) @binding(6) var denoise_motion:texture_2d<f32>;
+@group(0) @binding(7) var<uniform> traced:TracedParams;
+@group(0) @binding(8) var<uniform> shadow_mask_slots:ShadowMaskSlots;
+@group(0) @binding(9) var denoise_metadata:texture_storage_2d<rgba32uint,write>;
+@group(0) @binding(10) var denoise_reprojection:texture_storage_2d_array<r32uint,write>;
+@group(0) @binding(11) var denoise_moments:texture_storage_2d_array<rgba16float,write>;
+// The tracing resolution's linear depth this frame, the sky's where the
+// G-buffer drew nothing lit.
+@group(0) @binding(12) var denoise_half_depth:texture_2d<f32>;
+// The word of the slot table, the mask's layer, whose slots this chain
+// filters.
+@group(0) @binding(13) var<uniform> denoise_word:u32;
+@group(0) @binding(14) var denoise_linear:sampler;
+// This frame's filtered history, which the first filter pass writes and
+// the next frame's classification reads (binding 4); the denoised
+// visibility, which the last writes (traced_denoise_filter.wgsl); and the
+// filter passes' tile list and indirect dispatches
+// (traced_denoise_common.wgsl).
+@group(0) @binding(15) var denoise_filtered:texture_storage_2d_array<r32uint,write>;
+@group(0) @binding(16) var<storage,read_write> denoise_output:array<u32>;
+@group(0) @binding(17) var<storage,read_write> denoise_filter_tiles:array<atomic<u32>>;
+@group(0) @binding(18) var<storage,read_write> denoise_filter_groups:array<atomic<u32>>;
+
+// Whether this is each of the word's slots' first frame: the stage's
+// history restarted, or the slot's light changed.
+fn FFX_DNSR_Shadows_IsFirstFrame()->FfxDnsrBool {
+ let restart=((vec4(shadow_mask_slots.restart)>>shadow_mask_layer_slots(denoise_word))&vec4(1u))!=vec4(0u);
+ return ffx_dnsr_bool(vec4(traced.frame==0u)|restart);
+}
+fn FFX_DNSR_Shadows_GetBufferDimensions()->vec2<u32> {
+ return vec2<u32>(traced.reduced.xy);
+}
+fn FFX_DNSR_Shadows_GetInvBufferDimensions()->vec2<f32> {
+ return traced.reduced.zw;
+}
+// The unit vector from `world_position` back along its pixel's view ray:
+// toward the eye where the rays meet there (a projection whose clip w is
+// the view depth, TracedParams.depth_motion), and along the camera's axis
+// under any other, an orthographic camera's rays being parallel. Its eye
+// lies on one of them alone, and in front of the receivers behind its
+// plane, which a vector toward it reads as facing away from the view.
+fn FFX_DNSR_Shadows_GetViewDirection(world_position:vec3<f32>)->vec3<f32> {
+ if traced.depth_motion==0u {
+  return normalize(vec3(traced.view[0].z,traced.view[1].z,traced.view[2].z));
+ }
+ return normalize(traced.eye.xyz-world_position);
+}
+// The length AMD's depth tolerance is a share of, for a surface expected at
+// linear depth `expected_depth`: the depth's magnitude where the view rays
+// meet at the eye, upstream's own rule (a pixel's span there grows with the
+// depth, and the depth error with it), and the view's extent under any
+// other projection (traced_view_extent), where the depth is the distance
+// from the camera's plane and says nothing of a pixel's span: a share of it
+// fell to nothing at the plane, so receivers near it restarted whenever the
+// camera moved, and grew without bound behind a camera set far back, so a
+// surface revealed there kept what covered it (D-136).
+fn FFX_DNSR_Shadows_GetDepthToleranceScale(expected_depth:f32)->f32 {
+ if traced.depth_motion==0u {
+  return traced_view_extent();
+ }
+ return abs(expected_depth);
+}
+fn FFX_DNSR_Shadows_GetViewProjectionInverse()->mat4x4<f32> {
+ return traced.inverse_view_projection;
+}
+fn FFX_DNSR_Shadows_GetJitterDelta()->vec2<f32> {
+ return traced.jitter_delta;
+}
+fn FFX_DNSR_Shadows_ReadPreviousLinearDepth(idx:vec2<i32>)->f32 {
+ let last=vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1;
+ return textureLoad(denoise_previous_depth,clamp(idx,vec2(0),last),0).x;
+}
+// The absolute difference between `expected` and the previous frame's linear
+// depth at `previous_depth_uv` (the unjittered motion reprojection shifted
+// by `traced.jitter_delta` onto the previous frame's jittered depth grid).
+// Evaluates the nearest texel (preserving silhouette boundaries against sky
+// or background) and, when all four bilinear taps are valid receivers, the
+// plane-exact bilinear depth (harmonic in linear depth under perspective,
+// where 1/Z is affine in screen UV; linear under orthographic, where Z is
+// affine and may be negative), taking the smaller discrepancy.
+fn FFX_DNSR_Shadows_PreviousDepthDifference(previous_depth_uv:vec2<f32>,expected:f32)->f32 {
+ let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
+ let pos=previous_depth_uv*dims-.5;
+ let base=vec2<i32>(floor(pos));
+ let f=pos-floor(pos);
+ if all(f==vec2(0.)) {
+  let d00=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base);
+  return select(TRACED_SKY_DEPTH,abs(d00-expected),traced_holds_receiver(d00));
+ }
+ let d00=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base);
+ let d10=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(1,0));
+ let d01=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(0,1));
+ let d11=FFX_DNSR_Shadows_ReadPreviousLinearDepth(base+vec2(1,1));
+ let near_x0=select(d00,d10,f.x>=.5);
+ let near_x1=select(d01,d11,f.x>=.5);
+ let nearest=select(near_x0,near_x1,f.y>=.5);
+ var diff=select(TRACED_SKY_DEPTH,abs(nearest-expected),traced_holds_receiver(nearest));
+ if traced_holds_receiver(d00) && traced_holds_receiver(d10) && traced_holds_receiver(d01) && traced_holds_receiver(d11) {
+  let w00=(1.-f.x)*(1.-f.y);
+  let w10=f.x*(1.-f.y);
+  let w01=(1.-f.x)*f.y;
+  let w11=f.x*f.y;
+  if traced.depth_motion==0u {
+   let interp=w00*d00+w10*d10+w01*d01+w11*d11;
+   diff=min(diff,abs(interp-expected));
+  } else {
+   let min_d=min(min(d00,d10),min(d01,d11));
+   let max_d=max(max(d00,d10),max(d01,d11));
+   if min_d>0. && max_d<=min_d*2. {
+    let interp=1./(w00/d00+w10/d10+w01/d01+w11/d11);
+    diff=min(diff,abs(interp-expected));
+   }
+  }
+ }
+ return diff;
+}
+
+// Tracing pixel `did`'s linear depth, the sky's for the sky and unlit pixels, which
+// says whether it receives shadows (FFX_DNSR_Shadows_IsShadowReciever) and
+// is its surface's (FFX_DNSR_Shadows_ReadSurface): read once, before the
+// group's skips, which need no more of a pixel.
+fn FFX_DNSR_Shadows_ReadReceiverDepth(did:vec2<u32>)->f32 {
+ return traced_denoise_linear_depth(did);
+}
+fn FFX_DNSR_Shadows_IsShadowReciever(receiver_depth:f32)->bool {
+ return traced_holds_receiver(receiver_depth);
+}
+// What AMD's callbacks read of a tracing pixel's surface, each texture
+// read once (FFX_DNSR_Shadows_ReadSurface), where a callback each loaded
+// what it needed: the trace's normals four times, for the normal and
+// three times for the pixel they record, its linear depth three, and the
+// G-buffer's motion twice.
+struct FFX_DNSR_Shadows_Surface {
+ // The G-buffer's depth at the full-resolution pixel the tracing pixel
+ // stands for (traced_texel_pixel), the sky's (0) where the trace found
+ // nothing lit, so that an unlit pixel is no receiver: the reprojection
+ // reconstructs its position from it.
+ depth:f32,
+ // Its linear depth, the sky's for the sky and unlit pixels.
+ linear_depth:f32,
+ // Its shading normal.
+ normals:vec3<f32>,
+ // The G-buffer's motion at that full-resolution pixel: the velocity in
+ // UV, and the depth motion with its validity (traced_previous_depth).
+ motion:vec4<f32>,
+}
+// Tracing pixel `did`'s surface, of linear depth `receiver_depth`
+// (FFX_DNSR_Shadows_ReadReceiverDepth); past the tracing size, the render
+// size's last pixel's.
+fn FFX_DNSR_Shadows_ReadSurface(did:vec2<u32>,receiver_depth:f32)->FFX_DNSR_Shadows_Surface {
+ let record=traced_denoise_record(did);
+ let pixel=traced_texel_pixel(did,record);
+ var depth=0.;
+ var normal=vec3(0.);
+ if traced_holds_receiver(receiver_depth) {
+  normal=traced_denoise_normal(record);
+  if traced.depth_motion==0u {
+   depth=textureLoad(denoise_depth,pixel,0);
+  }
+ }
+ return FFX_DNSR_Shadows_Surface(depth,receiver_depth,normal,textureLoad(denoise_motion,pixel,0));
+}
+fn FFX_DNSR_Shadows_ReadDepth(surface:FFX_DNSR_Shadows_Surface)->f32 {
+ return surface.depth;
+}
+fn FFX_DNSR_Shadows_ReadNormals(surface:FFX_DNSR_Shadows_Surface)->vec3<f32> {
+ return surface.normals;
+}
+fn FFX_DNSR_Shadows_ReadVelocity(surface:FFX_DNSR_Shadows_Surface)->vec2<f32> {
+ return surface.motion.xy;
+}
+// The linear depth `surface`, at `world_position`, had from the last
+// submitted frame's view, and whether it had one.
+alias FFX_DNSR_Shadows_PreviousLinearDepth=TracedPreviousDepth;
+fn FFX_DNSR_Shadows_GetPreviousLinearDepth(surface:FFX_DNSR_Shadows_Surface,world_position:vec3<f32>)->FFX_DNSR_Shadows_PreviousLinearDepth {
+ return traced_previous_depth(surface.linear_depth,surface.motion,world_position);
+}
+// The word's slots' masks of an 8×4 tile, a lane each.
+fn FFX_DNSR_Shadows_ReadRaytracedShadowMask(tile_index:vec2<u32>)->FfxDnsrUint {
+ return ffx_dnsr_uint(textureLoad(denoise_tiles,tile_index,denoise_word,0));
+}
+// Each slot's previous moments at `history_uv`, where the history is read,
+// zero in its first frame: mean (layer 0) and normalized spread (layer 1,
+// `clamp(s / count, 0, 0.25)`) via Jimenez's 5-tap hardware-bilinear
+// Catmull-Rom filter (SIGGRAPH 2016; NRD SIGMA `BicubicFilterNoCorners`,
+// algebraically equivalent to the cornerless 4x4 Catmull-Rom kernel), and
+// sample count (layer 2) via hardware bilinear, taking a 3-load exact fast
+// path at integer texel centres (still views and exact integer shifts).
+// AMD and Wicked load a single nearest texel, which trails slow sub-pixel
+// pans by ~1 px; plain bilinear diffuses moments upwind and puts the shadow
+// 0.27–0.38 px ahead (D-147, S-38).
+fn FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_uv:vec2<f32>)->FFX_DNSR_Shadows_Moments {
+ let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
+ let pos=history_uv*dims;
+ let center=floor(pos-.5)+.5;
+ let f=pos-center;
+ var mean:FfxDnsrFloat;
+ var spread:FfxDnsrFloat;
+ var count:FfxDnsrFloat;
+ if all(f==vec2(0.)) {
+  let q=clamp(vec2<i32>(center),vec2(0),vec2<i32>(dims)-1);
+  mean=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,0u,0));
+  spread=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,1u,0));
+  count=ffx_dnsr_float(textureLoad(denoise_moments_previous,q,2u,0));
+ } else {
+  let inv_dims=1./dims;
+  let f2=f*f;
+  let f3=f2*f;
+  let w0=-.5*f3+f2-.5*f;
+  let w1=1.5*f3-2.5*f2+1.;
+  let w2=-1.5*f3+2.*f2+.5*f;
+  let w3=.5*f3-.5*f2;
+  let w12=w1+w2;
+  let tc0=(center-1.)*inv_dims;
+  let tc12=(center+w2/w12)*inv_dims;
+  let tc3=(center+2.)*inv_dims;
+  let p0=w12.x*w0.y;
+  let p1=w0.x*w12.y;
+  let p2=w12.x*w12.y;
+  let p3=w3.x*w12.y;
+  let p4=w12.x*w3.y;
+  let inv_total=1./(p0+p1+p2+p3+p4);
+  mean=saturate((
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc0.y),0u,0.))*p0+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc0.x,tc12.y),0u,0.))*p1+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,tc12,0u,0.))*p2+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc3.x,tc12.y),0u,0.))*p3+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc3.y),0u,0.))*p4
+  )*inv_total);
+  spread=clamp((
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc0.y),1u,0.))*p0+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc0.x,tc12.y),1u,0.))*p1+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,tc12,1u,0.))*p2+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc3.x,tc12.y),1u,0.))*p3+
+   ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,vec2(tc12.x,tc3.y),1u,0.))*p4
+  )*inv_total,FfxDnsrFloat(0.),FfxDnsrFloat(.25));
+  count=ffx_dnsr_float(textureSampleLevel(denoise_moments_previous,denoise_linear,history_uv,2u,0.));
+ }
+ let first=FFX_DNSR_Shadows_IsFirstFrame();
+ return FFX_DNSR_Shadows_Moments(
+  select(mean,FfxDnsrFloat(0.),first),
+  select(spread*count,FfxDnsrFloat(0.),first),
+  select(count,FfxDnsrFloat(0.),first),
+ );
+}
+// The history's means at `texel`, a slot a lane.
+fn traced_denoise_history(texel:vec2<i32>)->FfxDnsrFloat {
+ let p=clamp(texel,vec2(0),vec2<i32>(FFX_DNSR_Shadows_GetBufferDimensions())-1);
+ var words=vec4(textureLoad(denoise_history,p,0u,0).x,0u,0u,0u);
+ if FFX_DNSR_LANE_COUNT>1u {
+  words.y=textureLoad(denoise_history,p,1u,0).x;
+  words.z=textureLoad(denoise_history,p,2u,0).x;
+  words.w=textureLoad(denoise_history,p,3u,0).x;
+ }
+ return ffx_dnsr_unpack_mean(ffx_dnsr_uint(words));
+}
+// The history's means at `history_uv`, filtered bilinearly and clamped to
+// the edge, as Wicked's sampler_linear_clamp filters it, from its four
+// texels about it (1-load fast path at exact texel centres).
+fn FFX_DNSR_Shadows_ReadHistory(history_uv:vec2<f32>)->FfxDnsrFloat {
+ let dims=vec2<f32>(FFX_DNSR_Shadows_GetBufferDimensions());
+ let position=history_uv*dims-.5;
+ let base=vec2<i32>(floor(position));
+ let fraction=position-floor(position);
+ if all(fraction==vec2(0.)) {
+  return traced_denoise_history(base);
+ }
+ let top=mix(traced_denoise_history(base),traced_denoise_history(base+vec2(1,0)),fraction.x);
+ let bottom=mix(traced_denoise_history(base+vec2(0,1)),traced_denoise_history(base+vec2(1,1)),fraction.x);
+ return mix(top,bottom,fraction.y);
+}
+
+fn FFX_DNSR_Shadows_WriteReprojectionResults(did:vec2<u32>,mean:FfxDnsrFloat,variance:FfxDnsrFloat) {
+ let packed=ffx_dnsr_uint_texel(traced_denoise_pack(mean,variance));
+ textureStore(denoise_reprojection,did,0u,vec4(packed.x,0u,0u,0u));
+ if FFX_DNSR_LANE_COUNT>1u {
+  textureStore(denoise_reprojection,did,1u,vec4(packed.y,0u,0u,0u));
+  textureStore(denoise_reprojection,did,2u,vec4(packed.z,0u,0u,0u));
+  textureStore(denoise_reprojection,did,3u,vec4(packed.w,0u,0u,0u));
+ }
+}
+// Each slot's moments in its lane's channel of each moment's layer; one
+// lane leaves the word's other slots, which then hold no light, zero.
+fn FFX_DNSR_Shadows_WriteMoments(did:vec2<u32>,m:FfxDnsrFloat,s:FfxDnsrFloat,count:FfxDnsrFloat) {
+ let spread=select(clamp(s/count,FfxDnsrFloat(0.),FfxDnsrFloat(.25)),FfxDnsrFloat(0.),count<=FfxDnsrFloat(0.));
+ textureStore(denoise_moments,did,0u,ffx_dnsr_float_texel(m));
+ textureStore(denoise_moments,did,1u,ffx_dnsr_float_texel(spread));
+ textureStore(denoise_moments,did,2u,ffx_dnsr_float_texel(count));
+}
+// A group's metadata, which one of its threads writes, and its entry in
+// the filter passes' list unless every lane is cleared: the passes are
+// dispatched over the listed groups alone, a row of the dispatch each
+// TRACED_FILTER_ROW entries.
+fn FFX_DNSR_Shadows_WriteMetadata(gid:vec2<u32>,mask:FfxDnsrUint) {
+ textureStore(denoise_metadata,gid,ffx_dnsr_uint_texel(mask));
+ if ffx_dnsr_all((mask&FfxDnsrUint(TILE_META_DATA_CLEAR_MASK))!=FfxDnsrUint(0u)) {
+  return;
+ }
+ let grid=traced_filter_grid();
+ let entry=atomicAdd(&denoise_filter_tiles[denoise_word],1u);
+ if entry<grid.x*grid.y {
+  atomicStore(&denoise_filter_tiles[traced_filter_entries(denoise_word)+entry],gid.x|(gid.y<<16u));
+  atomicStore(&denoise_filter_groups[denoise_word*4u],TRACED_FILTER_ROW);
+  atomicMax(&denoise_filter_groups[denoise_word*4u+1u],entry/TRACED_FILTER_ROW+1u);
+ }
+}
+// What the filter passes wrote a pixel of a group whose every lane is
+// cleared, of value `mean` (0 or 1) and no variance, which they no longer
+// visit: the first, the filtered history, and the last, the denoised
+// visibility, as traced_denoise_filter.wgsl writes each. The pass between
+// wrote nothing, its target holding the value already
+// (FFX_DNSR_Shadows_WriteReprojectionResults).
+fn FFX_DNSR_Shadows_WriteClearedResults(did:vec2<u32>,mean:FfxDnsrFloat) {
+ let packed=ffx_dnsr_uint_texel(traced_denoise_pack(mean,FfxDnsrFloat(0.)));
+ textureStore(denoise_filtered,did,0u,vec4(packed.x,0u,0u,0u));
+ if FFX_DNSR_LANE_COUNT>1u {
+  textureStore(denoise_filtered,did,1u,vec4(packed.y,0u,0u,0u));
+  textureStore(denoise_filtered,did,2u,vec4(packed.z,0u,0u,0u));
+  textureStore(denoise_filtered,did,3u,vec4(packed.w,0u,0u,0u));
+ }
+ let size=vec2<u32>(traced.reduced.xy);
+ if all(did<size) {
+  denoise_output[denoise_word*(size.x*size.y)+did.y*size.x+did.x]=traced_pack(ffx_dnsr_float_texel(mean));
+ }
+}
+
+@compute @workgroup_size(64) fn traced_denoise_tile_classification(@builtin(workgroup_id) gid:vec3<u32>,@builtin(local_invocation_index) group_index:u32) {
+ FFX_DNSR_Shadows_TileClassification(group_index,gid.xy);
+}
+"#
+
+// stages/shadows/traced/traced_denoise_filter.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_DENOISE_FILTER: str = r#"// The ray-traced shadow stage's denoiser, its filter passes (the
+// architecture's Ray-traced shadows): AMD's edge-stopping filter over one
+// word's slots (`denoise_word`), in one invocation, a slot a lane of the
+// program's lanes (traced_denoise_lanes_*.wgsl), at step `filter_step`
+// (1, 2 and then 4, denoise.rs `Shape`). Each pass but the last keeps its
+// result for the next, and the first's for the next frame's tile
+// classification; the last (`filter_final`) recovers some of the contrast
+// the filtering took and writes the word's denoised visibility. Group 0 is
+// the pass's own, a chain's targets and word.
+//
+// Ports Wicked Engine 2ff1d9e's rtshadow_denoise_filterCS.hlsl (MIT,
+// src/LICENSE-wicked.txt): the callbacks AMD's
+// ffx_denoiser_shadows_filter.h takes, its depth similarity's sigma of 1,
+// and the last pass's contrast recovery (79–82). Changed at the port
+// boundary: the slots in one invocation, a slot a lane of the port's
+// values (ffx_denoiser_shadows_filter.wgsl), where Wicked dispatches each
+// light, so the metadata, input and history hold the four slots in one
+// texel's channels, a lane's its own; the step a pipeline constant, where
+// Wicked pushes it; a workgroup a group the tile classification listed,
+// one with a lane that is not cleared, dispatched indirectly over its list
+// (traced_denoise_common.wgsl, #1079), where Wicked's passes cover the
+// tracing resolution and skip the cleared tiles, whose values the tile
+// classification writes for every pass here, so a listed group's
+// neighbours read as they did;
+// depth and normals the trace's copies at the tracing resolution
+// (traced_denoise_common.wgsl): the depth linear already, so AMD's
+// linearisation through the inverse projection is not applied, and a
+// pixel the trace found nothing lit at reading as the sky, whose depth no
+// receiver holds (TRACED_SKY_DEPTH); the tile's
+// metadata read by the group's first thread and taken by every thread
+// through workgroupUniformLoad, which synchronises the group, where each
+// thread stored its own read of it to the group's memory at once; and the
+// denoised visibility written as word `denoise_word` of the tracing pixel's
+// four, slot 4w + s in byte s of word w, as the trace packs its words and
+// the upsample reads them, where Wicked writes a channel a light.
+override filter_step:u32;
+override filter_final:bool;
+// The tracing pixels' packed shading normals the trace writes.
+@group(0) @binding(1) var denoise_normal:texture_2d<f32>;
+@group(0) @binding(2) var denoise_metadata:texture_2d<u32>;
+@group(0) @binding(3) var denoise_input:texture_2d_array<u32>;
+@group(0) @binding(4) var<uniform> traced:TracedParams;
+@group(0) @binding(5) var denoise_history:texture_storage_2d_array<r32uint,write>;
+@group(0) @binding(6) var<storage,read_write> denoise_output:array<u32>;
+// The tracing resolution's linear depth this frame, the sky's where the
+// G-buffer drew nothing lit.
+@group(0) @binding(7) var denoise_half_depth:texture_2d<f32>;
+// The word of the slot table whose slots this chain filters.
+@group(0) @binding(8) var<uniform> denoise_word:u32;
+// The groups the tile classification listed for the passes
+// (traced_denoise_common.wgsl).
+@group(0) @binding(9) var<storage,read> denoise_filter_tiles:array<u32>;
+
+// The group's tile metadata, which its first thread reads for all of it
+// (FFX_DNSR_Shadows_ReadTileMetaData).
+var<workgroup> denoise_tile_meta_data:vec4<u32>;
+
+fn FFX_DNSR_Shadows_GetBufferDimensions()->vec2<u32> {
+ return vec2<u32>(traced.reduced.xy);
+}
+fn FFX_DNSR_Shadows_GetInvBufferDimensions()->vec2<f32> {
+ return traced.reduced.zw;
+}
+fn FFX_DNSR_Shadows_GetDepthSimilaritySigma()->f32 {
+ return 1.;
+}
+
+// Linear, the sky's for the sky and unlit pixels.
+// `p` is already clamped to `[0, reduced - 1]` by `FFX_DNSR_Shadows_LoadTexel`.
+fn FFX_DNSR_Shadows_ReadDepth(p:vec2<i32>)->f32 {
+ return textureLoad(denoise_half_depth,p,0).x;
+}
+fn FFX_DNSR_Shadows_ReadNormals(p:vec2<i32>)->vec3<f32> {
+ return textureLoad(denoise_normal,p,0).xyz;
+}
+
+// Whether the pixel of linear depth `depth` (FFX_DNSR_Shadows_ReadDepth)
+// receives shadows.
+fn FFX_DNSR_Shadows_IsShadowReciever(depth:f32)->bool {
+ return traced_holds_receiver(depth);
+}
+
+// The lanes' mean and variance, packed as the scratch holds them
+// (traced_denoise_common.wgsl), and unpacked.
+fn FFX_DNSR_Shadows_ReadInput(p:vec2<i32>)->FfxDnsrUint {
+ var words=vec4(textureLoad(denoise_input,p,0u,0).x,0u,0u,0u);
+ if FFX_DNSR_LANE_COUNT>1u {
+  words.y=textureLoad(denoise_input,p,1u,0).x;
+  words.z=textureLoad(denoise_input,p,2u,0).x;
+  words.w=textureLoad(denoise_input,p,3u,0).x;
+ }
+ return ffx_dnsr_uint(words);
+}
+fn FFX_DNSR_Shadows_UnpackInput(packed:FfxDnsrUint)->FFX_DNSR_Shadows_Input {
+ let input=traced_denoise_unpack(packed);
+ return FFX_DNSR_Shadows_Input(input.mean,input.variance);
+}
+fn FFX_DNSR_Shadows_UnpackVariance(packed:FfxDnsrUint)->FfxDnsrFloat {
+ return ffx_dnsr_unpack_variance(packed);
+}
+
+// The metadata of the group's tile `gid`: the group's first thread `gtid`
+// reads it into the group's memory, one writer, and every thread takes it
+// from there, the load synchronising the group.
+fn FFX_DNSR_Shadows_ReadTileMetaData(gid:vec2<u32>,gtid:vec2<u32>)->FfxDnsrUint {
+ if all(gtid==vec2(0u)) {
+  denoise_tile_meta_data=textureLoad(denoise_metadata,gid,0);
+ }
+ return ffx_dnsr_uint(workgroupUniformLoad(&denoise_tile_meta_data));
+}
+
+// A workgroup is an entry of the word's list, in rows of TRACED_FILTER_ROW:
+// the group it names, or nothing past the list's end, where the dispatch's
+// last row runs on.
+@compute @workgroup_size(8,8) fn traced_denoise_filter(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) gtid:vec3<u32>) {
+ let entry=group.y*TRACED_FILTER_ROW+group.x;
+ if entry>=denoise_filter_tiles[denoise_word] {
+  return;
+ }
+ let listed=denoise_filter_tiles[traced_filter_entries(denoise_word)+entry];
+ let gid=vec2(listed&0xffffu,listed>>16u);
+ let did=gid*8u+gtid.xy;
+ let filtered=FFX_DNSR_Shadows_FilterSoftShadowsPass(gid,gtid.xy,did,filter_step);
+ if !filter_final {
+  let packed=ffx_dnsr_uint_texel(traced_denoise_pack(filtered.mean,filtered.variance));
+  textureStore(denoise_history,did,0u,vec4(packed.x,0u,0u,0u));
+  if FFX_DNSR_LANE_COUNT>1u {
+   textureStore(denoise_history,did,1u,vec4(packed.y,0u,0u,0u));
+   textureStore(denoise_history,did,2u,vec4(packed.z,0u,0u,0u));
+   textureStore(denoise_history,did,3u,vec4(packed.w,0u,0u,0u));
+  }
+ } else {
+  // final pass:
+  // Recover some of the contrast lost during denoising; skip pow when every
+  // lane is already 0 or 1 (cleared, fully lit, or fully shadowed texels).
+  let raw_mean=abs(filtered.mean);
+  var mean=saturate(raw_mean);
+  if !ffx_dnsr_all((raw_mean<=FfxDnsrFloat(0.)) | (raw_mean>=FfxDnsrFloat(1.))) {
+   let shadow_remap=max(1.2-filtered.variance,FfxDnsrFloat(1.));
+   mean=saturate(pow(raw_mean,shadow_remap));
+  }
+  let size=vec2<u32>(traced.reduced.xy);
+  if all(did<size) {
+   denoise_output[denoise_word*(size.x*size.y)+did.y*size.x+did.x]=traced_pack(ffx_dnsr_float_texel(mean));
+  }
+ }
+}
+"#
+
+// stages/shadows/traced/traced_common.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_COMMON: str = r#"// Shared by the ray-traced shadow stage's passes (stages/shadows/traced.rs):
+// its parameters, the camera's reconstruction from the G-buffer's depth,
+// and Wicked Engine 2ff1d9e's 8-bit packing of a slot's visibility, four
+// slots a word of an RGBA32Uint texel (screenspaceshadowCS.hlsl 298–301,
+// rtshadow_denoise_temporalCS.hlsl load_shadow and store_shadow; MIT,
+// src/LICENSE-wicked.txt). Changed: a visibility packs rounded to the
+// nearest step, where Wicked's truncates, so the denoised visibility the
+// mask takes is not biased down by up to a step.
+struct TracedParams {
+ // The camera's view-projection as it rasterized the G-buffer (jittered),
+ // inverted, and its view; and the last submitted frame's view in this
+ // frame's render frame (this frame's after a restart).
+ inverse_view_projection:mat4x4<f32>,
+ view:mat4x4<f32>,
+ previous_view:mat4x4<f32>,
+ // The full (render) and the tracing resolutions: width, height,
+ // 1/width, 1/height.
+ full:vec4<f32>,
+ reduced:vec4<f32>,
+ // The camera's position in xyz.
+ eye:vec4<f32>,
+ // Fast linear depth unpack: `(z * x + y) / (z * z + w)` whenever `z != 0 || w != 0`
+ // (every non-oblique perspective or orthographic projection), else fallback to
+ // `traced_linear_depth(traced_position(uv, z))`.
+ depth_unpack:vec4<f32>,
+ // Frames since the stage's history restarted; 0 restarts every slot.
+ frame:u32,
+ // Turns the rays' draws on the lights from frame to frame.
+ seed:u32,
+ // 1 where the projection's clip w is the view depth (a perspective
+ // projection), so the G-buffer's depth motion is a receiver's change of
+ // linear depth, the view rays meet at the eye and a pixel's span grows
+ // with the depth; 0 where it carries none (an orthographic projection,
+ // whose depth motion is 0, whose view rays run along the camera's axis
+ // and whose pixels span the same length at every depth).
+ depth_motion:u32,
+ // The layer of the depth pair (traced.rs `Targets::depth`) this frame
+ // writes; the other holds the last frame's.
+ current:u32,
+ // Previous-minus-current raster jitter in +y-down UV space, aligning the
+ // disocclusion depth read with the previous frame's jittered depth grid.
+ jitter_delta:vec2<f32>,
+ // Precomputed 2D Sobol (0, 2) temporal shift for `seed` (CPU-computed once per frame).
+ sobol:vec2<u32>,
+ // Bitmask of slots holding a light (bits 0..15).
+ active_slots:u32,
+ // Bitmask of words (layers 0..3) holding at least one light.
+ active_words:u32,
+ // Index of the directional light with DIRECTIONAL_LIGHT_SHADOW, or 2 for none.
+ directional_light:u32,
+ padding:u32,
+}
+// The linear depth a texel the G-buffer drew nothing at records, which no
+// receiver holds under any projection. A receiver's linear depth says
+// nothing else about it: it is negative between an orthographic camera and
+// a near plane behind it, and 0 on that camera's plane.
+const TRACED_SKY_DEPTH:f32=1e30;
+// Whether a tracing texel of linear depth `depth` holds a receiver: not the
+// sky, nor a pixel the G-buffer drew nothing lit at, which the trace
+// records as the sky (traced_pixel). The passes after weigh no other
+// texel's visibility.
+fn traced_holds_receiver(depth:f32)->bool {
+ return depth<TRACED_SKY_DEPTH;
+}
+// Wicked's upsample threshold: the weight lost per metre of linear depth
+// between a tracing texel and a pixel, and the least weight; how close
+// texel depth `a` is to `b`. A texel above the least weight is the pixel's
+// surface, to the trace's choice of a block's pixel and to the upsample.
+const TRACED_DEPTH_FALLOFF:f32=2.;
+const TRACED_LEAST_WEIGHT:f32=.001;
+fn traced_closeness(a:f32,b:f32)->f32 {
+ return max(TRACED_LEAST_WEIGHT,1.-saturate(abs(a-b)*TRACED_DEPTH_FALLOFF));
+}
+// The pixels of a tracing texel's 2×2 block, by index: x, then y.
+const TRACED_BLOCK_PIXELS:u32=4u;
+// Pixel `index` (x, then y) of tracing texel `q`'s 2×2 block, within the
+// render size.
+fn traced_block_pixel(q:vec2<u32>,index:u32)->vec2<u32> {
+ return min(q*2u+vec2(index&1u,index>>1u),vec2<u32>(traced.full.xy)-1u);
+}
+// The full-resolution pixel tracing texel `q` stands for, whose depth,
+// normals and motion every pass takes for it: the pixel of its block whose
+// surface it holds (traced_trace.wgsl traced_block_choice), pixel 2q but
+// where that holds no receiver or the block holds a feature in front that
+// the even pixels miss, whose index in the block the trace records in the
+// fourth component of the texel's half-resolution normal, `record`. Its
+// rays leave each pixel of that surface in its block in turn
+// (traced_block_turn), the pixel it stands for in a restart's frame.
+fn traced_texel_pixel(q:vec2<u32>,record:vec4<f32>)->vec2<u32> {
+ return traced_block_pixel(q,u32(round(record.w)));
+}
+// Wicked's globals.hlsli reconstruct_position: the world position of the
+// G-buffer's device depth `z` at full-resolution `uv`.
+fn traced_position(uv:vec2<f32>,z:f32)->vec3<f32> {
+ let h=traced.inverse_view_projection*vec4(uv.x*2.-1.,(1.-uv.y)*2.-1.,z,1.);
+ return h.xyz/h.w;
+}
+// Metres along the camera's view axis to `position`, whatever its
+// projection.
+fn traced_linear_depth(position:vec3<f32>)->f32 {
+ return -(traced.view*vec4(position,1.)).z;
+}
+// Metres along the camera's view axis for G-buffer device depth `z` at
+// full-resolution `pixel`: uses the exact 3-instruction projection unpack
+// for every non-oblique perspective or orthographic camera, falling back
+// to full matrix unprojection otherwise.
+fn traced_depth_to_linear(pixel:vec2<u32>,z:f32)->f32 {
+ let du=traced.depth_unpack;
+ if du.z!=0. || du.w!=0. {
+  return (z*du.x+du.y)/(z*du.z+du.w);
+ }
+ return traced_linear_depth(traced_position((vec2<f32>(pixel)+.5)*traced.full.zw,z));
+}
+// The view's extent under a projection whose view rays are parallel
+// (TracedParams.depth_motion 0, orthographic): the smaller of its width and
+// height in metres, the same at every depth, which NRD takes for such a
+// view's frustum size where it takes the frustum's at a pixel's depth under
+// a perspective one (NVIDIA-RTX/NRD 5a28bc7 Shaders/Common.hlsli
+// GetFrustumSize, with Source/Sigma.cpp's gMinRectDimMulUnproject; read for
+// the practice, none of its code is here). Clip x and y each run 2 across
+// the view, and the inverse view-projection's first two columns are what a
+// step of 1 in each moves a point in the world.
+fn traced_view_extent()->f32 {
+ return 2.*min(length(traced.inverse_view_projection[0].xyz),length(traced.inverse_view_projection[1].xyz));
+}
+// The linear depth a receiver had from the last submitted frame's view,
+// and whether it had one: no value of the depth says it had none, a
+// receiver's being of either sign (TRACED_SKY_DEPTH).
+struct TracedPreviousDepth {
+ depth:f32,
+ known:bool,
+}
+// The linear depth that the receiver of linear depth `depth` at world
+// `position` had from the last submitted frame's view, which the
+// denoiser's tile classification compares with the stage's own last-frame
+// depth where its history lies: its depth now plus the G-buffer's depth motion `motion`
+// (gbuffer.wgsl; NRD's viewZprev = viewZ + motion.z), which holds the
+// camera's travel and the surface's own, so a surface the camera follows
+// keeps its history as a still one does, as ambient occlusion's temporal
+// pass and the reflections take it; none, no history, where that depth
+// motion is invalid (on or behind the previous camera). Under a projection
+// whose clip w is no view depth (TracedParams.depth_motion 0,
+// orthographic), the camera's reprojection of `position`, right for still
+// surfaces alone, which every receiver has, behind the previous camera's
+// plane as in front of it.
+fn traced_previous_depth(depth:f32,motion:vec4<f32>,position:vec3<f32>)->TracedPreviousDepth {
+ if traced.depth_motion==0u {
+  return TracedPreviousDepth(-(traced.previous_view*vec4(position,1.)).z,true);
+ }
+ return TracedPreviousDepth(depth+motion.z,motion.w>0.);
+}
+// A word's four slots' visibility: word w holds the slots of the mask's
+// layer w (shadow_mask_layer_slots), channel i's in bits 8i to 8i + 7, so
+// the passes read and write a word's four slots together, as the layer
+// holds them in its channels: the trace's hits, and the denoised
+// visibility the denoiser's last pass writes and the upsample reads.
+const TRACED_CHANNEL_SHIFTS:vec4<u32>=vec4(0u,8u,16u,24u);
+fn traced_unpack(word:u32)->vec4<f32> {
+ return vec4<f32>((vec4(word)>>TRACED_CHANNEL_SHIFTS)&vec4(0xffu))/255.;
+}
+fn traced_pack(visibility:vec4<f32>)->u32 {
+ let bytes=vec4<u32>(round(saturate(visibility)*255.))<<TRACED_CHANNEL_SHIFTS;
+ return bytes.x|bytes.y|bytes.z|bytes.w;
+}
+"#
+
+// stages/shadows/traced/traced_trace.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_TRACE: str = r#"// The ray-traced shadow trace (the architecture's Ray-traced shadows): per
+// pixel of half the render size, one visibility ray toward each slot's
+// light that reaches the surface, through the scene ray function set of
+// the hardware path (scene_segment_visible under SCENE_SIDES_SHADOW for local
+// lights, and under SCENE_SIDES_DIRECTIONAL_BOTH toward the directional light),
+// into the slot's bit of its 8×4 tile's mask, which AMD's denoiser reads.
+// Group 0 is the camera's lit group (its frame's directional lights and
+// the scene's lights), group 1 the scene's, group 3 the stage's own with
+// the TLAS.
+//
+// Ports Wicked Engine 2ff1d9e's rtshadowCS.hlsl, which is
+// screenspaceshadowCS.hlsl under RTSHADOW and RTAPI (9–14, 45–46, 76–84,
+// 97–210, 215–257, 298–301, 309–319; MIT, src/LICENSE-wicked.txt): half
+// resolution (DOWNSAMPLE 2), a ray from the surface with TMin 0.01 toward a
+// point drawn on a point, spot or rectangle light or a direction within a
+// directional light's disc, to infinity for the latter (light_surface.wgsl),
+// cast where the light reaches the surface, culling front faces, its first
+// hit ending it, 8 bits a light, and the denoised lights' bits gathered by
+// 8×4 tile. Changed at the port boundary: every slot's bits are gathered,
+// a word of the tile mask a slot and a layer a word, where Wicked gathers
+// its first four lights' alone, as every slot is denoised
+// (traced/denoise.rs, D-101), and the visibility words are not kept, which
+// Wicked's temporal blend of its other lights reads; a light's size, a
+// point or spot light's radius and a directional light's disc, is scaled
+// by FrameInput::shadow_softness, as the maps' penumbrae are; a pixel's
+// lights are the slot table's (shadow_mask_slots.wgsl), not the first sixteen of a
+// sorted entity array; a light reaches the surface as the lit library's
+// light_reach says (range, cone, and where the base or the G-buffer's coat
+// normal, a coatless surface's geometry normal (traced_visible), faces any
+// of its sphere; a rectangle the
+// half-space before its face), a directional light where either faces any
+// of its disc (light_faces); the depth and normals the
+// passes after take are the G-buffer's at the full-resolution pixel tracing
+// pixel q stands for (traced_block_choice), where Wicked samples depth
+// linearly between four and its normals at pixel 2q, and the rays leave
+// each pixel of that surface in its block in turn, a pixel a frame, from
+// that pixel's own depth and normals (traced_block_turn), where Wicked's
+// leave one point every frame; the side policy and
+// cut-out texels are the shared predicate's, where Wicked's query culls
+// front faces and alpha-tests candidates; a material that casts no
+// directional shadow (asset::Material::casts_directional_shadow) is passed
+// by the directional light's rays under that predicate
+// (SCENE_SIDES_DIRECTIONAL_BOTH, both sides as the cascades and voxel casters
+// occlude), as the cascades draw none of it, where
+// Wicked's caster flag is an object's, for every light, in its instance
+// mask (4323a33c wiScene.cpp 4766–4773, IsCastingShadow); a pixel the
+// G-buffer drew
+// nothing lit at (an unlit material) casts nothing and is the sky to the
+// passes after, which Wicked, without unlit pixels, traces; the draw on
+// the light is a hash of the pixel and the frame (hash.wgsl), where Wicked
+// reads blue noise, a departure the owner judges (RD-5); a ray toward a
+// local light ends TMin short of the point it draws, where Wicked's ends
+// at it, so the light's own fixture, which that point may lie on, never
+// occludes it (light_visibility_ray, #228); the tile's bits
+// gather through workgroup atomics into a storage texture, where Wicked
+// ORs them into a buffer; and the half-resolution normals copy (310) holds
+// the shading normal as it is, which the denoiser reads directly, where
+// Wicked's encodes it to [0, 1] and its denoiser normalises it back,
+// and its fourth component records the pixel of the block the texel
+// stands for (traced_texel_pixel).
+//
+// Which pixel of a block a texel stands for departs from both engines.
+// Wicked's trace takes one depth for the block, sampled linearly at its
+// centre, and the normals at pixel 2q, and its upsample weighs each texel
+// by the block's farthest depth (the depth pyramid's mip 1, the least of
+// four reversed depths, visibility_resolveCS.hlsl 130–139;
+// rtshadow_upsampleCS.hlsl 35–55); AMD's hybrid shadows sample traces
+// every pixel (FidelityFX SDK 1.1, its classifier and denoiser at the
+// render size), so has no block to choose from. At half size neither
+// samples a feature one pixel wide at an odd column or row: a shadowed one
+// against the sky read lit, and one in front of a far receiver took that
+// receiver's visibility (#794). Here a texel stands for pixel 2q but
+// where 2q holds no receiver, or where another pixel of the block holds a
+// receiver in front of every even pixel beside it, which none of them
+// samples (traced_block_choice), and the upsample searches the blocks
+// about a pixel that leaves unsampled (traced_upsample.wgsl). Taking the
+// block's nearest receiver instead, the depth-aware choice of
+// mixed-resolution effects, gave every occluder edge's blocks to the
+// occluder, so the receiver behind an edge lost its own rays in all of
+// them. A slit one pixel wide showing a far surface is not taken: it is
+// the same surface as the pixels about it, so when that surface is
+// reprojected onto its texel the denoiser's depth test cannot tell it
+// from a texel standing a pixel off, and takes history across a shadow
+// edge; the upsample's search gives it the surface's shadow from the
+// blocks about it instead. A feature in front is separated from the
+// surface behind by that depth test only where it lies more than its
+// disocclusion tolerance (1% of its depth, to 10% edge on,
+// ffx_denoiser_shadows_tileclassification.wgsl) in front.
+//
+// A texel's rays turn over its block's pixels of its surface, a pixel a
+// frame, while its depth, normals and motion stay those of the pixel it
+// stands for (traced_block_turn, #939): rays from one pixel of each block
+// sample a hard shadow at half resolution, so a diagonal edge stair-stepped
+// in 2-pixel blocks and a shadow thinner than a block broke into dashes,
+// whatever the upsample did, while the turn lets each texel's history hold
+// its block's mean, which the upsample places at the block's centre.
+// Kajiya turns the pixel its half-resolution passes take over a block's
+// four by the frame's index (EmbarkStudios/kajiya 9fdec0f
+// assets/shaders/inc/frame_constants.hlsl hi_px_subpixels; MIT/Apache-2.0,
+// read for the practice, none of its code is here), whatever surface each
+// pixel holds; here a pixel of another surface is left to its own, as the
+// choice leaves it, so what the denoiser compares and reprojects for a
+// texel is the same in every frame.
+//
+// A workgroup, one 8×4 tile, casts toward a slot's light only where the
+// light's range, and a rectangle's half-space, reach the box about its
+// receivers' positions (traced_group_reached, #1079), where Wicked's every
+// pixel walks its first sixteen lights: the tile's threads gather the box
+// through workgroup atomics and its first sixteen test a slot each, so a
+// pixel's loop holds the slots that reach its tile alone. A slot left out
+// reaches no receiver of the tile (light_reach's attenuation is 0 past the
+// range and behind a rectangle's face), so its bits are those the loop
+// over every slot gave.
+override trace_directional_only:bool=false;
+@group(3) @binding(0) var traced_depth:texture_depth_2d;
+@group(3) @binding(1) var traced_normal:texture_2d<f32>;
+@group(3) @binding(2) var traced_f0:texture_2d<f32>;
+@group(3) @binding(3) var<uniform> traced:TracedParams;
+@group(3) @binding(4) var<uniform> shadow_mask_slots:ShadowMaskSlots;
+// The depth pair, a layer a frame: this frame's is TracedParams.current.
+@group(3) @binding(5) var traced_half_depth:texture_storage_2d_array<r32float,write>;
+// Each 8×4 tile's mask of the pixels that see each slot's light, slot s's
+// in channel s % 4 of layer s / 4 (tileclassification's
+// ReadRaytracedShadowMask, each of the denoiser's chains reading its
+// word's layer).
+@group(3) @binding(6) var traced_tiles:texture_storage_2d_array<rgba32uint,write>;
+// Each tracing pixel's packed 15+15-bit octahedral shading normal and
+// 2-bit block pixel index for the denoiser (traced_pack_normal_record).
+@group(3) @binding(7) var traced_half_normal:texture_storage_2d<rgba16float,write>;
+// Wicked's ray.TMin: where a shadow ray starts along its direction, in
+// metres, past its origin (traced_ray_origin).
+const TRACED_T_MIN:f32=.01;
+// Wicked's FLT_MAX: a directional light's ray reaches as far as the scene,
+// whatever the cascades' distance, which bounds the maps alone.
+const TRACED_FAR:f32=3.402823466e+38;
+
+// Where a ray leaving the surface at `position` along `direction` starts:
+// `position` lifted off the surface on the side the ray leaves, by an
+// offset that grows with the position's magnitude. A position
+// reconstructed from depth carries rounding proportional to its size,
+// centimetres a kilometre out, which a fixed TMin does not clear, so the
+// ray met its own receiver from behind (scene_rays_predicate.wgsl's shadow
+// policy accepts back faces) and distant surfaces flickered. Ports Falcor
+// 759aad0's computeRayOrigin (Source/Falcor/Utils/Geometry/
+// GeometryHelpers.slang; BSD-3-Clause, src/LICENSE-falcor.txt), Wächter and
+// Binder's "A Fast and Robust Method for Avoiding Self-Intersection" (Ray
+// Tracing Gems, chapter 6). Changed: Falcor lifts along the face normal,
+// flipped to the ray's side; the G-buffer records no face normal, so the
+// lift is along whichever of the receiver's two recorded normals faces the
+// ray, base (`normal`, mapped) first and then `coat_normal` (the coat's,
+// else the geometry normal), each on the geometry's side of the surface,
+// and only where neither does, the base flipped to the ray's side, which
+// on a surface with a clearcoat normal map may still point into it. The
+// base alone, flipped, pointed into the surface where its map tilts it
+// away from the ray while the geometry faces it, by more than the ray
+// rises within TMin under a low light, so the ray met its own surface
+// (#771). Reconstructing the face normal from the depth instead, as
+// Falcor's would have it, costs four more depth loads a pixel and is wrong
+// at silhouettes, where a neighbour lies on another surface.
+fn traced_ray_origin(position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,direction:vec3<f32>)->vec3<f32> {
+ var n=normal;
+ if dot(normal,direction)<0. {
+  n=select(-normal,coat_normal,dot(coat_normal,direction)>=0.);
+ }
+ return scene_offset_ray_origin(position,n,3./65536.,3.*256.);
+}
+
+// Low-discrepancy spatio-temporal sampler for soft-shadow light-disc draws:
+// a 64x64 Hilbert-curve spatial R2 shift (Roberts 2018 plastic constant in
+// 32-bit fixed point) combined modulo 2^32 with the CPU-precomputed 2D
+// Sobol (0, 2)-sequence temporal shift (`traced.sobol`). Zero textures,
+// zero bindings.
+const TRACED_HILBERT_BITS:u32=6u;
+const TRACED_R2_STEP:vec2<u32>=vec2(0xC13FA9A9u,0x91E10DA6u);
+fn traced_hilbert_index(p:vec2<u32>)->u32 {
+ var x=p.x&63u;
+ var y=p.y&63u;
+ var d=0u;
+ for (var i=0u;i<TRACED_HILBERT_BITS;i++) {
+  let s=32u>>i;
+  let rx=u32((x&s)!=0u);
+  let ry=u32((y&s)!=0u);
+  d+=s*s*((3u*rx)^ry);
+  if ry==0u {
+   if rx==1u {
+    x=63u-x;
+    y=63u-y;
+   }
+   let tmp=x;
+   x=y;
+   y=tmp;
+  }
+ }
+ return d;
+}
+fn traced_low_discrepancy(q:vec2<u32>)->vec2<f32> {
+ let spatial=traced_hilbert_index(q)*TRACED_R2_STEP;
+ let bits=spatial+traced.sobol;
+ return vec2<f32>(bits>>vec2(8u))*(1./16777216.);
+}
+
+// Whether slot `key`'s light is unoccluded from the surface at `position`
+// with base normal `normal` and coat normal `coat_normal` (G-buffer
+// normal.BA: the coat's mapped normal, else the geometry normal), along a
+// ray toward the point of the light `random` draws (light_surface.wgsl);
+// false where the light does not reach the surface.
+fn traced_visible(key:u32,position:vec3<f32>,normal:vec3<f32>,coat_normal:vec3<f32>,random:vec2<f32>)->bool {
+ var direction:vec3<f32>;
+ var t_max:f32;
+ var sides:u32;
+ if key==SHADOW_MASK_DIRECTIONAL {
+  let index=traced.directional_light;
+  if index>=FRAME_DIRECTIONAL_LIGHTS {
+   return false;
+  }
+  let light=frame.directional_lights[index];
+  let to_light=normalize(light.direction_to_light);
+  if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
+   return false;
+  }
+  direction=directional_ray_direction(to_light,light.disc_radius*frame.shadow_softness,random);
+  t_max=TRACED_FAR;
+  sides=SCENE_SIDES_DIRECTIONAL_BOTH;
+ } else {
+  if key>=arrayLength(&lights) {
+   return false;
+  }
+  var light=lights[key];
+  if light_reach(light,position,normal,coat_normal,false,0.).attenuation<=0. {
+   return false;
+  }
+  // The sphere's radius scaled as the directional light's disc is and as
+  // the maps' penumbrae are (local_shadow.wgsl).
+  light.radius*=frame.shadow_softness;
+  let ray=light_visibility_ray(light,position,random,TRACED_T_MIN);
+  direction=ray.xyz;
+  t_max=ray.w;
+  sides=SCENE_SIDES_SHADOW;
+ }
+ let origin=traced_ray_origin(position,normal,coat_normal,direction);
+ return scene_segment_visible(origin,direction,TRACED_T_MIN,t_max,sides);
+}
+
+// Full-resolution `pixel`'s linear depth, the sky's where the G-buffer
+// drew nothing there.
+fn traced_drawn_depth(pixel:vec2<u32>)->f32 {
+ let z=textureLoad(traced_depth,pixel,0);
+ if z<=0. {
+  return TRACED_SKY_DEPTH;
+ }
+ return traced_depth_to_linear(pixel,z);
+}
+// Whether full-resolution `pixel` holds a receiver: something lit drawn.
+fn traced_receives(pixel:vec2<u32>,depth:f32)->bool {
+ return traced_holds_receiver(depth) && gbuffer_lit(textureLoad(traced_f0,pixel,0));
+}
+// Whether linear depth `depth` is nearer than `than` by more than the
+// same-surface distance (traced_closeness): another surface in front.
+fn traced_nearer(depth:f32,than:f32)->bool {
+ return depth<than && traced_closeness(depth,than)<=TRACED_LEAST_WEIGHT;
+}
+// Whether the receiver at linear depth `depth`, at pixel 2q + `offset` of
+// tracing texel q's block, is a feature in front that the even grid
+// misses: it is nearer (traced_nearer) than every even pixel adjacent to
+// it, 2q (at linear depth `even`) and, beside it in x, 2q + (2, 0), in y,
+// 2q + (0, 2), and for the diagonal pixel those and 2q + (2, 2), each at
+// its receiver's depth or the sky's where it holds none. An even pixel
+// beyond the render size is no neighbour, so the frame's edge never makes
+// a pixel missed that 2q samples.
+fn traced_missed(q:vec2<u32>,offset:vec2<u32>,depth:f32,even:f32)->bool {
+ if !traced_nearer(depth,even) {
+  return false;
+ }
+ for (var adjacent=1u;adjacent<TRACED_BLOCK_PIXELS;adjacent++) {
+  let step=vec2(adjacent&1u,adjacent>>1u);
+  let pixel=q*2u+step*2u;
+  if any(step>offset) || any(pixel>=vec2<u32>(traced.full.xy)) {
+   continue;
+  }
+  let drawn=traced_drawn_depth(pixel);
+  let neighbour=select(TRACED_SKY_DEPTH,drawn,traced_receives(pixel,drawn));
+  if !traced_nearer(depth,neighbour) {
+   return false;
+  }
+ }
+ return true;
+}
+
+// The turn of a block's pixels a texel's rays leave from, a pixel a frame
+// by the stage's frame count, as XORs of the index (x, then y) of the
+// pixel the texel stands for: that pixel, the one diagonal to it, the one
+// beside it in x, then in y.
+const TRACED_BLOCK_TURN=array<u32,TRACED_BLOCK_PIXELS>(0u,3u,1u,2u);
+
+// What tracing pixel `q`'s rays leave from, where it holds a receiver
+// (`lit`): the world position and the base and coat normals of the pixel
+// of its block whose turn it is. Under trace_directional_only no slot
+// loop follows, and `bits` is the pixel's visibility bitmask already.
+struct TracedReceiver {
+ lit:bool,
+ bits:u32,
+ position:vec3<f32>,
+ normal:vec3<f32>,
+ coat_normal:vec3<f32>,
+}
+// A pixel that casts nothing, with visibility bitmask `bits`.
+fn traced_unlit(bits:u32)->TracedReceiver {
+ return TracedReceiver(false,bits,vec3(0.),vec3(0.),vec3(0.));
+}
+// Tracing pixel `q`'s receiver (TracedReceiver), and its record, which it
+// stores: the linear depth and the packed shading normal of the pixel of
+// its block it stands for (traced_block_choice), which every pass after
+// takes for its surface's, and that pixel's index in its block
+// (traced_texel_pixel). Each of the block's four depths is read once and
+// kept in registers; F0 is loaded lazily only for pixels that can change
+// the choice or become the turn's ray origin.
+fn traced_pixel(q:vec2<u32>)->TracedReceiver {
+ if any(q>=vec2<u32>(traced.reduced.xy)) {
+  return traced_unlit(0u);
+ }
+ let full=vec2<u32>(traced.full.xy);
+ let last_full=full-1u;
+ let even_pixel=q*2u;
+ let p1=even_pixel+vec2(1u,0u);
+ let p2=even_pixel+vec2(0u,1u);
+ let p3=even_pixel+vec2(1u,1u);
+ let in_x=p1.x<full.x;
+ let in_y=p2.y<full.y;
+ // Issue all four depth loads in parallel across the 2×2 quad cache line,
+ // keeping live register state minimal across the ray query for occupancy.
+ let z0=textureLoad(traced_depth,even_pixel,0);
+ let z1=select(0.,textureLoad(traced_depth,min(p1,last_full),0),in_x);
+ let z2=select(0.,textureLoad(traced_depth,min(p2,last_full),0),in_y);
+ let z3=select(0.,textureLoad(traced_depth,min(p3,last_full),0),in_x && in_y);
+ if z0<=0. && z1<=0. && z2<=0. && z3<=0. {
+  textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
+  textureStore(traced_half_normal,q,vec4(0.));
+  return traced_unlit(0u);
+ }
+ let zs=vec4(z0,z1,z2,z3);
+ var ds=vec4(TRACED_SKY_DEPTH);
+ var f0_mask=0u;
+ var lit_mask=0u;
+ if z0>0. {
+  ds.x=traced_depth_to_linear(even_pixel,z0);
+  let f0=textureLoad(traced_f0,even_pixel,0);
+  f0_mask=1u;
+  if gbuffer_lit(f0) {
+   lit_mask=1u;
+  }
+ }
+ let lit0=lit_mask!=0u;
+ let even=select(TRACED_SKY_DEPTH,ds.x,lit0);
+ let turn_xor=TRACED_BLOCK_TURN[traced.frame%TRACED_BLOCK_PIXELS];
+ let du=traced.depth_unpack;
+ let rev_z_persp=du.x==0. && du.y>0. && du.z>0. && du.w==0.;
+ var chosen=0u;
+ var nearest=TRACED_SKY_DEPTH;
+ for (var index=1u;index<TRACED_BLOCK_PIXELS;index++) {
+  let z=zs[index];
+  if z<=0. {
+   continue;
+  }
+  // On frame % 4 == 0 (turn_xor == 0) under reverse-Z perspective, a pixel
+  // with z <= z0 cannot be nearer than pixel 0 and is never visited by turn.
+  if lit0 && turn_xor==0u && rev_z_persp && z<=z0 {
+   continue;
+  }
+  let offset=vec2(index&1u,index>>1u);
+  let pixel=even_pixel+offset;
+  let d=traced_depth_to_linear(pixel,z);
+  ds[index]=d;
+  if d>=nearest || (lit0 && !traced_nearer(d,even)) {
+   continue;
+  }
+  let f0=textureLoad(traced_f0,pixel,0);
+  let bit=1u<<index;
+  f0_mask|=bit;
+  let is_lit=gbuffer_lit(f0);
+  if is_lit {
+   lit_mask|=bit;
+  }
+  if !is_lit || (lit0 && !traced_missed(q,offset,d,even)) {
+   continue;
+  }
+  chosen=index;
+  nearest=d;
+ }
+ if chosen==0u && !lit0 {
+  textureStore(traced_half_depth,q,traced.current,vec4(TRACED_SKY_DEPTH));
+  textureStore(traced_half_normal,q,vec4(0.));
+  return traced_unlit(0u);
+ }
+ let depth=ds[chosen];
+ let pixel=even_pixel+vec2(chosen&1u,chosen>>1u);
+ let chosen_normals=textureLoad(traced_normal,pixel,0);
+ let chosen_base=gbuffer_base_normal(chosen_normals);
+ textureStore(traced_half_depth,q,traced.current,vec4(depth));
+ textureStore(traced_half_normal,q,vec4(chosen_base,f32(chosen)));
+ var turn_index=chosen;
+ if turn_xor!=0u {
+  let turn=chosen^turn_xor;
+  for (var step=0u;step<TRACED_BLOCK_PIXELS;step++) {
+   let idx=turn^step;
+   if idx==chosen {
+    turn_index=chosen;
+    break;
+   }
+   let td=ds[idx];
+   if !traced_holds_receiver(td) || traced_closeness(td,depth)<=TRACED_LEAST_WEIGHT {
+    continue;
+   }
+   let bit=1u<<idx;
+   if (f0_mask&bit)==0u {
+    let f0=textureLoad(traced_f0,even_pixel+vec2(idx&1u,idx>>1u),0);
+    f0_mask|=bit;
+    if gbuffer_lit(f0) {
+     lit_mask|=bit;
+    }
+   }
+   if (lit_mask&bit)!=0u {
+    turn_index=idx;
+    break;
+   }
+  }
+ }
+ let turn_pixel=even_pixel+vec2(turn_index&1u,turn_index>>1u);
+ var normal=chosen_base;
+ var coat_normal:vec3<f32>;
+ if turn_index==chosen {
+  coat_normal=gbuffer_coat_normal(chosen_normals);
+ } else {
+  let turn_normals=textureLoad(traced_normal,turn_pixel,0);
+  normal=gbuffer_base_normal(turn_normals);
+  coat_normal=gbuffer_coat_normal(turn_normals);
+ }
+ if trace_directional_only {
+  let index=traced.directional_light;
+  if index>=FRAME_DIRECTIONAL_LIGHTS {
+   return traced_unlit(0u);
+  }
+  let light=frame.directional_lights[index];
+  let to_light=normalize(light.direction_to_light);
+  if !light_faces(normal,coat_normal,to_light,light.disc_radius) {
+   return traced_unlit(0u);
+  }
+  let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
+  let soft_radius=light.disc_radius*frame.shadow_softness;
+  var direction=to_light;
+  if soft_radius>0. {
+   direction=directional_ray_direction(to_light,soft_radius,traced_low_discrepancy(q));
+  }
+  let origin=traced_ray_origin(position,normal,coat_normal,direction);
+  return traced_unlit(u32(scene_segment_visible(origin,direction,TRACED_T_MIN,TRACED_FAR,SCENE_SIDES_DIRECTIONAL_BOTH)));
+ }
+ let position=traced_position((vec2<f32>(turn_pixel)+.5)*traced.full.zw,zs[turn_index]);
+ return TracedReceiver(true,0u,position,normal,coat_normal);
+}
+// The visibility bitmask of tracing pixel `q`'s receiver over the slots of
+// `slots` (bit s set where slot s's ray is clear): its tile's
+// (traced_group_reached), which no other slot's light reaches it from.
+fn traced_slot_bits(q:vec2<u32>,receiver:TracedReceiver,slots:u32)->u32 {
+ let random=traced_low_discrepancy(q);
+ var bits=0u;
+ var slot_mask=slots;
+ for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
+  if slot_mask==0u {
+   break;
+  }
+  let slot=countTrailingZeros(slot_mask);
+  slot_mask&=slot_mask-1u;
+  let key=shadow_mask_slot_key(slot);
+  if traced_visible(key,receiver.position,receiver.normal,receiver.coat_normal,random) {
+   bits|=1u<<slot;
+  }
+ }
+ return bits;
+}
+
+// The box about a tile's receivers' positions, which its threads gather:
+// each axis's least and greatest as integers that order as the floats do
+// (traced_ordered), and whether it holds a receiver
+// (TRACED_GROUP_RECEIVER), and one whose position is not finite
+// (TRACED_GROUP_UNBOUNDED), which no box holds; then the slots whose light
+// reaches the box (traced_group_reached), a bit each.
+var<workgroup> traced_group_low:array<atomic<u32>,3>;
+var<workgroup> traced_group_high:array<atomic<u32>,3>;
+var<workgroup> traced_group_flags:atomic<u32>;
+var<workgroup> traced_group_slots:atomic<u32>;
+const TRACED_GROUP_RECEIVER:u32=1u;
+const TRACED_GROUP_UNBOUNDED:u32=2u;
+// A float's bits as an integer that orders as the float does, -0 below +0,
+// and back: a positive float's with its sign bit set, a negative's
+// inverted. Integers alone, so the order holds whatever the float
+// comparisons of the backend's compiler assume.
+fn traced_ordered(bits:vec3<u32>)->vec3<u32> {
+ return select(~bits,bits^vec3(0x80000000u),(bits&vec3(0x80000000u))==vec3(0u));
+}
+fn traced_unordered(ordered:vec3<u32>)->vec3<f32> {
+ return bitcast<vec3<f32>>(select(~ordered,ordered^vec3(0x80000000u),(ordered&vec3(0x80000000u))!=vec3(0u)));
+}
+// How far past a light's range (the squared distance over the squared
+// range, 1 at the range) the nearest point of a tile's box lies before the
+// tile leaves the light out, and how far behind a rectangle's face its
+// every corner, as a share of the box's reach from the light: each past
+// what the rounding of a receiver's own distance and side (light_reach)
+// may differ from the box's by, so a tile never leaves out a light that
+// light_reach gives one of its receivers.
+const TRACED_GROUP_RANGE_MARGIN:f32=1.001;
+const TRACED_GROUP_FACE_MARGIN:f32=1e-4;
+// Whether slot `slot`'s light may reach a receiver within the box from
+// `low` to `high`, both finite: the directional light always; a scene
+// light where the box's nearest point is within its range, and for a
+// rectangle where a corner of the box is in front of its face, the two
+// tests of light_reach that need no normal. A cone and the receiver's
+// facing are left to the receiver's own test.
+fn traced_group_reached(slot:u32,low:vec3<f32>,high:vec3<f32>)->bool {
+ let key=shadow_mask_slot_key(slot);
+ if key==SHADOW_MASK_DIRECTIONAL {
+  return true;
+ }
+ if key>=arrayLength(&lights) {
+  return false;
+ }
+ let position=lights[key].position;
+ let nearest=position-clamp(position,low,high);
+ if dot(nearest,nearest)*lights[key].inverse_square_range>TRACED_GROUP_RANGE_MARGIN {
+  return false;
+ }
+ if rect_lights_enabled && lights[key].shape==LIGHT_RECT {
+  // The corner farthest along the face's normal, from the light.
+  let normal=lights[key].direction;
+  let from_low=low-position;
+  let from_high=high-position;
+  let front=max(from_low*normal,from_high*normal);
+  let reach=max(abs(from_low),abs(from_high));
+  if front.x+front.y+front.z<-TRACED_GROUP_FACE_MARGIN*(reach.x+reach.y+reach.z) {
+   return false;
+  }
+ }
+ return true;
+}
+
+// The tile's bits of the pixels that see each slot's light.
+var<workgroup> traced_tile:array<atomic<u32>,RT_SHADOW_LIGHTS>;
+
+// A workgroup is one 8×4 tile (32 threads = 1 SIMDgroup on Apple Silicon),
+// matching Wicked's 8×4 tile masks without cross-tile barrier stalls.
+fn traced_shadow_rays_group(id:vec3<u32>,tile:vec3<u32>,lane:u32) {
+ if trace_directional_only {
+  if lane==0u {
+   atomicStore(&traced_tile[0],0u);
+  }
+ } else {
+  if lane<RT_SHADOW_LIGHTS {
+   atomicStore(&traced_tile[lane],0u);
+  }
+  if lane<3u {
+   atomicStore(&traced_group_low[lane],0xffffffffu);
+   atomicStore(&traced_group_high[lane],0u);
+  }
+  if lane==0u {
+   atomicStore(&traced_group_flags,0u);
+   atomicStore(&traced_group_slots,0u);
+  }
+ }
+ workgroupBarrier();
+ let receiver=traced_pixel(id.xy);
+ if trace_directional_only {
+  if receiver.bits!=0u {
+   atomicOr(&traced_tile[0],1u<<lane);
+  }
+  workgroupBarrier();
+  if lane==0u {
+   textureStore(traced_tiles,tile.xy,0u,vec4(atomicLoad(&traced_tile[0]),0u,0u,0u));
+  }
+ } else {
+  // The box about the tile's receivers.
+  if receiver.lit {
+   let position=bitcast<vec3<u32>>(receiver.position);
+   let finite=all((position&vec3(0x7f800000u))!=vec3(0x7f800000u));
+   let ordered=traced_ordered(position);
+   atomicMin(&traced_group_low[0],ordered.x);
+   atomicMin(&traced_group_low[1],ordered.y);
+   atomicMin(&traced_group_low[2],ordered.z);
+   atomicMax(&traced_group_high[0],ordered.x);
+   atomicMax(&traced_group_high[1],ordered.y);
+   atomicMax(&traced_group_high[2],ordered.z);
+   atomicOr(&traced_group_flags,select(TRACED_GROUP_RECEIVER|TRACED_GROUP_UNBOUNDED,TRACED_GROUP_RECEIVER,finite));
+  }
+  workgroupBarrier();
+  // The slots whose light reaches it, a slot a thread.
+  if lane<RT_SHADOW_LIGHTS && (traced.active_slots&(1u<<lane))!=0u {
+   let flags=atomicLoad(&traced_group_flags);
+   var reached=(flags&TRACED_GROUP_UNBOUNDED)!=0u;
+   if flags==TRACED_GROUP_RECEIVER {
+    let low=traced_unordered(vec3(atomicLoad(&traced_group_low[0]),atomicLoad(&traced_group_low[1]),atomicLoad(&traced_group_low[2])));
+    let high=traced_unordered(vec3(atomicLoad(&traced_group_high[0]),atomicLoad(&traced_group_high[1]),atomicLoad(&traced_group_high[2])));
+    reached=traced_group_reached(lane,low,high);
+   }
+   if reached {
+    atomicOr(&traced_group_slots,1u<<lane);
+   }
+  }
+  workgroupBarrier();
+  var remaining=0u;
+  if receiver.lit {
+   remaining=traced_slot_bits(id.xy,receiver,atomicLoad(&traced_group_slots));
+  }
+  for (var i=0u;i<RT_SHADOW_LIGHTS;i++) {
+   if remaining==0u {
+    break;
+   }
+   let slot=countTrailingZeros(remaining);
+   remaining&=remaining-1u;
+   atomicOr(&traced_tile[slot],1u<<lane);
+  }
+  workgroupBarrier();
+  if lane<SHADOW_MASK_LAYERS && (traced.active_words&(1u<<lane))!=0u {
+   let slots=shadow_mask_layer_slots(lane);
+   textureStore(traced_tiles,tile.xy,lane,vec4(
+    atomicLoad(&traced_tile[slots.x]),
+    atomicLoad(&traced_tile[slots.y]),
+    atomicLoad(&traced_tile[slots.z]),
+    atomicLoad(&traced_tile[slots.w]),
+   ));
+  }
+ }
+}
+@compute @workgroup_size(8,4)
+fn traced_shadow_rays(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+ traced_shadow_rays_group(id,tile,lane);
+}
+@compute @workgroup_size(8,4)
+fn traced_shadow_rays_observed(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) tile:vec3<u32>,@builtin(local_invocation_index) lane:u32,@builtin(num_workgroups) grid:vec3<u32>) {
+ traced_shadow_rays_group(id,tile,lane);
+ scene_store_costs(tile.y*grid.x+tile.x,lane,0u,scene_ray_work);
+}
+"#
+
+// stages/shadows/traced/traced_upsample.wgsl
+priv const STAGE_SHADOWS_TRACED_TRACED_UPSAMPLE: str = r#"// The ray-traced shadow stage's upsample (the architecture's Ray-traced
+// shadows): each slot's denoised visibility from the tracing resolution to
+// the render size's shadow mask, slot s in channel s % 4 of layer s / 4
+// (shadow_mask_slots.wgsl). Group 0 is the pass's own.
+//
+// Ports Wicked Engine 2ff1d9e's rtshadow_upsampleCS.hlsl 35–55 (MIT,
+// src/LICENSE-wicked.txt): the four tracing texels about the pixel,
+// bilinearly weighted and each weighted again by how close its linear
+// depth is to the pixel's (1 less twice the difference in metres, at least
+// 0.001, traced_closeness), normalised. Changed at the port boundary:
+// SGL3D's tracing texel q holds, over a turn of frames, the mean of its
+// block's pixels of its surface, whose rays it casts in turn
+// (traced_trace.wgsl traced_block_turn), so it stands at its block's
+// centre, 2q + 0.5 in pixels, where Wicked's trace samples, between pixels
+// 2q and 2q + 1: pixel p's taps are the texels about (p − 0.5) / 2,
+// (p + 1) / 2 − 1 and the next, at a fraction of 3/4 for an even p and 1/4
+// for an odd one, the fraction Wicked takes; Wicked's taps (p / 2 and the
+// next) and its top row (its gather order's x reversed) do not agree with
+// it. Only the taps that hold a receiver are weighed, and a pixel
+// with none about it takes 1 in every slot, the trace's rule for a pixel it
+// casts no ray from (traced_visible), where Wicked weighs every tap, at
+// least 0.001, and so carries what a sky texel holds (never written there,
+// as its trace returns early; SGL3D's trace writes 0) onto a lit pixel
+// whose taps are all sky: a thin lit feature at an odd pixel against the
+// sky or an unlit surface read as fully shadowed (#771). Every layer with a
+// slot that holds a light is written, four slots at once, where Wicked
+// writes the lights of the pixel's tile; the lighting pass reads only the
+// slots that hold a light. A pixel none of whose weighed taps is its
+// surface (each at the least weight, or none holding a receiver), which
+// its footprint does not represent, as where its block's texel stands for
+// a thin feature in front of it or it shows a far surface through a slit
+// one pixel wide, is weighed instead from the 3×3 texels about its block
+// that are its surface, by the same closeness and by the bilinear tent
+// widened to the search's reach of their pixels' distance from it, so the
+// pixels behind a feature one pixel wide take the blocks beside it, where
+// Wicked's four taps blend the feature's in at the least weight; where
+// none is either, it keeps the four taps' answer.
+// True when only word 0 (slots 0..3) holds a light: reads and unpacks a
+// single contiguous u32 word per half-resolution texel and stores layer 0.
+override upsample_single_layer:bool=false;
+// The denoiser's result, planar layout: word w at `w * reduced_pixels + y * reduced_x + x`.
+@group(0) @binding(0) var<storage,read> upsample_visibility:array<u32>;
+@group(0) @binding(1) var upsample_half_depth:texture_2d<f32>;
+@group(0) @binding(2) var upsample_depth:texture_depth_2d;
+@group(0) @binding(3) var<uniform> traced:TracedParams;
+@group(0) @binding(4) var upsample_mask:texture_storage_2d_array<rgba8unorm,write>;
+@group(0) @binding(5) var<uniform> shadow_mask_slots:ShadowMaskSlots;
+// The trace's packed half-resolution normal records, whose top two bits
+// record the pixel each texel stands for (traced_texel_pixel).
+@group(0) @binding(6) var upsample_normal:texture_2d<f32>;
+
+// The taps: (0,0), (1,0), (0,1), (1,1) from texel (p + 1) / 2 - 1.
+const UPSAMPLE_TAPS:u32=4u;
+// The search: the 3×3 texels about texel p / 2, nine taps, a fixed count
+// no texel's contents change (AR-12).
+const UPSAMPLE_SEARCH_TAPS:u32=9u;
+// The search's tent: weight falls to zero this many full-resolution
+// pixels from the pixel, twice the four taps' (one tracing texel), so the
+// farthest of the search's pixels, three away, keeps a quarter.
+const UPSAMPLE_SEARCH_REACH:f32=4.;
+// An 8×8 full-resolution workgroup accesses a 6×6 half-resolution
+// neighborhood `[4*gid - 1 ..= 4*gid + 4]` for both the 4-tap bilateral
+// filter and the 3×3 fallback search.
+const UPSAMPLE_TILE_SIDE:u32=6u;
+const UPSAMPLE_TILE_TEXELS:u32=UPSAMPLE_TILE_SIDE*UPSAMPLE_TILE_SIDE;
+
+var<workgroup> upsample_shared_depth:array<f32,UPSAMPLE_TILE_TEXELS>;
+var<workgroup> upsample_shared_vis0:array<u32,UPSAMPLE_TILE_TEXELS>;
+var<workgroup> upsample_shared_vis123:array<vec3<u32>,UPSAMPLE_TILE_TEXELS>;
+
+// Every active layer of the mask at `pixel` lit, 1 in every slot.
+fn upsample_store_lit(pixel:vec2<u32>) {
+ if upsample_single_layer {
+  textureStore(upsample_mask,pixel,0u,vec4(1.));
+  return;
+ }
+ let word_mask=traced.active_words;
+ for (var layer=0u;layer<SHADOW_MASK_LAYERS;layer++) {
+  if (word_mask&(1u<<layer))!=0u {
+   textureStore(upsample_mask,pixel,layer,vec4(1.));
+  }
+ }
+}
+
+@compute @workgroup_size(8,8) fn traced_shadow_upsample(
+ @builtin(global_invocation_id) id:vec3<u32>,
+ @builtin(workgroup_id) gid:vec3<u32>,
+ @builtin(local_invocation_id) lid:vec3<u32>,
+ @builtin(local_invocation_index) lane:u32,
+) {
+ let reduced=vec2<u32>(traced.reduced.xy);
+ let group_base=vec2<i32>(gid.xy)*4-1;
+ if lane<UPSAMPLE_TILE_TEXELS {
+  let lx=lane%UPSAMPLE_TILE_SIDE;
+  let ly=lane/UPSAMPLE_TILE_SIDE;
+  let texel=vec2<u32>(clamp(group_base+vec2<i32>(i32(lx),i32(ly)),vec2(0),vec2<i32>(reduced)-1));
+  let flat=texel.y*reduced.x+texel.x;
+  upsample_shared_depth[lane]=textureLoad(upsample_half_depth,texel,0).x;
+  upsample_shared_vis0[lane]=upsample_visibility[flat];
+  if !upsample_single_layer {
+   let stride=reduced.x*reduced.y;
+   let word_mask=traced.active_words;
+   var v1=0u;
+   var v2=0u;
+   var v3=0u;
+   if (word_mask&2u)!=0u {
+    v1=upsample_visibility[stride+flat];
+   }
+   if (word_mask&4u)!=0u {
+    v2=upsample_visibility[2u*stride+flat];
+   }
+   if (word_mask&8u)!=0u {
+    v3=upsample_visibility[3u*stride+flat];
+   }
+   upsample_shared_vis123[lane]=vec3(v1,v2,v3);
+  }
+ }
+ workgroupBarrier();
+
+ let full=vec2<u32>(traced.full.xy);
+ if any(id.xy>=full) {
+  return;
+ }
+ let z=textureLoad(upsample_depth,id.xy,0);
+ if z<=0. {
+  upsample_store_lit(id.xy);
+  return;
+ }
+ let depth=traced_depth_to_linear(id.xy,z);
+ let block=id.xy/2u;
+ // Texel q stands at its block's centre, 2q + 0.5 in pixels, so pixel p
+ // lies (p - 0.5) / 2 texels across: local_base = (lid + 1) / 2 indexes
+ // directly into the 6×6 shared tile.
+ let local_base=(lid.xy+1u)/2u;
+ let fraction=select(vec2(.75),vec2(.25),(id.xy&vec2(1u))==vec2(1u));
+ let search_center=lid.xy/2u+1u;
+
+ if upsample_single_layer {
+  let row0=local_base.y*UPSAMPLE_TILE_SIDE+local_base.x;
+  let row1=row0+UPSAMPLE_TILE_SIDE;
+  let d00=upsample_shared_depth[row0];
+  let d10=upsample_shared_depth[row0+1u];
+  let d01=upsample_shared_depth[row1];
+  let d11=upsample_shared_depth[row1+1u];
+  let v00=upsample_shared_vis0[row0];
+  let v10=upsample_shared_vis0[row0+1u];
+  let v01=upsample_shared_vis0[row1];
+  let v11=upsample_shared_vis0[row1+1u];
+  let c00=traced_closeness(d00,depth);
+  let c10=traced_closeness(d10,depth);
+  let c01=traced_closeness(d01,depth);
+  let c11=traced_closeness(d11,depth);
+  let r00=traced_holds_receiver(d00);
+  let r10=traced_holds_receiver(d10);
+  let r01=traced_holds_receiver(d01);
+  let r11=traced_holds_receiver(d11);
+  let represented=(r00 && c00>TRACED_LEAST_WEIGHT)
+   || (r10 && c10>TRACED_LEAST_WEIGHT)
+   || (r01 && c01>TRACED_LEAST_WEIGHT)
+   || (r11 && c11>TRACED_LEAST_WEIGHT);
+  // When all four half-res taps share identical visibility and at least one
+  // represents this surface, the normalized weighted mean equals that value.
+  if represented && v00==v10 && v00==v01 && v00==v11 {
+   textureStore(upsample_mask,id.xy,0u,traced_unpack(v00));
+   return;
+  }
+  let inv_f=1.-fraction;
+  let w00=select(0.,inv_f.x*inv_f.y*c00,r00);
+  let w10=select(0.,fraction.x*inv_f.y*c10,r10);
+  let w01=select(0.,inv_f.x*fraction.y*c01,r01);
+  let w11=select(0.,fraction.x*fraction.y*c11,r11);
+  var sum=traced_unpack(v00)*w00+traced_unpack(v10)*w10+traced_unpack(v01)*w01+traced_unpack(v11)*w11;
+  var total=w00+w10+w01+w11;
+  if !represented {
+   var found=vec4<f32>(0.);
+   var found_total=0.;
+   let pixel=vec2<f32>(id.xy);
+   for (var tap=0u;tap<UPSAMPLE_SEARCH_TAPS;tap++) {
+    let off=vec2(i32(tap%3u)-1,i32(tap/3u)-1);
+    let near=vec2<i32>(block)+off;
+    if any(near<vec2(0)) || any(near>=vec2<i32>(reduced)) {
+     continue;
+    }
+    let lpos=vec2<u32>(vec2<i32>(search_center)+off);
+    let lidx=lpos.y*UPSAMPLE_TILE_SIDE+lpos.x;
+    let tap_depth=upsample_shared_depth[lidx];
+    let closeness=traced_closeness(tap_depth,depth);
+    if !traced_holds_receiver(tap_depth) || closeness<=TRACED_LEAST_WEIGHT {
+     continue;
+    }
+    let texel=vec2<u32>(near);
+    let away=abs(vec2<f32>(traced_texel_pixel(texel,textureLoad(upsample_normal,texel,0)))-pixel);
+    let tent=saturate(1.-away/UPSAMPLE_SEARCH_REACH);
+    let weight=tent.x*tent.y*closeness;
+    found+=traced_unpack(upsample_shared_vis0[lidx])*weight;
+    found_total+=weight;
+   }
+   if found_total>0. {
+    sum=found;
+    total=found_total;
+   }
+  }
+  if total<=0. {
+   textureStore(upsample_mask,id.xy,0u,vec4(1.));
+   return;
+  }
+  textureStore(upsample_mask,id.xy,0u,sum/total);
+  return;
+ }
+
+ // Multi-layer path (2..4 active words).
+ let word_mask=traced.active_words;
+ var s0=vec4<f32>(0.);
+ var s1=vec4<f32>(0.);
+ var s2=vec4<f32>(0.);
+ var s3=vec4<f32>(0.);
+ var total=0.;
+ var represented=false;
+ for (var tap=0u;tap<UPSAMPLE_TAPS;tap++) {
+  let dx=tap&1u;
+  let dy=tap>>1u;
+  let lidx=(local_base.y+dy)*UPSAMPLE_TILE_SIDE+(local_base.x+dx);
+  let along=select(1.-fraction,fraction,vec2(dx,dy)==vec2(1u));
+  let tap_depth=upsample_shared_depth[lidx];
+  let closeness=traced_closeness(tap_depth,depth);
+  let weight=select(0.,along.x*along.y*closeness,traced_holds_receiver(tap_depth));
+  if (word_mask&1u)!=0u {
+   s0+=traced_unpack(upsample_shared_vis0[lidx])*weight;
+  }
+  let v123=upsample_shared_vis123[lidx];
+  if (word_mask&2u)!=0u {
+   s1+=traced_unpack(v123.x)*weight;
+  }
+  if (word_mask&4u)!=0u {
+   s2+=traced_unpack(v123.y)*weight;
+  }
+  if (word_mask&8u)!=0u {
+   s3+=traced_unpack(v123.z)*weight;
+  }
+  total+=weight;
+  represented|=weight>0. && closeness>TRACED_LEAST_WEIGHT;
+ }
+ if !represented {
+  var f0=vec4<f32>(0.);
+  var f1=vec4<f32>(0.);
+  var f2=vec4<f32>(0.);
+  var f3=vec4<f32>(0.);
+  var found_total=0.;
+  let pixel=vec2<f32>(id.xy);
+  for (var tap=0u;tap<UPSAMPLE_SEARCH_TAPS;tap++) {
+   let off=vec2(i32(tap%3u)-1,i32(tap/3u)-1);
+   let near=vec2<i32>(block)+off;
+   if any(near<vec2(0)) || any(near>=vec2<i32>(reduced)) {
+    continue;
+   }
+   let lpos=vec2<u32>(vec2<i32>(search_center)+off);
+   let lidx=lpos.y*UPSAMPLE_TILE_SIDE+lpos.x;
+   let tap_depth=upsample_shared_depth[lidx];
+   let closeness=traced_closeness(tap_depth,depth);
+   if !traced_holds_receiver(tap_depth) || closeness<=TRACED_LEAST_WEIGHT {
+    continue;
+   }
+   let texel=vec2<u32>(near);
+   let away=abs(vec2<f32>(traced_texel_pixel(texel,textureLoad(upsample_normal,texel,0)))-pixel);
+   let tent=saturate(1.-away/UPSAMPLE_SEARCH_REACH);
+   let weight=tent.x*tent.y*closeness;
+   if (word_mask&1u)!=0u {
+    f0+=traced_unpack(upsample_shared_vis0[lidx])*weight;
+   }
+   let v123=upsample_shared_vis123[lidx];
+   if (word_mask&2u)!=0u {
+    f1+=traced_unpack(v123.x)*weight;
+   }
+   if (word_mask&4u)!=0u {
+    f2+=traced_unpack(v123.y)*weight;
+   }
+   if (word_mask&8u)!=0u {
+    f3+=traced_unpack(v123.z)*weight;
+   }
+   found_total+=weight;
+  }
+  if found_total>0. {
+   s0=f0;
+   s1=f1;
+   s2=f2;
+   s3=f3;
+   total=found_total;
+  }
+ }
+ if total<=0. {
+  upsample_store_lit(id.xy);
+  return;
+ }
+ if (word_mask&1u)!=0u {
+  textureStore(upsample_mask,id.xy,0u,s0/total);
+ }
+ if (word_mask&2u)!=0u {
+  textureStore(upsample_mask,id.xy,1u,s1/total);
+ }
+ if (word_mask&4u)!=0u {
+  textureStore(upsample_mask,id.xy,2u,s2/total);
+ }
+ if (word_mask&8u)!=0u {
+  textureStore(upsample_mask,id.xy,3u,s3/total);
+ }
+}
+"#

@@ -222,7 +222,7 @@ See the [sgl-tech](LICENSE-sgl-tech.txt) and
 
 ## Shared shading library (Layer 2a)
 
-The 12 files in [shaders](shaders/) embed all 157 WGSL sources from
+The shared files in [shaders](shaders/) embed all 157 WGSL sources from
 `sgl-3d/src/shading`, including comments and license headers. The three
 reflection source completion shaders come from `stages/reflections`.
 [shading_modules.blood](shading_modules.blood) lists the sources and their
@@ -616,6 +616,71 @@ to that cache. Record their use before replacing or releasing them.
 
 Use `forget_inputs` to drop cached references when retiring view inputs.
 Call each owner's `release` when done. Compile plans own no GPU resources.
+
+## Geometry and lighting stages (Layer 5a)
+
+Create one set of stages per view. The caller owns the encoder, scene,
+`FrameViews`, `ViewTargets`, `ViewBindings` and `GeometryPipelines`. Each
+stage owns its compute pipelines, cached groups and intermediate targets.
+Pass output views or buffers to the next operation through the frame
+bindings. No stage calls another stage.
+
+- Begin the scene frame and resolve `EffectiveConfig`. If using voxel GI,
+  pass the uniform from `DynamicGiStage.placement` to `FrameContext.prepare`.
+  `PrepareStage.frame` sets ray time, visibility and consumers, prepares
+  the scene, dispatches particle emission and simulation, and fills
+  `FrameViews`. Use `PrepareStage.encode` alone for scene preparation
+  without the view lists. Each path prepares the scene once.
+- `DeformStage.encode` applies skin and morph work to the geometry pool.
+  `MipChainsStage.encode` downsamples matching textures in groups of four
+  or singly. Use `refresh` for procedural emission alone. The broader
+  `Scene.encode_ray_updates` already includes that refresh.
+- `CullStage.encode` writes indirect draws for instances, sections and
+  scatter. Cull each cascade before rendering it. For camera occlusion,
+  draw early depth, call `build_depth` to reduce reverse-Z depth into
+  Hi-Z, then cull and draw the late list. `LightCullingStage.encode`
+  refines the camera cluster lists with tile depth or a sky fallback.
+- `ShadowsStage.encode` draws directional cascades with indirect and
+  indexed casters. `local` packs equally sized faces, caches static
+  depth, then copies it before adding moving casters. Bind `atlas` for
+  the camera and `static_atlas` for captures. `contact` takes a projected
+  light and a short, medium or long reach. For portable ray shadows,
+  pass the shadowed sun index and eligible local light IDs in priority
+  order to `assign`. Pass its table to `traced` for tracing, tile
+  classification, temporal filtering and full-resolution upsampling.
+- `OpaqueStage.encode` records reverse-Z depth, G-buffer, lighting or
+  fused MRT passes. Request `.Depth` for each culling phase and `.Fused`
+  once for lighting. When the device attachment budget requires a split,
+  these calls draw the G-buffer (with a separate anisotropy pass if needed)
+  and lighting respectively. Lighting and fused passes draw the backdrop.
+  `ambient_occlusion` returns the packed visibility and bent normal view
+  after depth reduction, [XeGTAO](LICENSE-xegtao.txt) and temporal
+  denoising. `project_water` returns the receiving material when caustics
+  are active. Use `lighting` to bind masks and the optional water volume.
+- `SkyStage.encode` updates Bruneton transmittance, multiscattering and
+  sky-view tables as inputs change, projects aerial perspective, and
+  captures and filters the six sky faces into the environment atlas.
+  Upload a custom layer once through `SkyBindings` and share its bindings
+  between capture and backdrop. Use `map_axes` for an environment map.
+  Call `copy_axes` before diffuse lighting reads the frame uniform.
+- `ProbePrefilterStage.encode` builds the source mip chain for a completed
+  cube capture and filters seven roughness levels with GGX. `copy_to`
+  takes the destination cube index and array capacity in cubes. It writes
+  all six faces of each level to the array.
+- `DynamicGiStage.encode` rebuilds newly exposed or edited clipmap bricks,
+  culls sections, voxelizes triangles and resolves directional surfaces.
+  It injects direct light and filters the radiance atlas, with propagation
+  above Low quality. Use `atlas()` as the cone tracing input.
+
+Call `settle` on stages and view history with the submission outcome.
+`PrepareStage.settle(mut scene, finished)` finishes or discards the scene
+attempt. A failed attempt leaves the previous particle state, temporal
+history and GI atlas available for retry. Release each owner when done.
+
+The five `shaders/stage_*.blood` files embed 44 upstream WGSL sources.
+The composer resolves their dependencies, precision and portable trace
+providers. The stage tests use `sgl.gpu_mock` to inspect recorded commands,
+resource bindings, retries, allocation failures and handle lifetimes.
 
 ## Checks
 

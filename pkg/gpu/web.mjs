@@ -11,7 +11,8 @@ const formats = [null, "rgba8unorm", "rgba8unorm-srgb", "bgra8unorm", "bgra8unor
 const texelBytes = [0, 4, 4, 4, 4, 8, 4, 1, 2, 2, 4, 4, 8, 16, 4, 2, 2, 1, 4, 4, 8, 16, 1, 8, 16, 16, 16, 16, 16];
 const limits = ["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindingSize",
   null, "maxStorageTexturesPerShaderStage", null, "maxSampledTexturesPerShaderStage", "maxBindGroups",
-  "maxComputeWorkgroupsPerDimension", null, null, null, null, "maxTextureDimension3D", "maxTextureArrayLayers"];
+  "maxComputeWorkgroupsPerDimension", null, null, null, null, "maxTextureDimension3D", "maxTextureArrayLayers",
+  "maxColorAttachmentBytesPerSample"];
 const features = {5:"float32-filterable", 9:"shader-f16", 10:"texture-compression-bc",
   11:"texture-compression-etc2", 12:"texture-compression-astc"};
 const u64 = n => Number(BigInt.asUintN(64, n));

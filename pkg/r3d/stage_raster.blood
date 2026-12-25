@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Shared draw encoding only. The caller owns the pass and its view groups.
+struct RasterDraws {
+    pass: GeometryPass, frame: u64, positions: u64 = 0, lighting: u64 = 0, shadows: CameraShadows = .Maps,
+    receiver: Option<MaterialId> = .None, water_lighting: u64 = 0,
+    targets: GBufferTargets = GBufferTargets {coated:false,anisotropy:false,source_id:false},
+    compact: bool = false, deferred: bool = false, features: PipelineFeatures = PipelineFeatures {}
+}
+fn RasterDraws.binding(r: RasterDraws, scene: Scene, mut pipelines: GeometryPipelines, draw: DrawKey, scatter: u64) -> DrawBinding needs { sgl.gpu.Driver } fails { SceneError } {
+    let m = scene.materials.get_view(draw.material)?
+    let k = PipelineKey.for_draw(r.pass,scene.layouts.tier,draw,m,scene.sources.shaders)?
+    k.targets = r.targets
+    k.compact = r.compact
+    k.deferred_gi = r.deferred
+    k.features = r.features
+    k.shadows = r.shadows
+    let objects = scene.instances.objects.group
+    if k.shader is .Some(id) {
+        let shader = scene.sources.shaders.get_view(id)?
+        if shader.layout != 0 { objects = if shader.history_users.contains(draw.material) { shader.group } else { shader.initial_group } }
+    }
+    if scatter != 0 { k.source = .Scatter; objects = scatter }
+    let extra = if k.pulled_depth() || r.pass is .DirectionalShadow | .PairedShadow { r.positions } else { r.lighting }
+    if r.receiver is .Some(id) && id == draw.material {
+        if r.water_lighting == 0 { fail .InvalidFrame }
+        extra = r.water_lighting
+        k.shadows = k.shadows.water()
+    }
+    let pipeline = pipelines.get(scene.gpu.device,scene.layouts,scene.sources.shaders,k)?
+    DrawBinding {pipeline,groups:[r.frame,objects,m.group,extra]}
+}
+fn raster_key(scene: Scene, material: MaterialId, mirrored: bool) -> DrawKey fails { SceneError } {
+    let masked = scene.materials.get_view(material)?.values.alpha is .Mask {..}
+    DrawKey {material,mirrored,class:if masked {.Masked} else {.Opaque},deforming:false,stationary:true,
+        visibility_group:0,shadows:true,visible:true,capture:true}
+}
+fn RasterDraws.draw(r: RasterDraws, scene: Scene, mut pipelines: GeometryPipelines, mut binder: Binder,
+    list: GpuDrawList, phase: DrawPhase) needs { sgl.gpu.Driver } fails { SceneError } {
+    let bindings = Vec.new<DrawBinding>()
+    if phase == .Paired && list.paired_region == 0 { return }
+    for set in list.sets {
+        // GpuDrawList indexes the original sets, including skipped casters.
+        if phase == .Paired && set.key.class != .Opaque { bindings.push(DrawBinding {pipeline:0}) }
+        else { bindings.push(r.binding(scene,mut pipelines,set.key,0)?) }
+    }
+    list.draw(mut binder,phase,bindings)?
+    if phase == .Paired { return }
+    let temp = Handles {}
+    defer temp.release()
+    for run in list.scatter {
+        let objects = temp.scatter_group(scene,run.material,run.placements,run.parameters())?
+        let key = raster_key(scene,run.material,run.mirrored)?
+        run.draw(mut binder,phase,r.binding(scene,mut pipelines,key,objects)?)
+    }
+}
+fn shadow_pass(encoder: u64, depth: u64) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let pass = sgl.gpu.Driver.begin_render_3d(encoder,[],[],[],[],depth,[0,1,0],0.0,0,0,std.u32.MAX,std.u32.MAX)
+    if pass == 0 { fail .GpuAllocation }
+    pass
+}
+fn history_jitter(h: HistoryFrame) -> [f32;2] {
+    if h.previous_camera is .Some(p) {
+        return [(p.jitter.ndc[0]-h.camera.jitter.ndc[0])*0.5,(h.camera.jitter.ndc[1]-p.jitter.ndc[1])*0.5]
+    }
+    [0.0;2]
+}
+
+fn Handles.scatter_group(mut h: Handles, scene: Scene, material: MaterialId, placements: u64, params: u64) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let geo = scene.models.geometry
+    let d = scene.gpu.device
+    let source = geo.source.mirror.buffer
+    let rays = if scene.ray_data() == .Disabled { source } else { geo.rays.instances.mirror.buffer }
+    if scene.materials.get_view(material)?.values.shader is .Some(effect) {
+        let shader = scene.sources.shaders.get_view(effect.shader)?
+        if shader.layout != 0 {
+            return h.keep(sgl.gpu.GROUP,shader.build_group(scene.resources,d,[placements,source,rays,params],shader.history_users.contains(material))?)?
+        }
+    }
+    h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,scene.layouts.scene,[0,1,placements,0,0,1,1,source,0,0,2,1,rays,0,0,3,1,params,0,0]))?
+}

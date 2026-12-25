@@ -1,0 +1,1033 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// stages/dynamic_gi/voxel/common.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_COMMON: str = r#"// Each dirty brick is a distinct logical 8^3 tile. The binding window
+// advances in whole batches while scratch starts at zero each time.
+struct DirtyBrick { base:vec3<u32>, cascade:u32 }
+@group(0) @binding(0) var<uniform> grid:VoxelGiUniform;
+@group(0) @binding(1) var<storage,read> bricks:array<DirtyBrick>;
+@group(0) @binding(2) var<storage,read_write> sums:array<atomic<u32>>;
+
+// Nine two-word sums: covered area, emitting area, caster area, albedo RGB and
+// emission RGB (scaled by 256 for sub-integer slivers). Each HDR term
+// is below 2^40, giving >16.7M full-coverage max-HDR (65408) triangles
+// per voxel face before 64-bit wrap. Resolve runs after all carries.
+// Two extra words bound the closest emitting depth and farthest
+// non-emitting depth along the signed face.
+const VOXEL_SUM_WORDS=20u;
+fn scratch_base(b:u32,q:vec3<u32>)->u32 {
+ return VOXEL_SUM_WORDS*VOXEL_FACES*(q.x+VOXEL_BRICK*(q.y+VOXEL_BRICK*(q.z+VOXEL_BRICK*b)));
+}
+const AREA_UNITS=65535.;
+
+// One slot for every possible 64-triangle section chunk and brick in this batch.
+// Flatten the rows of the indirect dispatch at WebGPU's default limit.
+const VOXEL_ROWS=65535u;
+const VOXEL_TRI_GROUP=64u;
+const LARGE_JOB_CAPACITY=65536u;
+struct SectionRef { object:u32, mesh:u32, section:u32, displaced:u32 }
+struct SectionList { count:u32, items:array<SectionRef> }
+// Allow roundoff in transformed cell bounds and projected edge products.
+const VOXEL_EPS=16.*1.192092896e-7;
+struct BrickJobs { count:atomic<u32>, pairs:array<vec2<u32>> }
+struct VoxelDispatches {
+ tri_x:u32, tri_y:u32, tri_z:u32, pad0:u32,
+ large_x:u32, large_y:u32, large_z:u32, pad1:u32,
+}
+@group(0) @binding(4) var<storage,read> sections:SectionList;
+@group(0) @binding(6) var<storage,read_write> jobs:BrickJobs;
+@group(0) @binding(7) var<storage,read_write> large_jobs:BrickJobs;
+"#
+
+// stages/dynamic_gi/voxel/sections.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_SECTIONS: str = r#"// Each invocation emits one 64-triangle chunk (or two for >64 triangles)
+// for this section and brick.
+const VOXEL_CULL_WIDTH=64u;
+@compute @workgroup_size(VOXEL_CULL_WIDTH)
+fn cull_sections(@builtin(global_invocation_id) id:vec3<u32>){
+ if id.x>=sections.count { return; }
+ let s=sections.items[id.x];
+ let obj=objects[s.object];
+ if (obj.flags&OBJECT_GI_STRUCTURAL)==0u || !scene_accepts_triangle(s.object,s.mesh,0u,vec2(0u)) { return; }
+ let section=scene_source[s.mesh+SCENE_MESH_SECTIONS]+s.section*SCENE_SECTION_WORDS;
+ let tris=scene_source[section+SCENE_SECTION_TRIANGLES]&~SCENE_SECTION_PAIRED;
+ if tris==0u { return; }
+ // Rest bounds do not enclose animation. Cull those triangles against
+ // the brick after reading the current deformation slot instead.
+ if s.displaced==0u && (obj.flags&OBJECT_DEFORMING)==0u {
+  let brick=bricks[id.y];
+  let g=grid.cascades[brick.cascade];
+  let lo=scene_v3(section+SCENE_SECTION_MIN);
+  let hi=scene_v3(section+SCENE_SECTION_MAX);
+  let model=obj.model;
+  let centre=(model*vec4((lo+hi)*.5,1.)).xyz;
+  let ext=mat3x3(abs(model[0].xyz),abs(model[1].xyz),abs(model[2].xyz))*((hi-lo)*.5);
+  let delta=abs((centre-g.origin)/g.cell-vec3<f32>(brick.base)-.5*f32(VOXEL_BRICK));
+  let reach=ext/g.cell+.5*f32(VOXEL_BRICK);
+  if any(delta>reach+VOXEL_EPS*(reach+f32(grid.n))) { return; }
+ }
+ let chunks=select(1u,2u,tris>VOXEL_TRI_GROUP);
+ let i=atomicAdd(&jobs.count,chunks);
+ jobs.pairs[i]=vec2(id.x,id.y);
+ if chunks>1u {
+  jobs.pairs[i+1u]=vec2(id.x,id.y|(VOXEL_TRI_GROUP<<8u));
+ }
+}
+"#
+
+// stages/dynamic_gi/voxel/voxelize.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_VOXELIZE: str = r#"// Schwarz & Seidel 2010, Fast Parallel Surface and Solid Voxelization
+// on GPUs, section 3: triangle-parallel plane and projected edge tests
+// with a large-triangle 8x8 tile split. Compute tiles replace
+// rasterization and require no optional GPU features.
+fn add_term(i:u32,x:u32){
+ let old=atomicAdd(&sums[i],x);
+ if old>0xffffffffu-x { atomicAdd(&sums[i+1u],1u); }
+}
+fn add_term64(i:u32,x:f32){
+ let hi=floor(x/4294967296.);
+ let lo=u32(x-hi*4294967296.);
+ if lo!=0u { add_term(i,lo); }
+ if hi>0. { atomicAdd(&sums[i+1u],u32(hi)); }
+}
+struct VoxelPaint {
+ albedo:vec3<f32>, emission:vec3<f32>, both:bool, caster:bool, lit:bool,
+}
+fn accumulate(i:u32,t:VoxelPaint,w:f32,bounds:vec2<f32>){
+ add_term(i,u32(w));
+ if t.lit && (atomicLoad(&sums[i+3u])&0x80000000u)==0u {
+  atomicOr(&sums[i+3u],0x80000000u);
+ }
+ let a=vec3<u32>(round(saturate(t.albedo)*w*255.));
+ if a.x!=0u { add_term(i+4u,a.x); }
+ if a.y!=0u { add_term(i+6u,a.y); }
+ if a.z!=0u { add_term(i+8u,a.z); }
+ if any(t.emission>vec3(0.)) {
+  let e=round(clamp(t.emission,vec3(0.),vec3(65408.))*w*256.);
+  if e.x>0. { add_term64(i+10u,e.x); }
+  if e.y>0. { add_term64(i+12u,e.y); }
+  if e.z>0. { add_term64(i+14u,e.z); }
+  add_term(i+16u,u32(w));
+  let depth=bitcast<u32>(saturate(.5+bounds.y));
+  if depth>atomicLoad(&sums[i+18u]) { atomicMax(&sums[i+18u],depth); }
+ }else{
+  let depth=bitcast<u32>(saturate(.5-bounds.x));
+  if depth>atomicLoad(&sums[i+19u]) { atomicMax(&sums[i+19u],depth); }
+ }
+}
+fn route(base:u32,axis:u32,t:VoxelPaint,n:f32,clip:Clipped){
+ let area=clip.area[axis];
+ if n==0. { return; }
+ let i=base+2u*axis*VOXEL_SUM_WORDS;
+ let w=max(1.,round(saturate(area)*AREA_UNITS));
+ if t.caster {
+  add_term(i+2u,u32(w));
+  add_term(i+VOXEL_SUM_WORDS+2u,u32(w));
+ }
+ // An edge contact contributes the minimum coverage quantum but no
+ // projected area. Its fallback centroid cannot bound a surface depth.
+ let bounds=select(vec2(.5,-.5),vec2(clip.lo[axis],clip.hi[axis]),area>0.);
+ if t.both || n>0. { accumulate(i,t,w,bounds); }
+ if t.both || n<0. { accumulate(i+VOXEL_SUM_WORDS,t,w,-bounds.yx); }
+}
+
+// The UV area per square cell in the transformed triangle. Applying
+// the binding transform before differencing includes its scale and UV set.
+fn voxel_map(m:SceneMaterial,slot:u32,image:u32,uv:array<vec2<f32>,3>,uv1:array<vec2<f32>,3>,b:vec3<f32>,twice_area:f32,srgb:bool)->vec4<f32>{
+ if image==0u { return vec4(1.); }
+ let a=scene_map_uv(m,slot,uv[0],uv1[0]);
+ let u=scene_map_uv(m,slot,uv[1],uv1[1])-a;
+ let v=scene_map_uv(m,slot,uv[2],uv1[2])-a;
+ let footprint=abs(u.x*v.y-u.y*v.x)/twice_area;
+ return scene_sample_map(m.values.map_samplers,image,slot,a+u*b.y+v*b.z,srgb,footprint);
+}
+fn voxel_position(s:SectionRef,vertex:u32)->vec3<f32>{
+ var position=scene_shown_position(s.object,s.mesh,vertex);
+ if s.displaced!=0u {
+  position=scene_vertex_position(s.displaced+vertex*PACKED_VERTEX_WORDS);
+ }
+ return (objects[s.object].model*vec4(position,1.)).xyz;
+}
+// For each edge test the three separating axes edge x coordinate axis.
+fn separated(p:vec3<f32>,q:vec3<f32>,other:vec3<f32>)->bool {
+ let e=q-p;
+ let scale=max(abs(p),max(abs(q),abs(other)));
+ let r=.5*(abs(e.yzx)+abs(e.zxy))+VOXEL_EPS*(abs(e.yzx)*scale.zxy+abs(e.zxy)*scale.yzx);
+ let a=cross(e,p);
+ let b=cross(e,other);
+ return any(min(a,b)>r) || any(max(a,b)<-r);
+}
+// Convex clipping adds at most one vertex per plane to the triangle.
+// Two alternating arrays, six planes, at most 6*9+9 visits per cell.
+// Contact with no area still conservatively occupies one quantum.
+const CLIP_PLANES=6u;
+const CLIP_VERTICES=9u;
+struct Clipped { area:vec3<f32>, point:vec3<f32>, lo:vec3<f32>, hi:vec3<f32> }
+fn clipped_area(a:vec3<f32>,b:vec3<f32>,c:vec3<f32>)->Clipped{
+ var poly:array<array<vec3<f32>,CLIP_VERTICES>,2>;
+ poly[0][0]=a;
+ poly[0][1]=b;
+ poly[0][2]=c;
+ var count=3u;
+ for(var k=0u;k<CLIP_PLANES;k++){
+  let src=k%2u;
+  let dst=1u-src;
+  let axis=k/2u;
+  let side=select(1.,-1.,src==1u);
+  var prev=poly[src][count-1u];
+  var h=.5-side*prev[axis];
+  var size=0u;
+  for(var j=0u;j<CLIP_VERTICES;j++){
+   if j>=count { break; }
+   let v=poly[src][j];
+   let next=.5-side*v[axis];
+   if h*next<0. {
+    poly[dst][size]=mix(prev,v,h/(h-next));
+    size++;
+   }
+   if next>=0. {
+    poly[dst][size]=v;
+    size++;
+   }
+   prev=v;
+   h=next;
+  }
+  if size<3u || size>CLIP_VERTICES { return Clipped(); }
+  count=size;
+ }
+ var area=vec3(0.);
+ var point=poly[0][0]+poly[0][1];
+ var lo=min(poly[0][0],poly[0][1]);
+ var hi=max(poly[0][0],poly[0][1]);
+ for(var j=2u;j<CLIP_VERTICES;j++){
+  if j>=count { break; }
+  point+=poly[0][j];
+  lo=min(lo,poly[0][j]);
+  hi=max(hi,poly[0][j]);
+  area+=cross(poly[0][j-1u]-poly[0][0],poly[0][j]-poly[0][0]);
+ }
+ return Clipped(.5*abs(area),point/f32(count),lo,hi);
+}
+
+struct TriInfo {
+ loaded:bool,
+ material:SceneMaterial,
+ vertices:vec3<u32>,
+ uv:array<vec2<f32>,3>,
+ uv1:array<vec2<f32>,3>,
+ size:f32,
+ tint:vec4<f32>,
+ override_emission:vec3<f32>,
+ unlit:bool,
+ emits:bool,
+ both:bool,
+ caster:bool,
+}
+fn load_tri_info(obj:u32,mesh:u32,tri:vec3<u32>,n:vec3<f32>)->TriInfo {
+ let material=scene_material(scene_source[mesh+SCENE_MESH_MATERIAL_WORD]);
+ let values=material.values;
+ let vertices=vec3(scene_vertex_word(mesh,tri.x),scene_vertex_word(mesh,tri.y),scene_vertex_word(mesh,tri.z));
+ let rect=scene_mesh_uv_rect(mesh);
+ let uv=array(scene_vertex_uv(vertices.x,rect),scene_vertex_uv(vertices.y,rect),scene_vertex_uv(vertices.z,rect));
+ let uv1=array(scene_vertex_uv1(mesh,tri.x),scene_vertex_uv1(mesh,tri.y),scene_vertex_uv1(mesh,tri.z));
+ return TriInfo(
+  true,
+  material,
+  vertices,
+  uv,
+  uv1,
+  length(n),
+  object_override_tint(obj),
+  object_override_emission(obj),
+  (values.flags&MATERIAL_UNLIT)!=0u,
+  ray_emits_into_gi(values.flags,objects[obj].flags),
+  (values.flags&MATERIAL_DOUBLE_SIDED)!=0u,
+  (material.flags&MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)==0u,
+ );
+}
+fn voxelize_cell(
+ brick_idx:u32,
+ q:vec3<u32>,
+ a:vec3<f32>,
+ b:vec3<f32>,
+ c:vec3<f32>,
+ lo:vec3<f32>,
+ hi:vec3<f32>,
+ n:vec3<f32>,
+ m:vec3<f32>,
+ n_err:vec3<f32>,
+ normal:vec3<f32>,
+ plane_half:f32,
+ z:u32,
+ obj:u32,
+ mesh:u32,
+ tri:vec3<u32>,
+ info:ptr<function,TriInfo>,
+){
+ let corner=vec3<f32>(q);
+ if any(corner>hi) || any(corner+1.<lo) { return; }
+ let p=corner+.5;
+ let u=a-p;
+ let v=b-p;
+ let w=c-p;
+ let du=abs(dot(n,u));
+ let dv=abs(dot(n,v));
+ let dw=abs(dot(n,w));
+ let min_dist=min(du,min(dv,dw));
+ let nearest=select(select(w,v,dv<=dw),u,du<=min(dv,dw));
+ let plane_err=dot(n_err,abs(nearest)+vec3(.5))+VOXEL_EPS*dot(m,abs(nearest));
+ if min_dist>plane_half+plane_err { return; }
+ if separated(u,v,w) || separated(v,w,u) || separated(w,u,v) { return; }
+ if !(*info).loaded {
+  *info=load_tri_info(obj,mesh,tri,n);
+ }
+ let clip=clipped_area(u,v,w);
+ // Project the clipped polygon's interior point onto the dominant
+ // plane. Clamp zero-area contact samples back to the triangle.
+ let delta=clip.point-u;
+ let bary=vec2(cross(delta,c-a)[z],cross(b-a,delta)[z])/n[z];
+ let weights=max(vec3(1.-bary.x-bary.y,bary),vec3(0.));
+ let blend=weights/dot(weights,vec3(1.));
+ let material=(*info).material;
+ let values=material.values;
+ let base_map=voxel_map(material,MATERIAL_SLOT_BASE,material.textures[SCENE_TEXTURE_BASE],(*info).uv,(*info).uv1,blend,(*info).size,true);
+ let color=values.base*scene_interpolated_color((*info).vertices,blend)*base_map*(*info).tint;
+ if material_cut_out(values,color.a) { return; }
+ let mr=voxel_map(material,MATERIAL_SLOT_METALLIC_ROUGHNESS,material.textures[SCENE_TEXTURE_METALLIC_ROUGHNESS],(*info).uv,(*info).uv1,blend,(*info).size,false);
+ var emission=vec3(0.);
+ if (*info).emits {
+  let texel=voxel_map(material,MATERIAL_SLOT_EMISSION,material.textures[SCENE_TEXTURE_EMISSION],(*info).uv,(*info).uv1,blend,(*info).size,true);
+  emission=ray_mapped_emission(material,texel.rgb)+(*info).override_emission;
+  if (*info).unlit { emission+=color.rgb; }
+ }
+ let albedo=select(color.rgb*(1.-values.metallic*mr.b),vec3(0.),(*info).unlit);
+ let t=VoxelPaint(albedo,emission,(*info).both,(*info).caster,!(*info).unlit);
+ let base=scratch_base(brick_idx,q);
+ route(base,0u,t,normal.x,clip);
+ route(base,1u,t,normal.y,clip);
+ route(base,2u,t,normal.z,clip);
+}
+
+// One thread per triangle in a 64-triangle section chunk. Small triangles
+// (<=16 columns in the dominant plane) voxelize inline; larger triangles
+// append to `large_jobs` for 8x8 workgroup parallelization, falling back
+// inline if the fixed buffer is full.
+const COLUMN_CELLS=VOXEL_BRICK;
+const SMALL_TRI_COLS=16u;
+const MAX_BRICK_COLS=VOXEL_BRICK*VOXEL_BRICK;
+@compute @workgroup_size(VOXEL_TRI_GROUP)
+fn voxelize(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>){
+ let index=id.x+id.y*VOXEL_ROWS;
+ if index>=atomicLoad(&jobs.count) { return; }
+ let job=jobs.pairs[index];
+ let sref_idx=job.x;
+ let brick_idx=job.y&255u;
+ let tri_idx=(job.y>>8u)+lane.x;
+ let sref=sections.items[sref_idx];
+ let section=scene_source[sref.mesh+SCENE_MESH_SECTIONS]+sref.section*SCENE_SECTION_WORDS;
+ if tri_idx>=(scene_source[section+SCENE_SECTION_TRIANGLES]&~SCENE_SECTION_PAIRED) { return; }
+ let first=scene_source[sref.mesh+SCENE_MESH_INDICES]+scene_source[section+SCENE_SECTION_FIRST_INDEX];
+ let tri=scene_triangle_at(first+3u*tri_idx);
+ let brick=bricks[brick_idx];
+ let g=grid.cascades[brick.cascade];
+ let a=(voxel_position(sref,tri.x)-g.origin)/g.cell-vec3<f32>(brick.base);
+ let b=(voxel_position(sref,tri.y)-g.origin)/g.cell-vec3<f32>(brick.base);
+ let c=(voxel_position(sref,tri.z)-g.origin)/g.cell-vec3<f32>(brick.base);
+ let scale=max(abs(a),max(abs(b),abs(c)))+vec3(f32(grid.n));
+ let lo=min(a,min(b,c))-VOXEL_EPS*scale;
+ let hi=max(a,max(b,c))+VOXEL_EPS*scale;
+ if any(hi<vec3(0.)) || any(lo>vec3(f32(VOXEL_BRICK))) { return; }
+ let e1=b-a;
+ let e2=c-a;
+ let n=cross(e1,e2);
+ let m=abs(n);
+ let z=select(select(0u,1u,m.y>m.x),2u,m.z>max(m.x,m.y));
+ if m[z]==0. { return; }
+ let x=(z+1u)%3u;
+ let y=(z+2u)%3u;
+ let max_cell=f32(VOXEL_BRICK-1u);
+ let min_x_f=max(0.,ceil(lo[x]-1.));
+ let max_x_f=min(max_cell,floor(hi[x]));
+ let min_y_f=max(0.,ceil(lo[y]-1.));
+ let max_y_f=min(max_cell,floor(hi[y]));
+ let first_cell=max(0.,floor(lo[z]));
+ let last_cell=min(max_cell,floor(hi[z]));
+ if min_x_f>max_x_f || min_y_f>max_y_f || first_cell>last_cell { return; }
+ let min_x=u32(min_x_f);
+ let max_x=u32(max_x_f);
+ let min_y=u32(min_y_f);
+ let max_y=u32(max_y_f);
+ let nx=max_x-min_x+1u;
+ let cols=nx*(max_y-min_y+1u);
+ let n_err=VOXEL_EPS*(abs(e1.yzx)*abs(e2.zxy)+abs(e1.zxy)*abs(e2.yzx));
+ let obj=sref.object;
+ let mesh=sref.mesh;
+ let normal=select(n,-n,(objects[obj].flags&OBJECT_MIRRORED)!=0u);
+ let plane_half=.5*(m.x+m.y+m.z);
+ var info=TriInfo();
+ if cols<=SMALL_TRI_COLS {
+  for(var col=0u;col<SMALL_TRI_COLS;col++){
+   if col>=cols { break; }
+   var q=vec3(0u);
+   q[x]=min_x+col%nx;
+   q[y]=min_y+col/nx;
+   for(var k=0u;k<COLUMN_CELLS;k++){
+    let h=first_cell+f32(k);
+    if h>last_cell { break; }
+    q[z]=u32(h);
+    voxelize_cell(brick_idx,q,a,b,c,lo,hi,n,m,n_err,normal,plane_half,z,obj,mesh,tri,&info);
+   }
+  }
+  return;
+ }
+ let slot=atomicAdd(&large_jobs.count,1u);
+ if slot<LARGE_JOB_CAPACITY {
+  large_jobs.pairs[slot]=vec2(sref_idx,brick_idx|(tri_idx<<8u));
+  return;
+ }
+ // Overflow fallback: complete the remaining columns inline within hard cap.
+ for(var col=0u;col<MAX_BRICK_COLS;col++){
+  if col>=cols { break; }
+  var q=vec3(0u);
+  q[x]=min_x+col%nx;
+  q[y]=min_y+col/nx;
+  for(var k=0u;k<COLUMN_CELLS;k++){
+   let h=first_cell+f32(k);
+   if h>last_cell { break; }
+   q[z]=u32(h);
+   voxelize_cell(brick_idx,q,a,b,c,lo,hi,n,m,n_err,normal,plane_half,z,obj,mesh,tri,&info);
+  }
+ }
+}
+
+// One 8x8 workgroup per large triangle/brick pair. Lane (0,0) transforms
+// the triangle once into workgroup shared memory; each lane owns one
+// dominant-plane column inside the triangle's clamped 2D footprint.
+var<workgroup> wg_a:vec3<f32>;
+var<workgroup> wg_b:vec3<f32>;
+var<workgroup> wg_c:vec3<f32>;
+var<workgroup> wg_lo:vec3<f32>;
+var<workgroup> wg_hi:vec3<f32>;
+var<workgroup> wg_n:vec3<f32>;
+var<workgroup> wg_m:vec3<f32>;
+var<workgroup> wg_n_err:vec3<f32>;
+var<workgroup> wg_normal:vec3<f32>;
+var<workgroup> wg_tri:vec3<u32>;
+var<workgroup> wg_obj:u32;
+var<workgroup> wg_mesh:u32;
+var<workgroup> wg_brick:u32;
+var<workgroup> wg_z:u32;
+var<workgroup> wg_min_x:u32;
+var<workgroup> wg_max_x:u32;
+var<workgroup> wg_min_y:u32;
+var<workgroup> wg_max_y:u32;
+var<workgroup> wg_first_cell:f32;
+var<workgroup> wg_last_cell:f32;
+var<workgroup> wg_plane_half:f32;
+var<workgroup> wg_skip:u32;
+@compute @workgroup_size(VOXEL_BRICK,VOXEL_BRICK)
+fn voxelize_large(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>){
+ let index=id.x+id.y*VOXEL_ROWS;
+ if lane.x==0u && lane.y==0u {
+  let limit=min(atomicLoad(&large_jobs.count),LARGE_JOB_CAPACITY);
+  if index>=limit {
+   wg_skip=1u;
+  } else {
+   let job=large_jobs.pairs[index];
+   let sref=sections.items[job.x];
+   let brick_idx=job.y&255u;
+   let tri_idx=job.y>>8u;
+   let section=scene_source[sref.mesh+SCENE_MESH_SECTIONS]+sref.section*SCENE_SECTION_WORDS;
+   let first=scene_source[sref.mesh+SCENE_MESH_INDICES]+scene_source[section+SCENE_SECTION_FIRST_INDEX];
+   let tri=scene_triangle_at(first+3u*tri_idx);
+   let brick=bricks[brick_idx];
+   let g=grid.cascades[brick.cascade];
+   let a=(voxel_position(sref,tri.x)-g.origin)/g.cell-vec3<f32>(brick.base);
+   let b=(voxel_position(sref,tri.y)-g.origin)/g.cell-vec3<f32>(brick.base);
+   let c=(voxel_position(sref,tri.z)-g.origin)/g.cell-vec3<f32>(brick.base);
+   let scale=max(abs(a),max(abs(b),abs(c)))+vec3(f32(grid.n));
+   let lo=min(a,min(b,c))-VOXEL_EPS*scale;
+   let hi=max(a,max(b,c))+VOXEL_EPS*scale;
+   let e1=b-a;
+   let e2=c-a;
+   let n=cross(e1,e2);
+   let m=abs(n);
+   let z=select(select(0u,1u,m.y>m.x),2u,m.z>max(m.x,m.y));
+   let x=(z+1u)%3u;
+   let y=(z+2u)%3u;
+   let max_cell=f32(VOXEL_BRICK-1u);
+   let min_x_f=max(0.,ceil(lo[x]-1.));
+   let max_x_f=min(max_cell,floor(hi[x]));
+   let min_y_f=max(0.,ceil(lo[y]-1.));
+   let max_y_f=min(max_cell,floor(hi[y]));
+   let first_cell=max(0.,floor(lo[z]));
+   let last_cell=min(max_cell,floor(hi[z]));
+   wg_skip=select(0u,1u,m[z]==0. || min_x_f>max_x_f || min_y_f>max_y_f || first_cell>last_cell);
+   wg_a=a;
+   wg_b=b;
+   wg_c=c;
+   wg_lo=lo;
+   wg_hi=hi;
+   wg_n=n;
+   wg_m=m;
+   wg_n_err=VOXEL_EPS*(abs(e1.yzx)*abs(e2.zxy)+abs(e1.zxy)*abs(e2.yzx));
+   wg_normal=select(n,-n,(objects[sref.object].flags&OBJECT_MIRRORED)!=0u);
+   wg_tri=tri;
+   wg_obj=sref.object;
+   wg_mesh=sref.mesh;
+   wg_brick=brick_idx;
+   wg_z=z;
+   wg_min_x=u32(min_x_f);
+   wg_max_x=u32(max_x_f);
+   wg_min_y=u32(min_y_f);
+   wg_max_y=u32(max_y_f);
+   wg_first_cell=first_cell;
+   wg_last_cell=last_cell;
+   wg_plane_half=.5*(m.x+m.y+m.z);
+  }
+ }
+ workgroupBarrier();
+ if wg_skip!=0u || lane.x<wg_min_x || lane.x>wg_max_x || lane.y<wg_min_y || lane.y>wg_max_y {
+  return;
+ }
+ let z=wg_z;
+ let x=(z+1u)%3u;
+ let y=(z+2u)%3u;
+ var q=vec3(0u);
+ q[x]=lane.x;
+ q[y]=lane.y;
+ var info=TriInfo();
+ for(var k=0u;k<COLUMN_CELLS;k++){
+  let h=wg_first_cell+f32(k);
+  if h>wg_last_cell { break; }
+  q[z]=u32(h);
+  voxelize_cell(wg_brick,q,wg_a,wg_b,wg_c,wg_lo,wg_hi,wg_n,wg_m,wg_n_err,wg_normal,wg_plane_half,z,wg_obj,wg_mesh,wg_tri,&info);
+ }
+}
+"#
+
+// stages/dynamic_gi/voxel/resolve.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_RESOLVE: str = r#"// A lane owns a whole cell, including its two packed caster words.
+// Empty cells overwrite old contents too, so removals need no inverse.
+@group(0) @binding(5) var<storage,read_write> surfaces:array<VoxelSurface>;
+@group(0) @binding(3) var<storage,read_write> counts:array<atomic<u32>>;
+@group(0) @binding(8) var<storage,read_write> occupied:array<u32>;
+@group(0) @binding(9) var<storage,read_write> dispatches:VoxelDispatches;
+fn take(i:u32)->f32 {
+ let lo=atomicExchange(&sums[i],0u);
+ let hi=atomicExchange(&sums[i+1u],0u);
+ return f32(hi)*4294967296.+f32(lo);
+}
+fn coverage(w:f32)->f32 {
+ return select(0.,clamp(w/AREA_UNITS,1./255.,1.),w>0.);
+}
+fn clear_jobs(){
+ atomicStore(&jobs.count,0u);
+ atomicStore(&large_jobs.count,0u);
+ dispatches.tri_x=0u;
+ dispatches.tri_y=0u;
+ dispatches.tri_z=0u;
+ dispatches.large_x=0u;
+ dispatches.large_y=0u;
+ dispatches.large_z=0u;
+}
+// Reset job counters between section batches without clearing brick counts.
+@compute @workgroup_size(1)
+fn reset_section_jobs(){
+ clear_jobs();
+}
+// Build the 2D-flattened indirect dispatch for triangle-parallel chunks.
+@compute @workgroup_size(1)
+fn prepare_tri_dispatch(){
+ let count=atomicLoad(&jobs.count);
+ if count==0u {
+  dispatches.tri_x=0u;
+  dispatches.tri_y=0u;
+  dispatches.tri_z=0u;
+ }else{
+  dispatches.tri_x=min(count,VOXEL_ROWS);
+  dispatches.tri_y=(count+VOXEL_ROWS-1u)/VOXEL_ROWS;
+  dispatches.tri_z=1u;
+ }
+}
+// Build the 2D-flattened indirect dispatch for large-triangle 8x8 workgroups.
+@compute @workgroup_size(1)
+fn prepare_large_dispatch(){
+ let count=min(atomicLoad(&large_jobs.count),LARGE_JOB_CAPACITY);
+ if count==0u {
+  dispatches.large_x=0u;
+  dispatches.large_y=0u;
+  dispatches.large_z=0u;
+ }else{
+  dispatches.large_x=min(count,VOXEL_ROWS);
+  dispatches.large_y=(count+VOXEL_ROWS-1u)/VOXEL_ROWS;
+  dispatches.large_z=1u;
+ }
+}
+// Reset intersection dispatch before resolve. The low 12 bits count up
+// to 512 x 6 faces per brick. The upper bits count occupied cells.
+@compute @workgroup_size(1)
+fn reset_jobs(@builtin(workgroup_id) id:vec3<u32>){
+ if id.y==0u { clear_jobs(); }
+ let b=bricks[id.y];
+ atomicStore(&counts[brick_index(grid,b.cascade,b.base)],0u);
+}
+@compute @workgroup_size(VOXEL_BRICK,VOXEL_BRICK)
+fn resolve(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>){
+ let brick=bricks[id.y];
+ let q=vec3(lane.xy,id.x);
+ let base=scratch_base(id.y,q);
+ var cell:VoxelSurface;
+ var mask=0u;
+ for(var f=0u;f<VOXEL_FACES;f++){
+  let i=base+f*VOXEL_SUM_WORDS;
+  let w=take(i);
+  let caster_lo=atomicExchange(&sums[i+2u],0u);
+  let caster_hi=atomicExchange(&sums[i+3u],0u);
+  let lit=(caster_hi&0x80000000u)!=0u;
+  let caster_sum=f32(caster_hi&0x7fffffffu)*4294967296.+f32(caster_lo);
+  let caster=u32(round(coverage(caster_sum)*255.));
+  cell.caster[f/4u]|=caster<<((f%4u)*8u);
+  if lit { cell.caster[1u]|=1u<<(16u+f); }
+  if w==0. { continue; }
+  mask|=1u<<f;
+  let a=vec3(take(i+4u),take(i+6u),take(i+8u))/(255.*w);
+  // A luminous overlay on a dark backing retains its projected area.
+  // Average overlapping emitters once their own coverage saturates.
+  let emitting=take(i+16u);
+  let area=max(min(w,AREA_UNITS),emitting);
+  let e=vec3(take(i+10u),take(i+12u),take(i+14u))/(256.*area);
+  cell.albedo_opacity[f]=pack4x8unorm(vec4(a,coverage(w)));
+  // Keep depth order when a coarser grid merges a whole intervening
+  // sheet with a light. Coincident or overlapping layers still share area.
+  let source=bitcast<f32>(atomicExchange(&sums[i+18u],0u));
+  let occluder=1.-bitcast<f32>(atomicExchange(&sums[i+19u],0u));
+  let blocked=select(0.,saturate((w-emitting)/AREA_UNITS),source+VOXEL_EPS<occluder);
+  cell.emission[f]=voxel_pack_hdr(e*(1.-blocked));
+ }
+ let index=voxel_index(grid,brick.cascade,brick.base+q);
+ surfaces[index]=cell;
+ if mask!=0u {
+  let key=brick_index(grid,brick.cascade,brick.base);
+  let offset=atomicAdd(&counts[key],4096u+countOneBits(mask))&4095u;
+  let start=2u+face_start(grid,key)+offset;
+  for(var i=0u;i<VOXEL_FACES;i++){
+   if mask==0u {break;}
+   let f=firstTrailingBit(mask);
+   occupied[start+i]=pack_face(q+vec3(f*grid.n,0u,0u));
+   mask&=mask-1u;
+  }
+ }
+}
+"#
+
+// stages/dynamic_gi/voxel/filter.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_FILTER: str = r#"// Crassin et al. 2011, Interactive Indirect Illumination Using Voxel
+// Cone Tracing, directional pre-integration. Signed-axis layout after
+// Wicked Engine 4323a33 (MIT), WickedEngine/shaders/vxgi_temporalCS.hlsl.
+@group(0) @binding(0) var<uniform> grid:VoxelGiUniform;
+@group(0) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
+@group(0) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
+@group(0) @binding(3) var input_mip:texture_3d<f32>;
+@group(0) @binding(7) var<storage,read> direct_torus:array<vec2<u32>>;
+
+const VOXEL_MIP_WIDTH=4u;
+// One thread per voxel cell writes structural opacity for all six faces,
+// clearing empty texels and skipping unused emission loads.
+@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
+fn publish(@builtin(global_invocation_id) p:vec3<u32>){
+ let c=p.y/grid.n;
+ let idx=voxel_index(grid,c,vec3(p.x,p.y%grid.n,p.z));
+ for(var f=0u;f<VOXEL_FACES;f++){
+  let a=f32(surfaces[idx].albedo_opacity[f]>>24u)*(1./255.);
+  textureStore(output_mip,vec3(p.x+f*grid.n,p.y,p.z),vec4(0.,0.,0.,a));
+ }
+}
+// Publish toroidal direct-lit radiance into logical 3D texture coordinates.
+// Empty faces write zero directly, superseding a separate clear pass.
+@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
+fn publish_direct(@builtin(global_invocation_id) p:vec3<u32>){
+ let c=p.y/grid.n;
+ let idx=voxel_index(grid,c,vec3(p.x,p.y%grid.n,p.z));
+ let base=idx*VOXEL_FACES;
+ for(var f=0u;f<VOXEL_FACES;f++){
+  let dst=vec3(p.x+f*grid.n,p.y,p.z);
+  if (surfaces[idx].albedo_opacity[f]>>24u)==0u {
+   textureStore(output_mip,dst,vec4(0.));
+   continue;
+  }
+  let packed=direct_torus[base+f];
+  textureStore(output_mip,dst,vec4(unpack2x16float(packed.x),unpack2x16float(packed.y)));
+ }
+}
+@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
+fn reduce(@builtin(global_invocation_id) p:vec3<u32>){
+ if any(p>=textureDimensions(output_mip)){return;}
+ let f=p.x/textureDimensions(output_mip).z;
+ let axis=f/2u;
+ // The positive face looks toward decreasing coordinates.
+ var sum=vec4(0.);
+ const LANES=4u;
+ for(var lane=0u;lane<LANES;lane++){
+  var q=2u*p;
+  q[(axis+1u)%3u]+=lane%2u;
+  q[(axis+2u)%3u]+=lane/2u;
+  var r=q;
+  q[axis]+=1u-f%2u;
+  r[axis]+=f%2u;
+  sum+=voxel_over(textureLoad(input_mip,q,0),textureLoad(input_mip,r,0));
+ }
+ textureStore(output_mip,p,sum*.25);
+}
+
+// The next mip stores eight exact occupancy bits for its eight mip-3
+// macro-cells. Union all signs here so each ray needs just one load.
+// Even the smallest base alpha (1/255) survives three /4 reductions.
+@compute @workgroup_size(VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH,VOXEL_MIP_WIDTH)
+fn macro_mask(@builtin(global_invocation_id) p:vec3<u32>){
+ let dims=textureDimensions(output_mip);
+ if any(p>=vec3(dims.z,dims.y,dims.z)) {return;}
+ var bits=0u;
+ const CHILDREN=8u;
+ for(var i=0u;i<CHILDREN;i++){
+  let child=p*2u+(vec3(i,i>>1u,i>>2u)&vec3(1u));
+  for(var f=0u;f<VOXEL_FACES;f++){
+   if textureLoad(input_mip,child+vec3(2u*dims.z*f,0u,0u),0).a>0.{
+    bits|=1u<<i;
+    break;
+   }
+  }
+ }
+ textureStore(output_mip,p,vec4(0.,0.,0.,f32(bits)));
+}
+
+// The surface torus can scroll relative to every logical atlas texel.
+// Rebuild logical indices after structural changes.
+struct ActiveFaces { cells:atomic<u32>, pad:u32, faces:array<u32> }
+struct RelightBrick { base:vec3<u32>, cascade:u32 }
+@group(0) @binding(4) var<storage,read_write> active_faces:ActiveFaces;
+@group(0) @binding(5) var<storage,read_write> args:array<atomic<u32>,3>;
+@group(0) @binding(6) var<storage,read> counts:array<u32>;
+@group(0) @binding(8) var<storage,read> relight_bricks:array<RelightBrick>;
+var<workgroup> first_group:u32;
+// Each occupied brick emits at most 3072 / 64 = 48 descriptors.
+// At most 48^3 * 4 * 6 / 64 = 41472 groups on either backend.
+@compute @workgroup_size(GI_FACE_GROUP)
+fn compact(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let p=id*VOXEL_BRICK;
+ let key=brick_index(grid,p.y/grid.n,p%vec3(grid.n));
+ let total=counts[key];
+ let count=total&4095u;
+ let groups=(count+GI_FACE_GROUP-1u)/GI_FACE_GROUP;
+ if lane==0u && groups!=0u {
+  atomicAdd(&active_faces.cells,total>>12u);
+  first_group=atomicAdd(&args[0],groups);
+  if first_group==0u {
+   atomicStore(&args[1],1u);
+   atomicStore(&args[2],1u);
+  }
+ }
+ workgroupBarrier();
+ if lane>=groups {return;}
+ let index=2u*(first_group+lane);
+ let offset=lane*GI_FACE_GROUP;
+ let length=min(GI_FACE_GROUP,count-offset);
+ active_faces.faces[index]=pack_face(p);
+ active_faces.faces[index+1u]=(face_start(grid,key)+offset)|(length<<24u);
+}
+// Compact only bricks scheduled for incremental direct relighting.
+@compute @workgroup_size(GI_FACE_GROUP)
+fn compact_relight(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let brick=relight_bricks[id.x];
+ let p=vec3(brick.base.x,brick.base.y+brick.cascade*grid.n,brick.base.z);
+ let key=brick_index(grid,brick.cascade,brick.base);
+ let total=counts[key];
+ let count=total&4095u;
+ let groups=(count+GI_FACE_GROUP-1u)/GI_FACE_GROUP;
+ if lane==0u && groups!=0u {
+  first_group=atomicAdd(&args[0],groups);
+  if first_group==0u {
+   atomicStore(&args[1],1u);
+   atomicStore(&args[2],1u);
+  }
+ }
+ workgroupBarrier();
+ if lane>=groups {return;}
+ let index=2u*(first_group+lane);
+ let offset=lane*GI_FACE_GROUP;
+ let length=min(GI_FACE_GROUP,count-offset);
+ active_faces.faces[index]=pack_face(p);
+ active_faces.faces[index+1u]=(face_start(grid,key)+offset)|(length<<24u);
+}
+"#
+
+// stages/dynamic_gi/voxel/material.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_MATERIAL: str = r#"// Both lighting passes evaluate the same decal-modified diffuse reflectance.
+// Keep the structural surface intact so decals never invalidate geometry.
+struct VoxelMaterial {
+ geometry:vec3<f32>,
+ normal:vec3<f32>,
+ rho:vec3<f32>,
+ dx:vec3<f32>,
+ dy:vec3<f32>,
+ list:ClusterRange,
+}
+fn voxel_material(p:vec3<f32>,f:u32,cell:f32,albedo:vec3<f32>,lit:bool)->VoxelMaterial {
+ let axis=f/2u;
+ var n=vec3(0.);
+ n[axis]=select(1.,-1.,f%2u!=0u);
+ var dx=vec3(0.);
+ dx[(axis+1u)%3u]=cell;
+ let dy=cross(n,dx);
+ let list=cluster_volume_range(p);
+ if !lit { return VoxelMaterial(n,n,vec3(0.),dx,dy,list); }
+ let m=decal_surface(DecalSurface(albedo,n,1.,0.),list,p,n,dx,dy);
+ return VoxelMaterial(n,m.normal,saturate(m.base*(1.-m.metallic)),dx,dy,list);
+}
+
+struct ActiveFaces { cells:u32, pad:u32, faces:array<u32> }
+@group(1) @binding(4) var<storage,read> active_faces:ActiveFaces;
+// Descriptors point at brick-local lists. The final group of a brick
+// can be short. A sentinel rejects its inactive lanes before any loads
+// from the field. Packed components cannot carry (max x=287, y=191).
+fn face_position(i:u32)->vec3<u32>{
+ let group=2u*(i/GI_FACE_GROUP);
+ let lane=i%GI_FACE_GROUP;
+ let span=active_faces.faces[group+1u];
+ if lane>=span>>24u { return vec3(0xffffffffu); }
+ let word=active_faces.faces[group]+active_faces.faces[(span&0xffffffu)+lane];
+ return vec3(word&1023u,(word>>10u)&255u,word>>18u);
+}
+"#
+
+// stages/dynamic_gi/voxel/direct.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_DIRECT: str = r#"// Structural visibility. Bias the walk one cell along the emitting face's
+// geometric normal (and maintain one-cell clearance on coarser handovers) so
+// grazing rays never self-shadow on adjacent voxels of the same surface.
+// Local segments stop before testing the light's own destination cell so
+// ceiling- or wall-mounted lights never self-occlude on their backing surface.
+@group(1) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
+@group(1) @binding(2) var<storage,read_write> direct_torus:array<vec2<u32>>;
+@group(1) @binding(3) var structural:texture_3d<f32>;
+@group(1) @binding(5) var<storage,read> descriptors:ActiveFaces;
+
+fn direct_face_position(i:u32)->vec3<u32>{
+ let group=2u*(i/GI_FACE_GROUP);
+ let lane=i%GI_FACE_GROUP;
+ let span=descriptors.faces[group+1u];
+ if lane>=span>>24u { return vec3(0xffffffffu); }
+ let word=descriptors.faces[group]+active_faces.faces[(span&0xffffffu)+lane];
+ return vec3(word&1023u,(word>>10u)&255u,word>>18u);
+}
+fn store_direct(g:VoxelGiUniform,c:u32,cell:vec3<u32>,f:u32,rgb:vec3<f32>,alpha:f32){
+ let out=min(vec3(65504.),rgb);
+ let idx=voxel_index(g,c,cell)*VOXEL_FACES+f;
+ direct_torus[idx]=vec2(pack2x16float(out.rg),pack2x16float(vec2(out.b,alpha)));
+}
+
+// At most three crossings per cell of the largest side, plus handovers.
+const VISITS=VOXEL_CASCADES*(3u*48u+1u);
+const SKY_RAYS=4u;
+// Reserve full-length walks for sky and every sun, plus sixteen
+// diagonal local segments. Shorter segments share the remaining steps.
+const DIRECT_VISIBILITY_BUDGET:u32=VISITS*(SKY_RAYS+FRAME_DIRECTIONAL_LIGHTS+16u);
+fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
+ let g=frame.dynamic_gi;
+ let n=i32(g.n);
+ let use_macro=g.count>3u;
+ var c=cascade;
+ let step=vec3<i32>(sign(d));
+ let inv=1./max(abs(d),vec3(1e-20));
+ let origin=receiver+geometry*g.cascades[cascade].cell;
+ var pos=origin;
+ var origin_dist=0.;
+ var distance=0.;
+ var visible=1.;
+ var q=vec3(0);
+ var at=vec3(0.);
+ var stride=vec3(0.);
+ var checked_block=vec3(-1);
+ var enter=true;
+ for(var i=0u;i<VISITS;i++){
+  if *budget==0u { return 0.; }
+  *budget-=1u;
+  let grid=g.cascades[c];
+  if enter {
+   let lift=max(0.,grid.cell-dot(pos-receiver,geometry));
+   pos+=geometry*lift;
+   at=(pos-grid.origin)/grid.cell;
+   q=vec3<i32>(select(floor(at),ceil(at)-1.,d<vec3(0.)));
+   stride=select(vec3(1e30),inv*grid.cell,step!=vec3(0));
+   origin_dist=distance;
+   checked_block=vec3(-1);
+   enter=false;
+  }
+  if any(q<vec3(0)) || any(q>=vec3(n)) {
+   c++;
+   if c>=g.count { return visible; }
+   pos=origin+d*distance;
+   enter=true;
+   continue;
+  }
+  let edge=q+max(step,vec3(0));
+  let next=select(vec3(1e30),vec3(origin_dist)+abs(vec3<f32>(edge)-at)*stride,step!=vec3(0));
+  let step_end=min(next.x,min(next.y,next.z));
+  if step_end>=limit { return visible; }
+  if use_macro {
+   let block=(q+vec3(0,n*i32(c),0))>>vec3(2u);
+   if any(checked_block!=block) {
+    checked_block=block;
+    let bits=u32(textureLoad(structural,block>>vec3(2u),i32(VOXEL_LAST_MIP+1u)).a);
+    let low=vec3<u32>(block>>vec3(1u))&vec3(1u);
+    let bit=low.x+2u*low.y+4u*low.z;
+    if (bits&(1u<<bit))==0u {
+     let b=vec3(origin_dist)+abs(vec3<f32>(edge+step)-at)*stride;
+     let h=vec3(origin_dist)+abs(vec3<f32>(edge+2*step)-at)*stride;
+     let last=vec3(origin_dist)+abs(vec3<f32>(edge+3*step)-at)*stride;
+     let lane=q&vec3(3);
+     let left=select(lane,vec3(3)-lane,step>vec3(0));
+     let exit=select(select(next,b,left>vec3(0)),select(h,last,left>vec3(2)),left>vec3(1));
+     let travel=select(vec3(1e30),exit,step!=vec3(0));
+     distance=min(travel.x,min(travel.y,travel.z));
+     if distance>=limit { return visible; }
+     let t=vec3(distance);
+     let count=vec3<i32>(next<=t)+vec3<i32>(b<=t)+vec3<i32>(h<=t)+vec3<i32>(last<=t);
+     q+=step*count;
+     continue;
+    }
+   }
+  }
+  let surface=surfaces[voxel_index(g,c,vec3<u32>(q))];
+  var opacity=0.;
+  const AXES=3u;
+  for(var j=0u;j<AXES;j++){
+   if step[j]==0 || next[j]>=limit { continue; }
+   let face=2u*j;
+   var alpha=max(surface.albedo_opacity[face],surface.albedo_opacity[face+1u])>>24u;
+   if sun { alpha=(surface.caster[face/4u]>>((face%4u)*8u))&255u; }
+   opacity=max(opacity,f32(alpha)/255.);
+  }
+  visible*=1.-opacity;
+  if visible<=0. { return 0.; }
+  distance=step_end;
+  let cross_axis=next<=vec3(distance);
+  q+=select(vec3(0),step,cross_axis);
+ }
+ return 0.;
+}
+fn sky_escape(c:u32,p:vec3<f32>,m:VoxelMaterial,budget:ptr<function,u32>)->f32 {
+ let g=frame.dynamic_gi;
+ if g.count>3u {
+  let cost=g.cones*g.steps;
+  *budget-=min(*budget,cost);
+  return 1.-saturate(voxel_diffuse(structural,linear_sampler,g,p,m.normal,m.geometry).a);
+ }
+ let basis=voxel_basis(m.normal);
+ var sum=0.;
+ for(var i=0u;i<SKY_RAYS;i++){
+  sum+=structural_visibility(c,p,m.geometry,normalize(basis*VOXEL_FOUR[i]),1e30,false,budget);
+ }
+ return .25*sum;
+}
+@compute @workgroup_size(GI_FACE_GROUP)
+fn direct(@builtin(global_invocation_id) lane:vec3<u32>){
+ let id=direct_face_position(lane.x);
+ if id.x==0xffffffffu { return; }
+ let g=frame.dynamic_gi;
+ let f=id.x/g.n;
+ let c=id.y/g.n;
+ let cell=id%vec3(g.n);
+ let grid=g.cascades[c];
+ let s=surfaces[voxel_index(g,c,cell)];
+ let a=unpack4x8unorm(s.albedo_opacity[f]);
+ let emission=voxel_hdr(s.emission[f]);
+ let p=grid.origin+(vec3<f32>(cell)+.5)*grid.cell;
+ let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
+ let material=voxel_material(p,f,grid.cell,a.rgb,lit);
+ if !any(material.rho>vec3(0.)) {
+  store_direct(g,c,cell,f,emission*a.a,a.a);
+  return;
+ }
+ let list=material.list;
+ let normal=material.normal;
+ let field=grid_sample(p,material.geometry);
+ let sky_gate=1.-field.a;
+ let sun_gate=grid_sun(field);
+ var budget=DIRECT_VISIBILITY_BUDGET;
+ var light=gi_ambient(normal,1.)*sky_gate;
+ if any(light>vec3(0.)) { light*=sky_escape(c,p,material,&budget); }
+ const INV_PI=1./3.14159265359;
+ if sun_gate>0. {
+  for(var i=0u;i<FRAME_DIRECTIONAL_LIGHTS;i++){
+   let l=frame.directional_lights[i];
+   if l.illuminance<=0. { continue; }
+   let d=normalize(l.direction_to_light);
+   let cosine=dot(d,normal);
+   if cosine<=0. || dot(d,material.geometry)<=0. {continue;}
+   var v=sun_gate;
+   if (l.flags&DIRECTIONAL_LIGHT_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
+    v*=shadow_opacity_visibility(structural_visibility(c,p,material.geometry,d,1e30,true,&budget),l.shadow_opacity);
+   }
+   light+=l.color*(l.illuminance*INV_PI*cosine*v);
+  }
+ }
+ for(var i=0u;i<CLUSTER_MOST_ITEMS;i++){
+  if i>=list.lights {break;}
+  let l=lights[cluster_item(list.first+i)];
+  if (l.flags&LIGHT_EMITS_INTO_GI)==0u { continue; }
+  let reach=light_reach(l,p,normal,normal,false,0.);
+  if reach.attenuation<=0. {continue;}
+  let delta=l.position-p;
+  var factor=max(0.,dot(normal,reach.direction))*INV_PI;
+  if reach.rect {
+   let form=rect_light_form(delta,l.half_width,light_rect_half_height(l));
+   factor=ltc_horizon_clip(form,dot(normal,form));
+  }
+  if factor<=0. || (!reach.rect && dot(delta,material.geometry)<=0.) { continue; }
+  if (l.flags&LIGHT_CASTS_SHADOW)!=0u && l.shadow_opacity>SHADOW_OPACITY_CUTOFF {
+   let start=p+material.geometry*grid.cell;
+   let clearance=max(0.,grid.cell-dot(delta,material.geometry));
+   let to_light=(l.position+material.geometry*clearance)-start;
+   let seg_len=length(to_light);
+   if seg_len>1e-5 {
+    factor*=shadow_opacity_visibility(structural_visibility(c,p,material.geometry,to_light/seg_len,seg_len,false,&budget),l.shadow_opacity);
+   }
+  }
+  light+=factor*l.color*reach.attenuation*light_cookie(l,p,material.dx,material.dy);
+ }
+ let result=emission+light*material.rho;
+ store_direct(g,c,cell,f,result*a.a,a.a);
+}
+"#
+
+// stages/dynamic_gi/voxel/propagate.wgsl
+priv const STAGE_DYNAMIC_GI_VOXEL_PROPAGATE: str = r#"// One Jacobi step. D is immutable, including its directional mips.
+// No sky term here: it entered D in the direct pass.
+@group(1) @binding(1) var<storage,read> surfaces:array<VoxelSurface>;
+@group(1) @binding(2) var output_mip:texture_storage_3d<rgba16float,write>;
+@group(1) @binding(3) var direct_light:texture_3d<f32>;
+@compute @workgroup_size(GI_FACE_GROUP)
+fn propagate(@builtin(global_invocation_id) lane:vec3<u32>){
+ let id=face_position(lane.x);
+ if id.x==0xffffffffu { return; }
+ let value=textureLoad(direct_light,id,0);
+
+ let g=frame.dynamic_gi;
+ let c=id.y/g.n;
+ let f=id.x/g.n;
+ let q=id%vec3(g.n);
+ let grid=g.cascades[c];
+ let p=grid.origin+(vec3<f32>(q)+.5)*grid.cell;
+ let s=surfaces[voxel_index(g,c,q)];
+ let albedo=unpack4x8unorm(s.albedo_opacity[f]).rgb;
+ let lit=(s.caster[1u]&(1u<<(16u+f)))!=0u;
+ let m=voxel_material(p,f,grid.cell,albedo,lit);
+ if !any(m.rho>vec3(0.)) {
+  textureStore(output_mip,id,value);
+  return;
+ }
+ let reflected=voxel_diffuse(direct_light,linear_sampler,g,p,m.normal,m.geometry);
+ textureStore(output_mip,id,vec4(min(vec3(65504.),value.rgb+value.a*m.rho*reflected.rgb),value.a));
+}
+"#

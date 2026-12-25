@@ -11,6 +11,7 @@ typedef uint64_t SglHandle;
 // limit 0 maxTextureDimension2D, 1 maxBufferSize, 2 maxStorageBufferBindingSize
 // 3 adapter-specific texture format features enabled (native only),
 // 4 maxStorageTexturesPerShaderStage, 5 float32-filterable enabled.
+// 15 maxColorAttachmentBytesPerSample.
 uint64_t sgl_limit(SglHandle device, uint32_t which);
 SglHandle sgl_buffer(SglHandle device, uint64_t size, uint32_t usage); // WebGPU usage flags
 void sgl_write(SglHandle queue, SglHandle buffer, const uint8_t *bytes, size_t length);

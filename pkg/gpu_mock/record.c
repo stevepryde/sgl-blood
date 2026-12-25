@@ -57,7 +57,7 @@ static _Thread_local struct {
     uint64_t groups[64];
     Resource objects[1024];
     uint32_t created, released, uploads, passes;
-    uint64_t max_buffer, limits[15];
+    uint64_t max_buffer, limits[16];
     uint32_t override_limits, fail_at;
     uint32_t offsets[64], offset_count;
     uint8_t validation[4096];
@@ -117,10 +117,10 @@ void sgl_retain(uint32_t kind, uint64_t id) {
 }
 void sgl_retain_view(uint64_t id) { ++live(id, 3)->refs; }
 uint64_t sgl_limit(uint64_t device, uint32_t which) {
-    if (which >= 15) return 0;
+    if (which >= 16) return 0;
     if (logbook.override_limits & (1u << which)) return logbook.limits[which];
     if (which >= 6) {
-        static const uint32_t defaults[] = {16,4,65535,0,0,0,0,2048,256};
+        static const uint32_t defaults[] = {16,4,65535,0,0,0,0,2048,256,64};
         return defaults[which-6];
     }
     if (which == 4) return 8;
@@ -397,7 +397,7 @@ void sgl_copy_texture(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, 
 }
 
 void record_limit(uint32_t which, uint64_t value) {
-    assert(which < 15);
+    assert(which < 16);
     logbook.limits[which] = value;
     logbook.override_limits |= 1u << which;
 }

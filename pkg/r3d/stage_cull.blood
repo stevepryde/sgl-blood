@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct CullStage {
+    priv programs: StagePrograms = StagePrograms {}, priv owned: Handles = Handles {},
+    priv size: [u32;2] = [0;2], priv mips: Vec<u64> = [], priv counts: Vec<u64> = [],
+    pyramid: u64 = 0, levels: u32 = 0, priv valid: bool = false
+}
+pub fn CullStage.new() -> CullStage { CullStage {} }
+fn CullStage.resize(mut s: CullStage, gpu: UploadContext, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
+    if size == s.size { return }
+    let owned = Handles {}
+    errdefer owned.release()
+    let w = 1u32 << (stage_levels(size[0])-1)
+    let h = 1u32 << (stage_levels(size[1])-1)
+    let levels = stage_levels(std.num.max(w,h))
+    if levels > 12 { levels = 6 }
+    let tex = owned.image(gpu,w,h,1,levels,10,12)?
+    let pyramid = owned.sampled(tex,1,1,levels,0)?
+    let mips = Vec.new<u64>()
+    let counts = Vec.new<u64>()
+    for i in 0..((levels.to_u64()+3)/4)*4 {
+        if i < levels.to_u64() { mips.push(owned.stage_view(tex,1,1,i.to_u32(),1)?) }
+        else { mips.push(owned.stage_image(gpu,[1,1],1,10)?) }
+        if i%4 == 0 {
+            let data = Vec.new<u8>()
+            data.push_u32_le(if i == 0 { levels } else { std.num.min(4u32,levels-i.to_u32()) })
+            counts.push(owned.buffer(gpu,data,64)?)
+        }
+    }
+    s.programs.forget()
+    s.owned.release()
+    s.owned = move owned
+    s.size = size
+    s.pyramid = pyramid
+    s.levels = levels
+    s.mips = move mips
+    s.counts = move counts
+    s.valid = false
+}
+// Portable SPD path with four distinct output views per dispatch.
+pub fn CullStage.build_depth(mut s: CullStage, scene: Scene, encoder: u64, depth: ViewTarget) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.resize(scene.gpu,depth.size)?
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let size = [1u32 << stage_levels(depth.size[0]),1u32 << stage_levels(depth.size[1])]
+    for i in 0..s.counts.len() {
+        let bindings = Vec.new<StageBinding>()
+        let base = 4*i
+        if i == 0 {
+            bindings.push(input_binding(0,11,depth.view_id))
+            bindings.push(input_binding(7,9,scene.samplers.nearest))
+        } else { bindings.push(input_binding(9,10,s.mips[base-1])) }
+        bindings.push(input_binding(8,1,s.counts[i]))
+        for j in 0..4 { bindings.push(output_binding(if i == 0 {1+j.to_u32()} else {10+j.to_u32()},13,10,s.mips[base+j])) }
+        s.programs.run(scene.gpu.device,pass,.DepthPyramid,if i == 0 {"downsample_depth_first_four"} else {"downsample_depth_next_four"},bindings,view_grid(size,64))?
+        for j in 0..2 { size[j] = std.num.max(1u32,size[j]/16) }
+    }
+    s.valid = true
+}
+pub fn CullStage.encode(mut s: CullStage, scene: Scene, encoder: u64, list: GpuDrawList, occlusion: CullOcclusion,
+    phase: DrawPhase, outlines: bool) needs { sgl.gpu.Driver } fails { SceneError } {
+    let late = phase == .Late
+    if late && !list.late { fail .InvalidFrame }
+    let gpu = scene.gpu
+    if s.pyramid == 0 { s.resize(gpu,[1,1])? }
+    let params = occlusion.clone()
+    if !s.valid { params.flags = 0; params.levels = 0 } else { params.levels = s.levels }
+    let temp = Handles {}
+    defer temp.release()
+    let uniform = temp.buffer(gpu,params.pack_bytes(),64)?
+    let b = list.bindings()
+    let c = scene.instances.candidates
+    if !late { list.encode_reset(encoder) }
+    let passes = ComputeGroups.new(encoder,0)
+    defer passes.finish()
+    let pass = passes.group(0,0)?
+    let grid = list.instance_workgroups()
+    if grid[0] != 0 {
+        let shared = [input_binding(0,1,b.uniform),input_binding(1,2,c.records.buffer),input_binding(3,2,scene.instances.objects.records.buffer),
+            input_binding(4,2,c.sets.buffer),input_binding(5,8,b.lists),input_binding(6,2,scene.models.geometry.source.mirror.buffer),input_binding(10,10,s.pyramid),input_binding(11,1,uniform)]
+        let instances = shared.to_vec()
+        instances.push(input_binding(2,2,c.chains.buffer))
+        let options = KernelOptions {constants:if outlines {"cull_material_outlines=1\n"} else {""}}
+        s.programs.bind(gpu.device,pass,.Cull,if late {"cull_instances_late"} else {"cull_instances"},instances,options)?
+        if late { sgl.gpu.Driver.dispatch_indirect(pass,b.dispatch,DISPATCH_LATE_INSTANCES.to_u64()*4) }
+        else { sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1) }
+        s.programs.run(gpu.device,pass,.Cull,if late {"cull_finalize_late"} else {"cull_finalize"},
+            [input_binding(0,1,b.uniform),input_binding(5,8,b.lists),input_binding(9,8,b.dispatch)],[1,1])?
+        let sections = shared.to_vec()
+        sections.push(input_binding(7,8,if late {b.late_regions} else {b.regions}))
+        sections.push(input_binding(8,8,b.draws))
+        s.programs.bind(gpu.device,pass,.Cull,if late {"cull_sections_late"} else {"cull_sections"},sections,options)?
+        let offset = if late { DISPATCH_LATE_SECTIONS } else { DISPATCH_EARLY_SECTIONS }
+        sgl.gpu.Driver.dispatch_indirect(pass,b.dispatch,offset.to_u64()*4)
+    }
+    for run in list.scatter {
+        if late && !run.late { continue }
+        s.programs.bind(gpu.device,pass,.ScatterCull,"scatter_cull",[input_binding(0,1,b.uniform),input_binding(1,2,run.parameters()),input_binding(2,2,run.chain()),
+            input_binding(3,2,run.placements),input_binding(5,8,run.arguments()),input_binding(7,8,run.instances()),input_binding(10,10,s.pyramid),input_binding(11,1,uniform)],
+            KernelOptions {constants:if late {"late=1\n"} else {""}})?
+        sgl.gpu.Driver.dispatch(pass,run.groups[0],run.groups[1],1)
+    }
+}
+pub fn CullStage.settle(mut s: CullStage, finished: bool) needs { sgl.gpu.Driver } {
+    if !finished { s.valid = false; s.programs.forget() }
+}
+pub fn CullStage.release(mut s: CullStage) needs { sgl.gpu.Driver } { s.programs.release(); s.owned.release(); s = CullStage {} }

@@ -58,6 +58,7 @@ uint64_t sgl_limit(SglHandle device, uint32_t which) {
     case 8: return limits.maxComputeWorkgroupsPerDimension;
     case 13: return limits.maxTextureDimension3D;
     case 14: return limits.maxTextureArrayLayers;
+    case 15: return limits.maxColorAttachmentBytesPerSample;
     case 0: return limits.maxTextureDimension2D;
     case 1: return limits.maxBufferSize;
     case 2: return limits.maxStorageBufferBindingSize;
