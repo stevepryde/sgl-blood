@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn shifted_point(v: math.Vec3, by: math.Vec3) -> math.Vec3 fails { SceneError } {
+    let next = v.sub(by)
+    if !next.is_finite() { fail .InvalidOrigin }
+    next
+}
+fn FogVolume.fits(v: FogVolume, center: math.Vec3) -> bool {
+    let half = v.size.scale(0.5)
+    valid_box(SpecularProbeBox {min:center.sub(half),max:center.add(half)}) &&
+        v.rotation.normalize_or_identity().conjugate().mul_vec3(center).is_finite()
+}
+fn shift_grid(mut grid: LightGrid, by: math.Vec3, apply: bool) fails { SceneError } {
+    let g = grid
+    g.origin = shifted_point(g.origin,by)?
+    let size = math.Vec3.new(g.cells[0].to_f32(),g.cells[1].to_f32(),g.cells[2].to_f32())
+    if !valid_box(SpecularProbeBox {min:g.origin,max:g.origin.add(size.mul(g.cell_size))}) || !g.valid() { fail .InvalidOrigin }
+    if apply { grid = g }
+}
+fn shift_probe(mut p: ProbeEntry, by: math.Vec3, apply: bool) -> [math.Vec3;2] fails { SceneError } {
+    let d = p.desc.clone()
+    d.center = shifted_point(d.center,by)?
+    d.world_to_local = d.world_to_local.mul(math.Mat4.from_translation(by))
+    if !d.world_to_local.is_finite() { fail .InvalidOrigin }
+    let bounds = d.world_bounds()?
+    if p.captured is .Some(center) {
+        let next = shifted_point(center,by)?
+        if apply { p.captured = .Some(next) }
+    }
+    if apply { p.desc = move d }
+    bounds
+}
+// Both passes evaluate the same translations against the same local values.
+// No driver calls or reference changes occur on the commit pass.
+fn Scene.shift_world(mut s: Scene, by: math.Vec3, apply: bool) fails { SceneError } {
+    for l in mut s.lights.slots.values {
+        let p = shifted_point(l.position,by)?
+        let b = grown([p,p],l.range)
+        if !valid_box(SpecularProbeBox {min:b[0],max:b[1]}) { fail .InvalidOrigin }
+        if apply { l.position = p }
+    }
+    for d in mut s.decals.slots.values {
+        let next = d.clone()
+        next.position = shifted_point(d.position,by)?
+        if (try next.validate()) is .Err(_) { fail .InvalidOrigin }
+        if apply { d.position = next.position }
+    }
+    for item in mut s.sources.planes.slots.values {
+        let p = item.desc
+        p.origin = shifted_point(p.origin,by)?
+        if !p.valid() { fail .InvalidOrigin }
+        if apply { item.desc = p }
+    }
+    for entry in mut s.footprints.submitted {
+        if entry.scatter {
+            let b = [shifted_point(entry.mark.bounds[0],by)?,shifted_point(entry.mark.bounds[1],by)?]
+            if apply { entry.mark.bounds = b }
+            continue
+        }
+        let p = shifted_point(entry.mark.pose.w_axis.truncate(),by)?
+        if apply { entry.mark.pose.w_axis = p.extend(1.0) }
+    }
+    if s.light_volume.take() is .Some(v) {
+        defer s.light_volume = .Some(move v)
+        shift_grid(mut v.grid,by,apply)?
+    }
+    if s.probe_grid.take() is .Some(v) {
+        defer s.probe_grid = .Some(move v)
+        shift_grid(mut v.volume.grid,by,apply)?
+    }
+    for p in mut s.probes.live.values { let _ = shift_probe(mut p,by,apply)? }
+    let grid: Option<[math.Vec3;2]> = .None
+    for p in mut s.probes.baked.values {
+        let b = shift_probe(mut p,by,apply)?
+        if grid is .Some(old) { grid = .Some(union_bounds(old,b)) } else { grid = .Some(b) }
+    }
+    if grid is .Some(g) && !g[1].sub(g[0]).is_finite() { fail .InvalidOrigin }
+    for b in mut s.sprites.batches.values {
+        for v in mut b.sprites {
+            let p = shifted_point(v.position,by)?
+            if !v.fits(b.batch.facing,p) { fail .InvalidOrigin }
+            if apply { v.position = p }
+        }
+    }
+    for pool in mut s.particles.pools.values {
+        let low = shifted_point(pool.desc.bounds[0],by)?
+        let high = low.add(vec3(pool.params.extent))
+        if !valid_box(SpecularProbeBox {min:low,max:high}) { fail .InvalidOrigin }
+        if apply {
+            pool.desc.bounds = [low,high]
+            pool.params.origin = array3(low)
+        }
+    }
+    for i in 0..s.scatter.slots.len() {
+        let pop = s.scatter.slots.values[i]
+        let local = s.scatter_local(pop.model,.None,0.0,.None,[])?
+        let .Ok(bounds) = try scatter_bounds(local,pop.placements,by) else { fail .InvalidOrigin }
+        if apply {
+            for v in mut s.scatter.slots.values[i].placements { v.pose.w_axis = v.pose.w_axis.truncate().sub(by).extend(1.0) }
+            s.scatter.slots.values[i].bounds = bounds
+        }
+    }
+    if s.water.medium is .Some(m) {
+        let low = shifted_point(m.bounds[0],by)?
+        let high = shifted_point(m.bounds[1],by)?
+        if !valid_box(SpecularProbeBox {min:low,max:high}) || high.y-low.y <= s.water_bound(m)? { fail .InvalidOrigin }
+        if m.field is .Some(id) {
+            let basin = s.water_body(id)?.basin
+            if (try field_edges([low,high],basin.origin.sub(by),basin.extent)) is .Err(_) { fail .InvalidOrigin }
+        }
+    }
+    for b in mut s.water.bodies.values {
+        let p = shifted_point(b.basin.origin,by)?
+        let end = p.add(math.Vec3.new(b.basin.extent,0.0,b.basin.extent))
+        let bottom = p.y-b.basin.depth
+        if !end.is_finite() || end.x <= p.x || end.z <= p.z || !bottom.is_finite() || bottom >= p.y ||
+            !(p.y+b.basin.displacement_bound).is_finite() { fail .InvalidOrigin }
+        if apply { b.basin.origin = p }
+    }
+    if s.water.medium.take() is .Some(m) {
+        defer s.water.medium = .Some(move m)
+        for v in mut m.bounds {
+            let p = shifted_point(v,by)?
+            if apply { v = p }
+        }
+    }
+    if s.water.caustics.take() is .Some(c) {
+        defer s.water.caustics = .Some(move c)
+        let p = shifted_point(c.origin,by)?
+        let low = math.Vec3.new(p.x,p.y-c.depths[1],p.z)
+        let high = math.Vec3.new(p.x+c.extent,p.y-c.depths[0],p.z+c.extent)
+        if !valid_box(SpecularProbeBox {min:low,max:high}) { fail .InvalidOrigin }
+        if apply { c.origin = p }
+    }
+    for o in mut s.oceans.fields {
+        if o.committed is .Some(f) {
+            let p = shifted_point(f.eye,by)?
+            if apply {
+                o.committed = .Some(OceanFootprint {eye:p,..f})
+                let header = ocean_header(o.previous_sea,s.instances.origin,OceanFootprint {eye:p,..f})
+                for i in 0..header.len() { o.previous[i] = header[i] }
+            }
+        }
+    }
+    for f in mut s.resources.fog.values {
+        let p = shifted_point(f.volume.center,by)?
+        if !f.volume.fits(p) { fail .InvalidOrigin }
+        if apply { f.volume.center = p }
+    }
+    for v in mut s.transient.lines {
+        let p = shifted_point(v.position,by)?
+        if apply { v.position = p }
+    }
+    for v in mut s.transient.triangles {
+        let p = shifted_point(v.position,by)?
+        if apply { v.position = p }
+    }
+    for b in mut s.transient.batches {
+        for v in mut b.vertices {
+            let p = shifted_point(vec3(v.position),by)?
+            if v.kind is .Line {other,offset} {
+                let q = shifted_point(vec3(other),by)?
+                if apply { v.kind = .Line {other:array3(q),offset} }
+            }
+            if apply { v.position = array3(p) }
+        }
+    }
+    for v in mut s.transient.heat {
+        let p = shifted_point(vec3(v.position),by)?
+        if apply { v.position = array3(p) }
+    }
+    for f in mut s.transient.fog {
+        let p = shifted_point(f.center,by)?
+        if !f.fits(p) { fail .InvalidOrigin }
+        if apply { f.center = p }
+    }
+    for v in mut s.transient.mist {
+        let p = shifted_point(v,by)?
+        if apply { v = p }
+    }
+}
+pub fn Scene.set_render_origin(mut s: Scene, world: [f64;3]) fails { SceneError } {
+    if world == s.instances.origin.world { return }
+    let delta = world
+    for i in 0..3 { delta[i] -= s.instances.origin.world[i] }
+    let by = math.Vec3.new(delta[0].to_f32(),delta[1].to_f32(),delta[2].to_f32())
+    if !by.is_finite() { fail .InvalidOrigin }
+    s.shift_world(by,false)?
+    s.instances.rebase_to(RenderOrigin {world,revision:s.instances.origin.revision+1})?
+    s.shift_world(by,true)?
+    if s.frame.prepared { s.abandon() }
+}
+pub fn Scene.render_origin(s: Scene) -> [f64;3] { s.instances.origin.world }

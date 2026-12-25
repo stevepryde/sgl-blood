@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct ShadowCell { bounds: [math.Vec3;2], indices: UploadSpan }
+@derive(Copy)
+pub struct ShadowCaster { object: u32, mesh: u32, groups: UploadSpan }
+struct MeshShadow { cells: Vec<ShadowCell> = [], groups: Vec<ShadowCell> = [], indices: Vec<u8> = [] }
+pub struct ShadowClusters {
+    casters: Vec<ShadowCaster> = []
+    cells: Vec<ShadowCell> = [], groups: Vec<ShadowCell> = []
+    indices: Mirror = Mirror {}, revision: u64 = 0
+    priv origin: u64 = 0, priv models: u64 = 0, priv materials: u64 = 0
+}
+@derive(Copy)
+struct ShadowTriangle { key: [i32;6], bounds: [math.Vec3;2], indices: [u32;3] }
+fn shadow_triangles(mesh: ModelMesh) -> Vec<ShadowTriangle> {
+    let out = Vec.new<ShadowTriangle>()
+    for i in 0..mesh.indices.len()/3 {
+        let ids = [mesh.indices[i*3],mesh.indices[i*3+1],mesh.indices[i*3+2]]
+        let a = vec3(mesh.vertices[ids[0].to_u64()].position)
+        let b = vec3(mesh.vertices[ids[1].to_u64()].position)
+        let c = vec3(mesh.vertices[ids[2].to_u64()].position)
+        let center = array3(a.scale(1.0/48.0).add(b.scale(1.0/48.0)).add(c.scale(1.0/48.0)))
+        let key = [0i32;6]
+        for j in 0..3 {
+            let cell = std.f32.floor(std.num.clamp(center[j],-2147483648.0,2147483520.0))
+            key[j] = std.f32.floor(cell*0.25).to_i32()
+            key[j+3] = cell.to_i32()
+        }
+        out.push(ShadowTriangle {key,bounds:[a.min(b).min(c),a.max(b).max(c)],indices:ids})
+    }
+    out.sort_by { a,b =>
+        let order = a.key[0].cmp(b.key[0])
+        for j in 1..6 { if order == .Equal { order = a.key[j].cmp(b.key[j]) } }
+        order
+    }
+    move out
+}
+fn mesh_shadow(mesh: ModelMesh) -> MeshShadow {
+    let t = MeshShadow {}
+    let tris = shadow_triangles(mesh)
+    for i in 0..tris.len() {
+        let tri = tris[i]
+        let b = tri.bounds
+        let start = t.indices.len()/4
+        if i == 0 || tris[i-1].key != tri.key {
+            let at = t.cells.len()
+            t.cells.push(ShadowCell {bounds:b,indices:UploadSpan {start,end:start}})
+            if i == 0 || tris[i-1].key[0] != tri.key[0] || tris[i-1].key[1] != tri.key[1] || tris[i-1].key[2] != tri.key[2] {
+                t.groups.push(ShadowCell {bounds:b,indices:UploadSpan {start:at,end:at}})
+            }
+        }
+        let c = t.cells.len()-1
+        let g = t.groups.len()-1
+        t.cells[c].bounds = union_bounds(t.cells[c].bounds,b)
+        t.cells[c].indices.end = start+3
+        t.groups[g].bounds = union_bounds(t.groups[g].bounds,b)
+        t.groups[g].indices.end = c+1
+        for id in tri.indices { t.indices.push_u32_le(id) }
+    }
+    move t
+}
+fn ShadowClusters.append(mut t: ShadowClusters, mesh: LiveMesh, item: Instance, object: u32, base: u64) {
+    let start = t.groups.len()
+    let first = t.cells.len()
+    for c in mesh.ranges.shadow.cells {
+        let bounds = posed_bounds(grown(c.bounds,item.displacement),item.pose)
+        t.cells.push(ShadowCell {bounds,indices:UploadSpan {start:base+c.indices.start,end:base+c.indices.end}})
+    }
+    for g in mesh.ranges.shadow.groups {
+        let bounds = posed_bounds(grown(g.bounds,item.displacement),item.pose)
+        t.groups.push(ShadowCell {bounds,indices:UploadSpan {start:first+g.indices.start,end:first+g.indices.end}})
+    }
+    t.casters.push(ShadowCaster {object,mesh:mesh.address,groups:UploadSpan {start,end:t.groups.len()}})
+}
+fn ShadowClusters.prepare(mut t: ShadowClusters, gpu: UploadContext, instances: Instances, models: Models, mats: Materials) needs { sgl.gpu.Driver } fails { SceneError } {
+    if t.revision != instances.static_edits.revision || t.models != models.revision || t.materials != mats.revision || t.origin != instances.origin.revision {
+        let bytes = Vec.new<u8>()
+        let bases = Map.new<u32,u64>()
+        t.casters.clear()
+        t.cells.clear()
+        t.groups.clear()
+        for i in 0..instances.slots.len() {
+            let item = instances.slots.values[i]
+            if item.mobility != .Static || !item.placement.visible || !item.placement.casts_shadows { continue }
+            let m = models.get_view(item.model)?
+            if m.deforms() { continue }
+            for mesh in m.meshes {
+                if !mesh.ranges.shadow.cells.is_empty() && !item.placement.blends(mats.get_view(mesh.material)?.values) {
+                    let base = bases.get(mesh.address) ?? bytes.len()/4
+                    if base == bytes.len()/4 {
+                        let _ = checked_count(base+mesh.ranges.shadow.indices.len()/4,4,sgl.gpu.Driver.limit(gpu.device,1))?
+                        bytes.push_bytes(mesh.ranges.shadow.indices)
+                        bases.insert(mesh.address,base)
+                    }
+                    t.append(mesh,item,instances.slots.keys[i].index,base)
+                }
+            }
+        }
+        t.indices.replace_bytes(gpu,bytes,16,4)?
+        t.revision = instances.static_edits.revision
+        t.origin = instances.origin.revision
+        t.models = models.revision
+        t.materials = mats.revision
+    } else { t.indices.upload(gpu,16,4)? }
+}

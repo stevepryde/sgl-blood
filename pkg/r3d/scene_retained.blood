@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn Scene.change_instance_model(mut s: Scene, id: InstanceId, model: ModelId, move p: WorldPlacement) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.instances.resolve(id)?
+    let before = s.models.resolve(s.instances.slots.values[i].model)?
+    let after = s.models.resolve(model)?
+    let m = s.models.slots.values[after]
+    if m.deforms() || s.models.slots.values[before].deforms() { fail .DeformingModel }
+    let pose = p.relative(s.instances.origin)?
+    let demand = s.instances.demand(s.models,s.materials,.Some(i))?
+    demand.include(s.models,s.materials,m,p)?
+    demand.check(storage_limit(s.gpu.device))?
+    let displacement = m.displacement(s.materials)
+    let bounds = posed_bounds(grown(m.bounds,displacement),pose)
+    if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidPose }
+    s.instances.touch(i)
+    s.instances.slots.values[i] = Instance {model,edit:s.instances.slots.values[i].edit,mobility:s.instances.slots.values[i].mobility,placement:move p,
+        pose,displacement,bounds,local_bounds:m.bounds}
+    s.models.slots.values[before].references -= 1
+    s.models.slots.values[after].references += 1
+    s.instances.planned = .Some(move demand)
+    s.instances.candidates.dirty = true
+    s.instances.touch(i)
+}
+fn Scene.drop_model(mut s: Scene, id: ModelId) needs { sgl.gpu.Driver } {
+    if (try s.remove_model(id)) is .Err(_) { return }
+}
+pub fn Scene.set_model(mut s: Scene, id: ModelId, move prepared: PreparedModel) needs { sgl.gpu.Driver } fails { SceneError } {
+    let slot = s.models.resolve(id)?
+    let users = Vec.new<u64>()
+    for i in 0..s.instances.slots.len() {
+        if s.instances.slots.values[i].model == id { users.push(i) }
+    }
+    if s.models.slots.values[slot].references != users.len() { fail .ModelInUse }
+    let revision = s.models.revision
+    let temp = s.add_model(move prepared)?
+    errdefer { s.drop_model(temp); s.models.revision = revision }
+    let replacement = s.models.resolve(temp)?
+    let next = s.models.slots.values[replacement]
+    let limit = storage_limit(s.gpu.device)
+    let poses = Vec.new<Deformation>()
+    let demand = DrawDemand {models_revision:s.models.revision,materials_revision:s.materials.draw_revision}
+    for instance in s.instances.slots.values {
+        if instance.model == id {
+            if instance.mobility == .Static && next.deforms() { fail .DeformingModel }
+            demand.include(s.models,s.materials,next,instance.placement)?
+        } else { demand.include(s.models,s.materials,s.models.get_view(instance.model)?,instance.placement)? }
+    }
+    demand.check(limit)?
+    let displacement = next.displacement(s.materials)
+    let local = next.bounds
+    errdefer {
+        for j in 0..poses.len() { s.models.geometry.source.retire(poses[j].allocation,4) }
+    }
+    let bounds = Vec.new<[math.Vec3;2]>()
+    for i in users {
+        let b = posed_bounds(grown(local,displacement),s.instances.slots.values[i].pose)
+        if !b[0].is_finite() || !b[1].is_finite() { fail .InvalidPose }
+        bounds.push(b)
+        let d = Deformation {}
+        if next.deforms() {
+            let pose = next.pose(Vec.filled(next.joints.to_u64(),math.Mat4.IDENTITY),Vec.filled(next.weights.to_u64(),0.0f32))?
+            d.allocate(mut s.models.geometry.source,next.vertex_count,next.joints,next.weights,limit)?
+            d.update(move pose)
+        }
+        poses.push(move d)
+    }
+    // Exchange the slot locations, retaining the external ID and its users.
+    s.models.slots.locations[id.index.to_u64()].dense = replacement
+    s.models.slots.locations[temp.index.to_u64()].dense = slot
+    s.models.slots.keys[replacement] = SlotKey {index:id.index,generation:id.generation}
+    s.models.slots.keys[slot] = SlotKey {index:temp.index,generation:temp.generation}
+    s.models.slots.values[slot].references = 0
+    s.models.slots.values[replacement].references = users.len()
+    for j in 0..users.len() {
+        let i = users[j]
+        s.instances.touch(i)
+        s.models.geometry.source.retire(s.instances.slots.values[i].deformation.allocation,4)
+        // A submitted snapshot can only commit offsets in its own allocation.
+        s.instances.slots.values[i].frame = .None
+        s.instances.slots.values[i].frame_revision = 0
+        s.instances.slots.values[i].frame_positions = 0
+        s.instances.slots.values[i].deformation = std.mem.replace(mut poses[j],Deformation {})
+        s.instances.slots.values[i].displacement = displacement
+        s.instances.slots.values[i].local_bounds = local
+        s.instances.slots.values[i].bounds = bounds[j]
+        s.instances.touch(i)
+    }
+    s.drop_model(temp)
+    s.instances.candidates.dirty = true
+    s.instances.planned = .None
+}
+fn Scene.collect_asset_images(mut s: Scene) needs { sgl.gpu.Driver } {
+    let i = s.sources.textures.slots.len()
+    while i > 0 {
+        i -= 1
+        let t = s.sources.textures.slots.values[i]
+        if t.automatic && t.references == 0 {
+            let k = s.sources.textures.slots.keys[i]
+            s.sources.textures.slots.values[i].owned.release()
+            let _ = s.sources.textures.slots.remove(k.index,k.generation)
+        }
+    }
+}
+fn Scene.undo_materials(mut s: Scene, ids: [MaterialId]) needs { sgl.gpu.Driver } {
+    for id in ids {
+        if (try s.remove_material(id)) is .Err(_) { continue }
+        let _ = s.materials.edited.remove(id)
+    }
+}
+pub fn Scene.add_materials(mut s: Scene, authored: [AssetMaterial], images: [Image]) -> Vec<MaterialId> needs { sgl.gpu.Driver } fails { SceneError } {
+    let ids = Vec.new<MaterialId>()
+    let textures = Vec.new<TextureId>()
+    defer s.collect_asset_images()
+    errdefer s.undo_materials(ids)
+    for src in images {
+        let id = s.add_texture(src)?
+        let i = s.sources.textures.resolve(id)?
+        s.sources.textures.slots.values[i].automatic = true
+        textures.push(id)
+    }
+    for a in authored { ids.push(s.add_material(a,SurfaceMaterial.authored(a),textures)?) }
+    move ids
+}
+fn Scene.asset_model(mut s: Scene, meshes: [MeshData], ids: [MaterialId]) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
+    let data = Vec.new<ModelMesh>()
+    let outlines = false
+    for m in meshes {
+        if m.material >= ids.len() { fail .MissingMaterial }
+        let material = ids[m.material]
+        outlines = outlines || s.material(material)?.values.outline.is_some()
+        data.push(ModelMesh {material,vertices:m.vertices.clone(),indices:m.indices.clone(),deformation:m.deformation.clone()})
+    }
+    let p = PreparedModel.with_options(move data,PreparedModelOptions {ray_data:s.ray_data(),outlines})?
+    s.add_model(move p)?
+}
+pub fn Scene.add_asset(mut s: Scene, asset: Asset) -> AssetIds needs { sgl.gpu.Driver } fails { SceneError } {
+    let materials = s.add_materials(asset.materials,asset.images)?
+    errdefer s.undo_materials(materials)
+    let model = s.asset_model(asset.meshes,materials)?
+    let instanced = Vec.new<ModelId>()
+    errdefer {
+        for i in 0..instanced.len() { s.drop_model(instanced[i]) }
+        s.drop_model(model)
+    }
+    for group in asset.instanced { instanced.push(s.asset_model(group.meshes,materials)?) }
+    AssetIds {model,materials:move materials,instanced:move instanced}
+}
+
+pub enum ShaderResource {
+    Buffer(Vec<u8>),
+    Texture2d { size: [u32;3], rgba: Vec<u8> },
+    Texture3d { size: [u32;3], rgba: Vec<u8> },
+}
+pub fn Scene.add_shader_resource(mut s: Scene, resource: ShaderResource) -> ShaderResourceId needs { sgl.gpu.Driver } fails { SceneError } {
+    match resource {
+        .Buffer(bytes) => s.add_shader_buffer(bytes)?.id
+        .Texture2d {size,rgba} => s.add_shader_texture(size,rgba)?.id
+        .Texture3d {size,rgba} => s.add_shader_volume(size,rgba)?.id
+    }
+}
+pub fn Scene.shader_resource_written(mut s: Scene, id: ShaderResourceId) fails { SceneError } {
+    let i = s.resources.resolve(id)?
+    if s.resources.fields.values[i].kind == .Ocean { fail .InvalidOcean }
+    s.resources.fields.values[i].pins = 0
+    s.resources.fields.values[i].revision = std.sync.next_unique_id()
+}
+pub fn Scene.update_fog_fields(mut s: Scene, fields: [FogField]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if fields.len() > MAX_FIELDS.to_u64() { fail .DeviceLimit }
+    for field in fields { s.resources.validate_fog(field)? }
+    let old = std.mem.replace(mut s.resources.fog,Slots {})
+    s.resources.clear_fog_group()
+    for f in old.values { s.resources.reference(f.texture,false) }
+    for f in fields {
+        s.resources.reference(f.texture,true)
+        let _ = s.resources.fog.insert(f.clone())
+    }
+}
+pub fn Scene.set_environment_prefilter(mut s: Scene, id: EnvironmentId, atlas: PmremAtlas) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.environments.set_prefilter(id,s.gpu,atlas)?
+}
+pub fn Scene.set_environment_sh(mut s: Scene, id: EnvironmentId, coefficients: [[f32;3];9]) fails { SceneError } {
+    s.environments.set_sh(id,coefficients)?
+}
+pub fn Scene.add_environment_cube(mut s: Scene, side: u32, rgba16: [u8]) -> EnvironmentId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.environments.add_cube(s.gpu,side,rgba16)?
+}
+pub fn Scene.instance_material_override(s: Scene, id: InstanceId) -> Option<MaterialOverride> fails { SceneError } {
+    s.instance(id)?.placement.material_override
+}
+pub fn Scene.instance_shader_data(s: Scene, id: InstanceId) -> [f32;4] fails { SceneError } {
+    s.instance(id)?.placement.shader_data
+}
+pub fn Scene.water_medium(s: Scene) -> Option<WaterMedium> { s.water.medium.clone() }
+pub fn Scene.water_shore(s: Scene, id: WaterBodyId) -> Option<u64> fails { SceneError } {
+    let b = s.water_body(id)?
+    if b.shore != 0 { .Some(b.sampled) } else { .None }
+}
+pub fn Scene.scatter_batch(s: Scene, id: ScatterId) -> view ScatterObject fails { SceneError } {
+    let .Some(i) = s.scatter.slots.find(id.index,id.generation) else { fail .UnknownScatter }
+    s.scatter.slots.values[i]
+}
+pub fn Scene.shader_parameters_layout(s: Scene, id: ShaderId) -> ShaderParamsLayout fails { SceneError } {
+    s.sources.shaders.get_view(id)?.validated.layout.clone()
+}
+pub fn Scene.glow_shader_parameters_layout(s: Scene, id: GlowShaderId) -> ShaderParamsLayout fails { SceneError } {
+    s.sources.shaders.get_glow_view(id)?.validated.layout.clone()
+}
+pub fn Scene.sky_layer_parameters_layout(s: Scene, id: SkyLayerId) -> ShaderParamsLayout fails { SceneError } {
+    s.sky.get_view(id)?.validated.layout.clone()
+}
+pub fn Scene.hdr_effect_parameters_layout(s: Scene, id: HdrEffectId) -> ShaderParamsLayout fails { SceneError } {
+    s.effects.get_view(id)?.validated.layout.clone()
+}

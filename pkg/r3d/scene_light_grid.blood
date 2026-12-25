@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy,Eq)
+pub struct LightGridId { priv generation: u64 }
+pub struct IrradianceGrid {
+    gpu_view: u64, texture: u64, grid: LightGrid, id: LightGridId
+    priv owned: Handles = Handles {}
+}
+pub struct ProbeGrid { volume: IrradianceGrid, placements: Mirror = Mirror {} }
+
+// Finite positive binary16, round to nearest even, including subnormals.
+fn irradiance_half(v: f32) -> u16 {
+    if v < 0.00006103515625 {
+        let x = v*16777216.0
+        let n = x.to_u32()
+        return (n+flag(x-n.to_f32() > 0.5 || (x-n.to_f32() == 0.5 && (n&1) != 0),1)).to_u16()
+    }
+    let bits = v.to_bits()
+    ((bits-0x38000000+4095+((bits>>13)&1))>>13).to_u16()
+}
+fn IrradianceGrid.new(gpu: UploadContext, grid: LightGrid, values: [LightCell]) -> IrradianceGrid needs { sgl.gpu.Driver } fails { SceneError } {
+    if !grid.valid() { fail .InvalidLightGrid }
+    let n = grid.cells
+    for side in n { if side.to_u64() > sgl.gpu.Driver.limit(gpu.device,13) { fail .DeviceLimit } }
+    let owned = Handles {}
+    errdefer owned.release()
+    let texture = owned.keep(sgl.gpu.TEXTURE,sgl.gpu.Driver.texture_3d(gpu.device,n[0],n[1],n[2],1,5,6))?
+    let gpu_view = owned.sampled(texture,5,1,1,0)?
+    let v = IrradianceGrid {texture,gpu_view,grid,id:LightGridId {generation:std.sync.next_unique_id()}}
+    if !values.is_empty() { v.write(gpu.queue,[0;3],n,values)? }
+    v.owned = move owned
+    move v
+}
+fn IrradianceGrid.write(v: IrradianceGrid, queue: u64, at: [u32;3], n: [u32;3], values: [LightCell]) needs { sgl.gpu.Driver } fails { SceneError } {
+    for i in 0..3 {
+        if n[i] == 0 { fail .InvalidLightRegion }
+        if at[i].to_u64()+n[i].to_u64() > v.grid.cells[i].to_u64() { fail .LightRegionOutside }
+    }
+    if values.len() != n[0].to_u64()*n[1].to_u64()*n[2].to_u64() { fail .InvalidLightRegion }
+    let row = checked_count(n[0].to_u64()*8,1,std.u32.MAX.to_u64())?
+    let bytes = Vec.new<u8>()
+    for c in values {
+        if !c.valid() { fail .InvalidLightRegion }
+        for x in c.irradiance { bytes.push_u16_le(irradiance_half(x)) }
+        bytes.push_u16_le(irradiance_half(1.0-c.sky_visibility))
+    }
+    sgl.gpu.Driver.write_texture_3d(queue,v.texture,at[0],at[1],at[2],0,n[0],n[1],n[2],row,n[1],bytes)
+}
+pub fn Scene.set_light_grid(mut s: Scene, grid: LightGrid, values: [LightCell]) -> LightGridId needs { sgl.gpu.Driver } fails { SceneError } {
+    let next = IrradianceGrid.new(s.gpu,grid,values)?
+    let id = next.id
+    if s.light_volume.take() is .Some(old) { old.owned.release() }
+    s.light_volume = .Some(move next)
+    s.probes.invalidate()
+    id
+}
+pub fn Scene.light_grid(s: Scene) -> Option<LightGrid> {
+    if s.light_volume is .Some(v) { return .Some(v.grid) }
+    .None
+}
+pub fn Scene.write_light_cells(mut s: Scene, id: LightGridId, at: [u32;3], cells: [u32;3], values: [LightCell]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(v) = s.light_volume else { fail .InvalidLightGrid }
+    if id != v.id { fail .InvalidLightGrid }
+    v.write(s.gpu.queue,at,cells,values)?
+    s.probes.invalidate()
+}
+pub fn Scene.remove_light_grid(mut s: Scene, id: LightGridId) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !(s.light_volume is .Some(v) && v.id == id) { fail .InvalidLightGrid }
+    if s.light_volume.take() is .Some(old) { old.owned.release() }
+    s.probes.invalidate()
+}
+fn ProbeGrid.upload(mut p: ProbeGrid, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let g = p.volume.grid
+    let bytes = Vec.new<u8>()
+    write_floats(mut bytes,array3(g.origin))
+    bytes.push_u32_le(g.step.to_bits())
+    write_floats(mut bytes,array3(g.cell_size))
+    bytes.push_u32_le(0)
+    for n in g.cells { bytes.push_u32_le(n) }
+    bytes.push_u32_le(0)
+    p.placements.write(0,bytes)
+    p.placements.upload(gpu,64,48)?
+}
+fn ProbeGrid.release(mut p: ProbeGrid) needs { sgl.gpu.Driver } {
+    p.volume.owned.release()
+    p.placements.release()
+}
+pub fn Scene.set_probe_grid(mut s: Scene, grid: LightGrid, values: [LightCell]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let next = ProbeGrid {volume:IrradianceGrid.new(s.gpu,grid,values)?}
+    errdefer next.release()
+    next.upload(s.gpu)?
+    if s.probe_grid.take() is .Some(old) { old.release() }
+    s.probe_grid = .Some(move next)
+}
+pub fn Scene.remove_probe_grid(mut s: Scene) needs { sgl.gpu.Driver } {
+    if s.probe_grid.take() is .Some(old) { old.release() }
+}

@@ -55,8 +55,7 @@ fn read_model(bytes: [u8]) -> sgl.r3d.Asset fails { sgl.r3d.Error } {
 
 `Settings.default()` and the per-option resolution methods select quality
 tiers. `FrameInput.new` takes a camera. `perspective` uses a right-handed,
-infinite reversed-Z projection. Scene descriptions and typed IDs are data
-for the later scene layer.
+infinite reversed-Z projection. Pass scene descriptions and typed IDs to the retained scene APIs below.
 
 `Image.load` reads PNG, JPEG or KTX2. `Rgba8MipChain.new` builds separate
 linear-light colour and raw data chains using area weighting, with linear
@@ -395,6 +394,94 @@ materials before their sources. Release HDR effects, sky layers and
 material sources before shader resources. Release environments and lookup
 tables independently. Finish with the shared layouts and samplers.
 `release` takes a mutable registry and also works after a failed upload.
+
+## Scene and world content (Layer 3b)
+
+`Scene.new(gpu, options)` creates a linear owner for the layouts, samplers,
+lookup tables, registries and GPU allocations. The caller keeps the device
+and queue. `SceneOptions.ray_data` defaults to `.Enabled` and must match
+prepared models. Ray construction and traversal belong to Layer 3c.
+
+```blood
+let scene = Scene.new(UploadContext {device,queue},SceneOptions {})?
+errdefer Scene.release(move scene)
+let ids = scene.add_asset(asset)?
+let instance = scene.add_instance(InstanceState.new(ids.model),.Static)?
+let light = scene.add_light(Light.default())?
+let attempt = scene.begin_frame()
+scene.prepare_view(camera,[width,height])?
+// Encode and submit the renderer's passes here.
+let committed = scene.finish_frame(attempt)
+Scene.release(move scene)
+```
+
+### Frame history and ownership
+
+- Change retained content with the scene's methods. `add_asset` creates the
+  main and instanced models and materials. The scene retires their images
+  when the final material releases them. Images registered with
+  `add_texture` remain caller-managed through `remove_texture`.
+- `set_render_origin([x,y,z])` takes an absolute f64 origin. It validates
+  pending placements, bounds and effects before moving the scene. Prepare
+  the open attempt again if the origin changed after preparation.
+- `begin_frame` returns a unique attempt. `prepare_view` uploads the scene
+  using the primary camera for sprite order and ocean sampling.
+  `prepare_frame()` uses an identity view and a one-pixel viewport.
+  `finish_frame(attempt)` commits only a prepared, matching attempt.
+  `discard_frame(attempt)` drops staged history. Beginning another attempt
+  discards any open one. Either close retires transient geometry and glow
+  shader references. A failed preparation can be retried before closing.
+  `RenderTextures.drawn(id)` sets `pending` even if the attempt is later
+  discarded. A replacement also sets it. `changed(id)` stays true through
+  the next successful finish and the following frame so a screen can
+  conservatively reject stale history.
+- `Scene.release(move scene)` consumes the scene, including pending work.
+  Use the individual Layer 3a release methods only with standalone owners.
+
+### World content
+
+- `set_directional_lights` accepts up to two lights. `lights.primary_sun()`
+  selects the first active one. `add_light`, `set_light` and `remove_light`
+  update local illumination and GI edits. Static shadow casters use 16 m
+  triangle clusters grouped into 64 m cells.
+- `add_decal_image` supplies decals and spot cookies. The atlas holds
+  separate colour and data placements with replicated borders. Remove
+  referring decals and lights before removing an image.
+- Preparation gathers visible mirror and screen receivers in `surfaces`.
+  Each carries a model-space bound covering all LODs and displacement,
+  a pose and a visibility group. `footprints` marks changed opaque meshes
+  and their last submitted coverage. Use view-wide rejection on overflow.
+  Discarding a frame preserves the previous submission.
+- `set_light_grid` and `set_probe_grid` accept a grid and x-fastest
+  irradiance and sky visibility cells. Pass an empty slice for an empty
+  volume. `write_light_cells` updates a subvolume by ID and cell offset.
+- `add_sprite_image` provides images shared by sprite batches and particle
+  pools. `set_sprites` replaces a batch. `step_particle_pool` queues an
+  interval and bursts until submission. A discarded attempt keeps that
+  request for retry. Use `update_effects` for glow batches, `add_lines` and
+  `add_triangles` for debug vertices, and the heat, fog and mist updates
+  for the other frame effects.
+- `set_baked_specular_probes` replaces the baked collection. Each cube
+  uses seven prefiltered mip levels in level order, six faces per level.
+  `add_live_specular_probe` registers a capture. Check `probe_needs_refresh`
+  after static or GI changes. `publish_live_probe` takes filtered RGBA16F
+  texels. Live and baked probes share a face size and encoding. BC6H
+  requires device support and a baked-only collection.
+- Assign an `add_planar_reflector` ID to `SurfaceMaterial.planar_reflector`.
+  A blended receiver must be lit, transmitting and receive screen-space
+  reflections. Materials hold the plane until edited or removed.
+- `add_water_field` accepts a square `WaterBasin` and optional obstacle mask.
+  `water_shore` returns no view without a mask. An all-open mask stores
+  the field diagonal. Changing the mask restarts waves on a flat surface.
+  `advance_water` queues the surface for upload. `sample_water` reads the
+  last submitted surface. `set_water_medium` and `set_water_caustics`
+  attach optics and the receiver. Pass `.None` to detach them.
+  `add_ocean` supplies a periodic Phillips spectrum. `SceneOptions.ocean`
+  selects zero, two, three or four bands and defaults to Low. Pass the
+  ocean's `.id` as a shader input. Current and submitted samples use
+  separate buffers.
+- `add_scatter` holds a rigid model and its materials. Blended, outlined,
+  planar and render-texture-emissive materials are ineligible.
 
 ## Checks
 

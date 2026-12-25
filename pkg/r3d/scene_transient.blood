@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct DebugVertex { position: math.Vec3, color: [f32;4] }
+pub struct Transient {
+    lines: Vec<DebugVertex> = [], triangles: Vec<DebugVertex> = [], batches: Vec<GlowBatch> = []
+    heat: Vec<HeatDistortion> = [], fog: Vec<FogVolume> = [], mist: Vec<math.Vec3> = []
+    vertices: Mirror = Mirror {}, glow: Mirror = Mirror {}, parameters: Mirror = Mirror {}
+    heat_records: Mirror = Mirror {}, fog_records: Mirror = Mirror {}, mist_records: Mirror = Mirror {}
+    parameter_offsets: Vec<u64> = []
+}
+fn Scene.debug_vertices(mut s: Scene, vertices: [DebugVertex], lines: bool) needs { sgl.gpu.Driver } fails { SceneError } {
+    if (lines && vertices.len()%2 != 0) || (!lines && vertices.len()%3 != 0) { fail .NonFiniteGeometry }
+    let _ = checked_count(s.transient.lines.len()+s.transient.triangles.len()+vertices.len(),28,sgl.gpu.Driver.limit(s.gpu.device,1))?
+    for v in vertices { if !v.position.is_finite() || !finite(v.color) { fail .NonFiniteGeometry } }
+    for v in vertices { if lines { s.transient.lines.push(v) } else { s.transient.triangles.push(v) } }
+}
+pub fn Scene.add_lines(mut s: Scene, vertices: [DebugVertex]) needs { sgl.gpu.Driver } fails { SceneError } { s.debug_vertices(vertices,true)? }
+pub fn Scene.add_triangles(mut s: Scene, vertices: [DebugVertex]) needs { sgl.gpu.Driver } fails { SceneError } { s.debug_vertices(vertices,false)? }
+fn GlowBatch.validate(b: GlowBatch) fails { SceneError } {
+    if b.vertices.len()%3 != 0 { fail .InvalidGlow }
+    for i in 0..b.vertices.len() {
+        let v = b.vertices[i]
+        let first = b.vertices[i-i%3]
+        if !finite(v.position) || !finite(v.uv) || !finite(v.color) || !nonnegative([v.soft_distance]) ||
+            v.soft_distance != first.soft_distance { fail .InvalidGlow }
+        match v.kind {
+            .Line {other,offset} => { if !(first.kind is .Line { .. }) || !finite(other) || !offset.is_finite() { fail .InvalidGlow } }
+            .Uniform => { if first.kind != v.kind { fail .InvalidGlow } }
+            .Tapered {profile} => {
+                if first.kind != v.kind || !finite(profile.ripple_frequency) || !finite([profile.ripple_amplitude,profile.taper]) { fail .InvalidGlow }
+            }
+        }
+    }
+}
+fn Transient.retire(mut t: Transient, mut shaders: Shaders) {
+    for b in t.batches { if b.shader is .Some(g) { if (try shaders.retire_glow(g.shader)) is .Err(_) { continue } } }
+    t.batches.clear()
+}
+pub fn Scene.update_effects(mut s: Scene, batches: [GlowBatch]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let count = 0u64
+    let size = 0u64
+    let held = Vec.new<GlowShaderId>()
+    errdefer { for j in 0..held.len() { let _ = try s.sources.shaders.retire_glow(held[j]) } }
+    for b in batches {
+        b.validate()?
+        count += b.vertices.len()
+        if b.shader is .Some(g) {
+            s.sources.shaders.hold_glow(g)?
+            held.push(g.shader)
+            size = (size+255)/256*256+g.parameters.len()
+        }
+    }
+    let limit = sgl.gpu.Driver.limit(s.gpu.device,1)
+    let _ = checked_count(count,GlowVertex.BYTE_SIZE,limit)?
+    let _ = checked_count(size,1,limit)?
+    s.transient.retire(mut s.sources.shaders)
+    s.transient.batches = batches.to_vec()
+}
+pub fn Scene.update_heat_distortion(mut s: Scene, vertices: [HeatDistortion]) fails { SceneError } {
+    if vertices.len()%3 != 0 || vertices.len() > MAX_VERTICES { fail .HeatVertexCount }
+    for v in vertices {
+        if !finite(v.position) || !finite(v.displacement) || !unit_interval(v.weight) ||
+            std.f32.abs(v.displacement[0]) > MAX_DISPLACEMENT_PIXELS || std.f32.abs(v.displacement[1]) > MAX_DISPLACEMENT_PIXELS { fail .InvalidHeatVertex }
+    }
+    s.transient.heat = vertices.to_vec()
+}
+pub fn Scene.update_fog_volumes(mut s: Scene, volumes: [FogVolume]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let _ = checked_count(volumes.len(),FogVolumeRecord.BYTE_SIZE,storage_limit(s.gpu.device))?
+    for v in volumes {
+        if !v.center.is_finite() || !v.rotation.is_finite() || !(v.rotation.length_sq() > 0.0) ||
+            !v.size.is_finite() || v.size.x <= 0.0 || v.size.y <= 0.0 || v.size.z <= 0.0 ||
+            !nonnegative([v.density,v.edge_fade]) || !nonnegative(v.albedo) { fail .InvalidFogVolume }
+    }
+    s.transient.fog = volumes.to_vec()
+}
+pub fn Scene.update_mist(mut s: Scene, positions: [math.Vec3]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let _ = checked_count(positions.len(),MistInstance.BYTE_SIZE,sgl.gpu.Driver.limit(s.gpu.device,1))?
+    for p in positions { if !p.is_finite() { fail .NonFiniteGeometry } }
+    s.transient.mist = positions.to_vec()
+}
+fn Mirror.replace_bytes(mut m: Mirror, gpu: UploadContext, bytes: [u8], usage: u32, stride: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    m.trim(bytes.len())
+    if !bytes.is_empty() { m.write(0,bytes) }
+    m.upload(gpu,usage,stride)?
+}
+fn Transient.upload(mut t: Transient, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let bytes = Vec.new<u8>()
+    for list in [t.lines.view_of(),t.triangles.view_of()] {
+        for v in list { write_floats(mut bytes,array3(v.position)); write_floats(mut bytes,v.color) }
+    }
+    t.vertices.replace_bytes(gpu,bytes,32,28)?
+    bytes.clear()
+    let params = Vec.new<u8>()
+    t.parameter_offsets.clear()
+    for b in t.batches {
+        for v in b.vertices { GlowVertex.new(v).write_bytes(mut bytes) }
+        let offset = (params.len()+255)/256*256
+        t.parameter_offsets.push(offset)
+        if b.shader is .Some(g) {
+            params.resize_u8(offset,0)
+            for byte in g.parameters { params.push(byte) }
+        }
+    }
+    t.glow.replace_bytes(gpu,bytes,32,GlowVertex.BYTE_SIZE)?
+    t.parameters.replace_bytes(gpu,params,64,16)?
+    bytes.clear()
+    for v in t.heat {
+        write_floats(mut bytes,v.position)
+        write_floats(mut bytes,v.displacement)
+        bytes.push_u32_le(v.weight.to_bits())
+    }
+    t.heat_records.replace_bytes(gpu,bytes,32,24)?
+    bytes.clear()
+    for v in t.fog { FogVolumeRecord.new(v).write_bytes(mut bytes) }
+    t.fog_records.replace_bytes(gpu,bytes,128,FogVolumeRecord.BYTE_SIZE)?
+    bytes.clear()
+    for i in 0..t.mist.len() { MistInstance {center:array3(t.mist[i]),index:i.to_u32()}.write_bytes(mut bytes) }
+    t.mist_records.replace_bytes(gpu,bytes,32,MistInstance.BYTE_SIZE)?
+}
+fn Transient.clear(mut t: Transient, mut shaders: Shaders) {
+    t.retire(mut shaders)
+    t.lines.clear()
+    t.triangles.clear()
+    t.heat.clear()
+    t.fog.clear()
+    t.mist.clear()
+    t.parameter_offsets.clear()
+}
+fn Transient.release(mut t: Transient, mut shaders: Shaders) needs { sgl.gpu.Driver } {
+    t.clear(mut shaders)
+    t.vertices.release()
+    t.glow.release()
+    t.parameters.release()
+    t.heat_records.release()
+    t.fog_records.release()
+    t.mist_records.release()
+}

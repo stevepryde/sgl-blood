@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct SpriteImage { size: [u32;2], sampled: u64, users: u64 = 0, owned: Handles }
+pub struct SpriteList {
+    batch: SpriteBatch, sprites: Vec<Sprite> = []
+    records: Mirror = Mirror {}, velocities: Mirror = Mirror {}, uniform: Mirror = Mirror {}
+}
+pub struct Sprites { priv images: Slots<SpriteImage> = Slots {}, priv batches: Slots<SpriteList> = Slots {} }
+fn Sprites.image_index(t: Sprites, id: SpriteImageId) -> u64 fails { SceneError } {
+    let .Some(i) = t.images.find(id.index,id.generation) else { fail .UnknownSpriteImage }
+    i
+}
+fn Sprites.batch_index(t: Sprites, id: SpriteBatchId) -> u64 fails { SceneError } {
+    let .Some(i) = t.batches.find(id.index,id.generation) else { fail .UnknownSpriteBatch }
+    i
+}
+fn Sprites.validate(t: Sprites, b: SpriteBatch) -> u64 fails { SceneError } {
+    if !b.valid() { fail .InvalidSprite }
+    t.image_index(b.image)?
+}
+pub fn Scene.add_sprite_image(mut s: Scene, src: Image) -> SpriteImageId needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(p) = src.texels() else { fail .MissingDecodedImage }
+    let .Ok(chain) = try Rgba8MipChain.new(p) else { fail .EmptyImage }
+    let owned = Handles {}
+    errdefer owned.release()
+    let sampled = owned.rgba(s.gpu,chain.levels(true),2)?
+    let k = s.sprites.images.insert(SpriteImage {size:src.size(),sampled,owned:move owned})
+    SpriteImageId {index:k.index,generation:k.generation}
+}
+pub fn Scene.remove_sprite_image(mut s: Scene, id: SpriteImageId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.sprites.image_index(id)?
+    if s.sprites.images.values[i].users != 0 { fail .SpriteImageInUse }
+    s.sprites.images.values[i].owned.release()
+    let _ = s.sprites.images.remove(id.index,id.generation)
+}
+pub fn Scene.add_sprite_batch(mut s: Scene, batch: SpriteBatch) -> SpriteBatchId fails { SceneError } {
+    let i = s.sprites.validate(batch)?
+    s.sprites.images.values[i].users += 1
+    let k = s.sprites.batches.insert(SpriteList {batch})
+    SpriteBatchId {index:k.index,generation:k.generation}
+}
+fn Sprite.fits(p: Sprite, facing: SpriteFacing, position: math.Vec3) -> bool {
+    let height = p.size.y
+    if facing is .Velocity {stretch_seconds} { height += p.velocity.length()*stretch_seconds }
+    let reach = std.f32.hypot((std.f32.abs(p.pivot.x-0.5)+0.5)*p.size.x,(std.f32.abs(p.pivot.y-0.5)+0.5)*height)
+    if !reach.is_finite() { return false }
+    for x in array3(position) { if !(std.f32.abs(x)+reach).is_finite() { return false } }
+    true
+}
+pub fn Scene.set_sprite_batch(mut s: Scene, id: SpriteBatchId, batch: SpriteBatch) fails { SceneError } {
+    let i = s.sprites.batch_index(id)?
+    let next = s.sprites.validate(batch)?
+    for p in s.sprites.batches.values[i].sprites {
+        if !p.fits(batch.facing,p.position) { fail .InvalidSprite }
+    }
+    let old = s.sprites.image_index(s.sprites.batches.values[i].batch.image)?
+    s.sprites.images.values[old].users -= 1
+    s.sprites.images.values[next].users += 1
+    s.sprites.batches.values[i].batch = batch
+}
+pub fn Scene.set_sprites(mut s: Scene, id: SpriteBatchId, sprites: [Sprite]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.sprites.batch_index(id)?
+    let _ = checked_count(sprites.len(),SpriteRecord.BYTE_SIZE,storage_limit(s.gpu.device))?
+    for p in sprites {
+        if !p.valid() || !p.fits(s.sprites.batches.values[i].batch.facing,p.position) { fail .InvalidSprite }
+    }
+    s.sprites.batches.values[i].sprites = sprites.to_vec()
+}
+pub fn Scene.sprite_batch(s: Scene, id: SpriteBatchId) -> view SpriteList fails { SceneError } {
+    s.sprites.batches.values[s.sprites.batch_index(id)?]
+}
+fn SpriteList.upload(mut list: SpriteList, gpu: UploadContext, camera: Camera) needs { sgl.gpu.Driver } fails { SceneError } {
+    let b = list.batch
+    let normal = facing_normal(camera.view,b.facing)
+    let order = Vec.new<(f32,u64)>()
+    for i in 0..list.sprites.len() {
+        order.push((order_key(list.sprites[i].position,normal,camera.eye,b.facing is .Axis(_)),i))
+    }
+    if b.blend == .Blended {
+        order.sort_by { a,c => if a.0 < c.0 { .Less } else if a.0 > c.0 { .Greater } else { a.1.cmp(c.1) } }
+    }
+    let velocity = b.facing is .Velocity { .. }
+    for i in 0..order.len() {
+        let p = list.sprites[order[i].1]
+        list.records.write(i*SpriteRecord.BYTE_SIZE,SpriteRecord.new(p).pack_bytes())
+        if velocity {
+            let bytes = Vec.new<u8>()
+            write_floats(mut bytes,array3(p.velocity))
+            bytes.push_u32_le(0)
+            list.velocities.write(i*16,bytes)
+        }
+    }
+    list.records.trim(order.len()*SpriteRecord.BYTE_SIZE)
+    list.records.upload(gpu,128|32,SpriteRecord.BYTE_SIZE)?
+    if velocity {
+        list.velocities.trim(order.len()*16)
+        list.velocities.upload(gpu,128,16)?
+    }
+    list.uniform.write(0,SpriteBatchUniform.new(b).pack_bytes())
+    list.uniform.upload(gpu,64,SpriteBatchUniform.BYTE_SIZE)?
+}
+fn SpriteList.release(mut list: SpriteList) needs { sgl.gpu.Driver } {
+    list.records.release()
+    list.velocities.release()
+    list.uniform.release()
+}
+pub fn Scene.remove_sprite_batch(mut s: Scene, id: SpriteBatchId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.sprites.batch_index(id)?
+    let old = s.sprites.image_index(s.sprites.batches.values[i].batch.image)?
+    s.sprites.images.values[old].users -= 1
+    s.sprites.batches.values[i].release()
+    let _ = s.sprites.batches.remove(id.index,id.generation)
+}
+fn Sprites.release(mut t: Sprites) needs { sgl.gpu.Driver } {
+    for item in mut t.batches.values { item.release() }
+    for item in mut t.images.values { item.owned.release() }
+}

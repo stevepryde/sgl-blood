@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+const MAX_FOOTPRINT_DRAWS: u64 = 1024
+const MAX_FOOTPRINT_TRIANGLES: u64 = 2097152
+@derive(Eq)
+pub struct Departure { pose: math.Mat4, bounds: [math.Vec3;2], group: u32, reach: f32 }
+@derive(Copy)
+pub struct Stand { id: InstanceId, mesh: u64 }
+@derive(Eq)
+struct Coverage {
+    slot: SlotKey, mesh: u64, mark: Departure, edit: u64, material: u64, scatter: bool = false
+}
+// The two sorted snapshots retain coverage, never geometry or deformation
+// offsets. Diff against the last submission even when a slot was reused,
+// a retry skipped several edits, or an object vanished after preparation.
+pub struct Footprints {
+    priv submitted: Vec<Coverage> = [], priv trial: Vec<Coverage> = []
+    departures: Vec<Departure> = [], stands: Vec<Stand> = [], overflowed: bool = false
+    priv triangles: u64 = 0
+}
+fn Footprints.clear_attempt(mut f: Footprints) {
+    f.trial.clear()
+    f.stands.clear()
+    f.departures.clear()
+    f.overflowed = false
+    f.triangles = 0
+}
+fn Footprints.finish(mut f: Footprints) {
+    let old = std.mem.replace(mut f.submitted,[])
+    f.submitted = std.mem.replace(mut f.trial,move old)
+    f.clear_attempt()
+}
+fn Footprints.depart(mut f: Footprints, move mark: Departure) {
+    if f.overflowed { return }
+    for other in mut f.departures {
+        if other.group == mark.group && other.bounds == mark.bounds && other.pose == mark.pose {
+            other.reach = std.num.max(other.reach,mark.reach)
+            return
+        }
+    }
+    if f.departures.len() >= MAX_FOOTPRINT_DRAWS { f.overflowed = true }
+    else { f.departures.push(move mark) }
+}
+// Merge the submitted and trial lists in (kind, slot index, mesh) order.
+// Compare generations too when deciding whether coverage is unchanged.
+fn Footprints.capture(mut f: Footprints, mut cursor: u64, move next: Coverage) -> bool {
+    let changed = true
+    while cursor < f.submitted.len() {
+        let old = f.submitted[cursor]
+        let same_kind = old.scatter == next.scatter
+        if !same_kind && old.scatter { break }
+        if same_kind && (old.slot.index > next.slot.index || (old.slot.index == next.slot.index && old.mesh > next.mesh)) { break }
+        cursor += 1
+        let same = same_kind && old.slot.index == next.slot.index && old.mesh == next.mesh
+        changed = old != next
+        if changed { f.depart(old.mark.clone()) }
+        if same { break }
+    }
+    if changed && (next.scatter || next.mark.reach > 0.0) { f.depart(next.mark.clone()) }
+    f.trial.push(move next)
+    changed
+}
+fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials, shaders: Shaders, scatter: Scatter) fails { SceneError } {
+    f.clear_attempt()
+    let cursor = 0u64
+    for slot in instances.slots.locations {
+        if slot.generation == 0 { continue }
+        let item = instances.slots.values[slot.dense]
+        if !item.placement.visible { continue }
+        let key = instances.slots.keys[slot.dense]
+        let id = InstanceId {index:key.index,generation:key.generation}
+        let model = models.get_view(item.model)?
+        for i in 0..model.meshes.len() {
+            let mesh = model.meshes[i]
+            let mat = materials.get_view(mesh.material)?
+            let v = mat.values
+            if item.placement.blends(v) { continue }
+            let base: Option<[math.Vec3;2]> = .None
+            if mesh.ranges.sections > 0 {
+                base = .Some(if model.deforms() { item.deformation.bounds[i] } else { mesh.ranges.nodes[0].bounds })
+            }
+            let .Some(local) = models.level_bounds(base,mesh.lods)? else { continue }
+            let reach = 0.0f32
+            if v.outline is .Some(ink) { reach = ink.max_pixels }
+            let mark = Departure {pose:item.pose,bounds:grown(local,v.displacement()),
+                group:v.visibility_group | item.placement.visibility_group,reach}
+            let next = Coverage {slot:key,mesh:i,mark,edit:item.edit,material:mat.revision}
+            if !f.capture(mut cursor,move next) || f.overflowed { continue }
+            if (!v.unlit && mat.coverage_moves) || (v.shader is .Some(shader) && shaders.get_view(shader.shader)?.validated.reads_time) { continue }
+            let triangles = mesh.indices.len()/3
+            if v.displacement() > 0.0 || f.stands.len() >= MAX_FOOTPRINT_DRAWS || f.triangles+triangles > MAX_FOOTPRINT_TRIANGLES {
+                f.overflowed = true
+            } else {
+                f.stands.push(Stand {id,mesh:i})
+                f.triangles += triangles
+            }
+        }
+    }
+    for slot in scatter.slots.locations {
+        if slot.generation == 0 { continue }
+        let pop = scatter.slots.values[slot.dense]
+        let model = models.get_view(pop.model)?
+        for i in 0..model.meshes.len() {
+            let mesh = model.meshes[i]
+            if mesh.ranges.sections == 0 { continue }
+            let mat = materials.get_view(mesh.material)?
+            let mark = Departure {pose:math.Mat4.IDENTITY,bounds:pop.bounds,group:mat.values.visibility_group,reach:0.0}
+            let _ = f.capture(mut cursor,Coverage {slot:scatter.slots.keys[slot.dense],mesh:i,mark,
+                edit:pop.edit,material:mat.revision,scatter:true})
+        }
+    }
+    while cursor < f.submitted.len() {
+        f.depart(f.submitted[cursor].mark.clone())
+        cursor += 1
+    }
+}

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "scene attempts reject foreign completion and discard without consuming history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        assert (try s.prepare_frame()) is .Err(.InvalidFrame)
+        let a = s.begin_frame()
+        s.prepare_frame()?
+        assert !s.finish_frame(a+1)
+        assert s.discard_frame(a)
+        assert s.last_finished().is_none()
+        let b = s.begin_frame()
+        s.prepare_frame()?
+        assert !s.discard_frame(a)
+        assert s.finish_frame(b)
+        assert !s.finish_frame(b)
+        assert s.last_finished() == .Some(b)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene world retained geometry, scatter and water survive retry and rebase" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let tex = s.add_texture(scene_pixels())?
+        let a = AssetMaterial.default()
+        a.base_texture = .Some(MaterialTexture.new(0))
+        let v = SurfaceMaterial.authored(a)
+        let mat = s.add_material(a,v,[tex])?
+        let model = s.add_model(prepare_triangle(mat,true)?)?
+        let instance = s.add_instance(InstanceState.new(model),.Static)?
+        let pop = s.add_scatter(model,[ScatterInstance.new(math.Mat4.from_translation(math.Vec3.X))])?
+        assert (try s.remove_model(model)) is .Err(.ModelInUse)
+        v.outline = .Some(MaterialOutline.default())
+        assert (try s.set_material(mat,a,v,[tex])) is .Err(.InvalidScatter)
+        let _ = s.add_light(Light.default())?
+        let decal_img = s.add_decal_image(scene_pixels())?
+        let _ = s.add_decal(Decal.new(decal_img))?
+        let probe = s.add_live_specular_probe(scene_probe())?
+        let body = s.add_water_field(WaterBasin {resolution:8,extent:8.0},[])?
+        let _ = s.advance_water(body,0.01,[WaterImpulse {center:[0.5,0.5],radius:1.0,height:0.4}])?
+        s.set_water_caustics(.Some(WaterCaustics {field:body,receiver:mat,origin:math.Vec3.ZERO,extent:8.0,depths:[1.0,2.0]}))?
+        assert (try s.remove_water_body(body)) is .Err(.ShaderResourceInUse)
+        let plane = s.add_planar_reflector(PlanarReflector.new(math.Vec3.ZERO,math.Vec3.Y))?
+        let water = SurfaceMaterial.authored(a)
+        water.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+        water.transmission = 0.8
+        water.planar_reflector = .Some(plane)
+        let top = s.add_material(a,water,[tex])?
+        s.set_water_medium(.Some(WaterMedium {surface:top,bounds:[math.Vec3.ZERO,math.Vec3.ONE],
+            extinction:math.Vec3.ONE,in_scattering:math.Vec3.ZERO}))?
+        assert (try s.remove_material(top)) is .Err(.MaterialInUse)
+        let sea = s.add_ocean(Ocean.default())?
+        assert s.resources.get_view(sea.id)?.kind == .Ocean
+        let first = s.begin_frame()
+        s.prepare_frame()?
+        assert s.shadows.cells.len() == 1 && s.shadows.cells[0].bounds[1].x >= 1.0
+        assert s.discard_frame(first)
+        assert s.sample_water(body,[0.5,0.5])?.height == 0.0
+        s.set_render_origin([2.0,0.0,0.0])?
+        let next = s.begin_frame()
+        s.prepare_frame()?
+        assert s.shadows.cells[0].bounds[0].x == -2.0
+        assert s.instance(instance)?.pose.w_axis.x == -2.0
+        assert s.live_specular_probe(probe)?.center.x == -2.0
+        assert s.water_body(body)?.basin.origin.x == -2.0
+        assert s.finish_frame(next)
+        assert s.sample_water(body,[0.5,0.5])?.height > 0.0
+        s.remove_scatter(pop)?
+        s.set_material(mat,a,v,[tex])?
+        assert (try s.add_scatter(model,[ScatterInstance.new(math.Mat4.IDENTITY)])) is .Err(.InvalidScatter)
+        s.set_water_caustics(.None)?
+        s.remove_water_body(body)?
+        s.remove_instance(instance)?
+        s.remove_model(model)?
+        s.remove_material(mat)?
+        assert (try s.remove_texture(tex)) is .Err(.TextureInUse)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "scene world array layer limit preserves the published cube array" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let p = scene_probe()
+        let id = s.add_live_specular_probe(p)?
+        let before = s.probes.sampled
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        sgl.gpu_mock.Record.limit(14,6)
+        assert (try s.add_live_specular_probe(p)) is .Err(.Probe(.TooManyProbes))
+        assert s.probes.sampled == before
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        sgl.gpu_mock.Record.limit(14,256)
+        s.publish_live_probe(id,scene_radiance())?
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+
+test "scene world asset rollback retires newly allocated materials and images" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        a.base_texture = .Some(MaterialTexture.new(0))
+        let bad = MeshData {material:0,vertices:[],indices:[0,1,2],deformation:MeshDeformation.default()}
+        let asset = Asset {meshes:[bad],materials:[a],images:[scene_pixels()],rig:Rig.default(),ignored:[],lights:AssetLights.default(),instanced:[]}
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        assert (try s.add_asset(asset)) is .Err(.IndexOutOfRange)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        assert s.materials.slots.len() == 0
+        let ids = s.add_materials(asset.materials,asset.images)?
+        s.remove_material(ids[0])?
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "scene world model replacement preserves instances and changes material ownership" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.authored(a)
+        let ma = s.add_material(a,v,[])?
+        let mb = s.add_material(a,v,[])?
+        let model = s.add_model(prepare_triangle(ma,false)?)?
+        let item = s.add_instance(InstanceState.new(model),.Static)?
+        s.set_model(model,prepare_triangle(mb,false)?)?
+        s.remove_material(ma)?
+        assert s.models.get_view(s.instance(item)?.model)?.meshes[0].material == mb
+        let next = s.add_model(prepare_triangle(mb,false)?)?
+        s.set_instance(item,InstanceState.new(next))?
+        s.remove_model(model)?
+        assert (try s.remove_model(next)) is .Err(.ModelInUse)
+        let attempt = s.begin_frame()
+        s.prepare_frame()?
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "scene world shader detachment releases previous frame inputs" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let old = s.add_shader_buffer([0u8;16])?
+        let next = s.add_shader_buffer([1u8;16])?
+        mock_program(0,true)
+        let shader = s.add_shader(WGSL_SHADER_DEFAULT,[old.id])?
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.authored(a)
+        v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        let id = s.add_material(a,v,[])?
+        let model = s.add_model(prepare_triangle(id,false)?)?
+        let _ = s.add_instance(InstanceState.new(model),.Moving)?
+        let attempt = s.begin_frame()
+        s.prepare_frame()?
+        assert s.finish_frame(attempt)
+        s.set_shader_resources(shader,[next.id])?
+        assert (try s.remove_shader_resource(old.id)) is .Err(.ShaderResourceInUse)
+        s.set_material(id,a,SurfaceMaterial.authored(a),[])?
+        s.remove_shader_resource(old.id)?
+        s.remove_shader(shader)?
+        s.remove_shader_resource(next.id)?
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene world failed scene creation releases acquired layouts and samplers" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        sgl.gpu_mock.Record.limit(2,64)
+        let result = try Scene.new(UploadContext {device:1,queue:1},SceneOptions {})
+        match move result {
+            .Err(e) => { assert e is .DeviceLimit }
+            .Ok(scene) => { Scene.release(move scene); assert false }
+        }
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

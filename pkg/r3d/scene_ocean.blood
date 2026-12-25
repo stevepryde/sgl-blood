@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy,Eq)
+pub struct OceanId { id: ShaderResourceId }
+@derive(Copy)
+pub struct OceanFootprint { eye: math.Vec3, pixel: f32, perspective: bool, bands: u32 }
+struct OceanField {
+    id: OceanId, sea: Ocean, previous_sea: Ocean, trial_sea: Ocean, committed: Option<OceanFootprint> = .None, trial: Option<OceanFootprint> = .None
+    previous: Vec<u8> = [], current: Vec<u8> = []
+}
+pub struct Oceans { priv fields: Vec<OceanField> = [] }
+fn Oceans.resolve(t: Oceans, id: OceanId) -> u64 fails { SceneError } {
+    for i in 0..t.fields.len() { if t.fields[i].id == id { return i } }
+    fail .UnknownShaderResource
+}
+pub fn Scene.add_ocean(mut s: Scene, sea: Ocean) -> OceanId needs { sgl.gpu.Driver } fails { SceneError } {
+    if !sea.valid() { fail .InvalidOcean }
+    let bytes = 48u64+4*64*64*32
+    if bytes > storage_limit(s.gpu.device) { fail .DeviceLimit }
+    let field = ShaderField {kind:.Ocean,size:[bytes.to_u32(),1,1]}
+    errdefer field.owned.release()
+    field.handle = field.owned.keep(sgl.gpu.BUFFER,sgl.gpu.Driver.buffer(s.gpu.device,bytes,136))?
+    field.history = field.owned.keep(sgl.gpu.BUFFER,sgl.gpu.Driver.buffer(s.gpu.device,bytes,136))?
+    let id = OceanId {id:s.resources.register(move field)}
+    s.oceans.fields.push(OceanField {id,sea,previous_sea:sea,trial_sea:sea})
+    id
+}
+pub fn Scene.set_ocean(mut s: Scene, id: OceanId, sea: Ocean) fails { SceneError } {
+    if !sea.valid() { fail .InvalidOcean }
+    let i = s.oceans.resolve(id)?
+    if s.water.medium is .Some(m) && m.ocean == .Some(id) {
+        let bound = s.water_bound(m)?-s.oceans.fields[i].sea.displacement_bound()+sea.displacement_bound()
+        if bound >= m.bounds[1].y-m.bounds[0].y || bound > s.material(m.surface)?.values.displacement() { fail .InvalidWaterMedium }
+    }
+    s.oceans.fields[i].sea = sea
+}
+pub fn Scene.remove_ocean(mut s: Scene, id: OceanId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.oceans.resolve(id)?
+    s.resources.remove(id.id)?
+    let .Ok(_) = try s.oceans.fields.swap_remove(i) else { return }
+}
+fn ocean_wrap(v: f64, extent: f32) -> f32 {
+    (v-std.f64.floor(v/extent.to_f64())*extent.to_f64()).to_f32()
+}
+fn ocean_header(sea: Ocean, origin: RenderOrigin, f: OceanFootprint) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    write_floats(mut bytes,[ocean_wrap(origin.world[0],sea.extent),ocean_wrap(origin.world[2],sea.extent),sea.extent,sea.displacement_bound()])
+    write_floats(mut bytes,[f.eye.x,f.eye.y,f.eye.z,f.pixel])
+    for v in [f.bands,flag(sea.foam,1),flag(f.perspective,1),0] { bytes.push_u32_le(v) }
+    move bytes
+}
+// Directional Phillips spectrum, adapted from Wicked Engine 4323a33
+// (MIT, LICENSE-wicked.txt) via SGL content/ocean.rs.
+fn OceanQuality.bands(q: OceanQuality) -> u32 {
+    match q { .Off => 0, .Low => 2, .Medium => 3, .High => 4 }
+}
+@derive(Copy)
+struct OceanMode {
+    band: u64, x: i32, z: i32, k: f64, amplitude: f64, phase: f64
+}
+@derive(Copy)
+struct OceanNoise { seed: u32 = 1 }
+@overflow(wrap)
+fn OceanNoise.next(mut r: OceanNoise) -> f64 {
+    r.seed = r.seed*1664525+1013904223
+    (r.seed.to_f64()+0.5)/4294967296.0
+}
+fn Ocean.spectrum(sea: Ocean, bands: u32) -> Vec<OceanMode> {
+    let modes = Vec.new<OceanMode>()
+    let noise = OceanNoise {}
+    let wx = sea.wind.x.to_f64()
+    let wz = sea.wind.y.to_f64()
+    let speed = std.f64.sqrt(wx*wx+wz*wz)
+    let length = (wx*wx+wz*wz)/9.81
+    let peak = -std.f64.INFINITY
+    let step = 2.0*std.f64.PI/sea.extent.to_f64()
+    for band in 0..bands.to_u64() {
+        for row in 0..8 {
+            for column in 0..15 {
+                let x = column.to_i32()-7
+                let z = row.to_i32()
+                let r2 = x*x+z*z
+                if (z == 0 && x <= 0) || r2 >= 64 || (band > 0 && r2 < 4) { continue }
+                let kx = x.to_f64()*step
+                let kz = z.to_f64()*step
+                let k2 = kx*kx+kz*kz
+                let along = kx*(wx/speed)+kz*(wz/speed)
+                let gaussian = std.f64.sqrt(-2.0*std.f64.ln(noise.next()))
+                let phase = noise.next()*2.0*std.f64.PI
+                if along == 0.0 { continue }
+                let weight = std.f64.ln(step*std.f64.abs(along)*gaussian)-1.5*std.f64.ln(k2)-
+                    0.5*(1.0/(length*length*k2)+k2*(length/1000.0)*(length/1000.0))
+                peak = std.num.max(peak,weight)
+                let sign = if along < 0.0 { -1i32 } else { 1i32 }
+                let k = std.f64.sqrt(k2)
+                modes.push(OceanMode {band,x:x*sign,z:z*sign,k,amplitude:weight,phase:phase-std.f64.sqrt(9.81*k)*sea.seconds})
+            }
+        }
+        step *= 4.0
+    }
+    // Normalise over the active rings only, so significant height is 4 sigma.
+    let energy = 0.0f64
+    for m in mut modes {
+        m.amplitude = std.f64.exp(m.amplitude-peak)
+        energy += 0.5*m.amplitude*m.amplitude
+    }
+    for m in mut modes { m.amplitude *= sea.height.to_f64()/(4.0*std.f64.sqrt(energy)) }
+    move modes
+}
+// Separable inverse Fourier sum. Each row stores the cosine and sine
+// coefficients of eight real fields, in the shader's OceanCell order.
+fn ocean_cells(mut bytes: Vec<u8>, sea: Ocean, bands: u32) {
+    let modes = sea.spectrum(bands)
+    let table = Vec.new<[f32;2]>()
+    for i in 0..64 {
+        let (sn,cs) = std.f64.sin_cos(2.0*std.f64.PI*i.to_f64()/64.0)
+        table.push([cs.to_f32(),sn.to_f32()])
+    }
+    for band in 0..bands.to_u64() {
+        let rows = Vec.filled(15*64,[[0.0f32;8];2])
+        for m in modes {
+            if m.band != band { continue }
+            let norm = std.f32.sqrt((m.x*m.x+m.z*m.z).to_f32())
+            let dx = m.x.to_f32()/norm
+            let dz = m.z.to_f32()/norm
+            let kx = dx*m.k.to_f32()
+            let kz = dz*m.k.to_f32()
+            let (sn,cs) = std.f64.sin_cos(m.phase)
+            let a = (m.amplitude*cs).to_f32()
+            let b = (m.amplitude*sn).to_f32()
+            for x in 0..64 {
+                let rot = table[(x*(m.x+64).to_u64())%64]
+                let h = a*rot[0]-b*rot[1]
+                let d = -(b*rot[0]+a*rot[1])
+                let c = [d*dx,h,d*dz,d*kx,d*kz,-h*kx*dx,-h*kx*dz,-h*kz*dz]
+                let s = [-h*dx,d,-h*dz,-h*kx,-h*kz,-d*kx*dx,-d*kx*dz,-d*kz*dz]
+                let at = x*15+(m.z+7).to_u64()
+                for j in 0..8 {
+                    rows[at][0][j] += c[j]
+                    rows[at][1][j] += s[j]
+                }
+            }
+        }
+        for z in 0..64 {
+            for x in 0..64 {
+                let cell = [0.0f32;8]
+                for i in 0..15 {
+                    let row = rows[x*15+i]
+                    let rot = table[(z*(i+57))%64]
+                    for j in 0..8 { cell[j] += row[0][j]*rot[0]+row[1][j]*rot[1] }
+                }
+                write_floats(mut bytes,cell)
+            }
+        }
+    }
+}
+fn OceanField.prepare(mut o: OceanField, gpu: UploadContext, r: ShaderResources, origin: RenderOrigin, f: OceanFootprint) needs { sgl.gpu.Driver } fails { SceneError } {
+    let field = r.get_view(o.id.id)?
+    let sea = o.sea
+    let bytes = ocean_header(sea,origin,f)
+    ocean_cells(mut bytes,sea,f.bands)
+    sgl.gpu.Driver.write(gpu.queue,field.handle,bytes)
+    if o.previous.is_empty() { sgl.gpu.Driver.write(gpu.queue,field.history,bytes) }
+    else { sgl.gpu.Driver.write(gpu.queue,field.history,o.previous) }
+    o.current = move bytes
+    o.trial = .Some(f)
+    o.trial_sea = sea
+}
+fn OceanField.finish(mut o: OceanField) {
+    if o.trial.is_some() {
+        o.committed = o.trial.take()
+        o.previous_sea = o.trial_sea
+        o.previous = std.mem.replace(mut o.current,[])
+    }
+}

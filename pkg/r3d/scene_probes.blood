@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy,Eq)
+pub struct BakedSpecularProbeId { priv index: u32, priv generation: u64 }
+struct ProbeEntry {
+    desc: LiveSpecularProbe
+    pixels: Vec<u8> = []
+    captured: Option<math.Vec3> = .None, dirty: bool = true
+}
+pub struct Probes {
+    priv baked: Slots<ProbeEntry> = Slots {}, priv live: Slots<ProbeEntry> = Slots {}
+    texture: u64 = 0, sampled: u64 = 0, metadata: Mirror = Mirror {}
+    priv owned: Handles = Handles {}, priv compressed: bool = false
+    priv gi_revision: u64 = 0, priv static_revision: u64 = 0
+}
+fn Probes.invalidate(mut t: Probes) { for p in mut t.live.values { p.dirty = true } }
+fn Probes.observe(mut t: Probes, instances: Instances) {
+    if t.gi_revision != instances.gi_edits.revision || t.static_revision != instances.static_edits.revision {
+        t.invalidate()
+        t.gi_revision = instances.gi_edits.revision
+        t.static_revision = instances.static_edits.revision
+    }
+}
+fn probe_bytes(r: SpecularProbeRadiance) -> Vec<u8> fails { SceneError } {
+    let bytes = Vec.new<u8>()
+    let compressed = r.texels is .Bc6hUfloat(_)
+    let expected = 0u64
+    for mip in 0..7 {
+        let size = r.face_size.to_u64()>>mip.to_u32()
+        let n = if compressed { (size+3)/4 } else { size }
+        expected += n*n*(if compressed {96u64} else {48u64})
+    }
+    let actual = match r.texels { .Rgba16Float(v) => v.len()*2, .Bc6hUfloat(v) => v.len() }
+    if expected != actual { fail .Probe(.InvalidPayloadLength {expected,actual}) }
+    if (try r.texels.validate_radiance()) is .Err(e) { fail .Probe(e) }
+    match r.texels {
+        .Rgba16Float(v) => { for x in v { bytes.push_u16_le(x) } }
+        .Bc6hUfloat(v) => { return v.clone() }
+    }
+    move bytes
+}
+fn LiveSpecularProbe.check(p: LiveSpecularProbe, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    if (try p.validate_placement()) is .Err(e) { fail .Probe(e) }
+    if (try p.world_bounds()) is .Err(_) { fail .Probe(.InvalidProbe("probe bounds or sphere overflow")) }
+    if p.face_size < 64 || p.face_size > MAX_IMAGE_SIDE || (p.face_size & (p.face_size-1)) != 0 || p.face_size.to_u64() > sgl.gpu.Driver.limit(gpu.device,0) {
+        fail .Probe(.InvalidDimensions)
+    }
+}
+fn Probes.write(t: Probes, gpu: UploadContext, texture: u64, index: u64, size: u32, bytes: [u8]) needs { sgl.gpu.Driver } {
+    if bytes.is_empty() { return }
+    let offset = 0u64
+    for level in 0..7 {
+        let side = size.to_u64()>>level.to_u32()
+        let rows = if t.compressed { (side+3)/4 } else { side }
+        let width = if t.compressed { rows*4 } else { side }
+        let pitch = if t.compressed { rows*16 } else { side*8 }
+        let end = offset+pitch*rows*6
+        sgl.gpu.Driver.write_texture_3d(gpu.queue,texture,0,0,(index*6).to_u32(),level.to_u32(),
+            width.to_u32(),width.to_u32(),6,pitch.to_u32(),rows.to_u32(),bytes[offset..end])
+        offset = end
+    }
+}
+fn Probes.rebuild(mut t: Probes, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let total = t.live.len()+t.baked.len()
+    if total > MAX_PROBES || t.live.len() > MAX_LIVE_PROBES || total*6 > sgl.gpu.Driver.limit(gpu.device,14) { fail .Probe(.TooManyProbes) }
+    let side = 0u32
+    if t.live.len() > 0 && t.compressed { fail .Probe(.MixedRadiance) }
+    if t.compressed && sgl.gpu.Driver.limit(gpu.device,10) == 0 { fail .Probe(.CompressionUnsupported) }
+    for list in [t.baked.values.view_of(),t.live.values.view_of()] {
+        for p in list {
+            if side != 0 && p.desc.face_size != side { fail .Probe(.MixedRadiance) }
+            side = p.desc.face_size
+        }
+    }
+    let owned = Handles {}
+    errdefer owned.release()
+    let layers = std.num.max(total,1u64)*6
+    let format = if t.compressed {26u32} else {5u32}
+    let texture = owned.image(gpu,std.num.max(side,64u32),std.num.max(side,64u32),layers.to_u32(),7,format,7)?
+    let sampled = owned.sampled(texture,4,layers.to_u32(),7,0)?
+    for i in 0..t.baked.len() { t.write(gpu,texture,i,side,t.baked.values[i].pixels) }
+    for i in 0..t.live.len() { t.write(gpu,texture,i+t.baked.len(),side,t.live.values[i].pixels) }
+    t.owned.release()
+    t.owned = move owned
+    t.sampled = sampled
+    t.texture = texture
+}
+pub fn Scene.set_baked_specular_probes(mut s: Scene, probes: [BakedSpecularProbe]) -> Vec<BakedSpecularProbeId> needs { sgl.gpu.Driver } fails { SceneError } {
+    if probes.len() > MAX_PROBES { fail .Probe(.TooManyProbes) }
+    let next: Slots<ProbeEntry> = Slots {}
+    let ids = Vec.new<BakedSpecularProbeId>()
+    let compressed = false
+    let grid = [math.Vec3.ZERO;2]
+    for p in probes {
+        let desc = LiveSpecularProbe {center:p.center,world_to_local:p.world_to_local,influence:p.influence,blend:p.blend,
+            proxy:p.proxy,face_size:p.radiance.face_size,hidden_groups:0}
+        desc.check(s.gpu)?
+        let bounds = desc.world_bounds()?
+        grid = if next.len() == 0 { bounds } else { union_bounds(grid,bounds) }
+        if !grid[1].sub(grid[0]).is_finite() { fail .Probe(.InvalidProbe("probe grid overflow")) }
+        let bc = p.radiance.texels is .Bc6hUfloat(_)
+        if next.len() > 0 && bc != compressed { fail .Probe(.MixedRadiance) }
+        compressed = bc
+        let k = next.insert(ProbeEntry {desc:move desc,pixels:probe_bytes(p.radiance)?,dirty:false})
+        ids.push(BakedSpecularProbeId {index:k.index,generation:k.generation})
+    }
+    let before = std.mem.replace(mut s.probes.baked,move next)
+    let old = s.probes.compressed
+    s.probes.compressed = compressed
+    errdefer { s.probes.baked = move before; s.probes.compressed = old }
+    s.probes.rebuild(s.gpu)?
+    move ids
+}
+pub fn Scene.add_live_specular_probe(mut s: Scene, p: LiveSpecularProbe) -> LiveSpecularProbeId needs { sgl.gpu.Driver } fails { SceneError } {
+    p.check(s.gpu)?
+    let k = s.probes.live.insert(ProbeEntry {desc:p.clone()})
+    errdefer { let _ = s.probes.live.remove(k.index,k.generation) }
+    s.probes.rebuild(s.gpu)?
+    LiveSpecularProbeId {index:k.index,generation:k.generation}
+}
+fn Probes.resolve(t: Probes, id: LiveSpecularProbeId) -> u64 fails { SceneError } {
+    let .Some(i) = t.live.find(id.index,id.generation) else { fail .UnknownLiveSpecularProbe }
+    i
+}
+pub fn Scene.live_specular_probe(s: Scene, id: LiveSpecularProbeId) -> view LiveSpecularProbe fails { SceneError } {
+    s.probes.live.values[s.probes.resolve(id)?].desc
+}
+pub fn Scene.probe_needs_refresh(s: Scene, id: LiveSpecularProbeId) -> bool fails { SceneError } {
+    s.probes.live.values[s.probes.resolve(id)?].dirty || s.probes.static_revision != s.instances.static_edits.revision ||
+        s.probes.gi_revision != s.instances.gi_edits.revision
+}
+pub fn Scene.set_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId, p: LiveSpecularProbe) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.probes.resolve(id)?
+    p.check(s.gpu)?
+    if p.face_size != s.probes.live.values[i].desc.face_size { fail .Probe(.MixedRadiance) }
+    s.probes.live.values[i].desc = p.clone()
+    s.probes.live.values[i].dirty = true
+}
+pub fn Scene.publish_live_probe(mut s: Scene, id: LiveSpecularProbeId, r: SpecularProbeRadiance) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.probes.resolve(id)?
+    if r.face_size != s.probes.live.values[i].desc.face_size || !(r.texels is .Rgba16Float(_)) { fail .Probe(.MixedRadiance) }
+    let bytes = probe_bytes(r)?
+    s.probes.observe(s.instances)
+    s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+i,r.face_size,bytes)
+    s.probes.live.values[i].pixels = move bytes
+    s.probes.live.values[i].captured = .Some(s.probes.live.values[i].desc.center)
+    s.probes.live.values[i].dirty = false
+}
+pub fn Scene.remove_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(i) = s.probes.live.find(id.index,id.generation) else { fail .UnknownLiveSpecularProbe }
+    let _ = s.probes.live.remove(id.index,id.generation)
+    if i < s.probes.live.len() {
+        let j = i
+        let item = s.probes.live.values[j]
+        s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+j,item.desc.face_size,item.pixels)
+    }
+}
+pub fn Scene.remove_baked_specular_probe(mut s: Scene, id: BakedSpecularProbeId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(i) = s.probes.baked.find(id.index,id.generation) else { fail .UnknownBakedSpecularProbe }
+    let _ = s.probes.baked.remove(id.index,id.generation)
+    if s.probes.baked.len() == 0 { s.probes.compressed = false }
+    if i < s.probes.baked.len() {
+        let j = i
+        let item = s.probes.baked.values[j]
+        s.probes.write(s.gpu,s.probes.texture,j,item.desc.face_size,item.pixels)
+    }
+    for j in 0..s.probes.live.len() {
+        let item = s.probes.live.values[j]
+        s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+j,item.desc.face_size,item.pixels)
+    }
+}
+
+fn LiveSpecularProbe.world_bounds(p: LiveSpecularProbe) -> [math.Vec3;2] fails { SceneError } {
+    let .Some(inv) = p.world_to_local.try_inverse() else { fail .InvalidOrigin }
+    let b = posed_bounds([p.influence.min,p.influence.max],inv)
+    let center = inv.transform_point3(p.influence.min.add(p.influence.max).scale(0.5))
+    if !center.is_finite() || !p.influence.max.sub(p.influence.min).length().is_finite() ||
+        !valid_box(SpecularProbeBox {min:b[0],max:b[1]}) || !p.world_to_local.transform_point3(p.center).is_finite() { fail .InvalidOrigin }
+    b
+}
+fn ProbeEntry.metadata(p: ProbeEntry, mut bytes: Vec<u8>) fails { SceneError } {
+    let d = p.desc
+    let proxy = d.proxy ?? d.influence
+    let center = d.world_to_local.transform_point3(p.captured ?? d.center).max(proxy.min).min(proxy.max)
+    for col in matrix_columns(d.world_to_local) { write_floats(mut bytes,col) }
+    write_floats(mut bytes,array3(center))
+    bytes.push_u32_le(flag(d.proxy.is_some(),1).to_f32().to_bits())
+    let lo = if p.pixels.is_empty() { math.Vec3.ONE } else { d.influence.min }
+    let hi = if p.pixels.is_empty() { math.Vec3.ZERO } else { d.influence.max }
+    for v in [lo,hi,d.blend,proxy.min,proxy.max] { write_floats(mut bytes,array3(v)); bytes.push_u32_le(0) }
+    let b = p.desc.world_bounds()?
+    write_floats(mut bytes,array3(b[0].scale(0.5).add(b[1].scale(0.5))))
+    bytes.push_u32_le(d.influence.max.sub(d.influence.min).scale(0.5).length().to_bits())
+}
+fn Probes.upload(mut t: Probes, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    if t.texture == 0 { t.rebuild(gpu)? }
+    let n = t.baked.len()
+    let bytes = Vec.new<u8>()
+    for x in [(n+t.live.len()).to_u32(),n.to_u32(),0,0] { bytes.push_u32_le(x) }
+    let bounds = Vec.new<[math.Vec3;2]>()
+    let all = [math.Vec3.ZERO;2]
+    for p in t.baked.values {
+        let b = p.desc.world_bounds()?
+        all = if bounds.is_empty() { b } else { union_bounds(all,b) }
+        bounds.push(b)
+    }
+    let extent = all[1].sub(all[0])
+    let side = std.num.max(0.001f32,std.num.max(extent.x,std.num.max(extent.y,extent.z)))
+    let dim = if n > 8 { 4u64 } else { 1u64 }
+    let scale = 0.99999*dim.to_f32()/side
+    write_floats(mut bytes,array3(all[0]))
+    bytes.push_u32_le(scale.to_bits())
+    for i in 0..3 { bytes.push_u32_le(dim.to_u32()) }
+    bytes.push_u32_le(0)
+    for p in t.baked.values { p.metadata(mut bytes)? }
+    for p in t.live.values { p.metadata(mut bytes)? }
+    bytes.resize_u8(48+176*MAX_PROBES,0)
+    let cells = dim*dim*dim
+    let indices = Vec.new<u32>()
+    for i in 0..cells {
+        let start = indices.len()
+        let cell = math.Vec3.new((i%dim).to_f32(),(i/dim%dim).to_f32(),(i/dim/dim).to_f32())
+        for j in 0..n {
+            let lo = bounds[j][0].sub(all[0]).scale(scale)
+            let hi = bounds[j][1].sub(all[0]).scale(scale)
+            if hi.x >= cell.x && hi.y >= cell.y && hi.z >= cell.z && lo.x <= cell.x+1.0 && lo.y <= cell.y+1.0 && lo.z <= cell.z+1.0 {
+                indices.push(j.to_u32())
+            }
+        }
+        bytes.push_u32_le((cells*2+start).to_u32())
+        bytes.push_u32_le((indices.len()-start).to_u32())
+    }
+    for index in indices { bytes.push_u32_le(index) }
+    t.metadata.replace_bytes(gpu,bytes,128,48+176*MAX_PROBES+4)?
+}

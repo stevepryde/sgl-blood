@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+struct AtlasImage {
+    pixels: image.Image
+    users: [u64;2] = [0;2]
+    rects: [[f32;4];2] = [[0.0;4];2]
+}
+pub struct DecalAtlas {
+    priv images: Slots<AtlasImage> = Slots {}
+    priv owned: Handles = Handles {}
+    priv dirty: bool = true
+    sampled: u64 = 0
+}
+@derive(Copy)
+struct AtlasPlace { image_index: u64, channel: u64, x: u64, y: u64 }
+struct Shelf { places: Vec<AtlasPlace> = [], width: u64 = 1, height: u64 = 1 }
+fn tile_side(side: u32) -> u64 { (side.to_u64()+11)/4*4 }
+fn DecalAtlas.pack(a: DecalAtlas, limit: u64) -> Shelf fails { SceneError } {
+    let limit_side = std.num.min(limit,MAX_IMAGE_SIDE.to_u64())
+    let shelf = Shelf {}
+    let x = 0u64
+    let y = 0u64
+    // Four-texel gutters and alignment isolate the three sampled mip levels.
+    let order = Vec.new<(u64,u64,u32,u64)>()
+    for i in 0..a.images.len() {
+        let item = a.images.values[i]
+        if item.users != [0u64;2] {
+            order.push((tile_side(item.pixels.h),tile_side(item.pixels.w),a.images.keys[i].index,i))
+        }
+    }
+    order.sort_by { a,b =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) }
+    }
+    for entry in order {
+        let i = entry.3
+        let item = a.images.values[i]
+        let w = entry.1
+        let h = entry.0
+        for c in 0..2 {
+            if item.users[c] == 0 { continue }
+            if x+w > limit_side { x = 0; y = shelf.height }
+            if w > limit_side || y+h > limit_side { fail .DeviceLimit }
+            shelf.places.push(AtlasPlace {image_index:i,channel:c,x:x+4,y:y+4})
+            x += w
+            shelf.width = std.num.max(shelf.width,x)
+            shelf.height = std.num.max(shelf.height,y+h)
+        }
+    }
+    move shelf
+}
+fn DecalAtlas.resolve(a: DecalAtlas, id: DecalImageId) -> u64 fails { SceneError } {
+    let .Some(i) = a.images.find(id.index,id.generation) else { fail .UnknownDecalImage }
+    i
+}
+pub fn DecalAtlas.rect(a: DecalAtlas, id: DecalImageId, data: bool) -> [f32;4] fails { SceneError } {
+    a.images.values[a.resolve(id)?].rects[if data {1u64} else {0}]
+}
+fn DecalAtlas.count(mut a: DecalAtlas, ids: [Option<DecalImageId>], more: bool) {
+    for j in 0..ids.len() {
+        if ids[j] is .Some(id) && a.images.find(id.index,id.generation) is .Some(i) {
+            let c = std.num.min(j,1u64)
+            if more { a.images.values[i].users[c] += 1 } else { a.images.values[i].users[c] -= 1 }
+        }
+    }
+}
+fn DecalAtlas.replace(mut a: DecalAtlas, gpu: UploadContext, old: [Option<DecalImageId>], next: [Option<DecalImageId>]) needs { sgl.gpu.Driver } fails { SceneError } {
+    for image_id in next { if image_id is .Some(id) { let _ = a.resolve(id)? } }
+    if old == next { return }
+    let added = false
+    for j in 0..next.len() {
+        if next[j] is .Some(id) && a.images.values[a.resolve(id)?].users[std.num.min(1u64,j)] == 0 { added = true }
+    }
+    a.count(old,false)
+    a.count(next,true)
+    errdefer { a.count(next,false); a.count(old,true) }
+    if !added { return }
+    let _ = a.pack(sgl.gpu.Driver.limit(gpu.device,0))?
+    a.dirty = true
+}
+fn DecalAtlas.upload(mut a: DecalAtlas, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !a.dirty { return }
+    let shelf = a.pack(sgl.gpu.Driver.limit(gpu.device,0))?
+    let w = shelf.width
+    let h = shelf.height
+    let _ = checked_count(w,4,std.u32.MAX.to_u64())?
+    let pixels = Vec.filled(w*h*4,0u8)
+    for place in shelf.places {
+        let p = a.images.values[place.image_index].pixels
+        for y in 0..tile_side(p.h) {
+            let sy = std.num.min(std.num.max(y,4u64)-4,p.h.to_u64()-1)
+            for x in 0..tile_side(p.w) {
+                let sx = std.num.min(std.num.max(x,4u64)-4,p.w.to_u64()-1)
+                let dest = ((place.y+y-4)*w+place.x+x-4)*4
+                for c in 0..4 {
+                    let v = p.pixels[(sy*p.w.to_u64()+sx)*4+c]
+                    pixels[dest+c] = if place.channel == 0 && c < 3 { std.f32.round(srgb_to_linear(v.to_f32()/255.0)*255.0).to_u8() } else { v }
+                }
+            }
+        }
+    }
+    let base = image.Image {w:w.to_u32(),h:h.to_u32(),pixels:move pixels}
+    let .Ok(chain) = try Rgba8MipChain.new(base) else { fail .EmptyImage }
+    let levels = chain.levels(false)
+    let owned = Handles {}
+    errdefer owned.release()
+    let sampled = owned.rgba(gpu,levels[0..std.num.min(3u64,levels.len())],1)?
+    for p in shelf.places {
+        let src = a.images.values[p.image_index].pixels
+        a.images.values[p.image_index].rects[p.channel] = [p.x.to_f32()/w.to_f32(),p.y.to_f32()/h.to_f32(),src.w.to_f32()/w.to_f32(),src.h.to_f32()/h.to_f32()]
+    }
+    a.owned.release()
+    a.owned = move owned
+    a.sampled = sampled
+    a.dirty = false
+}
+pub fn Scene.add_decal_image(mut s: Scene, src: Image) -> DecalImageId fails { SceneError } {
+    if src is .Compressed(p) && !p.is_valid() { fail .InvalidCompressedImage }
+    let .Some(pixels) = src.texels() else { fail .MissingDecodedImage }
+    if !valid_rgba(pixels) { fail .EmptyImage }
+    let k = s.atlas.images.insert(AtlasImage {pixels:move pixels})
+    DecalImageId {index:k.index,generation:k.generation}
+}
+pub fn Scene.remove_decal_image(mut s: Scene, id: DecalImageId) fails { SceneError } {
+    let i = s.atlas.resolve(id)?
+    if s.atlas.images.values[i].users != [0u64;2] { fail .DecalImageInUse }
+    let _ = s.atlas.images.remove(id.index,id.generation)
+}

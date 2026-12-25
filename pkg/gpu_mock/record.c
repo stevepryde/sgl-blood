@@ -28,7 +28,7 @@ typedef struct {
 typedef struct {
     uint32_t kind, refs, width, height, format, blend, mask, usage;
     uint64_t size;
-    uint32_t mip, mips, layers, base, entry_count;
+    uint32_t mip, mips, layers, base, entry_count, dimension;
     uint32_t binding_nums[MAX_LAYOUT_ENTRIES];
     union {
         uint64_t bindings[MAX_LAYOUT_ENTRIES];
@@ -183,6 +183,7 @@ void sgl_write_texture(uint64_t q, uint64_t texture, uint32_t x, uint32_t y, uin
     if (!data || !length) return;
     Resource *r = live(texture, 4);
     if (x > r->width || w > r->width-x || y > r->height || h > r->height-y) return;
+    memcpy(r->words, data, length < sizeof r->words ? length : sizeof r->words);
     ++logbook.uploads;
     logbook.upload = (Upload){texture, r->width, r->height, r->format, x, y, w, h, pitch, {0},layer,0,1,0};
     memcpy(logbook.upload.pixel, data, length < 4 ? length : 4);
@@ -293,6 +294,15 @@ uint64_t record_bound(uint64_t id, uint32_t i) {
 uint32_t record_mip(uint64_t id) { return live(id,3)->mip; }
 uint32_t record_mip_count(uint64_t id) { assert(id <= logbook.created); return logbook.objects[id].mips; }
 uint32_t record_format(uint64_t id) { assert(id <= logbook.created); return logbook.objects[id].format; }
+uint32_t record_texture_word(uint64_t id, uint32_t i) {
+    Resource *r = live(id,4);
+    assert(i < sizeof r->words / sizeof r->words[0]);
+    return r->words[i];
+}
+uint32_t record_volume_view(uint64_t id) {
+    Resource *v = live(id,3);
+    return v->dimension == 5 && live(v->bindings[0],4)->dimension == 3;
+}
 uint32_t record_word(uint64_t id, uint32_t i) { assert(i < 64); return live(id,1)->words[i]; }
 uint64_t record_render_group(uint32_t i) { assert(i < logbook.passes); return logbook.groups[i]; }
 
@@ -414,12 +424,19 @@ uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, s
 
 uint64_t sgl_texture_3d(uint64_t device, uint32_t w, uint32_t h, uint32_t d, uint32_t mips, uint32_t format, uint32_t usage) {
     if (!w || !h || !d || !mips || !format || format > 28) return 0;
-    return sgl_texture_ex(device,w,h,d,mips,format,1,usage);
+    uint64_t id = sgl_texture_ex(device,w,h,d,mips,format,1,usage);
+    if (id) logbook.objects[id].dimension = 3;
+    return id;
 }
 
 uint64_t sgl_view_ex(uint64_t texture, uint32_t dim, uint32_t base_layer, uint32_t layers, uint32_t base_mip, uint32_t mips, uint32_t format, uint32_t aspect) {
     if (!valid_view(dim,base_layer,layers,mips,format,aspect)) return 0;
-    return sgl_view_mip(texture,base_layer,layers,base_mip,mips,format);
+    uint64_t id = sgl_view_mip(texture,base_layer,layers,base_mip,mips,format);
+    if (id) {
+        logbook.objects[id].dimension = dim;
+        logbook.objects[id].bindings[0] = texture;
+    }
+    return id;
 }
 
 uint64_t sgl_sampler_ex(uint64_t device, uint32_t linear, uint32_t mip_linear, uint32_t compare, uint32_t addr_u, uint32_t addr_v, uint32_t addr_w, uint32_t anisotropy) {

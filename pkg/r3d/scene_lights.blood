@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct Lights {
+    priv slots: Slots<Light> = Slots {}
+    records: Mirror = Mirror {}
+    directional: [Option<DirectionalLight>;2] = [.None,.None]
+}
+pub fn Scene.set_directional_lights(mut s: Scene, lights: [DirectionalLight]) fails { SceneError } {
+    if lights.len() > 2 { fail .InvalidLight }
+    let next: [Option<DirectionalLight>;2] = [.None,.None]
+    for i in 0..lights.len() {
+        let l = lights[i]
+        if !nonnegative(l.color) || !nonnegative([l.illuminance,l.fog_energy,l.angular_diameter]) ||
+            !unit_interval(l.shadow_opacity) || l.direction.try_normalize().is_none() { fail .InvalidLight }
+        if l.shadow is .Some(c) && (c.cascades < 1 || c.cascades > 4 || !c.distance.is_finite() || c.distance <= 0.0) { fail .InvalidLight }
+        next[i] = .Some(l)
+    }
+    s.lights.directional = next
+    s.probes.invalidate()
+}
+pub fn Lights.primary_sun(l: Lights) -> Option<DirectionalLight> {
+    for item in l.directional { if item is .Some(sun) && sun.is_on() { return .Some(sun) } }
+    .None
+}
+pub fn Light.shadow_eligible(l: Light) -> bool {
+    l.casts_shadow && l.intensity > 0.0 && l.shadow_opacity > 0.0 && !(l.shape is .Rect { .. })
+}
+fn Light.images(l: Light) -> [Option<DecalImageId>;1] {
+    if l.cookie is .Some(c) { return [.Some(c.image)] }
+    [.None]
+}
+fn Light.mark(l: Light, mut edits: GiEdits) {
+    if l.emits_into_gi && l.intensity > 0.0 && l.color != [0.0;3] { edits.record(grown([l.position,l.position],l.range),false) }
+}
+fn Light.validate(l: Light) fails { SceneError } {
+    if !l.position.is_finite() || !nonnegative(l.color) || !nonnegative([l.intensity,l.range,l.specular,l.fog_energy]) ||
+        l.range <= 0.0 || !unit_interval(l.shadow_opacity) { fail .InvalidLight }
+    match l.shape {
+        .Point { radius } => { if !nonnegative([radius]) { fail .InvalidLight } }
+        .Spot { direction, inner_angle, outer_angle, radius } => {
+            if direction.try_normalize().is_none() || !nonnegative([inner_angle,outer_angle,radius]) ||
+                inner_angle > outer_angle || outer_angle >= std.f32.PI*0.5 { fail .InvalidLight }
+        }
+        .Rect { direction, width_axis, width, height } => {
+            if direction.cross(width_axis).try_normalize().is_none() || !nonnegative([width,height]) ||
+                width*height <= 0.0 || !(width*height).is_finite() { fail .InvalidLight }
+        }
+    }
+    if l.cookie is .Some(c) && cookie_frame(c,l.shape).is_none() { fail .InvalidLight }
+    let r = LightRecord.new(l,[0.0;4])
+    if !finite(r.color) || !r.inverse_square_range.is_finite() { fail .InvalidLight }
+}
+fn Light.record(l: Light, a: DecalAtlas) -> LightRecord fails { SceneError } {
+    let rect = [0.0f32;4]
+    if l.cookie is .Some(c) { rect = a.rect(c.image,false)? }
+    LightRecord.new(l,rect)
+}
+pub fn Scene.light(s: Scene, id: LightId) -> view Light fails { SceneError } {
+    let .Some(i) = s.lights.slots.find(id.index,id.generation) else { fail .UnknownLight }
+    s.lights.slots.values[i]
+}
+pub fn Scene.add_light(mut s: Scene, value: Light) -> LightId needs { sgl.gpu.Driver } fails { SceneError } {
+    value.validate()?
+    let _ = checked_count(s.lights.slots.next_index()+1,LightRecord.BYTE_SIZE,storage_limit(s.gpu.device))?
+    s.atlas.replace(s.gpu,[],value.images())?
+    value.mark(mut s.instances.gi_edits)
+    let k = s.lights.slots.insert(value.clone())
+    LightId {index:k.index,generation:k.generation}
+}
+pub fn Scene.set_light(mut s: Scene, id: LightId, value: Light) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(i) = s.lights.slots.find(id.index,id.generation) else { fail .UnknownLight }
+    value.validate()?
+    let old = s.lights.slots.values[i]
+    s.atlas.replace(s.gpu,old.images(),value.images())?
+    old.mark(mut s.instances.gi_edits)
+    value.mark(mut s.instances.gi_edits)
+    s.lights.slots.values[i] = value.clone()
+}
+pub fn Scene.remove_light(mut s: Scene, id: LightId) fails { SceneError } {
+    let .Some(old) = s.lights.slots.remove(id.index,id.generation) else { fail .UnknownLight }
+    old.mark(mut s.instances.gi_edits)
+    s.atlas.count(old.images(),false)
+}
+fn Lights.upload(mut t: Lights, gpu: UploadContext, a: DecalAtlas) needs { sgl.gpu.Driver } fails { SceneError } {
+    for i in 0..t.slots.len() {
+        let r = t.slots.values[i].record(a)?
+        t.records.write(t.slots.keys[i].index.to_u64()*LightRecord.BYTE_SIZE,r.pack_bytes())
+    }
+    t.records.upload_slots(gpu,t.slots,LightRecord.BYTE_SIZE)?
+}
