@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics.planar
+
+@derive(Copy)
+pub struct Manifold {
+    normal: math.Vec2, depth: f32, priv samples: [math.Vec2; 2], priv separations: [f32; 2], priv count: u64
+}
+pub fn Manifold.points(m: Manifold) -> [math.Vec2] { m.samples[0..m.count] }
+priv fn centre(m: Manifold, slop: f32) -> math.Vec2 {
+    if m.count < 2 || m.separations[0] + slop < m.separations[1] { return m.samples[0] }
+    if m.separations[1] + slop < m.separations[0] { return m.samples[1] }
+    lerp(m.samples[0], m.samples[1], 0.5)
+}
+impl sgl.core.CanonicalWrite for Manifold {
+    fn canonical_write(m: Manifold, mut out: sgl.core.StateHasher) {
+        sgl.physics.write_vec(mut out, m.normal)
+        out.u32(m.depth.to_bits())
+        out.u8(m.count.to_u8())
+        for i in 0..m.count {
+            sgl.physics.write_vec(mut out, m.samples[i])
+            out.u32(m.separations[i].to_bits())
+        }
+    }
+}
+
+priv fn empty_manifold() -> Manifold {
+    Manifold { normal: zero(), depth: -std.f32.from_bits(0x7f7fffff), samples: [zero(); 2], separations: [0.0; 2], count: 0 }
+}
+priv fn push(mut m: Manifold, p: math.Vec2, separation: f32) {
+    m.samples[m.count] = p
+    m.separations[m.count] = separation
+    m.depth = max(m.depth, -separation)
+    m.count += 1
+}
+
+priv struct Polygon { h: sgl.physics.Hull<math.Vec2>, normals: [math.Vec2; 8] }
+
+priv fn solid(s: sgl.physics.Shape<math.Vec2>, slop: f32) -> Polygon {
+    let p = Polygon { h: core(s), normals: [zero(); 8] }
+    match s {
+        .Box(_) => {
+            p.normals[0] = math.Vec2.new(0.0, -1.0)
+            p.normals[1] = math.Vec2.new(1.0, 0.0)
+            p.normals[2] = math.Vec2.new(0.0, 1.0)
+            p.normals[3] = math.Vec2.new(-1.0, 0.0)
+        },
+        .Capsule { half_axis, .. } => {
+            let d = half_axis.scale(2.0)
+            if dot(d, d) <= slop * slop {
+                p.h.count = 1
+                p.h.points[0] = zero()
+            } else {
+                p.normals[0] = right(normalize(d))
+                p.normals[1] = neg(p.normals[0])
+            }
+        },
+        .Convex(_) => {
+            for i in 0..p.h.count {
+                p.normals[i] = normalize(right(p.h.points[(i + 1) % p.h.count].sub(p.h.points[i])))
+            }
+        },
+        .Ball(_) => {},
+    }
+    p
+}
+
+// b2CollideCircles, b2CollideCapsuleAndCircle, b2CollidePolygonAndCircle.
+priv fn circle(a: Polygon, p: math.Vec2, r: f32, speculative: f32) -> Manifold {
+    let m = empty_manifold()
+    let v = a.h.points
+    let radius = a.h.radius
+    if a.h.count <= 2 {
+        let q = v[0]
+        if a.h.count == 2 {
+            let e = v[1].sub(v[0])
+            let s = dot(p.sub(v[0]), e)
+            if s >= 0.0 {
+                q = if dot(v[1].sub(p), e) < 0.0 { v[1] } else { v[0].add(e.scale(s / dot(e, e))) }
+            }
+        }
+        let d = p.sub(q)
+        let sq = dot(d, d)
+        let distance = if sq > 1.17549435e-35 { std.f32.sqrt(sq) } else { 0.0 }
+        let sep = distance - radius - r
+        if sep > speculative { return m }
+        let n = d.scale(inverse(distance))
+        m.normal = n
+        push(mut m, lerp(q.add(n.scale(radius)), p.add(n.scale(-r)), 0.5), sep)
+        return m
+    }
+    let sep = -std.f32.from_bits(0x7f7fffff)
+    let index = 0u64
+    for i in 0..a.h.count {
+        let x = dot(a.normals[i], p.sub(v[i]))
+        if x > sep {
+            sep = x
+            index = i
+        }
+    }
+    if sep > r + speculative { return m }
+    let x = v[index]
+    let y = v[(index + 1) % a.h.count]
+    let first = dot(p.sub(x), y.sub(x)) < 0.0
+    if sep > EPS && (first || dot(p.sub(y), x.sub(y)) < 0.0) {
+        let vertex = if first { x } else { y }
+        let n = normalize(p.sub(vertex))
+        if dot(p.sub(vertex), n) > r + speculative { return m }
+        let ca = vertex.add(n.scale(radius))
+        let cb = p.sub(n.scale(r))
+        m.normal = n
+        push(mut m, lerp(ca, cb, 0.5), dot(cb.sub(ca), n))
+    } else {
+        let n = a.normals[index]
+        m.normal = n
+        let ca = p.add(n.scale(radius - dot(p.sub(x), n)))
+        push(mut m, lerp(ca, p.sub(n.scale(r)), 0.5), sep - r)
+    }
+    m
+}
+
+priv fn collide_local(a: Polygon, b: Polygon, xf: Pose, slop: f32) -> Manifold {
+    if b.h.count == 1 { return circle(a, transform(xf, zero()), b.h.radius, 4.0 * slop) }
+    polygons(a, b, xf, slop)
+}
+
+priv fn posed(a: sgl.physics.Shape<math.Vec2>, x: Pose, b: sgl.physics.Shape<math.Vec2>, y: Pose) -> Option<(Manifold, f32)> {
+    let extent = max(sgl.physics.largest(x.p) + reach(core(a)), sgl.physics.largest(y.p) + reach(core(b)))
+    let slop = max(sgl.physics.shape_slop(a, b), sgl.physics.rounding_slop(extent))
+    if !slop.is_finite() { return .None }
+    let u = solid(a, slop)
+    let v = solid(b, slop)
+    let swap = u.h.count < 3 && u.h.count < v.h.count
+    let base = if swap { y } else { x }
+    let m = if swap { collide_local(v, u, relative(y, x), slop) } else { collide_local(u, v, relative(x, y), slop) }
+    if m.count == 0 { return .None }
+    m.normal = rotate(base.q, m.normal)
+    if swap { m.normal = neg(m.normal) }
+    for i in 0..m.count { m.samples[i] = transform(base, m.samples[i]) }
+    .Some((m, slop))
+}
+
+pub fn manifold(a: Body, b: Body) -> Option<Manifold> {
+    let .Some(qa) = rotation(a) else { return .None }
+    let .Some(qb) = rotation(b) else { return .None }
+    let rel = b.position.sub(a.position)
+    if !sgl.physics.finite(rel) { return .None }
+    let .Some((m, _)) = posed(a.shape, Pose { p: zero(), q: qa }, b.shape, Pose { p: rel, q: qb }) else { return .None }
+    for i in 0..m.count { m.samples[i] = a.position.add(m.samples[i]) }
+    .Some(m)
+}

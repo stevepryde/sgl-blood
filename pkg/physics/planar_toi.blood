@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics.planar
+
+@derive(Copy)
+pub enum Toi {
+    Separated, Hit { fraction: f32, contact: Contact }, Overlapping,
+    Failed { fraction: f32, contact: Option<Contact> }
+}
+impl sgl.core.CanonicalWrite for Contact {
+    fn canonical_write(c: Contact, mut out: sgl.core.StateHasher) {
+        sgl.physics.write_vec(mut out, c.point)
+        sgl.physics.write_vec(mut out, c.normal)
+    }
+}
+impl sgl.core.CanonicalWrite for Toi {
+    fn canonical_write(t: Toi, mut out: sgl.core.StateHasher) {
+        match t {
+            .Separated => out.u8(0),
+            .Hit { fraction, contact } => {
+                out.u8(1)
+                out.u32(fraction.to_bits())
+                out.write(contact)
+            },
+            .Overlapping => out.u8(2),
+            .Failed { fraction, contact } => {
+                out.u8(3)
+                out.u32(fraction.to_bits())
+                out.bool(contact is .Some(_))
+                if contact is .Some(c) { out.write(c) }
+            },
+        }
+    }
+}
+
+priv fn shift(c: Contact, origin: math.Vec2) -> Contact { Contact { point: origin.add(c.point), ..c } }
+priv fn path(b: Body, q: Rot, p: math.Vec2, dt: f32) -> Path {
+    let end = Pose { p: p.add(b.velocity.scale(dt)), q: Rot.integrated(q, b.spin * dt) }
+    Path { h: core(b.shape), sweep: Sweep { start: Pose { p, q }, end } }
+}
+priv fn extent(a: Path) -> f32 {
+    max(sgl.physics.largest(a.sweep.start.p), sgl.physics.largest(a.sweep.end.p)) + reach(a.h)
+}
+priv fn sweep_slop(sa: sgl.physics.Shape<math.Vec2>, a: Path, sb: sgl.physics.Shape<math.Vec2>, b: Path) -> f32 {
+    max(sgl.physics.shape_slop(sa, sb), sgl.physics.rounding_slop(max(extent(a), extent(b))))
+}
+
+pub fn time_of_impact(a: Body, b: Body, dt: f32) -> Toi {
+    let .Some(qa) = rotation(a) else { return .Separated }
+    let .Some(qb) = rotation(b) else { return .Separated }
+    let rel = b.position.sub(a.position)
+    let da = a.velocity.scale(dt)
+    let db = b.velocity.scale(dt)
+    if !sgl.physics.finite(rel) || !sgl.physics.finite(da) || !sgl.physics.finite(db) ||
+        !sgl.physics.finite(a.position.add(da)) || !sgl.physics.finite(b.position.add(db)) ||
+        !(a.spin * dt).is_finite() || !(b.spin * dt).is_finite() { return .Separated }
+    let x = path(a, qa, zero(), dt)
+    let y = path(b, qb, rel, dt)
+    let result = swept(a.shape, x, b.shape, y, sweep_slop(a.shape, x, b.shape, y))
+    match result {
+        .Hit { fraction, contact } => .Hit { fraction, contact: shift(contact, a.position) },
+        .Failed { fraction, contact } => {
+            if contact is .Some(c) { return .Failed { fraction, contact: .Some(shift(c, a.position)) } }
+            result
+        },
+        _ => result,
+    }
+}
+
+// Departure 17. A rotating feature can cross a separating plane and come
+// back before the end. Certify each interval or search its two halves.
+pub const MAX_GAP_CHECKS: u64 = 32
+@derive(Copy)
+priv enum Check { Clear, Close(f32), Unsure(f32) }
+priv fn turning(a: Path) -> f32 {
+    let p = a.sweep.start.q
+    let q = a.sweep.end.q
+    let c = p.c * q.c + p.s * q.s
+    let s = p.c * q.s - p.s * q.c
+    if s == 0.0 { return 0.0 }
+    let rate = if 1.0 + c > 0.0 { 2.0 * s.abs() / (1.0 + c) } else { std.f32.from_bits(0x7f800000) }
+    rate * reach(a.h)
+}
+priv fn support_at(a: Path, axis: math.Vec2, t: f32, turned: f32, sign: f32) -> f32 {
+    let x = Pose { p: at(a.sweep, t).p, q: at(a.sweep, turned).q }
+    let r = -std.f32.from_bits(0x7f800000)
+    for i in 0..a.h.count { r = max(r, sign * dot(axis, transform(x, a.h.points[i]))) }
+    r + a.h.radius
+}
+priv fn gap_along(a: Path, b: Path, n: math.Vec2, t: f32, turned: f32) -> f32 {
+    -support_at(b, n, t, turned, -1.0) - support_at(a, n, t, turned, 1.0)
+}
+priv fn closest(a: Path, b: Path, t: f32) -> Option<Witness> {
+    let w = witness(a, at(a.sweep, t), b, at(b.sweep, t), 0.0)
+    if w.features.count == 0 { return .None }
+    .Some(w)
+}
+priv fn axis_at(a: Path, b: Path, t: f32, close: f32) -> Option<math.Vec2> {
+    if closest(a, b, t) is .Some(w) && w.distance - a.h.radius - b.h.radius > close { return .Some(w.contact.normal) }
+    .None
+}
+priv fn passed_over(a: Path, b: Path, limit: f32, close: f32) -> Check {
+    let bound = turning(a) + turning(b)
+    let .Some(first) = axis_at(a, b, 0.0, close) else { return .Close(0.0) }
+    let stack = [(0.0f32, limit, first); 33]
+    let depth = 1u64
+    let queries = 1u64
+    while depth > 0 {
+        depth -= 1
+        let (t0, t1, n) = stack[depth]
+        let start = gap_along(a, b, n, t0, t0)
+        let end = gap_along(a, b, n, t1, t0)
+        if min(start, end) - bound * (t1 - t0) > close { continue }
+        if queries >= MAX_GAP_CHECKS { return .Unsure(t0) }
+        let mid = 0.5 * (t0 + t1)
+        queries += 1
+        let .Some(axis) = axis_at(a, b, mid, close) else { return .Close(mid) }
+        stack[depth] = (mid, t1, axis)
+        stack[depth + 1] = (t0, mid, n)
+        depth += 2
+    }
+    .Clear
+}
+
+priv fn refined(sa: sgl.physics.Shape<math.Vec2>, a: Path, sb: sgl.physics.Shape<math.Vec2>, b: Path, t: f32, fallback: Contact) -> Contact {
+    if posed(sa, at(a.sweep, t), sb, at(b.sweep, t)) is .Some((m, s)) && sgl.physics.is_unit(m.normal) {
+        return Contact { point: centre(m, s), normal: m.normal }
+    }
+    fallback
+}
+priv fn failed(sa: sgl.physics.Shape<math.Vec2>, a: Path, sb: sgl.physics.Shape<math.Vec2>, b: Path, t: f32) -> Toi {
+    let contact: Option<Contact> = .None
+    if closest(a, b, t) is .Some(w) { contact = .Some(refined(sa, a, sb, b, t, w.contact)) }
+    .Failed { fraction: t, contact }
+}
+priv fn swept(sa: sgl.physics.Shape<math.Vec2>, a: Path, sb: sgl.physics.Shape<math.Vec2>, b: Path, slop: f32) -> Toi {
+    if !slop.is_finite() { return .Separated }
+    let .Some(start) = closest(a, b, 0.0) else { return .Overlapping }
+    if start.distance < a.h.radius + b.h.radius { return .Overlapping }
+    let limit = 1.0f32
+    for _ in 0..3 {
+        let answer = kernel_toi(a, b, limit, slop)
+        let end = 1.0f32
+        match answer {
+            .Separated => {
+                if limit < 1.0 {
+                    let .Some(w) = closest(a, b, limit) else { return failed(sa, a, sb, b, 0.0) }
+                    return .Hit { fraction: limit, contact: refined(sa, a, sb, b, limit, w.contact) }
+                }
+            },
+            .Hit { fraction, contact } => {
+                end = fraction
+                answer = .Hit { fraction, contact: refined(sa, a, sb, b, fraction, contact) }
+            },
+            .Overlapping => return failed(sa, a, sb, b, 0.0),
+            .Failed { fraction, .. } => {
+                end = fraction
+                answer = failed(sa, a, sb, b, fraction)
+            },
+        }
+        if end <= 0.0 { return answer }
+        match passed_over(a, b, end, 0.5 * slop) {
+            .Clear => return answer,
+            .Close(t) => { limit = t },
+            .Unsure(t) => return failed(sa, a, sb, b, t),
+        }
+    }
+    failed(sa, a, sb, b, 0.0)
+}

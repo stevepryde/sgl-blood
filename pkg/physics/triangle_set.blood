@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+pub const MAX_TRIANGLES: u64 = 1 << 20
+pub const MAX_TREE_DEPTH: u64 = 64
+pub const MAX_QUERY_TRIANGLES: u64 = 4096
+priv const MEDIAN_DEPTH: u64 = MAX_TREE_DEPTH - 20
+
+priv struct Primitive { face: Triangle, bounds: SurfaceBounds, centre: math.Vec3 }
+@derive(Copy)
+priv enum NodeKind { Leaf { first: u64, count: u64 }, Inner(u64) }
+@derive(Copy)
+priv struct TreeNode { bounds: SurfaceBounds, kind: NodeKind }
+pub struct TriangleSet { priv faces: Vec<Primitive>, priv nodes: Vec<TreeNode>, priv dropped: u64 }
+
+pub fn TriangleSet.len(w: TriangleSet) -> u64 { w.faces.len() }
+pub fn TriangleSet.is_empty(w: TriangleSet) -> bool { w.faces.is_empty() }
+pub fn TriangleSet.degenerate(w: TriangleSet) -> u64 { w.dropped }
+
+pub fn TriangleSet.new(positions: [math.Vec3], indices: [u32], ids: [u64]) -> TriangleSet fails { SurfaceError } {
+    if indices.len() % 3 != 0 { fail SurfaceError.Indices }
+    let n = indices.len() / 3
+    if n > MAX_TRIANGLES { fail SurfaceError.TooMany }
+    if ids.len() != 1 && ids.len() != n { fail SurfaceError.Ids }
+    for p in positions { if !finite(p) { fail SurfaceError.NotFinite } }
+    let faces = Vec.new<Primitive>()
+    for i in 0..n {
+        let a = indices[3 * i].to_u64()
+        let b = indices[3 * i + 1].to_u64()
+        let c = indices[3 * i + 2].to_u64()
+        if a >= positions.len() || b >= positions.len() || c >= positions.len() { fail SurfaceError.Indices }
+        let id = if ids.len() == 1 { ids[0] } else { ids[i] }
+        if triangle(positions[a], positions[b], positions[c], id) is .Some(face) {
+            let collider = face_collider(face)
+            faces.push(Primitive { face, centre: collider.position, bounds: bounds_of(collider) })
+        }
+    }
+    faces.sort_by { a, b =>
+        if a.face.id != b.face.id { return a.face.id.cmp(b.face.id) }
+        for i in 0..3 {
+            let order = compare(a.face.corners[i], b.face.corners[i])
+            if order != .Equal { return order }
+        }
+        .Equal
+    }
+    let nodes = Vec.new<TreeNode>()
+    let size = faces.len()
+    if size > 0 {
+        find_edges(mut faces)
+        build_tree(mut nodes, mut faces, 0, size, 1)
+    }
+    TriangleSet { faces: move faces, nodes: move nodes, dropped: n - size }
+}
+
+// Box3D b3BuildRecursive. The left child immediately follows its parent.
+// Reserve the last twenty levels for b3SplitHalf, bounding the walk stack.
+priv fn build_tree(mut nodes: Vec<TreeNode>, mut faces: Vec<Primitive>, start: u64, end: u64, depth: u64) {
+    let bounds = faces[start].bounds
+    let lower = faces[start].centre
+    let upper = lower
+    for i in start + 1..end {
+        bounds.lo = min_each(bounds.lo, faces[i].bounds.lo)
+        bounds.hi = max_each(bounds.hi, faces[i].bounds.hi)
+        lower = min_each(lower, faces[i].centre)
+        upper = max_each(upper, faces[i].centre)
+    }
+    let at = nodes.len()
+    nodes.push(TreeNode { bounds, kind: .Leaf { first: start, count: end - start } })
+    if end - start <= 4 { return }
+    let mid = start + (end - start) / 2
+    if depth < MEDIAN_DEPTH {
+        let d = upper.sub(lower)
+        let axis = if d.x >= d.y && d.x >= d.z { 0u64 } else if d.y >= d.z { 1u64 } else { 2u64 }
+        let pivot = Vector.at(lower.add(upper).scale(0.5), axis)
+        let i = start
+        let j = end
+        while i < j {
+            while i < j && Vector.at(faces[i].centre, axis) < pivot { i += 1 }
+            while i < j && Vector.at(faces[j - 1].centre, axis) >= pivot { j -= 1 }
+            if i < j {
+                let tmp = faces[i]
+                faces[i] = faces[j - 1]
+                faces[j - 1] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if i > start && i < end - 1 { mid = i }
+    }
+    build_tree(mut nodes, mut faces, start, mid, depth + 1)
+    let right = nodes.len()
+    nodes[at].kind = .Inner(right)
+    build_tree(mut nodes, mut faces, mid, end, depth + 1)
+}
+
+priv fn walk_tree(w: TriangleSet, q: SurfaceQuery, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+    if w.is_empty() { return }
+    let stack = [0u64; 64]
+    let pending = 0u64
+    let at = 0u64
+    let offered = 0u64
+    loop {
+        let node = w.nodes[at]
+        if enters(q, node.bounds) {
+            match node.kind {
+                .Inner(right) => {
+                    stack[pending] = right
+                    pending += 1
+                    at += 1
+                    continue
+                },
+                .Leaf { first, count } => {
+                    for i in first..first + count {
+                        if !enters(q, w.faces[i].bounds) { continue }
+                        offered += 1
+                        if offered > MAX_QUERY_TRIANGLES { fail Unanswered {} }
+                        visit(face_collider(w.faces[i].face))
+                    }
+                },
+            }
+        }
+        if pending == 0 { return }
+        pending -= 1
+        at = stack[pending]
+    }
+}
+
+impl World for TriangleSet {
+    fn world_axes(w: TriangleSet) -> u64 { 3 }
+    fn colliders_near(w: TriangleSet, lo: math.Vec3, hi: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        walk_tree(w, surface_region(lo, hi, .None)?, visit)?
+    }
+    fn colliders_along(w: TriangleSet, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+        walk_tree(w, surface_region(lo, hi, .Some(delta))?, visit)?
+    }
+}

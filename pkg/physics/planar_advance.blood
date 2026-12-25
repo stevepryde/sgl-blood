@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics.planar
+
+pub const MAX_IMPACTS: u64 = 64
+pub const MAX_SEPARATION_PASSES: u64 = 16
+
+@derive(Copy)
+pub struct Settings {
+    restitution: f32, friction: f32,
+    max_impacts: u64 = MAX_IMPACTS, max_separation_passes: u64 = MAX_SEPARATION_PASSES
+}
+pub fn Settings.new(restitution: f32, friction: f32) -> Settings { Settings { restitution, friction } }
+
+@derive(Copy)
+pub struct Impact { a: u64, b: u64, time: f32, point: math.Vec2, normal: math.Vec2, impulse: f32 }
+impl sgl.core.CanonicalWrite for Impact {
+    fn canonical_write(i: Impact, mut out: sgl.core.StateHasher) {
+        out.u64(i.a)
+        out.u64(i.b)
+        out.u32(i.time.to_bits())
+        sgl.physics.write_vec(mut out, i.point)
+        sgl.physics.write_vec(mut out, i.normal)
+        out.u32(i.impulse.to_bits())
+    }
+}
+
+// Keep displacements separate from world positions until the final write.
+priv struct Moving { index: u64, body: Body, radius: f32, sweep: Sweep }
+priv fn restart(mut m: Moving, left: f32) -> bool {
+    let p = m.sweep.start.p.add(m.body.velocity.scale(left))
+    let turn = m.body.spin * left
+    if !sgl.physics.finite(m.body.velocity) || !turn.is_finite() || !sgl.physics.finite(p) || !sgl.physics.finite(m.body.position.add(p)) { return false }
+    m.sweep.end = Pose { p, q: Rot.integrated(m.sweep.start.q, turn) }
+    true
+}
+priv fn order(a: Body, b: Body) -> Ordering {
+    if a.id != b.id { return a.id.cmp(b.id) }
+    let c = sgl.physics.compare(a.position, b.position)
+    if c != .Equal { return c }
+    c = sgl.physics.compare(a.heading, b.heading)
+    if c != .Equal { return c }
+    c = sgl.physics.compare(a.velocity, b.velocity)
+    if c != .Equal { return c }
+    for (x, y) in [(a.spin, b.spin), (a.inverse_mass, b.inverse_mass), (a.inverse_inertia, b.inverse_inertia)] {
+        c = sgl.physics.key(x).cmp(sgl.physics.key(y))
+        if c != .Equal { return c }
+    }
+    sgl.physics.shape_order(a.shape, b.shape)
+}
+priv fn fixed(b: Body) -> bool { b.inverse_mass == 0.0 && b.inverse_inertia == 0.0 }
+priv fn norm(v: math.Vec2) -> f32 { v.x.abs() + v.y.abs() }
+priv fn moving_path(m: Moving, origin: math.Vec2) -> Path {
+    let s = m.sweep
+    s.start.p = origin.add(s.start.p)
+    s.end.p = origin.add(s.end.p)
+    Path { h: core(m.body.shape), sweep: s }
+}
+priv fn bound(s: Sweep, radius: f32) -> (math.Vec2, f32) {
+    let h = s.end.p.sub(s.start.p).scale(0.5)
+    (s.start.p.add(h), radius + std.f32.sqrt(dot(h, h)))
+}
+
+priv fn meeting(u: Moving, v: Moving) -> Option<(f32, Contact)> {
+    let a = u.body
+    let b = v.body
+    let x = moving_path(u, zero())
+    let y = moving_path(v, b.position.sub(a.position))
+    let slop = sweep_slop(a.shape, x, b.shape, y)
+    let (p, r) = bound(x.sweep, u.radius)
+    let (q, s) = bound(y.sweep, v.radius)
+    let gap = q.sub(p)
+    let total = r + s + 2.0 * slop
+    if dot(gap, gap) > total * total { return .None }
+    let (t, c) = match swept(a.shape, x, b.shape, y, slop) {
+        .Separated => return .None,
+        .Hit { fraction, contact } => (fraction, contact),
+        .Failed { fraction, contact } => {
+            let .Some(hit) = contact else { return .None }
+            (fraction, hit)
+        },
+        .Overlapping => {
+            let .Some((m, k)) = posed(a.shape, x.sweep.start, b.shape, y.sweep.start) else { return .None }
+            if !sgl.physics.is_unit(m.normal) { return .None }
+            (0.0f32, Contact { point: centre(m, k), normal: m.normal })
+        },
+    }
+    let ra = c.point.sub(at(x.sweep, t).p)
+    let rb = c.point.sub(at(y.sweep, t).p)
+    let closing = dot(c.normal, relative_velocity(unchanged(a, b), ra, rb))
+    let speeds = norm(a.velocity) + norm(b.velocity) + a.spin.abs() * norm(ra) + b.spin.abs() * norm(rb)
+    if response(a, b, ra, rb, c.normal) > 0.0 && closing < -64.0 * EPS * speeds { return .Some((t, c)) }
+    .None
+}
+
+// Allocate after the first impact. A second contact at the same time
+// usually changes only the two bodies that received the impulse.
+@derive(Copy)
+priv enum Cached { Unknown, Known(Option<(f32, Contact)>) }
+priv fn pair_index(i: u64, j: u64) -> u64 { j * (j - 1) / 2 + i }
+priv fn invalidate(mut cache: Vec<Cached>, index: u64, count: u64) {
+    for i in 0..index { cache[pair_index(i, index)] = .Unknown }
+    for j in index + 1..count { cache[pair_index(index, j)] = .Unknown }
+}
+priv fn same_pose(a: Pose, b: Pose) -> bool {
+    sgl.physics.compare(a.p, b.p) == .Equal && a.q.c.to_bits() == b.q.c.to_bits() && a.q.s.to_bits() == b.q.s.to_bits()
+}
+priv fn same_end(a: Moving, b: Moving) -> bool {
+    same_pose(a.sweep.end, b.sweep.end) && sgl.physics.compare(a.body.velocity, b.body.velocity) == .Equal &&
+        a.body.spin.to_bits() == b.body.spin.to_bits()
+}
+priv fn cached_meeting(list: Vec<Moving>, i: u64, j: u64, mut cache: Vec<Cached>, collide: (u64, u64) -> bool) -> Option<(f32, Contact)> {
+    let slot = pair_index(i, j)
+    if !cache.is_empty() && cache[slot] is .Known(answer) { return answer }
+    let a = list[i].body
+    let b = list[j].body
+    let result = if (fixed(a) && fixed(b)) || !collide(a.id, b.id) { .None } else { meeting(list[i], list[j]) }
+    if !cache.is_empty() { cache[slot] = .Known(result) }
+    result
+}
+
+@derive(Copy)
+priv struct Found { i: u64, j: u64, t: f32, contact: Contact }
+priv fn earliest(list: Vec<Moving>, mut cache: Vec<Cached>, collide: (u64, u64) -> bool) -> Option<Found> {
+    let best: Option<Found> = .None
+    for i in 0..list.len() {
+        for j in i + 1..list.len() {
+            let .Some((t, contact)) = cached_meeting(list, i, j, mut cache, collide) else { continue }
+            if best is .Some(old) && t >= old.t { continue }
+            best = .Some(Found { i, j, t, contact })
+            if t == 0.0 { return best }
+        }
+    }
+    best
+}
+
+priv fn span_x(shape: sgl.physics.Shape<math.Vec2>, pose: Pose) -> (f32, f32) {
+    let h = core(shape)
+    let lo = std.f32.from_bits(0x7f7fffff)
+    let hi = -lo
+    for i in 0..h.count {
+        let x = rotate(pose.q, h.points[i]).x
+        lo = min(lo, x)
+        hi = max(hi, x)
+    }
+    (pose.p.x + lo - h.radius, pose.p.x + hi + h.radius)
+}
+
+priv fn separate(mut list: Vec<Moving>, passes: u64, collide: (u64, u64) -> bool) {
+    for _ in 0..passes {
+        let pushed = false
+        for i in 0..list.len() {
+            for j in i + 1..list.len() {
+                let a = list[i].body
+                let b = list[j].body
+                let total = a.inverse_mass + b.inverse_mass
+                if total <= 0.0 || !collide(a.id, b.id) { continue }
+                let x = list[i].sweep.end
+                let y = list[j].sweep.end
+                y.p = b.position.sub(a.position).add(y.p)
+                if sgl.physics.largest(y.p.sub(x.p)) > list[i].radius + list[j].radius { continue }
+                let .Some((m, slop)) = posed(a.shape, x, b.shape, y) else { continue }
+                if m.depth <= 0.0 { continue }
+                let push = if sgl.physics.largest(m.normal) == 0.0 {
+                    let (_, hi) = span_x(a.shape, x)
+                    let (lo, _) = span_x(b.shape, y)
+                    math.Vec2.new(hi - lo + slop, 0.0)
+                } else { m.normal.scale(m.depth + slop) }
+                let pa = x.p.sub(push.scale(a.inverse_mass / total))
+                let pb = list[j].sweep.end.p.add(push.scale(b.inverse_mass / total))
+                if !sgl.physics.finite(a.position.add(pa)) || !sgl.physics.finite(b.position.add(pb)) { continue }
+                list[i].sweep.end.p = pa
+                list[j].sweep.end.p = pb
+                pushed = true
+            }
+        }
+        if !pushed { break }
+    }
+}
+
+pub fn advance(mut bodies: [Body], dt: f32, settings: Settings, collide: (u64, u64) -> bool) -> Vec<Impact> {
+    assert sgl.physics.nonnegative(settings.restitution) && sgl.physics.nonnegative(settings.friction)
+    assert settings.max_impacts <= MAX_IMPACTS && settings.max_separation_passes <= MAX_SEPARATION_PASSES
+    let impacts = Vec.new<Impact>()
+    if !dt.is_finite() || dt <= 0.0 { return impacts }
+    let list = Vec.new<Moving>()
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        let .Some(q) = rotation(b) else { continue }
+        let start = Pose { p: zero(), q }
+        let m = Moving { index: i, body: b, radius: reach(core(b.shape)), sweep: Sweep { start, end: start } }
+        if restart(mut m, dt) { list.push(m) }
+    }
+    list.sort_by { a, b => order(a.body, b.body) }
+    let cache = Vec.new<Cached>()
+    let now = 0.0f32
+    for _ in 0..settings.max_impacts {
+        let .Some(found) = earliest(list, mut cache, collide) else { break }
+        let count = list.len()
+        if cache.is_empty() {
+            for _ in 0..count * (count - 1) / 2 { cache.push(.Unknown) }
+        }
+        let index = 0u64
+        for m in mut list {
+            let pose = at(m.sweep, found.t)
+            if !same_pose(m.sweep.start, pose) { invalidate(mut cache, index, count) }
+            m.sweep.start = pose
+            index += 1
+        }
+        now += found.t * (1.0 - now)
+        let left = (1.0 - now) * dt
+        let i = found.i
+        let j = found.j
+        let a = list[i]
+        let b = list[j]
+        let rel = b.body.position.sub(a.body.position)
+        let c = found.contact
+        let v = impulse(a.body, b.body, c.point.sub(a.sweep.start.p), c.point.sub(rel.add(b.sweep.start.p)),
+            c.normal, settings.restitution, settings.friction)
+        a.body.velocity = v.velocity_a
+        a.body.spin = v.spin_a
+        b.body.velocity = v.velocity_b
+        b.body.spin = v.spin_b
+        let ok_a = restart(mut a, left)
+        let ok_b = restart(mut b, left)
+        if !ok_a || !ok_b {
+            cache.clear()
+            list.retain { m => (ok_b || m.index != b.index) && (ok_a || m.index != a.index) }
+            continue
+        }
+        impacts.push(Impact { a: a.body.id, b: b.body.id, time: now, point: a.body.position.add(c.point),
+            normal: c.normal, impulse: v.normal_impulse })
+        if !same_end(list[i], a) { invalidate(mut cache, i, count) }
+        if !same_end(list[j], b) { invalidate(mut cache, j, count) }
+        list[i] = a
+        list[j] = b
+    }
+    separate(mut list, settings.max_separation_passes, collide)
+    for m in list.view_of() {
+        let end = m.sweep.end
+        bodies[m.index].position = m.body.position.add(end.p)
+        bodies[m.index].heading = math.Vec2.new(end.q.c, end.q.s)
+        bodies[m.index].velocity = m.body.velocity
+        bodies[m.index].spin = m.body.spin
+    }
+    impacts
+}

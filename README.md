@@ -2,12 +2,14 @@
 
 A game imports the packages it needs and owns its window or canvas, frame
 loop and submission. This workspace contains [deterministic simulation utilities](pkg/core/README.md),
+[2D and 3D physics](pkg/physics/README.md),
 the [Velox renderer](pkg/velox/README.md)
 and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 
 | Directory | Responsibility |
 | --- | --- |
 | [pkg/core](pkg/core/) | Fixed steps, hashing, seeded randomness, grids, animation, prediction and replay |
+| [pkg/physics](pkg/physics/) | Collision queries, character movement, 3D surfaces and planar vehicle impacts |
 | [pkg/capture](pkg/capture/) | Offline RGBA8 capture to H.264 MP4 with optional WAV audio |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/gpu](pkg/gpu/) | Blood GPU service with wgpu-native C and browser WebGPU adapters |
@@ -15,6 +17,7 @@ and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 | [examples/thalassa](examples/thalassa/) | Blood launcher for the native macOS tour |
 | [tools/wgsl](tools/wgsl/) | Rust/Naga library for validating custom WGSL only |
 | [specs/core.md](specs/core.md) | Determinism and SGLR replay contract |
+| [specs/physics.md](specs/physics.md) | Physics behavior, limits and deterministic state encoding |
 | [specs/capture.md](specs/capture.md) | Frame layout, audio muxing and encoder lifetime |
 | [specs/velox.md](specs/velox.md) | Renderer behavior and ownership contract |
 

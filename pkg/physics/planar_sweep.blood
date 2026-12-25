@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics.planar
+
+// Box2D v3.2.0 b2ComputeTimeOfImpact. All centres are relative to
+// the first body's starting position. No trigonometric functions.
+pub const MAX_TOI_ITERATIONS: u64 = 20
+pub const MAX_PUSH_BACK_ITERATIONS: u64 = 8
+pub const MAX_ROOT_ITERATIONS: u64 = 50
+
+@derive(Copy)
+priv struct Sweep { start: Pose, end: Pose }
+
+priv fn at(s: Sweep, t: f32) -> Pose {
+    let c = (1.0 - t) * s.start.q.c + t * s.end.q.c
+    let y = (1.0 - t) * s.start.q.s + t * s.end.q.s
+    let k = inverse(std.f32.sqrt(y * y + c * c))
+    let q = Rot { c: c * k, s: y * k }
+    Pose { p: lerp(s.start.p, s.end.p, t).sub(rotate(q, zero())), q }
+}
+
+priv struct Path { h: sgl.physics.Hull<math.Vec2>, sweep: Sweep }
+@derive(Copy)
+priv struct Witness { distance: f32, contact: Contact, features: sgl.physics.Features }
+
+priv fn witness(a: Path, x: Pose, b: Path, y: Pose, grow: f32) -> Witness {
+    let xf = relative(x, y)
+    let local = b.h
+    for i in 0..local.count { local.points[i] = transform(xf, b.h.points[i]) }
+    let features = sgl.physics.Features {}
+    let found = sgl.physics.gjk_features(a.h, local, false, mut features)
+    if !sgl.physics.is_unit(found.normal) { features.count = 0 }
+    let n = rotate(x.q, found.normal)
+    let p = transform(x, found.point_a).add(n.scale(a.h.radius + grow))
+    let q = transform(x, found.point_b).add(n.scale(-(b.h.radius + grow)))
+    Witness { distance: found.distance, contact: Contact { point: lerp(p, q, 0.5), normal: n }, features }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Points, FaceA, FaceB }
+@derive(Copy)
+priv struct Axis { kind: Kind, n: math.Vec2, point: math.Vec2 }
+
+priv fn axis_of(f: sgl.physics.Features, a: Path, x: Pose, b: Path, y: Pose) -> Axis {
+    let pa = a.h.points[f.a[0]]
+    let pb = b.h.points[f.b[0]]
+    if f.count == 1 {
+        return Axis { kind: .Points, n: normalize(transform(y, pb).sub(transform(x, pa))), point: zero() }
+    }
+    let flip = f.a[0] == f.a[1]
+    let p = if flip { pb } else { pa }
+    let q = if flip { b.h.points[f.b[1]] } else { a.h.points[f.a[1]] }
+    let base = if flip { y } else { x }
+    let other = if flip { transform(x, pa) } else { transform(y, pb) }
+    let n = normalize(right(q.sub(p)))
+    let point = p.add(q).scale(0.5)
+    if dot(other.sub(transform(base, point)), rotate(base.q, n)) < 0.0 { n = neg(n) }
+    Axis { kind: if flip { .FaceB } else { .FaceA }, n, point }
+}
+
+// The minimum picks support indices once. The root search then evaluates
+// the very same pair of features as their poses change.
+priv fn evaluate(axis: Axis, a: Path, b: Path, t: f32, pair: Option<(u64, u64)>) -> (f32, u64, u64) {
+    let x = at(a.sweep, t)
+    let y = at(b.sweep, t)
+    let n = match axis.kind {
+        .Points => axis.n, .FaceA => rotate(x.q, axis.n), .FaceB => rotate(y.q, axis.n),
+    }
+    let i = 0u64
+    let j = 0u64
+    if pair is .Some((u, v)) {
+        i = u
+        j = v
+    } else {
+        if axis.kind != .FaceA { i = a.h.support(unrotate(x.q, if axis.kind == .FaceB { neg(n) } else { n })) }
+        if axis.kind != .FaceB { j = b.h.support(unrotate(y.q, neg(n))) }
+    }
+    let p = transform(x, if axis.kind == .FaceA { axis.point } else { a.h.points[i] })
+    let q = transform(y, if axis.kind == .FaceB { axis.point } else { b.h.points[j] })
+    (dot(if axis.kind == .FaceB { p.sub(q) } else { q.sub(p) }, n), i, j)
+}
+
+priv fn kernel_toi(a: Path, b: Path, limit: f32, slop: f32) -> Toi {
+    let target = max(slop, (a.h.radius + slop) + (b.h.radius + slop) - slop)
+    let tolerance = 0.25 * slop
+    let t1 = 0.0f32
+    for _ in 0..MAX_TOI_ITERATIONS {
+        let x = at(a.sweep, t1)
+        let y = at(b.sweep, t1)
+        let w = witness(a, x, b, y, slop)
+        if w.distance <= 0.0 { return .Overlapping }
+        if w.distance <= target + tolerance { return .Hit { fraction: t1, contact: w.contact } }
+        let axis = axis_of(w.features, a, x, b, y)
+        let t2 = limit
+        for _ in 0..MAX_PUSH_BACK_ITERATIONS {
+            let (s2, i, j) = evaluate(axis, a, b, t2, .None)
+            if s2 > target + tolerance { return .Separated }
+            if s2 > target - tolerance {
+                t1 = t2
+                break
+            }
+            let pair = Option.Some((i, j))
+            let (s1, _, _) = evaluate(axis, a, b, t1, pair)
+            if s1 < target - tolerance { return .Failed { fraction: t1, contact: .None } }
+            if s1 <= target + tolerance { return .Hit { fraction: t1, contact: w.contact } }
+            let lo = t1
+            let hi = t2
+            for k in 0..MAX_ROOT_ITERATIONS {
+                let t = if k % 2 == 1 { lo + (target - s1) * (hi - lo) / (s2 - s1) } else { 0.5 * (lo + hi) }
+                let (s, _, _) = evaluate(axis, a, b, t, pair)
+                if (s - target).abs() < tolerance {
+                    t2 = t
+                    break
+                }
+                if s > target {
+                    lo = t
+                    s1 = s
+                } else {
+                    hi = t
+                    s2 = s
+                }
+            }
+        }
+    }
+    .Failed { fraction: t1, contact: .None }
+}
