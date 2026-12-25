@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn triangle_list(mode: gltf.Topology, move src: Vec<u32>) -> Vec<u32> fails { Error } {
+    if src.len() < 3 { fail .InvalidMesh }
+    if mode == .Triangles {
+        if src.len()%3 != 0 { fail .InvalidMesh }
+        return move src
+    }
+    if mode != .TriangleStrip && mode != .TriangleFan { fail .InvalidMesh }
+    let out = Vec.with_capacity<u32>((src.len()-2)*3)
+    for i in 0..src.len()-2 {
+        let tri = if mode == .TriangleStrip { [src[i],src[i+1+i%2],src[i+2-i%2]] }
+            else { [src[i+1],src[i+2],src[0]] }
+        if tri[0] != tri[1] && tri[0] != tri[2] && tri[1] != tri[2] {
+            for v in tri { out.push(v) }
+        }
+    }
+    move out
+}
+fn read_uv(doc: gltf.Document, buffers: [Vec<u8>], p: gltf.Primitive, key: str) -> Vec<[f32; 2]> fails { gltf.Error } {
+    if p.attribute(key) is .Some(id) { return gltf.read_vec2_f32(doc,id,buffers)? }
+    []
+}
+fn read_colors(doc: gltf.Document, buffers: [Vec<u8>], p: gltf.Primitive) -> Vec<[f32; 4]> fails { gltf.Error } {
+    let .Some(id) = p.attribute("COLOR_0") else { return [] }
+    if doc.accessors[id].accessor_type == .Vec4 { return gltf.read_vec4_f32(doc,id,buffers)? }
+    let colors: Vec<[f32; 4]> = []
+    for v in gltf.read_vec3_f32(doc,id,buffers)? { colors.push([v[0],v[1],v[2],1.0]) }
+    move colors
+}
+
+fn influences(doc: gltf.Document, buffers: [Vec<u8>], p: gltf.Primitive, skin: u64,
+    source: [u32]) -> Vec<Influence> fails { Error, gltf.Error } {
+    let .Some(jid) = p.attribute("JOINTS_0") else { fail .InvalidRig }
+    let .Some(wid) = p.attribute("WEIGHTS_0") else { fail .InvalidRig }
+    let joints = gltf.read_joints_u16(doc,jid,buffers)?
+    let weights = gltf.read_weights_f32(doc,wid,buffers)?
+    let offset = 0u64
+    for i in 0..skin { offset += doc.skins[i].joints.len() }
+    let out = Vec.with_capacity<Influence>(source.len)
+    for id in source {
+        let row = id.to_u64()
+        let ids = [0u32; 4]
+        let sum = 0.0f32
+        for i in 0..4 {
+            let j = joints[row][i].to_u64()
+            if j >= doc.skins[skin].joints.len() || weights[row][i] < 0.0 { fail .InvalidRig }
+            ids[i] = (offset+j).to_u32()
+            sum += weights[row][i]
+        }
+        if sum <= 0.0 || !sum.is_finite() { fail .InvalidRig }
+        out.push(Influence { joints: ids, weights: weights[row] })
+    }
+    move out
+}
+
+fn read_morph(doc: gltf.Document, buffers: [Vec<u8>], attrs: [(str,u64)], count: u64,
+    world: math.Mat4, normal_matrix: math.Mat4, normal_lengths: [f32], tangent_lengths: [f32],
+    source: [u32]) -> Vec<MorphDelta> fails { Error, gltf.Error } {
+    let zero = [0.0f32; 3]
+    let deltas = Vec.filled(source.len,MorphDelta { position: zero, normal: zero, tangent: zero })
+    for pair in attrs {
+        if pair.0 != "POSITION" && pair.0 != "NORMAL" && pair.0 != "TANGENT" { continue }
+        let a = doc.accessors[pair.1]
+        if a.count != count || (a.component_type != .F32 && pair.0 != "POSITION" && !a.normalized) { fail .InvalidRig }
+        let values = gltf.read_vec3_f32(doc,pair.1,buffers)?
+        for i in 0..source.len {
+            let v = vec3(values[source[i].to_u64()])
+            let d = if pair.0 == "NORMAL" { normal_matrix.transform_vector3(v).scale(1.0/normal_lengths[i]) }
+                else if pair.0 == "POSITION" { world.transform_vector3(v) }
+                else if tangent_lengths[i] > 0.0 { world.transform_vector3(v).scale(1.0/tangent_lengths[i]) }
+                else { math.Vec3.ZERO }
+            if !d.is_finite() { fail .InvalidRig }
+            match pair.0 {
+                "POSITION" => deltas[i].position = array3(d),
+                "NORMAL" => deltas[i].normal = array3(d),
+                _ => deltas[i].tangent = array3(d)
+            }
+        }
+    }
+    move deltas
+}
+
+fn singular(m: math.Mat4) -> bool {
+    let volume = m.x_axis.truncate().length()*m.y_axis.truncate().length()*m.z_axis.truncate().length()
+    !m.is_finite() || std.f32.abs(m.determinant()) <= 0.000001*volume || !m.determinant().is_finite()
+}
+
+fn collect_attributes(doc: gltf.Document, mesh: u64, primitive: u64, mut ignored: Vec<Ignored>) fails { Error } {
+    let p = doc.meshes[mesh].primitives[primitive]
+    for pair in p.attributes {
+        let a = doc.accessors[pair.1]
+        match pair.0 {
+            "POSITION" | "TEXCOORD_0" | "TEXCOORD_1" | "JOINTS_0" => {},
+            "NORMAL" | "TANGENT" | "WEIGHTS_0" | "COLOR_0" => {
+                if a.component_type != .F32 && !a.normalized { fail .InvalidMesh }
+            },
+            _ => {
+                if std.text.starts_with(pair.0,"JOINTS_") || std.text.starts_with(pair.0,"WEIGHTS_") { fail .InvalidRig }
+                ignored.push(.Attribute { mesh, primitive, name: pair.0.clone() })
+            }
+        }
+    }
+    for target in 0..p.targets.len() {
+        for pair in p.targets[target] {
+            if pair.0 != "POSITION" && pair.0 != "NORMAL" && pair.0 != "TANGENT" {
+                ignored.push(.MorphTargetAttribute { mesh, primitive, target, name: pair.0.clone() })
+            }
+        }
+    }
+}
+
+fn vertex_size(p: gltf.Primitive, skin: Option<u64>) -> u64 {
+    let bytes = std.mem.size_of<Vertex>()+p.targets.len()*std.mem.size_of<MorphDelta>()
+    if skin.is_some() { bytes += std.mem.size_of<Influence>() }
+    bytes
+}
+
+fn read_primitive(doc: gltf.Document, buffers: [Vec<u8>], mesh: u64, primitive: u64, world: math.Mat4,
+    skin: Option<u64>, first: u32, materials: [AssetMaterial], policy: TangentFrames, report_tangents: bool,
+    mut ignored: Vec<Ignored>, mut budget: Budget) -> MeshData fails { Error, gltf.Error } {
+    let p = doc.meshes[mesh].primitives[primitive]
+    let .Some(pos) = p.attribute("POSITION") else { fail .InvalidMesh }
+    let n = doc.accessors[pos].count
+    if n == 0 || singular(world) { fail .InvalidMesh }
+    let .Some(inv) = world.try_inverse() else { fail .InvalidMesh }
+    let normal_matrix = inv.transpose()
+    let reflected = world.determinant() < 0.0
+    let material = p.material ?? doc.materials.len()
+    let m = materials[material]
+    if !p.targets.is_empty() && target_count(doc.meshes[mesh]) != p.targets.len() { fail .InvalidRig }
+    let raw: Vec<u32> = []
+    if p.indices is .Some(id) { raw = gltf.read_indices(doc,id,buffers)? }
+    else { for i in 0..n { raw.push(i.to_u32()) } }
+    for id in raw { if id.to_u64() >= n { fail .InvalidMesh } }
+    let indices = triangle_list(p.mode,move raw)?
+    let positions = gltf.read_vec3_f32(doc,pos,buffers)?
+    let normals = if p.attribute("NORMAL") is .Some(id) { gltf.read_vec3_f32(doc,id,buffers)? }
+        else { generate_normals(positions,indices)? }
+    let uv = read_uv(doc,buffers,p,"TEXCOORD_0")?
+    let uv1 = read_uv(doc,buffers,p,"TEXCOORD_1")?
+    let colors = read_colors(doc,buffers,p)?
+    let textures = m.textures()
+    for i in 0..textures.len() {
+        if i == 5 && m.normal_texture is .Some(_) { continue }
+        if textures[i] is .Some(t) && ((t.uv_set == .Uv0 && uv.is_empty()) || (t.uv_set == .Uv1 && uv1.is_empty())) {
+            fail .InvalidMesh
+        }
+    }
+    let tangents: Vec<[f32; 4]> = []
+    let source: Vec<u32> = []
+    let frames: Vec<Option<[f32; 4]>> = []
+    if p.attribute("TANGENT") is .Some(id) { tangents = gltf.read_vec4_f32(doc,id,buffers)? }
+    else if m.takes_vertex_frame() {
+        if policy == .Generate {
+            let coords = if m.frame_set() == .Uv0 { uv.view_of() } else { uv1.view_of() }
+            if generate(positions,normals,coords,indices) is .Some(result) {
+                source = move result.source
+                frames = move result.frames
+                indices = move result.triangles
+                budget.charge_count(source.len()-n,vertex_size(p,skin))?
+            }
+        }
+        if frames.is_empty() {
+            if m.anisotropy_strength > 0.0 { fail .InvalidTangent }
+            if report_tangents && policy == .Generate { ignored.push(.TangentFrames { mesh, primitive }) }
+        }
+    }
+    if source.is_empty() { for i in 0..n { source.push(i.to_u32()) } }
+    let vertices = Vec.with_capacity<Vertex>(source.len())
+    let normal_lengths: Vec<f32> = []
+    let tangent_lengths: Vec<f32> = []
+    for i in 0..source.len() {
+        let j = source[i].to_u64()
+        let position = world.transform_point3(vec3(positions[j]))
+        let original = normal_matrix.transform_vector3(vec3(normals[j]))
+        let normal = original.normalize_or_zero()
+        if !position.is_finite() || normal == math.Vec3.ZERO { fail .InvalidMesh }
+        let tangent = [0.0f32; 4]
+        let length = 0.0f32
+        let authored = tangents.get_cloned(j)
+        let frame = if frames.is_empty() { authored } else { frames[i] }
+        if frame is .Some(t) {
+            if std.f32.abs(t[3]) != 1.0 { fail .InvalidTangent }
+            let local = math.Vec3.new(t[0],t[1],t[2])
+            let dir = world.transform_vector3(local)
+            let projected = dir.sub(normal.scale(dir.dot(normal)))
+            let axis = projected.normalize_or_zero()
+            if tangent_off_normal(vec3(normals[j]),local) && tangent_off_normal(normal,dir) {
+                tangent = [axis.x,axis.y,axis.z,if reflected { -t[3] } else { t[3] }]
+                if authored is .Some(_) { length = projected.length() }
+            } else if m.anisotropy_strength > 0.0 { fail .InvalidTangent }
+        }
+        if !frames.is_empty() && tangent[3] == 0.0 {
+            let axis = normal.cross(if std.f32.abs(normal.x) < 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+            tangent = [axis.x,axis.y,axis.z,1.0]
+        }
+        if !p.targets.is_empty() { normal_lengths.push(original.length()); tangent_lengths.push(length) }
+        vertices.push(Vertex { position: array3(position), normal: array3(normal), tangent,
+            uv: uv.get_cloned(j) ?? [0.0; 2], uv1: uv1.get_cloned(j) ?? [0.0; 2], color: colors.get_cloned(j) ?? [1.0; 4] })
+    }
+    if reflected {
+        for i in 0..indices.len()/3 {
+            let b = indices[3*i+1]
+            indices[3*i+1] = indices[3*i+2]
+            indices[3*i+2] = b
+        }
+    }
+    let deformation = MeshDeformation.default()
+    if skin is .Some(s) { deformation.influences = influences(doc,buffers,p,s,source)? }
+    for target in 0..p.targets.len() {
+        let deltas = read_morph(doc,buffers,p.targets[target],n,world,normal_matrix,normal_lengths,tangent_lengths,source)?
+        deformation.morph_targets.push(MorphTarget { weight: first+target.to_u32(), deltas })
+    }
+    MeshData { vertices, indices, material, deformation }
+}

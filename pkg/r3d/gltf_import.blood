@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct LoadOptions {
+    budget: LoadBudget = LoadBudget.default()
+    emissive_strength_cap: Option<f32> = .None
+    images: Vec<ImageSource> = []
+    nodes: Option<Vec<str>> = .None
+    tangents: TangentFrames = .Generate
+}
+pub fn LoadOptions.default() -> LoadOptions { LoadOptions {} }
+fn selected(o: LoadOptions, name: Option<str>) -> bool {
+    if o.nodes is .Some(names) {
+        if name is .Some(n) { for value in names { if n == value { return true } } }
+        return false
+    }
+    true
+}
+
+fn supported(name: str) -> bool {
+    match name {
+        "KHR_lights_punctual" | "KHR_materials_anisotropy" | "KHR_materials_clearcoat" |
+        "KHR_materials_diffuse_transmission" | "KHR_materials_dispersion" |
+        "KHR_materials_emissive_strength" | "KHR_materials_ior" | "KHR_materials_iridescence" |
+        "KHR_materials_sheen" | "KHR_materials_specular" | "KHR_materials_transmission" |
+        "KHR_materials_unlit" | "KHR_materials_volume" | "KHR_mesh_quantization" |
+        "KHR_meshopt_compression" | "KHR_texture_transform" | "EXT_materials_bump" |
+        "EXT_mesh_gpu_instancing" | "EXT_meshopt_compression" => true,
+        _ => false
+    }
+}
+
+// Dense streams are bounded by gltf's view layout validation. Without a
+// base view even a single sparse substitution can declare millions of rows.
+fn check_expansion(a: gltf.Accessor, buffer_bytes: u64) fails { Error } {
+    if a.buffer_view.is_some() { return }
+    let width: u64 = match a.component_type { .I8 | .U8 => 1, .I16 | .U16 => 2, _ => 4 }
+    let lanes: u64 = match a.accessor_type {
+        .Scalar => 1, .Vec2 => 2, .Vec3 => 3, .Vec4 | .Mat2 => 4, .Mat3 => 9, .Mat4 => 16
+    }
+    if a.count > buffer_bytes/(width*lanes) { fail .InvalidDocument }
+}
+
+@derive(Copy)
+struct InstancePlan {
+    count: u64 = 0
+    translation: Option<u64> = .None
+    rotation: Option<u64> = .None
+    scale: Option<u64> = .None
+}
+struct Placement { node: u64, world: math.Mat4, instances: Option<InstancePlan> }
+
+fn plan_instances(doc: gltf.Document, node: u64, ext: std.json.Value, buffer_bytes: u64,
+    mut ignored: Vec<Ignored>) -> InstancePlan fails { Error } {
+    let .Some(attrs) = ext.get_view("attributes") else { fail .InvalidInstancing }
+    let .Object { keys, values } = attrs else { fail .InvalidInstancing }
+    let plan = InstancePlan {}
+    for i in 0..keys.len() {
+        let .Some(id) = values.get(i).as_u64() else { fail .InvalidInstancing }
+        if id >= doc.accessors.len() { fail .InvalidInstancing }
+        let a = doc.accessors[id]
+        if i == 0 { plan.count = a.count }
+        if plan.count != a.count { fail .InvalidInstancing }
+        check_expansion(a,buffer_bytes)?
+        let name = keys.get(i)
+        match name {
+            "TRANSLATION" | "SCALE" => {
+                if a.accessor_type != .Vec3 || a.component_type != .F32 { fail .InvalidInstancing }
+                if name == "SCALE" { plan.scale = .Some(id) }
+                else { plan.translation = .Some(id) }
+            },
+            "ROTATION" => {
+                if a.component_type != .F32 && (!a.normalized || (a.component_type != .I8 && a.component_type != .I16)) {
+                    fail .InvalidInstancing
+                }
+                if a.accessor_type != .Vec4 { fail .InvalidInstancing }
+                plan.rotation = .Some(id)
+            },
+            _ => ignored.push(.InstanceAttribute { node, name: name.clone() })
+        }
+    }
+    if plan.count == 0 { fail .InvalidInstancing }
+    plan
+}
+
+fn instances(doc: gltf.Document, buffers: [Vec<u8>], node: u64, world: math.Mat4,
+    plan: InstancePlan) -> InstancedNode fails { Error, gltf.Error } {
+    let count = plan.count
+    let translations = if plan.translation is .Some(id) { gltf.read_vec3_f32(doc,id,buffers)? } else { [] }
+    let scales = if plan.scale is .Some(id) { gltf.read_vec3_f32(doc,id,buffers)? } else { [] }
+    let rotations = if plan.rotation is .Some(id) { gltf.read_vec4_f32(doc,id,buffers)? } else { [] }
+    let transforms = Vec.with_capacity<math.Mat4>(count)
+    for i in 0..count {
+        let t = vec3(translations.get_cloned(i) ?? [0.0; 3])
+        let s = vec3(scales.get_cloned(i) ?? [1.0; 3])
+        let q = quat(rotations.get_cloned(i) ?? [0.0,0.0,0.0,1.0])
+        let .Some(r) = q.try_normalize() else { fail .InvalidInstancing }
+        let transform = world.mul(math.Mat4.from_scale_rotation_translation(s,r,t))
+        if singular(transform) { fail .InvalidInstancing }
+        transforms.push(transform)
+    }
+    InstancedNode { node, name: doc.nodes[node].name.clone(), transforms }
+}
+
+fn walk_scene(doc: gltf.Document, buffers: [Vec<u8>], buffer_bytes: u64, options: LoadOptions, mut asset: Asset, mut budget: Budget,
+    include_node: Option<str> -> bool from {}) fails { Error, gltf.Error } {
+    if doc.scenes.is_empty() { fail .InvalidDocument }
+    let scene = doc.scenes[doc.default_scene ?? 0]
+    let pending: Vec<(u64,math.Mat4)> = []
+    for i in 0..scene.nodes.len() { pending.push((scene.nodes[scene.nodes.len()-1-i],math.Mat4.IDENTITY)) }
+    let required = false
+    for name in doc.extensions_required { if name == "EXT_mesh_gpu_instancing" { required = true } }
+
+    let placements: Vec<Placement> = []
+    let charged = Vec.filled(doc.meshes.len(),false)
+    let vertices = 0u64
+    while pending.try_pop() is .Some(entry) {
+        let node = entry.0
+        let n = doc.nodes[node]
+        let world = entry.1.mul(node_matrix(n.transform))
+        for i in 0..n.children.len() { pending.push((n.children[n.children.len()-1-i],world)) }
+        if n.light is .Some(light) {
+            if !world.is_finite() || (!(asset.lights.definitions[light].kind is .Point { .. }) &&
+                world.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero() == math.Vec3.ZERO) { fail .InvalidLight }
+            asset.lights.placements.push(LightPlacement { light, node, name: n.name.clone(), transform: world })
+        }
+        let .Some(mesh) = n.mesh else { continue }
+        let src = doc.meshes[mesh]
+        let plan: Option<InstancePlan> = .None
+        if extension(n.extensions,"EXT_mesh_gpu_instancing")? is .Some(ext) {
+            if n.skin is .Some(_) || target_count(src) > 0 {
+                if required { fail .InvalidInstancing }
+                asset.ignored.push(.Instancing { node })
+            } else {
+                let inst = plan_instances(doc,node,ext,buffer_bytes,mut asset.ignored)?
+                budget.charge_count(inst.count,std.mem.size_of<math.Mat4>())?
+                plan = .Some(inst)
+            }
+        }
+        let shared = plan.is_some()
+        placements.push(Placement { node, world, instances: plan })
+        if shared && charged[mesh] { continue }
+        if shared { charged[mesh] = true }
+        for p in src.primitives {
+            let .Some(pos) = p.attribute("POSITION") else { fail .InvalidMesh }
+            let count = doc.accessors[pos].count
+            vertices += count
+            if vertices > 0xffffffff { fail .InvalidMesh }
+            for pair in p.attributes { check_expansion(doc.accessors[pair.1],buffer_bytes)? }
+            for target in p.targets {
+                for pair in target { check_expansion(doc.accessors[pair.1],buffer_bytes)? }
+            }
+            budget.charge_count(count,vertex_size(p,n.skin))?
+            let indices = count
+            if p.indices is .Some(id) {
+                check_expansion(doc.accessors[id],buffer_bytes)?
+                indices = doc.accessors[id].count
+            }
+            if indices >= 3 && p.mode is .TriangleStrip | .TriangleFan { indices = (indices-2)*3 }
+            budget.charge_count(indices,4)?
+        }
+    }
+    let groups = Map.new<u64,u64>()
+    let framed = Vec.filled(doc.meshes.len(),false)
+    for entry in placements {
+        let node = entry.node
+        let world = entry.world
+        let n = doc.nodes[node]
+        let .Some(mesh) = n.mesh else { continue }
+        if !selected(options,n.name) || !include_node(n.name) { continue }
+        let src = doc.meshes[mesh]
+        let group: Option<u64> = .None
+        if entry.instances is .Some(plan) {
+            let placement = instances(doc,buffers,node,world,plan)?
+            if groups.lookup(mesh) is .Some(index) {
+                asset.instanced[index].nodes.push(move placement)
+                continue
+            }
+            let id = asset.instanced.len()
+            groups.insert(mesh,id)
+            group = .Some(id)
+            asset.instanced.push(InstancedMesh { mesh, meshes: [], nodes: [move placement] })
+        }
+        let first = add_morphs(mut asset.rig,node,n,src,mut budget)?
+        let bake = if group is .Some(_) || n.skin is .Some(_) { math.Mat4.IDENTITY } else { world }
+        for primitive in 0..src.primitives.len() {
+            let data = read_primitive(doc,buffers,mesh,primitive,bake,n.skin,first,asset.materials,
+                options.tangents,!framed[mesh],mut asset.ignored,mut budget)?
+            if data.indices.is_empty() { continue }
+            if group is .Some(id) { asset.instanced[id].meshes.push(move data) }
+            else { asset.meshes.push(move data) }
+        }
+        framed[mesh] = true
+    }
+    let meshes = std.mem.replace(mut asset.meshes,[])
+    asset.meshes = batch_meshes(move meshes,asset.materials)?
+    let populations = std.mem.replace(mut asset.instanced,[])
+    for group in move populations {
+        if group.meshes.is_empty() { continue }
+        let batched = batch_meshes(move group.meshes,asset.materials)?
+        asset.instanced.push(InstancedMesh { mesh: group.mesh, meshes: batched, nodes: move group.nodes })
+    }
+    if asset.meshes.is_empty() && asset.instanced.is_empty() { fail .InvalidMesh }
+}
+
+fn read_scene(bytes: [u8], base: Option<str>, options: LoadOptions,
+    choose_image: GltfImage -> Result<ImageSource, Error> from {}, include_node: Option<str> -> bool from {})
+    -> Asset needs { std.sys.Fs } fails { Error, gltf.Error } {
+    let source = Budget.source(options.budget)
+    let budget = Budget.decoded(options.budget)
+    source.charge(bytes.len)?
+    if options.emissive_strength_cap is .Some(cap) && (!cap.is_finite() || cap < 0.0) { fail .InvalidMaterial }
+    let (doc,bin) = gltf.parse_ranges(bytes)?
+    let ignored: Vec<Ignored> = []
+    for name in doc.extensions_required { if !supported(name) { fail .UnsupportedExtension } }
+    for name in doc.extensions_used { if !supported(name) { ignored.push(.Extension(name.clone())) } }
+    let buffers = resolve_buffers(mut doc,bytes,bin,base,mut source,mut budget)?
+    let materials: Vec<AssetMaterial> = []
+    let used = Vec.filled(doc.images.len(),false)
+    for i in 0..doc.materials.len() {
+        let m = import_material(doc,i,options.emissive_strength_cap,mut ignored)?
+        for slot in m.textures() { if slot is .Some(t) { used[t.image] = true } }
+        materials.push(move m)
+    }
+    materials.push(AssetMaterial.default())
+    let images: Vec<Image> = []
+    for index in 0..doc.images.len() {
+        let src = doc.images[index]
+        if !used[index] {
+            ignored.push(.Image { image: index })
+            budget.charge(4)?
+            images.push(.Rgba8(image.Image { w: 1, h: 1, pixels: [0,0,0,0] }))
+            continue
+        }
+        if index < options.images.len() && options.images[index] is .Supplied(p) {
+            p.charge_bytes(mut budget)?
+            images.push(p.clone())
+            continue
+        }
+        let uri: Option<str> = .None
+        if src.uri is .Some(path) && !std.text.starts_with(path,"data:") { uri = .Some(path.clone()) }
+        let info = GltfImage { index, name: src.name.clone(), uri }
+        match choose_image(info) {
+            .Ok(.Supplied(p)) => { p.charge_bytes(mut budget)?; images.push(move p) },
+            .Ok(.Decode) => images.push(import_image(src,buffers,doc,base,mut source,mut budget)?),
+            .Err(e) => fail e
+        }
+    }
+    for mesh in 0..doc.meshes.len() {
+        for primitive in 0..doc.meshes[mesh].primitives.len() {
+            collect_attributes(doc,mesh,primitive,mut ignored)?
+        }
+    }
+    let buffer_bytes = 0u64
+    for buffer in buffers { buffer_bytes += buffer.len() }
+    let rig = import_rig(doc,buffers,buffer_bytes,mut budget)?
+    let asset = Asset { meshes: [], materials, images, rig, ignored, lights: import_lights(doc)?, instanced: [] }
+    walk_scene(doc,buffers,buffer_bytes,options,mut asset,mut budget,include_node)?
+    move asset
+}
+
+fn import_scene(bytes: [u8], base: Option<str>, options: LoadOptions,
+    choose_image: GltfImage -> Result<ImageSource, Error> from {}, include_node: Option<str> -> bool from {})
+    -> Asset needs { std.sys.Fs } fails { Error } {
+    try { read_scene(bytes,base,options,choose_image,include_node)? } catch {
+        gltf.Error.InvalidHeader | gltf.Error.InvalidChunk | gltf.Error.InvalidJson |
+        gltf.Error.UnsupportedVersion | gltf.Error.InvalidField | gltf.Error.InvalidReference |
+        gltf.Error.InvalidLayout | gltf.Error.InvalidAccessor | gltf.Error.InvalidSparse |
+        gltf.Error.BoundsExceeded | gltf.Error.InvalidDataUri | gltf.Error.LimitExceeded => fail .InvalidDocument,
+        _ => ?
+    }
+}
+
+pub fn load_slice_adapted(bytes: [u8], options: LoadOptions, choose_image: GltfImage -> Result<ImageSource, Error> from {},
+    include_node: Option<str> -> bool from {}) -> Asset fails { Error } {
+    provide { std.sys.Fs.Empty } {
+        import_scene(bytes,.None,options,choose_image,include_node)?
+    }
+}
+pub fn load_slice_with_options(bytes: [u8], options: LoadOptions) -> Asset fails { Error } {
+    load_slice_adapted(bytes,options,{ _ => .Ok(.Decode) },{ _ => true })?
+}
+pub fn load_slice(bytes: [u8]) -> Asset fails { Error } { load_slice_with_options(bytes,LoadOptions.default())? }
+
+pub fn load_adapted(path: str, options: LoadOptions, choose_image: GltfImage -> Result<ImageSource, Error> from {},
+    include_node: Option<str> -> bool from {}) -> Asset needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bounded(path,options.budget.source_bytes())?
+    let raw_parent = (try std.path.parent(path)).ok() ?? "."
+    let parent = if raw_parent.len == 0 { "." } else { raw_parent }
+    import_scene(bytes,.Some(move parent),options,choose_image,include_node)?
+}
+pub fn load_with_options(path: str, options: LoadOptions) -> Asset needs { std.sys.Fs } fails { Error } {
+    load_adapted(path,options,{ _ => .Ok(.Decode) },{ _ => true })?
+}
+pub fn load(path: str) -> Asset needs { std.sys.Fs } fails { Error } { load_with_options(path,LoadOptions.default())? }

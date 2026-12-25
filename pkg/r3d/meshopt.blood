@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Adapted from meshoptimizer v1.3 via sgl-3d. See LICENSE-meshoptimizer.txt.
+fn write_word(mut dst: [u8], at: u64, size: u64, value: u32) {
+    for i in 0..size { dst[at+i] = (value >> (8*i).to_u32()).to_u8() }
+}
+
+@overflow(wrap)
+fn add_delta(last: u32, v: u32) -> u32 { last + ((v >> 1) ^ (0u32 - (v & 1))) }
+
+fn vertex_lane(src: [u8], mut pos: u64, mut lane: [u8], mode: u8, v1: bool) fails { Error } {
+    if mode == 2 {
+        for elem in mut lane { elem = 0 }
+        return
+    }
+    if mode == 3 {
+        if pos + lane.len > src.len { fail .InvalidMeshopt }
+        for i in 0..lane.len { lane[i] = src[pos+i] }
+        pos += lane.len
+        return
+    }
+    let groups = (lane.len+15)/16
+    let header = pos
+    pos += (groups+3)/4
+    for g in 0..groups {
+        if pos+24 > src.len { fail .InvalidMeshopt }
+        let code = ((src[header+g/4] >> (2*(g%4)).to_u8()) & 3).to_u64()
+        let widths = [0u64,1,2,4,8]
+        let bits = if v1 { widths[code+mode.to_u64()] } else if code == 0 { 0u64 } else { widths[code+1] }
+        let base = pos
+        pos += bits*2
+        // Even the final, partial group consumes all sixteen encoded deltas.
+        for j in 0..16 {
+            let value = 0u8
+            if bits == 8 { value = src[base+j] }
+            else if bits > 0 {
+                let shift = if bits == 1 { j%8 } else { 8-bits-(j*bits)%8 }
+                let sentinel = ((1u32 << bits.to_u32())-1).to_u8()
+                value = (src[base+j*bits/8] >> shift.to_u8()) & sentinel
+                if value == sentinel { value = src[pos]; pos += 1 }
+            }
+            if g*16+j < lane.len { lane[g*16+j] = value }
+        }
+    }
+}
+
+pub fn decode_vertex_buffer(mut dst: [u8], stride: u64, src: [u8], max_version: u8) fails { Error } {
+    if stride == 0 || stride > 256 || stride%4 != 0 || dst.len%stride != 0 || src.len == 0 ||
+        (src[0] != 0xa0 && src[0] != 0xa1) || (src[0] & 15) > max_version { fail .InvalidMeshopt }
+    let v1 = src[0] == 0xa1
+    let control_len = if v1 { stride/4 } else { 0u64 }
+    let tail = stride+control_len
+    let padded = std.num.max(tail, if v1 { 24u64 } else { 32u64 })
+    if src.len <= padded { fail .InvalidMeshopt }
+    let block = std.num.min(256u64, 8192/stride/16*16)
+    let pos = 1u64
+    let first = 0u64
+    let lanes = [[0u8; 256]; 4]
+    while first < dst.len {
+        let count = std.num.min(block, (dst.len-first)/stride)
+        let controls = pos
+        pos += control_len
+        if pos > src.len { fail .InvalidMeshopt }
+        for k in 0..stride/4 {
+            let control = if v1 { src[controls+k] } else { 0u8 }
+            for j in 0..4 {
+                vertex_lane(src, mut pos, mut lanes[j][0..count], (control >> (j*2).to_u8()) & 3, v1)?
+            }
+            let channel = if v1 { src[src.len-control_len+k] } else { 0u8 }
+            let kind = channel & 15
+            if channel > 1 && kind != 2 { fail .InvalidMeshopt }
+            let width = 1u64 << kind
+            let previous = if first == 0 { std.bytes.load_u32_le(src,src.len-tail+k*4) }
+                else { std.bytes.load_u32_le(dst,first-stride+k*4) }
+            for i in 0..count {
+                let word = 0u32
+                for j in 0..4/width {
+                    let d = 0u32
+                    for b in 0..width { d |= lanes[j*width+b][i].to_u32() << (8*b).to_u32() }
+                    let shift = j*width*8
+                    if kind == 2 {
+                        let r = (channel >> 4).to_u64()
+                        word = previous ^ ((d >> r.to_u32()) | (d << ((32-r)%32).to_u32()))
+                    } else {
+                        let mask = (1u32 << (8*width).to_u32())-1
+                        word |= (add_delta(previous >> shift.to_u32(),d) & mask) << shift.to_u32()
+                    }
+                }
+                write_word(mut dst,first+i*stride+k*4,4,word)
+                previous = word
+            }
+        }
+        first += count*stride
+    }
+    if pos+padded != src.len { fail .InvalidMeshopt }
+}
+
+fn varint(src: [u8], mut pos: u64) -> u32 fails { Error } {
+    let value = 0u32
+    for i in 0..5 {
+        if pos >= src.len { fail .InvalidMeshopt }
+        let byte = src[pos]
+        pos += 1
+        value |= (byte & 127).to_u32() << (7*i).to_u32()
+        if byte < 128 { return value }
+    }
+    fail .InvalidMeshopt
+}
+
+pub fn decode_index_sequence(mut dst: [u8], size: u64, src: [u8]) fails { Error } {
+    if (size != 2 && size != 4) || dst.len%size != 0 || src.len < 5+dst.len/size || src[0] != 0xd1 { fail .InvalidMeshopt }
+    let last = [0u32; 2]
+    let pos = 1u64
+    for i in 0..dst.len/size {
+        let v = varint(src, mut pos)?
+        let slot = (v & 1).to_u64()
+        last[slot] = add_delta(last[slot],v >> 1)
+        write_word(mut dst,i*size,size,last[slot])
+    }
+    if pos+4 != src.len { fail .InvalidMeshopt }
+}
+
+struct IndexFifo { slots: [[u32; 2]; 16] = [[0; 2]; 16], written: u64 = 0 }
+fn IndexFifo.put(mut q: IndexFifo, a: u32, b: u32, advance: bool) {
+    q.slots[q.written%16] = [a,b]
+    if advance { q.written += 1 }
+}
+fn IndexFifo.read(q: IndexFifo, distance: u64) -> [u32; 2] fails { Error } {
+    if distance >= q.written { fail .InvalidMeshopt }
+    q.slots[(q.written-1-distance)%16]
+}
+
+@overflow(wrap)
+pub fn decode_index_buffer(mut dst: [u8], size: u64, src: [u8]) fails { Error } {
+    if (size != 2 && size != 4) || dst.len%(size*3) != 0 { fail .InvalidMeshopt }
+    let count = dst.len/size/3
+    if src.len < count+17 || src[0] != 0xe1 { fail .InvalidMeshopt }
+    let end = src.len-16
+    for i in end..src.len {
+        if src[i] >> 4 == 15 || (src[i] & 15) == 15 || (i >= end+14 && src[i] != 0) { fail .InvalidMeshopt }
+    }
+    let edges = IndexFifo {}
+    let vertices = IndexFifo {}
+    let next = 0u32
+    let last = 0u32
+    let pos = count+1
+    for i in 0..count {
+        let code = src[i+1]
+        let low = (code & 15).to_u64()
+        let tri = [0u32; 3]
+        if code < 240 {
+            let edge = edges.read((code >> 4).to_u64())?
+            tri[0] = edge[0]
+            tri[1] = edge[1]
+            if low == 0 { tri[2] = next; next += 1 }
+            else if low < 13 { tri[2] = vertices.read(low)?[0] }
+            else {
+                last = match low {
+                    13 => last-1, 14 => last+1, _ => add_delta(last,varint(src,mut pos)?)
+                }
+                tri[2] = last
+            }
+            vertices.put(tri[2],0,low == 0 || low >= 13)
+        } else {
+            let aux = src[end+low]
+            if code >= 254 {
+                if pos >= end { fail .InvalidMeshopt }
+                aux = src[pos]
+                pos += 1
+                if aux == 0 { next = 0 }
+            }
+            let fields = [if code == 255 { 15u8 } else { 0u8 }, aux >> 4, aux & 15]
+            for j in 0..3 {
+                if fields[j] == 0 { tri[j] = next; next += 1 }
+                else if fields[j] == 15 { last = add_delta(last,varint(src,mut pos)?); tri[j] = last }
+                else { tri[j] = vertices.read(fields[j].to_u64()-1)?[0] }
+            }
+            for j in 0..3 { vertices.put(tri[j],0,fields[j] == 0 || fields[j] == 15) }
+            edges.put(tri[1],tri[0],true)
+        }
+        edges.put(tri[2],tri[1],true)
+        edges.put(tri[0],tri[2],true)
+        for j in 0..3 { write_word(mut dst,(3*i+j)*size,size,tri[j]) }
+    }
+    if pos != end { fail .InvalidMeshopt }
+}
+
+@derive(Copy, Eq)
+pub enum MeshoptFilter { None, Octahedral, Quaternion, Exponential, Color }
+
+pub fn decode_filter(mut data: [u8], stride: u64, filter: MeshoptFilter) fails { Error } {
+    if filter == .None { return }
+    if stride == 0 || data.len%stride != 0 || stride%4 != 0 { fail .InvalidMeshopt }
+    if filter == .Exponential {
+        for i in 0..data.len/4 {
+            let word = std.bytes.load_u32_le(data,i*4)
+            let mantissa = (word << 8).to_i32() >> 8
+            let power = (word.to_i32() >> 24) + 127
+            let f = std.f32.from_bits(power.to_u32() << 23) * mantissa.to_f32()
+            write_word(mut data,i*4,4,f.to_bits())
+        }
+        return
+    }
+    if (stride != 4 && stride != 8) || (filter == .Quaternion && stride != 8) { fail .InvalidMeshopt }
+    let width = stride/4
+    for i in 0..data.len/stride {
+        let p = i*stride
+        let input = [0i32; 4]
+        for j in 0..4 {
+            let unsigned = filter == .Color && (j == 0 || j == 3)
+            if width == 1 {
+                let b = data[p+j]
+                input[j] = if unsigned { b.to_i32() } else { b.to_i8().to_i32() }
+            } else {
+                let b = std.bytes.load_u16_le(data,p+j*2)
+                input[j] = if unsigned { b.to_i32() } else { b.to_i16().to_i32() }
+            }
+        }
+        let x = input[0].to_f32()
+        let y = input[1].to_f32()
+        let z = input[2].to_f32()
+        let out = [0i32; 4]
+        if filter == .Octahedral {
+            z = z - std.f32.abs(x) - std.f32.abs(y)
+            if z < 0.0 {
+                x += if x >= 0.0 { z } else { -z }
+                y += if y >= 0.0 { z } else { -z }
+            }
+            let length = std.f32.sqrt(x*x+y*y+z*z)
+            let limit = if width == 1 { 127.0f32 } else { 32767.0f32 }
+            let scale = if length > 0.0 { limit/length } else { 0.0f32 }
+            let components = [x,y,z]
+            for j in 0..3 {
+                let v = components[j]
+                out[j] = (v*scale + if v >= 0.0 { 0.5 } else { -0.5 }).to_i32()
+            }
+            out[3] = input[3]
+        } else if filter == .Quaternion {
+            let s = (input[3] | 3).to_f32()
+            let scale = 32767.0 / std.f32.sqrt(2.0) / s
+            let w = std.f32.sqrt(std.num.max(0.0f32,2.0*s*s-x*x-y*y-z*z))
+            let q = [w,x,y,z]
+            for j in 0..4 { out[((input[3] & 3).to_u64()+j)%4] = std.f32.round(q[j]*scale).to_i32() }
+        } else {
+            let a = input[3]
+            let mask = a
+            mask |= mask >> 1
+            mask |= mask >> 2
+            mask |= mask >> 4
+            mask |= mask >> 8
+            if mask != 0 {
+                let scale = (if width == 1 { 255.0f32 } else { 65535.0f32 }) / mask.to_f32()
+                let rgba = [x+y-z,x+z,x-y-z,(((a << 1) & mask) | (a & 1)).to_f32()]
+                for j in 0..4 { out[j] = (rgba[j]*scale+0.5).to_i32() }
+            }
+        }
+        for j in 0..4 { write_word(mut data,p+j*width,width,out[j].to_u32()) }
+    }
+}

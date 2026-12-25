@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn extension(ext: Option<std.json.Value>, name: str) -> Option<std.json.Value> fails { Error } {
+    let .Some(root) = ext else { return .None }
+    let .Some(v) = root.get_view(name) else { return .None }
+    if !v.is_object() { fail .InvalidDocument }
+    .Some(v.to_owned())
+}
+fn known_properties(v: std.json.Value, allowed: [str]) fails { Error } {
+    let .Object { keys, .. } = v else { fail .InvalidMaterial }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "extras" || key == "extensions" { continue }
+        let known = for name in allowed { if key == name { break true } } else { false }
+        if !known { fail .InvalidMaterial }
+    }
+}
+fn integer(v: std.json.Value, key: str) -> u64 fails { Error } {
+    let .Some(field) = v.get_view(key) else { fail .InvalidDocument }
+    let .Some(n) = field.as_u64() else { fail .InvalidDocument }
+    n
+}
+fn optional_integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { Error } {
+    if v.get_view(key) is .None { return fallback }
+    integer(v,key)?
+}
+fn number(v: std.json.Value) -> f32 fails { Error } {
+    let .Some(value) = v.as_f64() else { fail .InvalidMaterial }
+    let n = value.to_f32()
+    if !n.is_finite() { fail .InvalidMaterial }
+    n
+}
+fn scalar(v: std.json.Value, key: str, fallback: f32) -> f32 fails { Error } {
+    if v.get_view(key) is .Some(field) { return number(field)? }
+    fallback
+}
+fn components(v: std.json.Value, key: str, mut values: [f32]) fails { Error } {
+    let .Some(field) = v.get_view(key) else { return }
+    if !field.is_array() || field.len() != values.len { fail .InvalidMaterial }
+    for i in 0..values.len {
+        let .Some(item) = field.at_view(i) else { fail .InvalidMaterial }
+        values[i] = number(item)?
+    }
+}
+fn wrap_mode(v: u64) -> TextureWrap fails { Error } {
+    match v { 10497 => .Repeat, 33071 => .ClampToEdge, 33648 => .MirroredRepeat, _ => fail .InvalidMaterial }
+}
+fn map_texture(doc: gltf.Document, index: u64, set: u64, transform: TextureTransform) -> MaterialTexture fails { Error } {
+    if index >= doc.textures.len() || set > 1 { fail .InvalidMaterial }
+    let t = doc.textures[index]
+    let .Some(id) = t.source else { fail .InvalidMaterial }
+    let sampler = Sampler.default()
+    if t.sampler is .Some(s) {
+        let desc = doc.samplers[s]
+        sampler.wrap = [wrap_mode(desc.wrap_s)?,wrap_mode(desc.wrap_t)?]
+        sampler.mag_filter = match desc.mag_filter ?? 9729 {
+            9728 => .Nearest, 9729 => .Linear, _ => fail .InvalidMaterial
+        }
+        let mode = desc.min_filter ?? 9987
+        sampler.min_filter = match mode {
+            9728 | 9984 | 9986 => .Nearest, 9729 | 9985 | 9987 => .Linear, _ => fail .InvalidMaterial
+        }
+        sampler.mipmap_filter = match mode {
+            9728 | 9729 => .None, 9984 | 9985 => .Some(.Nearest), _ => .Some(.Linear)
+        }
+    }
+    MaterialTexture { image: id, sampler, uv_set: if set == 0 { .Uv0 } else { .Uv1 }, transform }
+}
+fn core_texture(doc: gltf.Document, info: gltf.TextureInfo, occlusion: bool) -> Option<MaterialTexture> fails { Error } {
+    let set = info.tex_coord
+    let transform = TextureTransform.default()
+    if extension(info.extensions,"KHR_texture_transform")? is .Some(raw) {
+        known_properties(raw,["offset","scale","rotation","texCoord"])?
+    }
+    if info.transform is .Some(t) {
+        set = t.tex_coord ?? set
+        transform = TextureTransform { offset: t.offset, scale: t.scale, rotation: t.rotation }
+    }
+    if set > 1 && occlusion { return .None }
+    .Some(map_texture(doc,info.index,set.to_u64(),transform)?)
+}
+fn texture_slot(doc: gltf.Document, v: std.json.Value, key: str) -> Option<MaterialTexture> fails { Error } {
+    let .Some(info) = v.get_view(key) else { return .None }
+    let set = optional_integer(info,"texCoord",0)?
+    let transform = TextureTransform.default()
+    if info.get_view("extensions") is .Some(ext) && ext.get_view("KHR_texture_transform") is .Some(t) {
+        known_properties(t,["offset","scale","rotation","texCoord"])?
+        set = optional_integer(t,"texCoord",set)?
+        transform.rotation = scalar(t,"rotation",0.0)?
+        components(t,"offset",mut transform.offset)?
+        components(t,"scale",mut transform.scale)?
+    }
+    .Some(map_texture(doc,integer(info,"index")?,set,transform)?)
+}
+
+fn import_material(doc: gltf.Document, index: u64, cap: Option<f32>, mut ignored: Vec<Ignored>) -> AssetMaterial fails { Error } {
+    let src = doc.materials[index]
+    let m = AssetMaterial.default()
+    m.name = src.name.clone() ?? "unnamed/default"
+    m.base = src.base_color_factor
+    m.metallic = src.metallic_factor
+    m.roughness = src.roughness_factor
+    let strength = std.num.min(src.emissive_strength ?? 1.0,cap ?? std.f32.INFINITY)
+    m.emissive = array3(vec3(src.emissive_factor).scale(strength))
+    m.unlit = src.unlit
+    m.double_sided = src.double_sided
+    m.alpha = match src.alpha_mode {
+        .Opaque => .Opaque, .Mask => .Mask { cutoff: src.alpha_cutoff },
+        .Blend => .Blend { receives_screen_space_reflections: false, keeps_specular: false }
+    }
+    if src.base_color_texture is .Some(t) { m.base_texture = core_texture(doc,t,false)? }
+    if src.metallic_roughness_texture is .Some(t) { m.mr_texture = core_texture(doc,t,false)? }
+    if src.emissive_texture is .Some(t) { m.emissive_texture = core_texture(doc,t,false)? }
+    if src.normal_texture is .Some(t) {
+        m.normal_texture = core_texture(doc,t.info,false)?
+        m.normal_scale = t.scale
+    }
+    if src.occlusion_texture is .Some(t) {
+        m.occlusion_texture = core_texture(doc,t.info,true)?
+        m.occlusion_strength = t.strength
+        if m.occlusion_texture is .None { ignored.push(.OcclusionMap { material: index }) }
+    }
+    if extension(src.extensions,"KHR_materials_ior")? is .Some(v) {
+        m.ior = scalar(v,"ior",1.5)?
+        if m.ior == 0.0 { m.ior = std.f32.INFINITY }
+    }
+    if extension(src.extensions,"KHR_materials_specular")? is .Some(v) {
+        m.specular = scalar(v,"specularFactor",1.0)?
+        components(v,"specularColorFactor",mut m.specular_color)?
+        m.specular_texture = texture_slot(doc,v,"specularTexture")?
+        m.specular_color_texture = texture_slot(doc,v,"specularColorTexture")?
+    }
+    if extension(src.extensions,"KHR_materials_clearcoat")? is .Some(v) {
+        known_properties(v,["clearcoatFactor","clearcoatTexture","clearcoatRoughnessFactor",
+            "clearcoatRoughnessTexture","clearcoatNormalTexture"])?
+        m.clearcoat = scalar(v,"clearcoatFactor",0.0)?
+        m.coat_roughness = scalar(v,"clearcoatRoughnessFactor",0.0)?
+        m.clearcoat_texture = texture_slot(doc,v,"clearcoatTexture")?
+        m.coat_roughness_texture = texture_slot(doc,v,"clearcoatRoughnessTexture")?
+        m.coat_normal_texture = texture_slot(doc,v,"clearcoatNormalTexture")?
+        if v.get_view("clearcoatNormalTexture") is .Some(t) { m.coat_normal_scale = scalar(t,"scale",1.0)? }
+    }
+    if extension(src.extensions,"KHR_materials_iridescence")? is .Some(v) {
+        known_properties(v,["iridescenceFactor","iridescenceTexture","iridescenceIor",
+            "iridescenceThicknessMinimum","iridescenceThicknessMaximum","iridescenceThicknessTexture"])?
+        m.iridescence = scalar(v,"iridescenceFactor",0.0)?
+        m.iridescence_ior = scalar(v,"iridescenceIor",1.3)?
+        m.iridescence_thickness = [scalar(v,"iridescenceThicknessMinimum",100.0)?,scalar(v,"iridescenceThicknessMaximum",400.0)?]
+        m.iridescence_texture = texture_slot(doc,v,"iridescenceTexture")?
+        m.iridescence_thickness_texture = texture_slot(doc,v,"iridescenceThicknessTexture")?
+    }
+    if extension(src.extensions,"KHR_materials_sheen")? is .Some(v) {
+        if src.unlit { fail .InvalidMaterial }
+        known_properties(v,["sheenColorFactor","sheenColorTexture","sheenRoughnessFactor",
+            "sheenRoughnessTexture"])?
+        components(v,"sheenColorFactor",mut m.sheen_color)?
+        m.sheen_roughness = scalar(v,"sheenRoughnessFactor",0.0)?
+        m.sheen_color_texture = texture_slot(doc,v,"sheenColorTexture")?
+        m.sheen_roughness_texture = texture_slot(doc,v,"sheenRoughnessTexture")?
+    }
+    if extension(src.extensions,"KHR_materials_transmission")? is .Some(v) {
+        if src.unlit { fail .InvalidMaterial }
+        known_properties(v,["transmissionFactor","transmissionTexture"])?
+        m.transmission = scalar(v,"transmissionFactor",0.0)?
+        m.transmission_texture = texture_slot(doc,v,"transmissionTexture")?
+    }
+    if extension(src.extensions,"KHR_materials_volume")? is .Some(v) {
+        known_properties(v,["thicknessFactor","thicknessTexture","attenuationDistance",
+            "attenuationColor"])?
+        m.thickness = scalar(v,"thicknessFactor",0.0)?
+        m.thickness_texture = texture_slot(doc,v,"thicknessTexture")?
+        m.attenuation_distance = scalar(v,"attenuationDistance",std.f32.INFINITY)?
+        components(v,"attenuationColor",mut m.attenuation_color)?
+    }
+    if extension(src.extensions,"KHR_materials_dispersion")? is .Some(v) {
+        known_properties(v,["dispersion"])?
+        m.dispersion = scalar(v,"dispersion",0.0)?
+    }
+    if extension(src.extensions,"KHR_materials_anisotropy")? is .Some(v) {
+        if src.unlit { fail .InvalidMaterial }
+        known_properties(v,["anisotropyStrength","anisotropyRotation","anisotropyTexture"])?
+        m.anisotropy_strength = scalar(v,"anisotropyStrength",0.0)?
+        m.anisotropy_rotation = scalar(v,"anisotropyRotation",0.0)?
+        m.anisotropy_texture = texture_slot(doc,v,"anisotropyTexture")?
+    }
+    if extension(src.extensions,"KHR_materials_diffuse_transmission")? is .Some(v) {
+        if src.unlit { fail .InvalidMaterial }
+        known_properties(v,["diffuseTransmissionFactor","diffuseTransmissionTexture","diffuseTransmissionColorFactor",
+            "diffuseTransmissionColorTexture"])?
+        m.diffuse_transmission = scalar(v,"diffuseTransmissionFactor",0.0)?
+        components(v,"diffuseTransmissionColorFactor",mut m.diffuse_transmission_color)?
+        m.diffuse_transmission_texture = texture_slot(doc,v,"diffuseTransmissionTexture")?
+        m.diffuse_transmission_color_texture = texture_slot(doc,v,"diffuseTransmissionColorTexture")?
+    }
+    m.bump_scale = 1.0
+    if extension(src.extensions,"EXT_materials_bump")? is .Some(v) {
+        m.bump_scale = scalar(v,"bumpFactor",1.0)?
+        if m.bump_scale < 0.0 || m.bump_scale > 100.0 { fail .InvalidMaterial }
+        m.bump_texture = texture_slot(doc,v,"bumpTexture")?
+    }
+    if !m.valid() { fail .InvalidMaterial }
+    move m
+}

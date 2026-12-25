@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn hex_digit(b: u8) -> u8 fails { Error } {
+    if b >= 48 && b <= 57 { return b-48 }
+    if b >= 65 && b <= 70 { return b-55 }
+    if b >= 97 && b <= 102 { return b-87 }
+    fail .InvalidSource
+}
+fn external_path(base: str, uri: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < uri.len {
+        let b = uri.byte(i)
+        if b == 37 {
+            if i+2 >= uri.len { fail .InvalidSource }
+            b = hex_digit(uri.byte(i+1))?*16 + hex_digit(uri.byte(i+2))?
+            i += 2
+        }
+        if b == 0 || b == 58 || b == 92 { fail .InvalidSource }
+        bytes.push(b)
+        i += 1
+    }
+    let path = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .InvalidSource }
+    let root = try { std.sys.Fs.resolve(base)? } catch { _ => fail .Io }
+    let relative_root = root.len == 0 || root == "."
+    let full = if relative_root { "" } else { root.clone() }
+    let has_segment = false
+    for segment in std.text.split(path,"/") {
+        if segment.len == 0 || segment == ".." { fail .InvalidSource }
+        if segment == "." { continue }
+        has_segment = true
+        full = if full.len == 0 { segment.clone() } else { std.path.join(full,segment) }
+        let stat = try { std.sys.Fs.lstat(full)? } catch { _ => fail .Io }
+        if stat.kind == .Symlink { fail .InvalidSource }
+    }
+    if !has_segment { fail .InvalidSource }
+    let resolved = try { std.sys.Fs.resolve(full)? } catch { _ => fail .Io }
+    if relative_root {
+        if resolved.len == 0 || resolved == "." || resolved == ".." ||
+            std.text.starts_with(resolved,"/") || std.text.starts_with(resolved,"../") { fail .InvalidSource }
+    } else {
+        let prefix = root.clone()
+        if !std.text.ends_with(prefix,"/") { prefix.push("/") }
+        if resolved == root || !std.text.starts_with(resolved,prefix) { fail .InvalidSource }
+    }
+    move resolved
+}
+fn read_bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(path,limit)? } catch { _ => fail .Io }
+    std.bytes.Bytes.into_vec(move data)
+}
+fn read_uri(uri: str, base: Option<str>, limit: u64, mut budget: Budget) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let decoded = try { gltf.decode_data_uri(uri,limit)? } catch {
+        gltf.Error.LimitExceeded => fail .SourceBudget, _ => fail .InvalidSource
+    }
+    if decoded is .Some(bytes) { budget.charge(bytes.len())?; return move bytes }
+    let .Some(dir) = base else { fail .InvalidSource }
+    let result = read_bounded(external_path(dir,uri)?,limit)?
+    budget.charge(result.len())?
+    move result
+}
+
+fn meshopt_descriptor(v: gltf.BufferView) -> Option<std.json.Value> fails { Error } {
+    let ext = extension(v.extensions,"EXT_meshopt_compression")?
+    let khr = extension(v.extensions,"KHR_meshopt_compression")?
+    if ext is .Some(_) && khr is .Some(_) { fail .InvalidMeshopt }
+    if ext is .Some(_) { return move ext }
+    move khr
+}
+
+fn meshopt_stream_fits(mode: str, count: u64, stride: u64, src: [u8], khr: bool) -> bool {
+    if src.len == 0 { return false }
+    match mode {
+        "INDICES" => src[0] == 0xd1 && src.len >= 5 && count <= src.len-5,
+        "TRIANGLES" => src[0] == 0xe1 && src.len >= 17 && count/3 <= src.len-17,
+        "ATTRIBUTES" => {
+            if src[0] != 0xa0 && (!khr || src[0] != 0xa1) { return false }
+            let v1 = src[0] == 0xa1
+            let control_len = if v1 { stride/4 } else { 0u64 }
+            let tail = stride+control_len
+            let padded = std.num.max(tail, if v1 { 24u64 } else { 32u64 })
+            if src.len <= padded { return false }
+            let body = src.len-1-padded
+            let block = std.num.min(256u64, 8192/stride/16*16)
+            let full = count/block
+            let rem = count%block
+            if v1 {
+                let blocks = full + (if rem > 0 { 1u64 } else { 0u64 })
+                blocks <= body/control_len
+            } else {
+                let per_full = stride*((block/16+3)/4)
+                let rem_bytes = if rem > 0 { stride*(((rem+15)/16+3)/4) } else { 0u64 }
+                rem_bytes <= body && full <= (body-rem_bytes)/per_full
+            }
+        },
+        _ => false
+    }
+}
+
+fn meshopt_view(v: gltf.BufferView, desc: std.json.Value, buffers: [Vec<u8>], mut budget: Budget) -> Vec<u8> fails { Error } {
+    let khr = extension(v.extensions,"KHR_meshopt_compression")? is .Some(_)
+    let source = integer(desc,"buffer")?
+    let start = optional_integer(desc,"byteOffset",0)?
+    let len = integer(desc,"byteLength")?
+    let count = integer(desc,"count")?
+    let stride = integer(desc,"byteStride")?
+    if source >= buffers.len || start > buffers[source].len() || len > buffers[source].len()-start ||
+        stride == 0 || stride > 256 || count == 0 || v.byte_length%stride != 0 || v.byte_length/stride != count ||
+        (!khr && (v.byte_stride ?? stride) != stride) { fail .InvalidMeshopt }
+    let src = buffers[source].view_of()[start..start+len]
+    let .Some(field) = desc.get_view("mode") else { fail .InvalidMeshopt }
+    let .Some(mode) = field.as_str() else { fail .InvalidMeshopt }
+    let filter = MeshoptFilter.None
+    if desc.get_view("filter") is .Some(f) {
+        let .Some(name) = f.as_str() else { fail .InvalidMeshopt }
+        filter = match name {
+            "NONE" => .None, "OCTAHEDRAL" => .Octahedral, "QUATERNION" => .Quaternion,
+            "EXPONENTIAL" => .Exponential, "COLOR" => .Color, _ => fail .InvalidMeshopt
+        }
+    }
+    if (!khr && filter == .Color) || (mode != "ATTRIBUTES" && filter != .None) { fail .InvalidMeshopt }
+    let valid = match mode {
+        "ATTRIBUTES" => stride%4 == 0,
+        "INDICES" => stride == 2 || stride == 4,
+        "TRIANGLES" => count%3 == 0 && (stride == 2 || stride == 4),
+        _ => false
+    }
+    if !valid || len == 0 || (filter == .Quaternion && stride != 8) ||
+        ((filter == .Color || filter == .Octahedral) && stride != 4 && stride != 8) ||
+        !meshopt_stream_fits(mode,count,stride,src,khr) { fail .InvalidMeshopt }
+    budget.charge(v.byte_length)?
+    let out = Vec.filled(v.byte_length,0u8)
+    match mode {
+        "ATTRIBUTES" => decode_vertex_buffer(mut out,stride,src,if khr { 1 } else { 0 })?,
+        "TRIANGLES" => decode_index_buffer(mut out,stride,src)?,
+        "INDICES" => decode_index_sequence(mut out,stride,src)?,
+        _ => fail .InvalidMeshopt
+    }
+    decode_filter(mut out,stride,filter)?
+    move out
+}
+
+// Decode into independent views. Never overwrite a stream another view reads.
+fn resolve_buffers(mut doc: gltf.Document, bytes: [u8], blob: Option<(u64,u64)>, base: Option<str>,
+    mut source: Budget, mut decoded: Budget) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let needed = Vec.filled(doc.buffers.len(),false)
+    for v in doc.buffer_views {
+        if meshopt_descriptor(v)? is .Some(desc) {
+            let id = integer(desc,"buffer")?
+            if id >= needed.len() { fail .InvalidMeshopt }
+            needed[id] = true
+        } else { needed[v.buffer] = true }
+    }
+    let buffers: Vec<Vec<u8>> = []
+    for i in 0..doc.buffers.len() {
+        let b = doc.buffers[i]
+        if !needed[i] { buffers.push([]); continue }
+        for key in ["EXT_meshopt_compression","KHR_meshopt_compression"] {
+            if extension(b.extensions,key)? is .Some(ext) && ext.get_view("fallback") is .Some(tag) &&
+                tag.as_bool() is .Some(true) { fail .InvalidMeshopt }
+        }
+        source.check(b.byte_length)?
+        if b.uri is .Some(uri) {
+            let data = read_uri(uri,base,b.byte_length,mut source)?
+            if data.len() != b.byte_length { fail .InvalidSource }
+            buffers.push(move data)
+        } else {
+            if i != 0 { fail .InvalidSource }
+            let .Some((start,len)) = blob else { fail .InvalidSource }
+            if len < b.byte_length || len-b.byte_length > 3 { fail .InvalidSource }
+            source.charge(len)?
+            buffers.push(bytes[start..start+len].to_vec())
+        }
+    }
+    for i in 0..doc.buffer_views.len() {
+        if meshopt_descriptor(doc.buffer_views[i])? is .Some(desc) {
+            let id = integer(desc,"buffer")?
+            let offset = optional_integer(desc,"byteOffset",0)?
+            let length = integer(desc,"byteLength")?
+            if offset > doc.buffers[id].byte_length || length > doc.buffers[id].byte_length-offset { fail .InvalidMeshopt }
+            let data = meshopt_view(doc.buffer_views[i],desc,buffers,mut decoded)?
+            doc.buffer_views[i].byte_offset = 0
+            doc.buffer_views[i].buffer = buffers.len()
+            doc.buffers.push(gltf.Buffer { name: .None, uri: .None, byte_length: data.len(), extensions: .None, extras: .None })
+            buffers.push(move data)
+        }
+    }
+    move buffers
+}
+
+fn decode_image(bytes: [u8], mime: Option<str>, mut budget: Budget) -> Image fails { Error } {
+    let ktx = bytes.len >= 12 && bytes[0] == 171
+    let png = bytes.len > 24 && bytes[0] == 137 && bytes[24] <= 8
+    let jpeg = bytes.len >= 2 && bytes[0] == 255 && bytes[1] == 216
+    if mime is .Some(kind) && !((kind == "image/png" && png) || (kind == "image/jpeg" && jpeg) ||
+        (kind == "image/ktx2" && ktx)) { fail .InvalidImage }
+    if ktx { return .Compressed(read_ktx2(bytes,.None,mut budget)?) }
+    if !png && !jpeg { fail .InvalidImage }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_SIDE.to_u64()*MAX_IMAGE_SIDE.to_u64() }
+    let .Some(header) = image.probe(bytes,caps) else { fail .InvalidImage }
+    if header.w > MAX_IMAGE_SIDE || header.h > MAX_IMAGE_SIDE { fail .InvalidDimensions }
+    budget.charge_count(header.w.to_u64()*header.h.to_u64(),4)?
+    let rgba = try { image.decode(bytes,caps)? } catch { _ => fail .InvalidImage }
+    .Rgba8(move rgba)
+}
+
+pub fn Image.load(path: str, limits: LoadBudget) -> Image needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bounded(path,limits.source_bytes())?
+    let budget = Budget.decoded(limits)
+    decode_image(bytes,.None,mut budget)?
+}
+fn import_image(src: gltf.Image, buffers: [Vec<u8>], doc: gltf.Document, base: Option<str>,
+    mut source: Budget, mut decoded: Budget) -> Image needs { std.sys.Fs } fails { Error } {
+    if src.uri is .Some(uri) {
+        let bytes = read_uri(uri,base,source.remaining(),mut source)?
+        let mime: Option<str> = src.mime_type.clone()
+        if mime.is_none() && std.text.starts_with(uri,"data:") && (try std.text.find(uri,";")) is .Ok(end) {
+            mime = .Some(uri[5..end].clone())
+        }
+        return decode_image(bytes,mime,mut decoded)?
+    }
+    let .Some(id) = src.buffer_view else { fail .InvalidImage }
+    let v = doc.buffer_views[id]
+    let end = v.byte_offset+v.byte_length
+    if end > buffers[v.buffer].len() { fail .InvalidImage }
+    decode_image(buffers[v.buffer].view_of()[v.byte_offset..end],src.mime_type,mut decoded)?
+}

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub enum Image { Rgba8(image.Image), Compressed(CompressedImage), Rgba8Mips(Rgba8MipChain) }
+@derive(Copy, Eq)
+pub enum CompressedFormat { Bc7, Etc2Rgba8, Astc4x4 }
+pub struct CompressedImage {
+    format: CompressedFormat, width: u32, height: u32, levels: Vec<Vec<u8>>,
+    decoded_level_0: Option<image.Image> = .None
+}
+pub struct Rgba8MipChain { priv color: Vec<image.Image>, priv data: Vec<image.Image> }
+
+pub fn CompressedImage.level_bytes(p: CompressedImage, level: u64) -> u64 {
+    if p.width > MAX_IMAGE_SIDE || p.height > MAX_IMAGE_SIDE || level > 31 { return 0 }
+    let w = std.num.max(1u64, p.width.to_u64() >> level)
+    let h = std.num.max(1u64, p.height.to_u64() >> level)
+    ((w+3)/4)*((h+3)/4)*16
+}
+fn valid_header(p: CompressedImage, count: u64) -> bool {
+    if p.width == 0 || p.height == 0 || p.width > MAX_IMAGE_SIDE || p.height > MAX_IMAGE_SIDE ||
+        p.width%4 != 0 || p.height%4 != 0 || count == 0 || count > 15 ||
+        (std.num.max(p.width,p.height).to_u64() >> (count-1)) == 0 { return false }
+    if p.decoded_level_0 is .Some(d) {
+        return p.format != .Bc7 && d.w == p.width && d.h == p.height && valid_rgba(d)
+    }
+    true
+}
+pub fn CompressedImage.is_valid(p: CompressedImage) -> bool {
+    if !valid_header(p, p.levels.len()) { return false }
+    for i in 0..p.levels.len() { if p.levels[i].len() != p.level_bytes(i) { return false } }
+    true
+}
+pub fn CompressedImage.decode_level_0(p: CompressedImage) -> image.Image fails { Error } {
+    if !p.is_valid() { fail .InvalidImage }
+    if p.decoded_level_0 is .Some(d) { return d.clone() }
+    if p.format != .Bc7 { fail .InvalidImage }
+    let pixels = try { bcdec.decode_bc7_rgba8(p.levels[0],p.width,p.height)? } catch { _ => fail .InvalidImage }
+    image.Image { w: p.width, h: p.height, pixels }
+}
+pub fn CompressedImage.from_ktx2(bytes: [u8]) -> CompressedImage fails { Error } {
+    CompressedImage.from_ktx2_with_budget(bytes, LoadBudget.default())?
+}
+pub fn CompressedImage.from_ktx2_with_budget(bytes: [u8], limits: LoadBudget) -> CompressedImage fails { Error } {
+    Budget.source(limits).check(bytes.len)?
+    let budget = Budget.decoded(limits)
+    read_ktx2(bytes, .None, mut budget)?
+}
+pub fn CompressedImage.from_ktx2_with_decoded_level_0(bytes: [u8], move decoded: image.Image) -> CompressedImage fails { Error } {
+    CompressedImage.from_ktx2_with_decoded_level_0_and_budget(bytes,move decoded,LoadBudget.default())?
+}
+pub fn CompressedImage.from_ktx2_with_decoded_level_0_and_budget(bytes: [u8], move decoded: image.Image, limits: LoadBudget) -> CompressedImage fails { Error } {
+    Budget.source(limits).check(bytes.len)?
+    let budget = Budget.decoded(limits)
+    read_ktx2(bytes, .Some(move decoded), mut budget)?
+}
+fn read_ktx2(bytes: [u8], move companion: Option<image.Image>, mut budget: Budget) -> CompressedImage fails { Error } {
+    let reader = try { ktx2.Reader.new(bytes)? } catch { _ => fail .InvalidImage }
+    let h = reader.header()
+    let format: CompressedFormat = match h.format {
+        .Bc7UnormBlock | .Bc7SrgbBlock => .Bc7,
+        .Etc2R8g8b8a8UnormBlock | .Etc2R8g8b8a8SrgbBlock => .Etc2Rgba8,
+        .Astc4x4UnormBlock | .Astc4x4SrgbBlock => .Astc4x4,
+        _ => fail .InvalidImage
+    }
+    if h.pixel_depth > 1 || h.layer_count > 1 || h.face_count != 1 { fail .InvalidDimensions }
+    let p = CompressedImage { format, width: h.pixel_width, height: h.pixel_height, levels: [], decoded_level_0: companion }
+    if !valid_header(p, h.level_count.to_u64()) { fail .InvalidDimensions }
+    if p.decoded_level_0 is .Some(d) { budget.charge(d.pixels.len())? }
+    for i in 0..reader.level_count() {
+        let .Some(level) = reader.level_index(i) else { fail .InvalidImage }
+        if level.uncompressed_byte_length != p.level_bytes(i) { fail .InvalidImage }
+        budget.charge(level.uncompressed_byte_length)?
+    }
+    for i in 0..reader.level_count() {
+        let data = try { reader.level_data(i, p.level_bytes(i))? } catch { _ => fail .InvalidImage }
+        if data.len() != p.level_bytes(i) { fail .InvalidImage }
+        p.levels.push(move data)
+    }
+    move p
+}
+
+pub fn Image.size(p: Image) -> [u32; 2] {
+    match p {
+        .Rgba8(d) => [d.w,d.h], .Compressed(c) => [c.width,c.height],
+        .Rgba8Mips(m) => [m.color[0].w,m.color[0].h]
+    }
+}
+pub fn Image.texels(p: Image) -> Option<image.Image> {
+    match p {
+        .Rgba8(d) => .Some(d.clone()), .Compressed(c) => (try c.decode_level_0()).ok(),
+        .Rgba8Mips(m) => .Some(m.color[0].clone())
+    }
+}
+fn Image.charge_bytes(p: Image, mut budget: Budget) fails { Error } {
+    match p {
+        .Rgba8(d) => {
+            if !valid_rgba(d) { fail .InvalidImage }
+            budget.charge(d.pixels.len())?
+        },
+        .Compressed(c) => {
+            if !c.is_valid() { fail .InvalidImage }
+            for level in c.levels { budget.charge(level.len())? }
+            if c.decoded_level_0 is .Some(d) { budget.charge(d.pixels.len())? }
+        },
+        .Rgba8Mips(m) => { for level in m.color { budget.charge_count(level.pixels.len(),2)? } }
+    }
+}
