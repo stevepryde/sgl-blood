@@ -18,6 +18,7 @@ const bindings = [
   { texture: { sampleType: "depth", viewDimension: "2d-array" } },
 ];
 const add = { srcFactor: "one", dstFactor: "one" };
+const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
 const blends = [
   undefined,
   {
@@ -25,6 +26,7 @@ const blends = [
     alpha: { srcFactor: "zero", dstFactor: "one" },
   },
   { color: add, alpha: add },
+  { color: over, alpha: over },
 ];
 
 export function webGPU(memory) {
@@ -62,6 +64,48 @@ export function webGPU(memory) {
   const stamps = {};
   const passDesc = { colorAttachments: [color] };
 
+  const decimalNumber = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+  function pipeline(device, shader, layout0, layout1, vs, vsLen, fs, fsLen,
+                    targets, count, z, constants, ptr, wordCount) {
+    if (wordCount % 6 || wordCount / 6 > 16) return 0n;
+    const buffers = [];
+    let slots = 0;
+    const data = wordCount ? words(ptr, wordCount) : [];
+    for (let i = 0; i < wordCount; i += 6) {
+      const slot = data[i];
+      const format = attributes[data[i + 5]];
+      if (slot >= 8 || slot > slots || (slots > 0 && slot < slots - 1) || !format) return 0n;
+      if (slot === slots) {
+        buffers.push({
+          arrayStride: data[i + 1], stepMode: data[i + 2] ? "instance" : "vertex", attributes: [],
+        });
+        slots++;
+      }
+      buffers[slot].attributes.push({
+        shaderLocation: data[i + 3], offset: data[i + 4], format,
+      });
+    }
+    const gpu = get(device);
+    const module = get(shader);
+    const bindGroupLayouts = [get(layout0)];
+    if (layout1) bindGroupLayouts.push(get(layout1));
+    return hold(gpu.createRenderPipeline({
+      label: text(fs, fsLen),
+      layout: gpu.createPipelineLayout({ bindGroupLayouts }),
+      vertex: { module, entryPoint: text(vs, vsLen), buffers },
+      fragment: {
+        module, entryPoint: text(fs, fsLen),
+        targets, constants,
+      },
+      multisample: { count },
+      depthStencil: z ? {
+        format: "depth32float", depthWriteEnabled: z >= 2, depthCompare: "less-equal",
+        depthBias: z === 3 ? 1 : 0, depthBiasSlopeScale: z === 3 ? 1.2 : 0,
+      } : undefined,
+    }));
+  }
+
   const env = {
     sgl_limit(device, which) {
       return BigInt(get(device).limits[limits[which]]);
@@ -83,14 +127,26 @@ export function webGPU(memory) {
     },
     sgl_view(texture, baseArrayLayer, arrayLayerCount) {
       return hold(get(texture).createView({
-        baseArrayLayer, arrayLayerCount, dimension: arrayLayerCount === 1 ? "2d" : "2d-array",
+        baseArrayLayer, arrayLayerCount: arrayLayerCount || 1, dimension: arrayLayerCount === 1 ? "2d" : "2d-array",
       }));
     },
     sgl_sampler(device, compare, repeat, maxAnisotropy) {
+      return env.sgl_sampler_filter(device, 1, compare, repeat, maxAnisotropy);
+    },
+    sgl_write_texture(queue, texture, x, y, layer, w, h, pitch, ptr, length) {
+      if (!w || !h) return;
+      const dst = get(texture);
+      const row = (w >>> 0) * (dst.format === "rgba16float" ? 8 : 4);
+      if ((pitch >>> 0) < row || (length >>> 0) < ((h >>> 0) - 1) * (pitch >>> 0) + row) return;
+      get(queue).writeTexture({ texture: dst, origin: [x, y, layer] },
+        new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0), { bytesPerRow: pitch >>> 0 }, [w, h, 1]);
+    },
+    sgl_sampler_filter(device, linear, compare, repeat, maxAnisotropy) {
+      const filter = linear ? "linear" : "nearest";
       const address = repeat ? "repeat" : "clamp-to-edge";
       return hold(get(device).createSampler({
-        minFilter: "linear", magFilter: "linear", mipmapFilter: repeat ? "linear" : "nearest",
-        addressModeU: address, addressModeV: address, maxAnisotropy,
+        minFilter: filter, magFilter: filter, mipmapFilter: linear && repeat ? "linear" : "nearest",
+        addressModeU: address, addressModeV: address, maxAnisotropy: linear ? maxAnisotropy : 1,
         compare: compare ? "less-equal" : undefined,
       }));
     },
@@ -116,36 +172,55 @@ export function webGPU(memory) {
     },
     sgl_pipeline(device, shader, layout0, layout1, vs, vsLen, fs, fsLen, format,
                  count, z, blend, override, nameLen, ptr, wordCount) {
-      const gpu = get(device);
-      const module = get(shader);
-      const bindGroupLayouts = [get(layout0)];
-      if (layout1) bindGroupLayouts.push(get(layout1));
-      const buffers = [];
-      const data = wordCount ? words(ptr, wordCount) : [];
-      for (let i = 0; i < wordCount; i += 6) {
-        const slot = data[i];
-        buffers[slot] ??= {
-          arrayStride: data[i + 1], stepMode: data[i + 2] ? "instance" : "vertex", attributes: [],
-        };
-        buffers[slot].attributes.push({
-          shaderLocation: data[i + 3], offset: data[i + 4], format: attributes[data[i + 5]],
-        });
+      if (!formats[format] || blend > 3) return 0n;
+      return pipeline(device, shader, layout0, layout1, vs, vsLen, fs, fsLen,
+        [{ format: formats[format], blend: blends[blend] }], count, z,
+        nameLen ? { [text(override, nameLen)]: 1 } : undefined, ptr, wordCount);
+    },
+    sgl_pipeline_ex(device, shader, layout0, layout1, vs, vsLen, fs, fsLen, targetPtr,
+                    n, count, z, overrides, length, ptr, wordCount) {
+      if (n < 3 || n > 12 || n % 3) return 0n;
+      const data = words(targetPtr, n);
+      const targets = [];
+      for (let i = 0; i < n; i += 3) {
+        if (!formats[data[i]] || data[i + 1] > 3 || data[i + 2] > 15) return 0n;
+        targets.push({ format: formats[data[i]], blend: blends[data[i + 1]], writeMask: data[i + 2] || 15 });
       }
-      return hold(gpu.createRenderPipeline({
-        label: text(fs, fsLen),
-        layout: gpu.createPipelineLayout({ bindGroupLayouts }),
-        vertex: { module, entryPoint: text(vs, vsLen), buffers },
-        fragment: {
-          module, entryPoint: text(fs, fsLen),
-          targets: [{ format: formats[format], blend: blends[blend] }],
-          constants: nameLen ? { [text(override, nameLen)]: 1 } : undefined,
-        },
-        multisample: { count },
-        depthStencil: z ? {
-          format: "depth32float", depthWriteEnabled: z >= 2, depthCompare: "less-equal",
-          depthBias: z === 3 ? 1 : 0, depthBiasSlopeScale: z === 3 ? 1.2 : 0,
+      const constants = Object.create(null);
+      if (length) {
+        const lines = text(overrides, length).replace(/\n$/, "").split("\n");
+        if (lines.length > 32) return 0n;
+        for (const line of lines) {
+          const [name, number, extra] = line.split("=");
+          if (!name || !number || extra !== undefined || number.length > 63 ||
+              !decimalNumber.test(number) || !Number.isFinite(Number(number))) return 0n;
+          constants[name] = Number(number);
+        }
+      }
+      return pipeline(device, shader, layout0, layout1, vs, vsLen, fs, fsLen, targets,
+        count, z, constants, ptr, wordCount);
+    },
+    sgl_begin_mrt(encoder, views, n, ops, opCount, clears, clearCount, z, load, store) {
+      if (n < 1 || n > 4 || opCount !== n * 2 || clearCount !== n * 4) return 0n;
+      const ids = new BigUint64Array(memory().buffer, views >>> 0, n);
+      const flags = words(ops, opCount);
+      const rgba = new Float32Array(memory().buffer, clears >>> 0, clearCount);
+      const colorAttachments = Array.from(ids, (id, i) => ({
+        view: get(id), loadOp: flags[2 * i] ? "load" : "clear",
+        storeOp: flags[2 * i + 1] ? "store" : "discard", clearValue: rgba.subarray(i * 4, i * 4 + 4),
+      }));
+      return hold(get(encoder).beginRenderPass({
+        colorAttachments,
+        depthStencilAttachment: z ? {
+          view: get(z), depthClearValue: 1, depthLoadOp: load ? "load" : "clear",
+          depthStoreOp: store ? "store" : "discard",
         } : undefined,
       }));
+    },
+    sgl_set_viewport(pass, x, y, w, h, min, max) { get(pass).setViewport(x, y, w, h, min, max); },
+    sgl_set_scissor(pass, x, y, w, h) { get(pass).setScissorRect(x, y, w, h); },
+    sgl_draw_vertices(pass, first, count) {
+      get(pass).draw(count >>> 0, 1, first >>> 0);
     },
     sgl_begin(encoder, target, z, resolve, load, store, query, start, end) {
       color.view = get(target);

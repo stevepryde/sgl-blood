@@ -3,8 +3,8 @@
 A game imports the packages it needs and owns its window or canvas, frame
 loop and submission. This workspace contains [deterministic simulation utilities](pkg/core/README.md),
 [2D and 3D physics](pkg/physics/README.md),
-the [Velox renderer](pkg/velox/README.md)
-and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
+the [2D canvas](pkg/r2d/README.md), the [Velox renderer](pkg/velox/README.md)
+and their [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -15,6 +15,7 @@ and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 | [pkg/font](pkg/font/README.md) | TrueType outlines, Unicode lookup, kerning and antialiased glyph masks |
 | [pkg/audio](pkg/audio/README.md) | Spatial playback, offline stereo rendering, macOS output and Web Audio |
 | [pkg/capture](pkg/capture/) | Offline RGBA8 capture to H.264 MP4 with optional WAV audio |
+| [pkg/r2d](pkg/r2d/README.md) | 2D assets, sprites, text, UI, lights, shadows and GPU rendering |
 | [pkg/velox](pkg/velox/) | Blood scene and frame API, visibility, resource management, pass encoding and embedded WGSL |
 | [pkg/gpu](pkg/gpu/) | Blood GPU service with wgpu-native C and browser WebGPU adapters |
 | [examples/velox](examples/velox/) | A Blood consumer with native and browser hosts, including GPU readback checks |
@@ -26,6 +27,7 @@ and its [GPU interface](pkg/gpu/README.md). It does not require an SGL checkout.
 | [specs/input.md](specs/input.md) | Gamepad mapping, connection lifetime and haptics |
 | [specs/audio.md](specs/audio.md) | Clip lifetime, spatial mixing and playback behavior |
 | [specs/capture.md](specs/capture.md) | Frame layout, audio muxing and encoder lifetime |
+| [specs/r2d.md](specs/r2d.md) | Canvas rendering, texture updates, lighting and capture |
 | [specs/velox.md](specs/velox.md) | Renderer behavior and ownership contract |
 
 ## Run from a checkout

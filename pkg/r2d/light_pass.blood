@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+pub const ACCUM_FORMAT: sgl.gpu.TextureFormat = .Rgba16Float
+pub const SHADOW_MASK_FORMAT: sgl.gpu.TextureFormat = .Rgba8Unorm
+pub const SHADOW_LIGHTS_PER_LAYER: u64 = 4
+pub const SHADOW_FAR: f32 = 4096.0
+
+@derive(Copy)
+priv struct Cookie { size: math.Vec2, group: u64 }
+@derive(Copy)
+priv struct ShadowRange { first: u32, count: u32 }
+pub linear struct LightPass {
+    priv device: u64, priv uniform: u64, priv sampler: u64, priv white: Cookie
+    priv cookies: Map<u64,Cookie>, priv cookie_layout: u64, priv frame_layout: u64
+    priv pipeline: u64, priv shadow: [u64;4], priv shadow_group: u64
+    priv frame_group: u64 = 0, priv normal: u64 = 0, priv mask: u64 = 0
+    priv w: u32 = 0, priv h: u32 = 0, priv accum: GpuImage = GpuImage {}
+    priv layers: Vec<u64> = [], priv draws: Vec<u64> = [], priv ranges: Vec<ShadowRange> = []
+    priv vertices: Vec<ShadowVertex> = [], priv bytes: Vec<u8> = []
+    priv bounds: Vec<Option<(math.Vec2,math.Vec2)>> = []
+    priv buffer: u64 = 0, priv capacity: u64 = 0, priv limit: u64
+}
+
+priv fn cookie(device: u64, queue: u64, layout: u64, sampler: u64, tex: Texture) -> Cookie needs { sgl.gpu.Driver } {
+    let t = GpuImage.sampled(device,tex.width,tex.height,.Rgba8Unorm)
+    sgl.gpu.Driver.write_texture(queue,t.texture,0,0,0,tex.width,tex.height,tex.width*4,tex.rgba)
+    let group = sgl.gpu.Driver.group(device,layout,[0,3,t.view_id,1,2,sampler])
+    t.release()
+    Cookie { size: math.Vec2.new(tex.width.to_f32(),tex.height.to_f32()), group }
+}
+pub fn LightPass.new(device: u64, queue: u64) -> LightPass needs { sgl.gpu.Driver } {
+    let uniform = uniform_buffer(device,16*(5+MAX_LIGHTS*4))
+    let frame_layout = sgl.gpu.Driver.layout(device,[0,3,1,1,2,5,2,2,5,3,2,6])
+    let cookie_layout = sgl.gpu.Driver.layout(device,[0,2,5,1,2,3])
+    let shadow_layout = sgl.gpu.Driver.layout(device,[0,1,1])
+    let shadow_group = sgl.gpu.Driver.group(device,shadow_layout,[0,1,uniform])
+    let shader = sgl.gpu.Driver.shader(device,WGSL_LIGHT)
+    let pipeline = sgl.gpu.Driver.pipeline_ex(device,shader,frame_layout,cookie_layout,
+        "vs_light","fs_light",[format_code(ACCUM_FORMAT),2,0],1,0,"",[])
+    let shadow: [u64;4] = [0;4]
+    for i in 0..4 {
+        shadow[i] = sgl.gpu.Driver.pipeline_ex(device,shader,shadow_layout,0,
+            "vs_shadow","fs_shadow",[format_code(SHADOW_MASK_FORMAT),0,1u32 << i.to_u32()],1,0,"",[0,8,0,0,0,1])
+    }
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,shadow_layout)
+    sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let sampler = sgl.gpu.Driver.sampler_filter(device,1,0,0,1)
+    let white = cookie(device,queue,cookie_layout,sampler,Texture { width: 1, height: 1, rgba: [255,255,255,255] })
+    LightPass { device, uniform, frame_layout, cookie_layout, sampler, pipeline, shadow, shadow_group, white,
+        cookies: Map.new<u64,Cookie>(), limit: max_shadow_vertices(sgl.gpu.Driver.limit(device,1)) }
+}
+pub fn LightPass.upload_cookie(mut l: LightPass, queue: u64, handle: Handle<Texture>, tex: Texture) needs { sgl.gpu.Driver } fails { TextureError } {
+    check_texture(tex,sgl.gpu.Driver.limit(l.device,0).to_u32())?
+    if l.cookies.lookup(handle.index()).is_some() { return }
+    let c = cookie(l.device,queue,l.cookie_layout,l.sampler,tex)
+    l.cookies.insert(handle.index(),c)
+}
+
+priv fn LightPass.release_masks(mut l: LightPass) needs { sgl.gpu.Driver } {
+    if l.frame_group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,l.frame_group); l.frame_group = 0 }
+    for id in l.layers { sgl.gpu.Driver.release(sgl.gpu.VIEW,id) }
+    l.layers.clear()
+}
+fn LightPass.detach(mut l: LightPass) needs { sgl.gpu.Driver } {
+    l.release_masks()
+    if l.normal != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,l.normal); l.normal = 0 }
+    if l.mask != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,l.mask); l.mask = 0 }
+    l.accum.release()
+    l.accum = GpuImage {}
+}
+pub fn LightPass.release(move l: LightPass) needs { sgl.gpu.Driver } {
+    l.detach()
+    if l.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,l.buffer) }
+    for c in l.cookies.values() { sgl.gpu.Driver.release(sgl.gpu.GROUP,c.group) }
+    sgl.gpu.Driver.release(sgl.gpu.GROUP,l.white.group)
+    sgl.gpu.Driver.release(sgl.gpu.GROUP,l.shadow_group)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,l.uniform)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,l.sampler)
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,l.cookie_layout)
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,l.frame_layout)
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,l.pipeline)
+    for id in l.shadow { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,id) }
+    let LightPass { .. } = move l
+}
+pub fn LightPass.set_targets(mut l: LightPass, normal: u64, mask: u64, w: u32, h: u32) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.retain_view(normal)
+    sgl.gpu.Driver.retain_view(mask)
+    l.detach()
+    l.normal = normal
+    l.mask = mask
+    l.w = w
+    l.h = h
+    l.accum = GpuImage.new(l.device,w,h,ACCUM_FORMAT,sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+}
+pub fn LightPass.accum_view(l: LightPass) -> u64 { l.accum.view_id }
+pub fn LightPass.accum_texture(l: LightPass) -> u64 { l.accum.texture }
+
+priv fn LightPass.reserve_masks(mut l: LightPass) needs { sgl.gpu.Driver } {
+    let needed = (l.ranges.len()+SHADOW_LIGHTS_PER_LAYER-1)/SHADOW_LIGHTS_PER_LAYER
+    if l.frame_group != 0 && needed <= l.layers.len() { return }
+    l.release_masks()
+    // Even an unshadowed pipeline requires a bound texture_2d_array.
+    let layers = std.num.max(needed,1).to_u32()
+    let w = if needed == 0 { 1 } else { l.w }
+    let h = if needed == 0 { 1 } else { l.h }
+    let texture = sgl.gpu.Driver.texture(l.device,w,h,layers,format_code(SHADOW_MASK_FORMAT),1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_SAMPLED)
+    let array = sgl.gpu.Driver.view(texture,0,if layers == 1 { 0 } else { layers })
+    l.frame_group = sgl.gpu.Driver.group(l.device,l.frame_layout,[0,1,l.uniform,1,3,l.normal,2,3,l.mask,3,3,array])
+    for i in 0..needed { l.layers.push(sgl.gpu.Driver.view(texture,i.to_u32(),1)) }
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,array)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+}
+
+priv fn valid_light(p: PointLight) -> bool {
+    p.pos.is_finite() && p.energy > 0.0 && p.energy.is_finite() && p.height.is_finite() &&
+        p.color[0].is_finite() && p.color[1].is_finite() && p.color[2].is_finite()
+}
+pub fn LightPass.prepare(mut l: LightPass, queue: u64, camera: Camera, frame: LightFrame) needs { sgl.gpu.Driver } {
+    if l.accum.texture == 0 { return }
+    l.draws.clear()
+    l.ranges.clear()
+    l.vertices.clear()
+    l.bounds.clear()
+    let units = camera.units()
+    let ppu = units.pixels_per_unit
+    let (sin,cos) = std.f32.sin_cos(camera.rotation)
+    let half = camera.view_size().scale(0.5/(camera.zoom.abs()*ppu))
+    let extent = math.Vec2.new(cos.abs()*half.x+sin.abs()*half.y,sin.abs()*half.x+cos.abs()*half.y)
+    let lo = camera.center.sub(extent)
+    let hi = camera.center.add(extent)
+    let rows: [[f32;4];133] = [[0.0f32;4];133]
+    let vp = matrix_rows(camera.view_proj())
+    for i in 0..4 { rows[i] = vp[i] }
+    rows[4] = [l.w.to_f32(),l.h.to_f32(),units.screen_y_sign(),0.0]
+    let full = false
+    for shadowed in [false,true] {
+        for p in frame.lights {
+            if l.draws.len() == MAX_LIGHTS { break }
+            if p.shadows != shadowed || !valid_light(p) { continue }
+            let group = l.white.group
+            let radius = p.radius
+            let falloff = p.falloff
+            let size = math.Vec2.splat(radius)
+            if p.cookie is .Some(id) {
+                let .Some(c) = l.cookies.lookup(id.index()) else { continue }
+                group = c.group
+                size = cookie_half_extent(c.size,p.texture_scale,ppu)
+                if !positive_size(size) { continue }
+                radius = 0.0
+                falloff = 0.0
+            } else if !analytic_params_valid(radius,falloff) { continue }
+            if p.pos.x-size.x > hi.x || p.pos.x+size.x < lo.x ||
+               p.pos.y-size.y > hi.y || p.pos.y+size.y < lo.y { continue }
+            let slot = 0.0f32
+            if shadowed && !full && l.ranges.len() < MAX_SHADOW_LIGHTS {
+                if l.bounds.is_empty() {
+                    for poly in frame.occluders { l.bounds.push(occluder_bounds(poly)) }
+                }
+                let first = l.vertices.len()
+                let far = std.num.max(SHADOW_FAR/ppu,2.0*std.num.max(size.x,size.y))
+                let bounds = l.bounds.view_of()
+                full = shadow_triangles_limited(p.pos,size,frame.occluders,{ i => bounds[i] },far,mut l.vertices,l.limit)
+                if l.vertices.len() > first {
+                    l.ranges.push(ShadowRange { first: first.to_u32(), count: (l.vertices.len()-first).to_u32() })
+                    slot = l.ranges.len().to_f32()
+                }
+            }
+            let i = 5+4*l.draws.len()
+            let bits = mask_bits(p.item_mask)
+            rows[i] = [p.pos.x,p.pos.y,size.x,size.y]
+            rows[i+1] = [p.color[0],p.color[1],p.color[2],p.energy]
+            rows[i+2] = [p.height,slot,radius,falloff]
+            rows[i+3] = [bits[0],bits[1],bits[2],0.0]
+            l.draws.push(group)
+        }
+    }
+    sgl.gpu.Driver.write_rows(queue,l.uniform,rows)
+    l.reserve_masks()
+    if l.vertices.is_empty() { return }
+    if l.vertices.len() > l.capacity {
+        if l.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,l.buffer) }
+        l.capacity = grown_shadow_capacity(l.vertices.len(),l.limit)
+        l.buffer = vertex_buffer(l.device,l.capacity*8)
+    }
+    l.bytes.clear()
+    l.bytes.reserve(l.vertices.len()*8)
+    for v in l.vertices { l.bytes.push_u32_le(v.x.to_bits()); l.bytes.push_u32_le(v.y.to_bits()) }
+    sgl.gpu.Driver.write(queue,l.buffer,l.bytes)
+}
+
+pub fn LightPass.run(l: LightPass, encoder: u64) needs { sgl.gpu.Driver } {
+    if l.frame_group == 0 { return }
+    for i in 0..l.layers.len() {
+        let first = i*SHADOW_LIGHTS_PER_LAYER
+        if first >= l.ranges.len() { break }
+        let pass = sgl.gpu.Driver.begin_mrt(encoder,[l.layers[i]],[0,1],[1.0f32;4],0,0,0)
+        sgl.gpu.Driver.set_group(pass,0,l.shadow_group)
+        sgl.gpu.Driver.vertex(pass,0,l.buffer)
+        for j in 0..std.num.min(SHADOW_LIGHTS_PER_LAYER,l.ranges.len()-first) {
+            let r = l.ranges[first+j]
+            sgl.gpu.Driver.set_pipeline(pass,l.shadow[j])
+            sgl.gpu.Driver.draw_vertices(pass,r.first,r.count)
+        }
+        sgl.gpu.Driver.end(pass)
+    }
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[l.accum.view_id],[0,1],[0.0f32;4],0,0,0)
+    sgl.gpu.Driver.set_pipeline(pass,l.pipeline)
+    sgl.gpu.Driver.set_group(pass,0,l.frame_group)
+    for i in 0..l.draws.len() {
+        sgl.gpu.Driver.set_group(pass,1,l.draws[i])
+        sgl.gpu.Driver.draw(pass,0,6,1,i.to_u32())
+    }
+    sgl.gpu.Driver.end(pass)
+}

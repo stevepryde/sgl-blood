@@ -1,7 +1,10 @@
 # sgl.r2d
 
-Add `Dep { name: "sgl.r2d" }` to a workspace package. This milestone builds CPU
-draw lists, glyph atlases, shadow geometry and immediate-mode UI. GPU passes follow separately.
+Add `Dep { name: "sgl.r2d", allow_ffi: true }` and
+`Dep { name: "sgl.gpu", allow_ffi: true }` to a rendering host. Use the
+[native or browser adapter](../gpu/README.md) for `sgl.gpu.Driver`.
+The host owns the device, queue, encoder, submission and presentation.
+See the [canvas contract](../../specs/r2d.md) for formats, limits and lifetime.
 
 ## Assets and animation
 
@@ -27,8 +30,37 @@ and a fixed duration in seconds. Pass `tag.frame_order()` to the core builder's
    once per renderer before sorting. Its borrowed slice names the changed texture
    handles. Use the same asset table across frames. The renderer can recycle unused
    atlas pages after each flush.
-4. Call `list.sort()` to sort each channel by ascending depth, keeping ties in
-   submission order and placing NaNs last.
+4. Upload new textures and the changed glyph pages with `renderer.upload_texture(handle, tex)?`.
+   Call `renderer.white_texture(mut assets)?` once to upload the white quad used by UI.
+5. Record a frame with `render_lit`. It sorts each channel by ascending depth,
+   keeps ties in submission order and places NaNs last. Submit before the next frame.
+
+## GPU rendering
+
+Create a renderer once and retain it across frames. The following function records
+one frame with an existing renderer.
+
+```blood
+namespace game
+
+pub fn frame(mut renderer: sgl.r2d.Renderer, queue: u64, encoder: u64, target: u64,
+             width: u32, height: u32, camera: sgl.r2d.Camera, mut list: sgl.r2d.DrawList,
+             lights: sgl.r2d.LightFrame) needs { sgl.gpu.Driver } {
+    renderer.render_lit(queue,encoder,target,width,height,camera,mut list,lights)
+}
+```
+
+- `Renderer.new(device,queue,w,h,.Bgra8Unorm)` defaults to gamma lighting.
+  Match the final view's format. Use `Renderer.with_lighting(device,queue,w,h,format,.Linear)`
+  to light in linear space. Use `set_filter(.Linear)` for smooth sprite scaling.
+- `render_scene` records only the offscreen scene. To add a HUD over a different
+  renderer's output, render into `scene_view()`, then call `encode_screen` and
+  `encode_blit_scene`. Call `set_target_size` to resize the canvas, or leave it
+  fixed and pass the new window dimensions to the blit for letterboxing.
+- For a PNG, copy `scene_texture()` to a readback buffer on the host. Strip row
+  padding and call `encode_scene_png(w,h,rgba)?` or `save_scene_png(path,w,h,rgba)?`.
+- Release the renderer once with `sgl.r2d.Renderer.release(move renderer)` before
+  releasing the device.
 
 For shadows, pass a far distance at least twice the larger light half-extent.
 `shadow_triangles_limited` takes a bounds callback for sharing polygon bounds
@@ -84,5 +116,5 @@ editing specifically. On window focus loss call `cancel_interactions()` and
   dismissal or removal. Keep submitting `confirm_modal` with `ModalButtons` until
   it returns `.Some(true)` for confirm or `.Some(false)` for cancel or Escape.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test sgl.r2d`. Tests build PNGs and a small
-TrueType font in memory.
+Run `blood test sgl.r2d`. Tests build PNGs and a small TrueType font in memory
+and link a [recording GPU host](../gpu_mock/) only for tests.

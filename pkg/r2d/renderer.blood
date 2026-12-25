@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+pub const SCENE_FORMAT: sgl.gpu.TextureFormat = .Rgba8Unorm
+pub const LINEAR_ALBEDO_FORMAT: sgl.gpu.TextureFormat = .Rgba16Float
+
+fn albedo_format(space: LightingSpace) -> sgl.gpu.TextureFormat {
+    if space == .Linear { LINEAR_ALBEDO_FORMAT } else { SCENE_FORMAT }
+}
+fn format_code(f: sgl.gpu.TextureFormat) -> u32 {
+    match f {
+        .Rgba8Unorm => 1
+        .Rgba8UnormSrgb => 2
+        .Bgra8Unorm => 3
+        .Bgra8UnormSrgb => 4
+        .Rgba16Float => 5
+        _ => 0
+    }
+}
+
+@derive(Copy)
+struct GpuImage { texture: u64 = 0, view_id: u64 = 0 }
+fn GpuImage.new(device: u64, w: u32, h: u32, format: sgl.gpu.TextureFormat, usage: u32) -> GpuImage needs { sgl.gpu.Driver } {
+    let texture = sgl.gpu.Driver.texture(device,w,h,1,format_code(format),1,usage | sgl.gpu.TEX_SAMPLED)
+    GpuImage { texture, view_id: sgl.gpu.Driver.view(texture,0,1) }
+}
+fn GpuImage.sampled(device: u64, w: u32, h: u32, format: sgl.gpu.TextureFormat) -> GpuImage needs { sgl.gpu.Driver } {
+    GpuImage.new(device,w,h,format,sgl.gpu.TEX_COPY_DST)
+}
+fn GpuImage.target(device: u64, w: u32, h: u32, format: sgl.gpu.TextureFormat) -> GpuImage needs { sgl.gpu.Driver } {
+    GpuImage.new(device,w,h,format,sgl.gpu.TEX_RENDER_ATTACHMENT)
+}
+fn GpuImage.release(t: GpuImage) needs { sgl.gpu.Driver } {
+    if t.view_id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,t.view_id) }
+    if t.texture != 0 { sgl.gpu.Driver.release(sgl.gpu.TEXTURE,t.texture) }
+}
+fn vertex_buffer(device: u64, bytes: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.buffer(device,bytes,sgl.gpu.BUF_COPY_DST | sgl.gpu.BUF_VERTEX)
+}
+fn uniform_buffer(device: u64, bytes: u64) -> u64 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.buffer(device,bytes,sgl.gpu.BUF_COPY_DST | sgl.gpu.BUF_UNIFORM)
+}
+fn column(v: math.Vec4) -> [f32;4] { [v.x,v.y,v.z,v.w] }
+fn matrix_rows(m: math.Mat4) -> [[f32;4];4] {
+    [column(m.x_axis),column(m.y_axis),column(m.z_axis),column(m.w_axis)]
+}
+
+@derive(Copy)
+priv struct CompositePass { layout: u64, uniform: u64, pipeline: u64, group: u64 = 0 }
+priv fn fullscreen(device: u64, layout: u64, source: str, fs: str, format: sgl.gpu.TextureFormat) -> u64 needs { sgl.gpu.Driver } {
+    let shader = sgl.gpu.Driver.shader(device,source)
+    let pipeline = sgl.gpu.Driver.pipeline_ex(device,shader,layout,0,"vs_main",fs,[format_code(format),0,0],1,0,"",[])
+    sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    pipeline
+}
+priv fn CompositePass.new(device: u64, space: LightingSpace) -> CompositePass needs { sgl.gpu.Driver } {
+    let layout = sgl.gpu.Driver.layout(device,[0,2,1,1,2,5,2,2,5])
+    let fs = if space == .Linear { "fs_main_linear" } else { "fs_main" }
+    CompositePass { layout, uniform: uniform_buffer(device,16), pipeline: fullscreen(device,layout,WGSL_COMPOSITE,fs,SCENE_FORMAT) }
+}
+priv fn CompositePass.run(p: CompositePass, queue: u64, encoder: u64, target: u64, modulate: [f32;4]) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.write_rows(queue,p.uniform,[modulate])
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[target],[0,1],[0.0f32;4],0,0,0)
+    sgl.gpu.Driver.set_pipeline(pass,p.pipeline)
+    sgl.gpu.Driver.set_group(pass,0,p.group)
+    sgl.gpu.Driver.draw(pass,0,3,1,0)
+    sgl.gpu.Driver.end(pass)
+}
+priv fn CompositePass.release(p: CompositePass) needs { sgl.gpu.Driver } {
+    if p.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.group) }
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,p.layout)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,p.uniform)
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.pipeline)
+}
+
+pub linear struct Renderer {
+    priv device: u64, priv queue: u64, priv max_dim: u32, priv space: LightingSpace
+    priv w: u32, priv h: u32, priv requested: math.Vec2, priv scale: f32 = 1.0
+    priv clear: [f32;4] = [0.0,0.0,0.0,1.0]
+    priv sprites: SpritePass, priv lights: LightPass, priv composite: CompositePass
+    priv blit: u64, priv layout: u64, priv sampler: u64, priv group: u64
+    priv composited: GpuImage, priv albedo: GpuImage = GpuImage {}
+    priv normal: GpuImage = GpuImage {}, priv mask: GpuImage = GpuImage {}
+}
+
+priv fn clamp_target_size(width: u32, height: u32, max_dim: u32) -> (u32,u32) {
+    let w = std.num.max(width,1)
+    let h = std.num.max(height,1)
+    let area = w.to_f64()*h.to_f64()
+    let fit = std.num.min((16777216.0f64/area).sqrt(),max_dim.to_f64()/std.num.max(w,h).to_f64())
+    if fit >= 1.0 { return (w,h) }
+    (std.num.clamp((w.to_f64()*fit).to_u32(),1,max_dim),std.num.clamp((h.to_f64()*fit).to_u32(),1,max_dim))
+}
+priv fn requested_size(w: u32, h: u32) -> math.Vec2 {
+    math.Vec2.new(std.num.max(w,1).to_f32(),std.num.max(h,1).to_f32())
+}
+priv fn scene_target(device: u64, w: u32, h: u32) -> GpuImage needs { sgl.gpu.Driver } {
+    GpuImage.new(device,w,h,SCENE_FORMAT,sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+}
+pub fn Renderer.new(device: u64, queue: u64, logical_w: u32, logical_h: u32, surface_format: sgl.gpu.TextureFormat) -> Renderer needs { sgl.gpu.Driver } {
+    Renderer.with_lighting(device,queue,logical_w,logical_h,surface_format,.Gamma)
+}
+pub fn Renderer.with_lighting(device: u64, queue: u64, logical_w: u32, logical_h: u32,
+                              surface_format: sgl.gpu.TextureFormat, space: LightingSpace) -> Renderer needs { sgl.gpu.Driver } {
+    let max_dim = std.num.max(sgl.gpu.Driver.limit(device,0).to_u32(),1)
+    let (w,h) = clamp_target_size(logical_w,logical_h,max_dim)
+    let composited = scene_target(device,w,h)
+    let layout = sgl.gpu.Driver.layout(device,[0,2,5,1,2,3])
+    let sampler = sgl.gpu.Driver.sampler_filter(device,0,0,0,1)
+    let group = sgl.gpu.Driver.group(device,layout,[0,3,composited.view_id,1,2,sampler])
+    let fs = if surface_format.is_srgb() { "fs_main" } else { "fs_main_unorm" }
+    Renderer {
+        device, queue, max_dim, space, w,h, requested: requested_size(logical_w,logical_h),
+        sprites: SpritePass.new(device,queue,space,SCENE_FORMAT), lights: LightPass.new(device,queue),
+        composite: CompositePass.new(device,space), blit: fullscreen(device,layout,WGSL_BLIT,fs,surface_format),
+        layout, sampler, group, composited
+    }
+}
+pub fn Renderer.release(move r: Renderer) needs { sgl.gpu.Driver } {
+    let Renderer { sprites, lights, composite, group, blit, layout, sampler, composited, albedo, normal, mask, .. } = move r
+    SpritePass.release(move sprites)
+    LightPass.release(move lights)
+    composite.release()
+    sgl.gpu.Driver.release(sgl.gpu.GROUP,group)
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,blit)
+    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,sampler)
+    composited.release()
+    albedo.release()
+    normal.release()
+    mask.release()
+}
+pub fn Renderer.scene_view(r: Renderer) -> u64 { r.composited.view_id }
+pub fn Renderer.scene_texture(r: Renderer) -> u64 { r.composited.texture }
+pub fn Renderer.lighting_space(r: Renderer) -> LightingSpace { r.space }
+pub fn Renderer.target_size(r: Renderer) -> (u32,u32) { (r.w,r.h) }
+pub fn Renderer.draw_stats(r: Renderer) -> SpriteDrawStats { r.sprites.draw_stats() }
+pub fn Renderer.set_clear_color(mut r: Renderer, rgb: [f32;3]) {
+    for i in 0..3 { r.clear[i] = if r.space == .Linear { srgb_to_linear(rgb[i]) } else { rgb[i] } }
+}
+pub fn Renderer.set_ui_scale(mut r: Renderer, scale: f32) {
+    if scale.is_finite() { r.scale = std.num.max(scale,0.25) }
+}
+pub fn Renderer.ui_pixel_scale(r: Renderer) -> f32 {
+    r.scale/std.num.min(r.requested.x/r.w.to_f32(),r.requested.y/r.h.to_f32())
+}
+pub fn Renderer.ui_size(r: Renderer) -> math.Vec2 {
+    math.Vec2.new(r.w.to_f32(),r.h.to_f32()).div(math.Vec2.splat(r.ui_pixel_scale()))
+}
+pub fn Renderer.set_target_size(mut r: Renderer, width: u32, height: u32) needs { sgl.gpu.Driver } {
+    r.requested = requested_size(width,height)
+    let (w,h) = clamp_target_size(width,height,r.max_dim)
+    if r.w == w && r.h == h { return }
+    r.w = w
+    r.h = h
+    sgl.gpu.Driver.release(sgl.gpu.GROUP,r.group)
+    r.composited.release()
+    r.composited = scene_target(r.device,w,h)
+    r.group = sgl.gpu.Driver.group(r.device,r.layout,[0,3,r.composited.view_id,1,2,r.sampler])
+    if r.composite.group != 0 {
+        sgl.gpu.Driver.release(sgl.gpu.GROUP,r.composite.group)
+        r.composite.group = 0
+        r.lights.detach()
+        r.albedo.release()
+        r.normal.release()
+        r.mask.release()
+        r.albedo = GpuImage {}
+        r.normal = GpuImage {}
+        r.mask = GpuImage {}
+    }
+}
+priv fn Renderer.attach_world(mut r: Renderer) needs { sgl.gpu.Driver } {
+    r.albedo = GpuImage.target(r.device,r.w,r.h,albedo_format(r.space))
+    r.normal = GpuImage.target(r.device,r.w,r.h,NORMAL_FORMAT)
+    r.mask = GpuImage.target(r.device,r.w,r.h,MASK_FORMAT)
+    r.lights.set_targets(r.normal.view_id,r.mask.view_id,r.w,r.h)
+    r.composite.group = sgl.gpu.Driver.group(r.device,r.composite.layout,
+        [0,1,r.composite.uniform,1,3,r.albedo.view_id,2,3,r.lights.accum_view()])
+}
+pub fn Renderer.set_filter(mut r: Renderer, filter: SpriteFilter) needs { sgl.gpu.Driver } { r.sprites.set_filter(filter) }
+pub fn Renderer.upload_texture(mut r: Renderer, handle: Handle<Texture>, tex: Texture) needs { sgl.gpu.Driver } fails { TextureError } {
+    r.sprites.upload(r.queue,handle,tex)?
+}
+pub fn Renderer.replace_texture(mut r: Renderer, handle: Handle<Texture>, tex: Texture) -> bool needs { sgl.gpu.Driver } fails { TextureError } {
+    r.sprites.replace(r.queue,handle,tex)?
+}
+pub fn Renderer.white_texture(mut r: Renderer, mut assets: Assets<Texture>) -> Handle<Texture> needs { sgl.gpu.Driver } fails { TextureError } {
+    let h = white_texture(mut assets)
+    if !r.sprites.has_texture(h) {
+        if assets.get(h) is .Some(tex) { r.upload_texture(h,tex)? }
+    }
+    h
+}
+pub fn Renderer.upload_normal_map(mut r: Renderer, diffuse: Handle<Texture>, normal: Handle<Texture>, tex: Texture) needs { sgl.gpu.Driver } fails { TextureError } {
+    r.sprites.upload_normal(r.queue,diffuse,normal,tex)?
+}
+pub fn Renderer.upload_light_cookie(mut r: Renderer, handle: Handle<Texture>, tex: Texture) needs { sgl.gpu.Driver } fails { TextureError } {
+    r.lights.upload_cookie(r.queue,handle,tex)?
+}
+priv fn Renderer.screen_pass(r: Renderer, encoder: u64) needs { sgl.gpu.Driver } {
+    if r.sprites.draw_stats().screen.draws == 0 { return }
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[r.scene_view()],[1,1],[0.0f32;4],0,0,0)
+    r.sprites.draw_screen(pass)
+    sgl.gpu.Driver.end(pass)
+}
+pub fn Renderer.encode_screen(mut r: Renderer, queue: u64, encoder: u64, mut list: DrawList) needs { sgl.gpu.Driver } {
+    sort_channel(mut list.screen)
+    let screen = Camera.screen_view_proj_size(r.ui_size())
+    let scale = r.ui_pixel_scale()
+    r.sprites.prepare(queue,list,.None,screen,(r.w,r.h),scale)
+    r.screen_pass(encoder)
+}
+pub fn Renderer.render_scene(mut r: Renderer, queue: u64, encoder: u64, camera: Camera, mut list: DrawList, lights: LightFrame) needs { sgl.gpu.Driver } {
+    list.sort()
+    let screen = Camera.screen_view_proj_size(r.ui_size())
+    let scale = r.ui_pixel_scale()
+    r.sprites.prepare(queue,list,.Some(camera),screen,(r.w,r.h),scale)
+    let m = lights.canvas_modulate
+    if r.space == .Gamma && m[0] == 1.0 && m[1] == 1.0 && m[2] == 1.0 &&
+        (lights.lights.is_empty() || list.world.is_empty()) {
+        let pass = sgl.gpu.Driver.begin_mrt(encoder,[r.scene_view()],[0,1],r.clear,0,0,0)
+        r.sprites.draw_world_unlit(pass)
+        r.sprites.draw_screen(pass)
+        sgl.gpu.Driver.end(pass)
+        return
+    }
+    if r.composite.group == 0 { r.attach_world() }
+    r.lights.prepare(queue,camera,lights)
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[r.albedo.view_id,r.normal.view_id,r.mask.view_id],[0,1,0,1,0,1],
+        [r.clear[0],r.clear[1],r.clear[2],1.0, 0.5,0.5,1.0,0.0, 0.0,0.0,0.0,0.0],0,0,0)
+    r.sprites.draw_world(pass)
+    sgl.gpu.Driver.end(pass)
+    r.lights.run(encoder)
+    r.composite.run(queue,encoder,r.scene_view(),m)
+    r.screen_pass(encoder)
+}
+pub fn Renderer.encode_blit_scene(r: Renderer, encoder: u64, target_view: u64, window_w: u32, window_h: u32) needs { sgl.gpu.Driver } {
+    if window_w == 0 || window_h == 0 { return }
+    let box = fit_fractional(window_w,window_h,r.w,r.h)
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[target_view],[0,1],[0.0,0.0,0.0,1.0],0,0,0)
+    sgl.gpu.Driver.set_viewport(pass,box.x,box.y,box.width,box.height,0.0,1.0)
+    sgl.gpu.Driver.set_pipeline(pass,r.blit)
+    sgl.gpu.Driver.set_group(pass,0,r.group)
+    sgl.gpu.Driver.draw(pass,0,3,1,0)
+    sgl.gpu.Driver.end(pass)
+}
+pub fn Renderer.render_lit(mut r: Renderer, queue: u64, encoder: u64, target_view: u64, window_w: u32,
+                           window_h: u32, camera: Camera, mut list: DrawList, lights: LightFrame) needs { sgl.gpu.Driver } {
+    r.render_scene(queue,encoder,camera,mut list,lights)
+    r.encode_blit_scene(encoder,target_view,window_w,window_h)
+}
+
+pub enum CaptureError { Encode(image.Error), Write(std.sys.IoError) }
+pub fn encode_scene_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { CaptureError } {
+    match try image.png_encode(image.Image { w: width, h: height, pixels: rgba.to_vec() }) {
+        .Ok(bytes) => move bytes
+        .Err(e) => { fail .Encode(move e) }
+    }
+}
+pub fn save_scene_png(path: str, width: u32, height: u32, rgba: [u8]) needs { std.sys.Fs } fails { CaptureError } {
+    let bytes = encode_scene_png(width,height,rgba)?
+    if (try std.sys.Fs.write(path,bytes)) is .Err(e) { fail .Write(move e) }
+}

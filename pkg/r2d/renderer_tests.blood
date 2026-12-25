@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+fn last_upload() -> sgl.gpu_mock.Upload needs { sgl.gpu_mock.Record } {
+    let out = sgl.gpu_mock.Upload {}
+    sgl.gpu_mock.Record.last_upload(mut out)
+    out
+}
+fn recorded_pass(i: u32) -> sgl.gpu_mock.Pass needs { sgl.gpu_mock.Record } {
+    let out = sgl.gpu_mock.Pass {}
+    sgl.gpu_mock.Record.pass(i,mut out)
+    out
+}
+fn recorded_draw(i: u32, j: u32) -> sgl.gpu_mock.Draw needs { sgl.gpu_mock.Record } {
+    let out = sgl.gpu_mock.Draw {}
+    sgl.gpu_mock.Record.draw(i,j,mut out)
+    out
+}
+fn finish_renderer(move r: Renderer) needs { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+    Renderer.release(move r)
+    assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+}
+fn flat_texture(w: u32, h: u32) -> Texture {
+    Texture { width: w, height: h, rgba: Vec.filled(w.to_u64()*h.to_u64()*4,255u8) }
+}
+
+test "renderer premultiplies diffuse in the chosen space and keeps cookie data raw" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for space in [LightingSpace.Gamma,LightingSpace.Linear] {
+            sgl.gpu_mock.Record.reset(65536)
+            let r = Renderer.with_lighting(1,2,80,60,.Bgra8UnormSrgb,space)
+            defer { finish_renderer(move r) }
+            let a = Assets.new<Texture>()
+            let tex = Texture { width: 1, height: 1, rgba: [255,128,0,128] }
+            let h = a.insert("red",tex.clone())
+            r.upload_texture(h,tex)?
+            let upload = last_upload()
+            if space == .Gamma {
+                assert upload.format == 1 && upload.pixel == [128,64,0,128]
+            } else {
+                assert upload.format == 2 && upload.pixel == [188,93,0,128]
+            }
+            r.upload_light_cookie(h,tex)?
+            let raw = last_upload()
+            assert raw.format == 1 && raw.pixel == [255,128,0,128]
+            r.set_clear_color([0.5,0.0,1.0])
+            let list = DrawList.new()
+            r.render_scene(2,3,Camera.new(80,60),mut list,LightFrame {})
+            let pass = recorded_pass(0)
+            if space == .Linear { assert (pass.clear[0]-0.214041f32).abs() < 0.00001 && pass.targets == 3 }
+            else { assert pass.clear[0] == 0.5 && pass.targets == 1 }
+        }
+    }
+}
+
+test "renderer packs diffuse and normal together, crops the second write and relocates resized textures" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let r = Renderer.new(1,2,80,60,.Rgba8Unorm)
+        defer { finish_renderer(move r) }
+        let a = Assets.new<Texture>()
+        let tex = flat_texture(6,4)
+        let one = a.insert("one",tex.clone())
+        let two = a.insert("two",tex.clone())
+        let normal = a.insert("normal",tex.clone())
+        r.upload_texture(one,tex)?
+        let first = last_upload()
+        r.upload_texture(two,tex)?
+        let second = last_upload()
+        assert first.texture == second.texture && second.width == 1024 && second.height == 1024
+        assert second.x == 7 && second.y == 0
+        tex.rgba[32] = 52
+        tex.rgba[64] = 31
+        r.upload_texture(two,tex)?
+        let dirty = last_upload()
+        assert dirty.texture == first.texture && dirty.x == 9 && dirty.y == 1
+        assert dirty.w == 3 && dirty.h == 2 && dirty.pitch == 12 && dirty.pixel[0] == 52
+        let count = sgl.gpu_mock.Record.uploads()
+        assert r.replace_texture(two,tex)?
+        assert sgl.gpu_mock.Record.uploads() == count
+        r.upload_normal_map(two,normal,tex)?
+        let companion = last_upload()
+        assert companion.texture != first.texture && companion.x == 7 && companion.y == 0
+        assert companion.width == 1024 && companion.w == 6 && companion.h == 4
+        assert (try r.upload_normal_map(one,normal,flat_texture(4,4))) is .Err(.SizeMismatch { .. })
+        assert (try r.replace_texture(two,Texture { width: 6, height: 4, rgba: [] })) is .Err(.DataLength { .. })
+        assert r.replace_texture(two,flat_texture(385,1))?
+        let large = last_upload()
+        assert large.texture != first.texture && large.width == 385 && large.height == 1
+        assert !r.replace_texture(normal,tex)?
+        assert r.replace_texture(two,tex)?
+        assert last_upload().texture == first.texture
+        r.set_filter(.Linear)
+    }
+}
+
+test "renderer batches page-free sprites, restores full scissor and overlays a supplied scene" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let r = Renderer.new(1,2,100,50,.Bgra8Unorm)
+        defer { finish_renderer(move r) }
+        let a = Assets.new<Texture>()
+        let white = r.white_texture(mut a)?
+        let large = a.insert("strip",flat_texture(400,1))
+        r.upload_texture(large,flat_texture(400,1))?
+        let list = DrawList.new()
+        let pos = xy(10.0,10.0)
+        list.push_world(SpriteInstance { texture: white, pos, shape: .Some(Shape {}), scale: xy(6.0,4.0) })
+        list.push_world(SpriteInstance.new(large,pos))
+        list.push_world(SpriteInstance.new(white,pos))
+        list.push_world(SpriteInstance.new(large,pos))
+        list.push_world(SpriteInstance { texture: white, pos, clip: .Some(Rect.new(-2.0,2.2,6.5,7.0)) })
+        list.push_world(SpriteInstance { texture: white, pos, clip: .Some(Rect.new(110.0,0.0,1.0,1.0)) })
+        list.push_world(SpriteInstance.new(large,pos))
+        list.push_screen(SpriteInstance.new(white,pos))
+        r.render_scene(2,3,Camera.new(100,50),mut list,LightFrame {})
+        assert sgl.gpu_mock.Record.passes() == 1 && recorded_pass(0).draws == 4
+        assert r.draw_stats().world == ChannelDrawStats { draws: 3, instances: 6 }
+        assert recorded_draw(0,0).instances == 4 && recorded_draw(0,0).blend == 3
+        assert recorded_draw(0,1).clip == [0,2,5,8]
+        assert recorded_draw(0,2).clip == [0,0,100,50]
+        assert recorded_draw(0,3).first == 6
+        assert sgl.gpu_mock.Record.vertex(18) == 3.0 && sgl.gpu_mock.Record.vertex(90) == -2.0
+        assert scissor_px(Rect.new(2.5,2.5,0.0,5.0),(10,10)).is_none()
+        // A clipped standalone sprite draw must restore the full target scissor on exit.
+        let clip_list = DrawList.new()
+        clip_list.push_screen(SpriteInstance { texture: white, pos, clip: .Some(Rect.new(2.0,2.0,10.0,10.0)) })
+        r.encode_screen(2,3,mut clip_list)
+        assert recorded_pass(1).load == 1 && recorded_pass(1).view_id == r.scene_view()
+        assert recorded_pass(1).draws == 1 && recorded_draw(1,0).clip == [2,2,10,10]
+        assert r.draw_stats().world.instances == 0
+        // Resizing a standalone texture into an atlas invalidates prepared batches safely.
+        assert r.replace_texture(large,flat_texture(4,4))?
+        assert r.draw_stats().screen.draws == 0 && r.draw_stats().screen.instances == 0
+        r.encode_blit_scene(3,999,301,300)
+        assert recorded_pass(2).view_id == 999 && recorded_pass(2).viewport == [0.0,74.75,301.0,150.5]
+        r.set_target_size(8192,4096)
+        r.set_ui_scale(2.0)
+        assert r.target_size() == (2048,1024) && r.ui_size() == xy(4096.0,2048.0)
+    }
+}
+
+test "renderer culls invalid lights, packs RGBA masks, caps both budgets and releases resized targets" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let r = Renderer.new(1,2,64,64,.Rgba8Unorm)
+        defer { finish_renderer(move r) }
+        let a = Assets.new<Texture>()
+        let id = r.white_texture(mut a)?
+        let list = DrawList.new()
+        let pos = xy(32.0,32.0)
+        let cam = Camera.new(64,64)
+        list.push_world(SpriteInstance.new(id,pos))
+        list.push_screen(SpriteInstance.new(id,pos))
+        let lights = LightFrame {}
+        lights.lights.push(PointLight.analytic(xy(-80.0,10.0),10.0,1.0))
+        lights.lights.push(PointLight.analytic(pos,std.f32.NAN,1.0))
+        lights.lights.push(PointLight.new(id,pos))
+        lights.occluders.push([xy(40.0,31.0),xy(40.0,33.0)])
+        let p = PointLight.analytic(pos,18.0,2.0)
+        p.shadows = true
+        for _ in 0..4 { lights.lights.push(p.clone()) }
+        r.render_scene(2,3,cam,mut list,lights)
+        assert sgl.gpu_mock.Record.passes() == 5
+        assert recorded_pass(0).targets == 3 && recorded_pass(0).draws == 1
+        assert recorded_pass(1).draws == 4 && recorded_pass(1).clear == [1.0,1.0,1.0,1.0]
+        assert recorded_pass(2).draws == 4 && recorded_draw(2,0).blend == 2
+        assert recorded_pass(2).clear == [0.0,0.0,0.0,0.0]
+        assert recorded_pass(3).view_id == r.scene_view() && recorded_draw(3,0).count == 3
+        assert recorded_pass(4).load == 1 && recorded_pass(4).draws == 1
+        let masks: [u32;4] = [1,2,4,8]
+        for i in 0..4 {
+            let draw = recorded_draw(1,i.to_u32())
+            assert draw.mask == masks[i] && draw.first == i.to_u32()*12 && draw.count == 12
+        }
+        assert sgl.gpu_mock.Record.uniform(29) == 1.0 && sgl.gpu_mock.Record.uniform(30) == 18.0
+        for _ in 0..40 { lights.lights.push(p.clone()) }
+        r.render_lit(2,3,999,64,64,cam,mut list,lights)
+        assert recorded_pass(6).draws == 4 && recorded_pass(7).draws == 4
+        assert recorded_pass(6).view_id != recorded_pass(7).view_id && recorded_pass(8).draws == 32
+        assert sgl.gpu_mock.Record.uniform(141) == 8.0 && sgl.gpu_mock.Record.uniform(157) == 0.0
+        assert recorded_pass(11).view_id == 999
+        r.set_target_size(128,128)
+        r.render_scene(2,3,cam,mut list,lights)
+        assert recorded_pass(12).view_id != recorded_pass(0).view_id
+    }
+}
+
+test "renderer PNG capture preserves transparent pixels and reports invalid input" {
+    provide { std.sys.MemFs } {
+        let rgba: [u8;8] = [9,8,7,0,6,5,4,255]
+        save_scene_png("scene.png",2,1,rgba)?
+        let tex = Texture.load("scene.png")?
+        assert tex.width == 2 && tex.height == 1 && tex.rgba == [9,8,7,0,6,5,4,255]
+        assert (try encode_scene_png(2,2,rgba)) is .Err(.Encode(_))
+    }
+}
+
+test "renderer limits vertex streams to whole instances and shadow edges" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(2304)
+        let r = Renderer.new(1,2,64,64,.Rgba8Unorm)
+        defer { finish_renderer(move r) }
+        let a = Assets.new<Texture>()
+        let id = r.white_texture(mut a)?
+        let list = DrawList.new()
+        let lights = LightFrame {}
+        let pos = xy(32.0,32.0)
+        for _ in 0..20 { list.push_world(SpriteInstance.new(id,pos)) }
+        for _ in 0..30 { lights.occluders.push([xy(40.0,31.0),xy(40.0,33.0)]) }
+        for _ in 0..2 { lights.lights.push(PointLight { shadows: true, ..PointLight.analytic(pos,40.0,1.0) }) }
+        r.render_scene(2,3,Camera.new(64,64),mut list,lights)
+        assert recorded_draw(0,0).instances == 16
+        assert recorded_pass(1).draws == 1 && recorded_draw(1,0).count == 288
+        assert recorded_pass(2).draws == 2 && sgl.gpu_mock.Record.uniform(45) == 0.0
+    }
+}
+
+test "renderer reuses normal maps across owners and skips lighting for a screen-only gamma frame" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let r = Renderer.new(1,2,64,64,.Bgra8Unorm)
+        defer { finish_renderer(move r) }
+        let a = Assets.new<Texture>()
+        let tex = flat_texture(2,2)
+        let normal = a.insert("normal",tex.clone())
+        let left = a.insert("left",tex.clone())
+        let right = a.insert("right",tex.clone())
+        for id in [left,right] {
+            r.upload_texture(id,tex)?
+            r.upload_normal_map(id,normal,tex)?
+        }
+        let count = sgl.gpu_mock.Record.uploads()
+        tex.rgba[0] = 42
+        tex.rgba[3] = 64
+        assert r.replace_texture(normal,tex)?
+        assert sgl.gpu_mock.Record.uploads() == count+2 && last_upload().pixel == [42,255,255,64]
+        let list = DrawList.new()
+        let pos = xy(32.0,32.0)
+        list.push_screen(SpriteInstance { texture: left, pos, normal: .Some(normal), flip_x: true })
+        list.push_screen(SpriteInstance { texture: right, pos, underlay: .Some(Underlay { offset: xy(1.0,0.0), color: [1.0;4] }) })
+        let lights = LightFrame { lights: [PointLight.analytic(pos,20.0,1.0)] }
+        r.render_scene(2,3,Camera.new(64,64),mut list,lights)
+        assert sgl.gpu_mock.Record.passes() == 1 && recorded_draw(0,0).instances == 2
+        assert sgl.gpu_mock.Record.vertex(17) == 1.0 && sgl.gpu_mock.Record.vertex(26) == -1.0
+        assert sgl.gpu_mock.Record.vertex(54) == -1.0 && sgl.gpu_mock.Record.vertex(55) == 0.0009765625
+    }
+}
