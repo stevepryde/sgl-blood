@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Positions have two slots. A frame advances them only when its work is
+// submitted. Palettes, outputs and immutable model data share scene_source.
+pub struct Deformation {
+    allocation: UploadSpan = UploadSpan {}, joints: u32 = 0, weights: u32 = 0
+    positions: u32 = 0, previous: u32 = 0, normals: u32 = 0
+    bounds: Vec<[math.Vec3;2]> = [], revision: u64 = 0
+    priv palette: Vec<u8> = [], priv dirty: bool = false, priv committed: u32 = 0, priv motion: bool = false
+    priv pending: Vec<u8> = []
+}
+struct PosedMeshes { bounds: Vec<[math.Vec3;2]> = [], positions: Vec<u8> = [], palette: Vec<u8> = [] }
+fn Model.pose(model: Model, joints: [math.Mat4], weights: [f32]) -> PosedMeshes fails { SceneError } {
+    if !model.deforms() || joints.len() < model.joints.to_u64() || weights.len() < model.weights.to_u64() { fail .DeformationMismatch }
+    let out = PosedMeshes {}
+    for i in 0..model.joints.to_u64() {
+        if !joints[i].is_finite() { fail .DeformationMismatch }
+        for col in matrix_columns(joints[i]) { write_floats(mut out.palette,col) }
+    }
+    let active = weights[0..model.weights.to_u64()]
+    if !finite(active) { fail .DeformationMismatch }
+    write_floats(mut out.palette,active)
+    for m in model.meshes {
+        let bounds = [math.Vec3.ZERO;2]
+        for i in 0..m.rest.len() {
+            let point = m.rest[i]
+            for target in m.deformation.morph_targets {
+                point = point.add(vec3(target.deltas[i].position).scale(weights[target.weight.to_u64()]))
+            }
+            if !m.deformation.influences.is_empty() {
+                let v = m.deformation.influences[i]
+                let skinned = math.Vec3.ZERO
+                for j in 0..4 {
+                    if v.weights[j] > 0.0 { skinned = skinned.add(joints[v.joints[j].to_u64()].transform_point3(point).scale(v.weights[j])) }
+                }
+                point = skinned
+            }
+            if !point.is_finite() { fail .DeformationMismatch }
+            bounds = if i == 0 { [point;2] } else { union_bounds(bounds,[point;2]) }
+            write_floats(mut out.positions,array3(point))
+        }
+        out.bounds.push(bounds)
+    }
+    move out
+}
+fn Deformation.allocate(mut d: Deformation, mut source: PoolBuffer, vertices: u32, joints: u32, weights: u32, limit: u64) fails { SceneError } {
+    let words = vertices.to_u64()*13+joints.to_u64()*16+weights.to_u64()
+    let allocation = source.ranges.allocate(words+2,4,limit)?
+    d.allocation = allocation
+    let start = (allocation.start+2)/3*3
+    let normals = start+vertices.to_u64()*6
+    let palette = normals+vertices.to_u64()*7
+    d.positions = start.to_u32()
+    d.previous = d.positions
+    d.normals = normals.to_u32()
+    d.joints = palette.to_u32()
+    d.weights = (palette+joints.to_u64()*16).to_u32()
+    if source.mirror.bytes.len() < allocation.end*4 { source.mirror.bytes.resize_u8(allocation.end*4,0) }
+}
+// Edits only replace the pending CPU pose. Until finish, neither slot can
+// be reused: one holds committed motion, the other the submitted frame.
+fn Deformation.update(mut d: Deformation, move pose: PosedMeshes) {
+    d.pending = move pose.positions
+    d.bounds = move pose.bounds
+    d.palette = move pose.palette
+    d.revision += 1
+    d.dirty = true
+}
+fn Deformation.prepare(mut d: Deformation, mut source: PoolBuffer) {
+    if d.dirty {
+        let start = (d.allocation.start+2)/3*3
+        d.positions = if d.committed.to_u64() == start { ((start+d.normals.to_u64())/2).to_u32() } else { start.to_u32() }
+        source.mirror.write(d.joints.to_u64()*4,d.palette)
+        source.mirror.write(d.positions.to_u64()*4,d.pending)
+    }
+    d.previous = if d.motion { d.committed } else { d.positions }
+}
+pub struct DeformWork {
+    dispatches: Mirror = Mirror {}, count: u32 = 0, workgroups: u32 = 0
+    priv source_revision: u64 = 0
+}
+fn DeformWork.append(mut work: DeformWork, d: Deformation, model: Model, mut bytes: Vec<u8>, limit: u64) fails { SceneError } {
+    for m in model.meshes {
+        if m.vertex_count == 0 { continue }
+        let count = checked_count(work.count.to_u64()+1,DeformDispatch.BYTE_SIZE,limit-DeformHeader.BYTE_SIZE)?
+        let groups = checked_count(work.workgroups.to_u64()+(m.vertex_count.to_u64()+63)/64,1,std.u32.MAX.to_u64())?
+        let positions = checked_count(d.positions.to_u64()+m.first.to_u64()*3,4,limit)?
+        let normals = checked_count(d.normals.to_u64()+m.first.to_u64()*7,4,limit)?
+        let dispatch = DeformDispatch {vertices:m.vertices,vertex_count:m.vertex_count,influences:m.skin,
+            morph_targets:m.morph,morph_target_count:m.deformation.morph_targets.len().to_u32(),
+            joints:d.joints,weights:d.weights,positions,normals,
+            first_workgroup:work.workgroups}
+        dispatch.write_bytes(mut bytes)
+        work.count = count
+        work.workgroups = groups
+    }
+}
+pub fn DeformWork.release(mut work: DeformWork) needs { sgl.gpu.Driver } {
+    work.dispatches.release()
+    work = DeformWork {}
+}

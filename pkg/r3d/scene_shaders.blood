@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+enum ProgramKind { Surface, Glow, Hdr, Sky }
+pub struct RegisteredShader {
+    validated: ValidatedShader, references: u64 = 0
+    layout: u64 = 0, group: u64 = 0, initial_group: u64 = 0, params: u64 = 0
+    priv kind: ProgramKind, priv owned: Handles = Handles {}
+    priv current: Vec<ShaderResourceId> = [], priv previous: Vec<Option<InputSnapshot>> = []
+    priv rendered: Vec<Option<InputSnapshot>> = [], input_revision: u64 = 0
+    priv history_users: Set<MaterialId> = Set.new<MaterialId>()
+    priv frame_users: Set<MaterialId> = Set.new<MaterialId>()
+}
+pub struct Shaders {
+    priv surfaces: Slots<RegisteredShader> = Slots {}
+    priv glows: Slots<RegisteredShader> = Slots {}
+}
+pub struct HdrEffects { priv slots: Slots<RegisteredShader> = Slots {} }
+pub struct SkyLayers { priv slots: Slots<RegisteredShader> = Slots {} }
+
+fn input_type(kind: ShaderInputKind) -> u32 {
+    match kind { .Buffer | .Ocean => 2, .Texture2D => 10, .Texture2DArray => 19, .Texture3D => 29 }
+}
+fn RegisteredShader.create(ids: [ShaderResourceId], mut r: ShaderResources, gpu: UploadContext, source: str,
+    kind: ProgramKind, tier: BindingTier) -> RegisteredShader needs { sgl.gpu.Driver } fails { SceneError } {
+    let kinds = Vec.new<ShaderInputKind>()
+    for id in ids { kinds.push(r.get_view(id)?.kind) }
+    let validated = try {
+        match kind {
+            .Surface => validate_material_shader(source,tier,kinds)?
+            .Glow => validate_glow_shader(source,tier,kinds)?
+            .Hdr => validate_hdr_effect(source,kinds)?
+            .Sky => validate_sky_layer(source)?
+        }
+    } catch { e => fail .Shader(move e) }
+    if validated.inputs.len() != ids.len() { fail .ShaderInputCount {expected:validated.inputs.len(),given:ids.len()} }
+    let p = RegisteredShader {validated:move validated,kind,current:ids.to_vec(),previous:Vec.filled(ids.len(),Option<InputSnapshot>.None)}
+    errdefer p.owned.release()
+    if ids.len() > 0 {
+        let words = Vec.new<u32>()
+        if kind == .Surface {
+            bind_entry(mut words,GROUP1_OBJECTS,3,2)
+            bind_entry(mut words,GROUP1_SCENE_SOURCE,1,2)
+            bind_entry(mut words,GROUP1_OBJECT_SHADER_DATA,1,2)
+        }
+        for input in p.validated.inputs {
+            bind_entry(mut words,input.binding,input.stages,input_type(input.kind))
+            if (input.stages & 1) != 0 { bind_entry(mut words,input.binding+1,1,input_type(input.kind)) }
+        }
+        p.layout = p.owned.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(gpu.device,words))?
+    }
+    if kind == .Hdr || kind == .Sky {
+        p.params = p.owned.buffer(gpu,Vec.filled(p.validated.layout.size.to_u64(),0u8),64)?
+    }
+    for id in ids { r.reference(id,true) }
+    move p
+}
+fn RegisteredShader.set_params(p: RegisteredShader, queue: u64, bytes: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let expected = p.validated.layout.size
+    if bytes.len() != expected.to_u64() {
+        let given = std.num.min(bytes.len(),std.u32.MAX.to_u64()).to_u32()
+        if p.kind == .Hdr { fail .HdrEffectParameters {expected,given} }
+        fail .SkyLayerParameters {expected,given}
+    }
+    if bytes.len() > 0 { sgl.gpu.Driver.write(queue,p.params,bytes) }
+}
+fn RegisteredShader.clear_group(mut p: RegisteredShader) needs { sgl.gpu.Driver } {
+    if p.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.group); p.group = 0 }
+    if p.initial_group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.initial_group); p.initial_group = 0 }
+}
+fn RegisteredShader.replace(mut p: RegisteredShader, mut r: ShaderResources, ids: [ShaderResourceId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if ids.len() != p.current.len() { fail .ShaderInputCount {expected:p.current.len(),given:ids.len()} }
+    for i in 0..ids.len() {
+        if r.get_view(ids[i])?.kind != p.validated.inputs[i].kind { fail .InvalidShaderResource("shader input kind changed") }
+    }
+    if p.current.view_of() == ids { return }
+    p.clear_group()
+    p.input_revision = std.sync.next_unique_id()
+    for i in 0..ids.len() {
+        r.reference(p.current[i],false)
+        r.reference(ids[i],true)
+        p.current[i] = ids[i]
+    }
+}
+fn RegisteredShader.discard(mut p: RegisteredShader, mut r: ShaderResources) {
+    for saved in p.rendered { if saved is .Some(s) { r.unpin(s) } }
+    p.rendered.clear()
+    p.frame_users = Set.new<MaterialId>()
+}
+fn RegisteredShader.clear_history(mut p: RegisteredShader, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    for saved in mut p.previous {
+        if saved is .Some(s) { r.unpin(s) }
+        saved = .None
+    }
+    p.history_users = Set.new<MaterialId>()
+    p.clear_group()
+}
+fn RegisteredShader.prepare_frame(mut p: RegisteredShader, user: Option<MaterialId>, mut r: ShaderResources) fails { SceneError } {
+    if p.rendered.is_empty() {
+        for i in 0..p.current.len() {
+            if (p.validated.inputs[i].stages & 1) != 0 { p.rendered.push(.Some(r.pin(p.current[i])?)) }
+            else { p.rendered.push(.None) }
+        }
+    }
+    if user is .Some(mat) { let _ = p.frame_users.insert(mat) }
+}
+fn RegisteredShader.detach(mut p: RegisteredShader, user: MaterialId, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    if p.frame_users.remove(user) && p.frame_users.is_empty() { p.discard(mut r) }
+    if p.history_users.remove(user) && p.history_users.is_empty() { p.clear_history(mut r) }
+}
+fn RegisteredShader.finish(mut p: RegisteredShader, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    if p.rendered.is_empty() { return }
+    for saved in p.previous { if saved is .Some(s) { r.unpin(s) } }
+    p.previous = std.mem.replace(mut p.rendered,[])
+    p.history_users = std.mem.replace(mut p.frame_users,Set.new<MaterialId>())
+    p.clear_group()
+}
+fn RegisteredShader.build_group(p: RegisteredShader, r: ShaderResources, device: u64, scene: [u64;4], use_history: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let entries = Vec.new<u64>()
+    if p.kind == .Surface {
+        for b in [GROUP1_OBJECTS,GROUP1_SCENE_SOURCE,GROUP1_OBJECT_SHADER_DATA] {
+            if scene[b.to_u64()] == 0 { fail .InvalidShaderResource("missing scene buffer") }
+            group_entry(mut entries,b,1,scene[b.to_u64()])
+        }
+    }
+    for i in 0..p.current.len() {
+        let input = p.validated.inputs[i]
+        let ty = if input.kind == .Buffer || input.kind == .Ocean { 1u64 } else { 3u64 }
+        group_entry(mut entries,input.binding,ty,r.get_view(p.current[i])?.handle)
+        if (input.stages & 1) != 0 {
+            let previous = p.current[i]
+            if use_history && p.previous[i] is .Some(saved) && r.readable(saved) { previous = saved.id }
+            group_entry(mut entries,input.binding+1,ty,r.get_view(previous)?.handle)
+        }
+    }
+    let group = sgl.gpu.Driver.group_ex(device,p.layout,entries)
+    if group == 0 { fail .GpuAllocation }
+    group
+}
+fn RegisteredShader.bind(mut p: RegisteredShader, r: ShaderResources, device: u64, scene: [u64;4]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if p.layout == 0 { return }
+    let group = p.build_group(r,device,scene,true)?
+    if p.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.group) }
+    p.group = group
+}
+fn RegisteredShader.bind_for(mut p: RegisteredShader, user: MaterialId, r: ShaderResources, device: u64, scene: [u64;4]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if p.layout == 0 { return 0 }
+    if p.history_users.contains(user) {
+        let group = p.build_group(r,device,scene,true)?
+        if p.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.group) }
+        p.group = group
+        return p.group
+    }
+    let group = p.build_group(r,device,scene,false)?
+    if p.initial_group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,p.initial_group) }
+    p.initial_group = group
+    p.initial_group
+}
+fn RegisteredShader.release(mut p: RegisteredShader, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    p.clear_group()
+    p.owned.release()
+    p.discard(mut r)
+    for i in 0..p.current.len() {
+        r.reference(p.current[i],false)
+        if p.previous[i] is .Some(saved) { r.unpin(saved) }
+    }
+}
+fn group_entry(mut words: Vec<u64>, binding: u32, kind: u64, handle: u64) {
+    words.push(binding.to_u64())
+    words.push(kind)
+    words.push(handle)
+    words.push(0)
+    words.push(0)
+}
+
+
+fn Shaders.resolve(s: Shaders, id: ShaderId) -> u64 fails { SceneError } {
+    let .Some(i) = s.surfaces.find(id.index,id.generation) else { fail .UnknownShader }
+    i
+}
+pub fn Shaders.get_view(s: Shaders, id: ShaderId) -> view RegisteredShader fails { SceneError } {
+    s.surfaces.values[s.resolve(id)?]
+}
+pub fn Shaders.add(mut s: Shaders, mut r: ShaderResources, gpu: UploadContext,
+    source: str, tier: BindingTier, inputs: [ShaderResourceId]) -> ShaderId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Surface,tier)?
+    let k = s.surfaces.insert(move p)
+    ShaderId {index:k.index,generation:k.generation}
+}
+pub fn Shaders.remove(mut s: Shaders, id: ShaderId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    if s.surfaces.values[i].references > 0 { fail .ShaderInUse }
+    s.surfaces.values[i].release(mut r)
+    let _ = s.surfaces.remove(id.index,id.generation)
+}
+pub fn Shaders.set_inputs(mut s: Shaders, id: ShaderId, mut r: ShaderResources, inputs: [ShaderResourceId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].replace(mut r,inputs)?
+}
+pub fn Shaders.bind(mut s: Shaders, id: ShaderId, r: ShaderResources, device: u64, scene: [u64;4]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].bind(r,device,scene)?
+}
+pub fn Shaders.bind_for(mut s: Shaders, id: ShaderId, user: MaterialId, r: ShaderResources, device: u64, scene: [u64;4]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].bind_for(user,r,device,scene)?
+}
+pub fn Shaders.prepare_frame(mut s: Shaders, id: ShaderId, mut r: ShaderResources) fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].prepare_frame(.None,mut r)?
+}
+pub fn Shaders.prepare_frame_for(mut s: Shaders, id: ShaderId, user: MaterialId, mut r: ShaderResources) fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].prepare_frame(.Some(user),mut r)?
+}
+pub fn Shaders.detach(mut s: Shaders, id: ShaderId, user: MaterialId, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    if s.surfaces.find(id.index,id.generation) is .Some(i) {
+        s.surfaces.values[i].detach(user,mut r)
+    }
+}
+pub fn Shaders.discard_frame(mut s: Shaders, mut r: ShaderResources) {
+    for i in 0..s.surfaces.len() { s.surfaces.values[i].discard(mut r) }
+}
+pub fn Shaders.finish(mut s: Shaders, id: ShaderId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.surfaces.values[i].finish(mut r)
+}
+
+fn Shaders.resolve_glow(s: Shaders, id: GlowShaderId) -> u64 fails { SceneError } {
+    let .Some(i) = s.glows.find(id.index,id.generation) else { fail .UnknownGlowShader }
+    i
+}
+pub fn Shaders.get_glow_view(s: Shaders, id: GlowShaderId) -> view RegisteredShader fails { SceneError } {
+    s.glows.values[s.resolve_glow(id)?]
+}
+pub fn Shaders.add_glow(mut s: Shaders, mut r: ShaderResources, gpu: UploadContext,
+    source: str, tier: BindingTier, inputs: [ShaderResourceId]) -> GlowShaderId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Glow,tier)?
+    let k = s.glows.insert(move p)
+    GlowShaderId {index:k.index,generation:k.generation}
+}
+// A submitted glow batch keeps its program alive until the batch retires.
+pub fn Shaders.hold_glow(mut s: Shaders, glow: GlowShader) fails { SceneError } {
+    let i = s.resolve_glow(glow.shader)?
+    let expected = s.glows.values[i].validated.layout.size
+    if glow.parameters.len() != expected.to_u64() {
+        fail .ShaderParameters {expected,given:std.num.min(glow.parameters.len(),std.u32.MAX.to_u64()).to_u32()}
+    }
+    s.glows.values[i].references += 1
+}
+pub fn Shaders.retire_glow(mut s: Shaders, id: GlowShaderId) fails { SceneError } {
+    let i = s.resolve_glow(id)?
+    if s.glows.values[i].references == 0 { fail .InvalidGlow }
+    s.glows.values[i].references -= 1
+}
+pub fn Shaders.remove_glow(mut s: Shaders, id: GlowShaderId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve_glow(id)?
+    if s.glows.values[i].references > 0 { fail .GlowShaderInUse }
+    s.glows.values[i].release(mut r)
+    let _ = s.glows.remove(id.index,id.generation)
+}
+pub fn Shaders.set_glow_inputs(mut s: Shaders, id: GlowShaderId, mut r: ShaderResources, inputs: [ShaderResourceId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve_glow(id)?
+    s.glows.values[i].replace(mut r,inputs)?
+}
+pub fn Shaders.bind_glow(mut s: Shaders, id: GlowShaderId, r: ShaderResources, device: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve_glow(id)?
+    s.glows.values[i].bind(r,device,[0;4])?
+}
+pub fn Shaders.release(mut s: Shaders, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    for i in 0..s.surfaces.len() { s.surfaces.values[i].release(mut r) }
+    for i in 0..s.glows.len() { s.glows.values[i].release(mut r) }
+    s = Shaders {}
+}
+
+fn HdrEffects.resolve(s: HdrEffects, id: HdrEffectId) -> u64 fails { SceneError } {
+    let .Some(i) = s.slots.find(id.index,id.generation) else { fail .UnknownHdrEffect }
+    i
+}
+pub fn HdrEffects.get_view(s: HdrEffects, id: HdrEffectId) -> view RegisteredShader fails { SceneError } {
+    s.slots.values[s.resolve(id)?]
+}
+pub fn HdrEffects.add(mut s: HdrEffects, mut r: ShaderResources, gpu: UploadContext,
+    source: str, inputs: [ShaderResourceId]) -> HdrEffectId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Hdr,.Basic)?
+    let k = s.slots.insert(move p)
+    HdrEffectId {index:k.index,generation:k.generation}
+}
+pub fn HdrEffects.remove(mut s: HdrEffects, id: HdrEffectId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.slots.values[i].release(mut r)
+    let _ = s.slots.remove(id.index,id.generation)
+}
+pub fn HdrEffects.set_inputs(mut s: HdrEffects, id: HdrEffectId, mut r: ShaderResources, inputs: [ShaderResourceId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.slots.values[i].replace(mut r,inputs)?
+}
+pub fn HdrEffects.bind(mut s: HdrEffects, id: HdrEffectId, r: ShaderResources, device: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.slots.values[i].bind(r,device,[0;4])?
+}
+pub fn HdrEffects.set_params(s: HdrEffects, id: HdrEffectId, queue: u64, bytes: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.slots.values[s.resolve(id)?].set_params(queue,bytes)?
+}
+pub fn HdrEffects.release(mut s: HdrEffects, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    for i in 0..s.slots.len() { s.slots.values[i].release(mut r) }
+    s = HdrEffects {}
+}
+
+fn SkyLayers.resolve(s: SkyLayers, id: SkyLayerId) -> u64 fails { SceneError } {
+    let .Some(i) = s.slots.find(id.index,id.generation) else { fail .UnknownSkyLayer }
+    i
+}
+pub fn SkyLayers.get_view(s: SkyLayers, id: SkyLayerId) -> view RegisteredShader fails { SceneError } {
+    s.slots.values[s.resolve(id)?]
+}
+pub fn SkyLayers.add(mut s: SkyLayers, mut r: ShaderResources, gpu: UploadContext,
+    source: str) -> SkyLayerId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create([],mut r,gpu,source,.Sky,.Basic)?
+    let k = s.slots.insert(move p)
+    SkyLayerId {index:k.index,generation:k.generation}
+}
+pub fn SkyLayers.remove(mut s: SkyLayers, id: SkyLayerId, mut r: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = s.resolve(id)?
+    s.slots.values[i].release(mut r)
+    let _ = s.slots.remove(id.index,id.generation)
+}
+pub fn SkyLayers.set_params(s: SkyLayers, id: SkyLayerId, queue: u64, bytes: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.slots.values[s.resolve(id)?].set_params(queue,bytes)?
+}
+pub fn SkyLayers.release(mut s: SkyLayers, mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    for i in 0..s.slots.len() { s.slots.values[i].release(mut r) }
+    s = SkyLayers {}
+}

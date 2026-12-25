@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Eq)
+pub struct WorldPlacement {
+    pose: math.Mat4 = math.Mat4.IDENTITY, world: [f64;3] = [0.0;3]
+    visible: bool = true, capture_visible: bool = true, casts_shadows: bool = true
+    visibility_group: u32 = 0, lod_bias: f32 = 1.0, shader_data: [f32;4] = [0.0;4]
+    material_override: Option<MaterialOverride> = .None, effect_mask: u8 = 0
+}
+pub fn WorldPlacement.local(origin: RenderOrigin, pose: math.Mat4) -> WorldPlacement {
+    WorldPlacement {pose,world:[origin.world[0]+pose.w_axis.x.to_f64(),origin.world[1]+pose.w_axis.y.to_f64(),origin.world[2]+pose.w_axis.z.to_f64()]}
+}
+fn WorldPlacement.relative(p: WorldPlacement, origin: RenderOrigin) -> math.Mat4 fails { SceneError } {
+    if !p.pose.is_finite() || !finite(p.shader_data) { fail .InvalidPose }
+    if !nonnegative([p.lod_bias]) { fail .InvalidLod }
+    if p.material_override is .Some(o) && !o.valid() { fail .InvalidMaterialFactors }
+    let pose = origin.relative(p.world,p.pose)?
+    let .Some(inv) = pose.try_inverse() else { fail .InvalidPose }
+    if !inv.is_finite() { fail .InvalidPose }
+    pose
+}
+pub struct Instance {
+    model: ModelId, mobility: Mobility, placement: WorldPlacement, pose: math.Mat4
+    displacement: f32, bounds: [math.Vec3;2], local_bounds: [math.Vec3;2], deformation: Deformation = Deformation {}
+    priv drawn: Option<WorldPlacement> = .None, priv frame: Option<WorldPlacement> = .None
+    priv frame_revision: u64 = 0, priv frame_positions: u32 = 0
+}
+pub struct Objects {
+    records: Mirror = Mirror {}, shader_data: Mirror = Mirror {}
+    group: u64 = 0, priv bound: [u64;4] = [0;4]
+}
+pub fn Objects.buffers(objects: Objects, geometry: GeometryPool, ray_instances: u64) -> [u64;4] {
+    [objects.records.buffer,geometry.source.mirror.buffer,ray_instances,objects.shader_data.buffer]
+}
+pub fn Objects.bind(mut objects: Objects, device: u64, layouts: BindLayouts, geometry: GeometryPool,
+    ray_instances: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let buffers = objects.buffers(geometry,ray_instances)
+    if objects.group != 0 && objects.bound == buffers { return }
+    let entries = Vec.new<u64>()
+    for i in 0..4 {
+        if buffers[i] == 0 { fail .InvalidShaderResource("missing scene buffer") }
+        group_entry(mut entries,i.to_u32(),1,buffers[i])
+    }
+    let group = sgl.gpu.Driver.group_ex(device,layouts.scene,entries)
+    if group == 0 { fail .GpuAllocation }
+    if objects.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,objects.group) }
+    objects.group = group
+    objects.bound = buffers
+}
+pub fn Objects.release(mut objects: Objects) needs { sgl.gpu.Driver } {
+    if objects.group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,objects.group) }
+    objects.group = 0
+    objects.records.release()
+    objects.shader_data.release()
+}
+fn outward(value: f64, upper: bool) -> f32 {
+    let rounded = value.to_f32()
+    if (upper && rounded.to_f64() >= value) || (!upper && rounded.to_f64() <= value) { return rounded }
+    if rounded == 0.0 { return std.f32.from_bits(if upper { 1 } else { 0x80000001 }) }
+    let bits = rounded.to_bits()
+    std.f32.from_bits(if upper == (rounded > 0.0) { bits+1 } else { bits-1 })
+}
+fn grown(bounds: [math.Vec3;2], displacement: f32) -> [math.Vec3;2] {
+    let extent = math.Vec3.ONE.scale(displacement)
+    [bounds[0].sub(extent),bounds[1].add(extent)]
+}
+fn posed_bounds(bounds: [math.Vec3;2], pose: math.Mat4) -> [math.Vec3;2] {
+    let cols = matrix_columns(pose)
+    let low = array3(bounds[0])
+    let high = array3(bounds[1])
+    let out = [[0.0f32;3];2]
+    for row in 0..3 {
+        let lo = cols[3][row].to_f64()
+        let hi = lo
+        for col in 0..3 {
+            let scale = cols[col][row].to_f64()
+            let a = scale*low[col].to_f64()
+            let b = scale*high[col].to_f64()
+            lo += std.num.min(a,b)
+            hi += std.num.max(a,b)
+        }
+        out[0][row] = outward(lo,false)
+        out[1][row] = outward(hi,true)
+    }
+    [vec3(out[0]),vec3(out[1])]
+}
+fn Instance.record(instance: Instance, origin: RenderOrigin) -> ObjectUniform fails { SceneError } {
+    let p = instance.placement
+    let previous = instance.pose
+    if instance.mobility.is_moving() && instance.drawn is .Some(last) && last.visible {
+        previous = origin.relative(last.world,last.pose)?
+    }
+    let d = instance.deformation
+    let over = p.material_override ?? MaterialOverride.default()
+    let bits = flag(instance.mobility == .Static,OBJECT_STATIC) | flag(p.visible,OBJECT_VISIBLE) |
+        flag(p.capture_visible,OBJECT_CAPTURE_VISIBLE) | flag(instance.mobility.contributes_to_gi() && p.capture_visible,OBJECT_GI_STRUCTURAL) |
+        flag(d.revision != 0,OBJECT_DEFORMING) | flag(instance.pose.determinant() < 0.0,OBJECT_MIRRORED) |
+        flag(previous.determinant() < 0.0,OBJECT_PREVIOUS_MIRRORED) | flag(p.material_override.is_some(),OBJECT_HAS_OVERRIDE) |
+        flag(over.fades(),OBJECT_OVERRIDE_BLENDED) | flag(!over.emits_into_gi,OBJECT_NO_GI_EMISSION)
+    ObjectUniform {model:matrix_columns(instance.pose),previous_model:matrix_columns(previous),flags:bits,
+        deformed_positions:d.positions,previous_positions:d.previous,deformed_normals:d.normals,
+        override_tint:[over.tint[0],over.tint[1],over.tint[2],over.applied_alpha()],override_emission:over.emissive,
+        effect_mask:p.effect_mask.to_u32()}
+}
+fn Objects.write(mut objects: Objects, index: u32, instance: Instance, origin: RenderOrigin) fails { SceneError } {
+    let record = instance.record(origin)?
+    objects.records.write(index.to_u64()*ObjectUniform.BYTE_SIZE,record.pack_bytes())
+    let data = Vec.new<u8>()
+    write_floats(mut data,instance.placement.shader_data)
+    if instance.drawn is .Some(p) { write_floats(mut data,p.shader_data) }
+    else { write_floats(mut data,instance.placement.shader_data) }
+    objects.shader_data.write(index.to_u64()*32,data)
+}
+pub struct Instances {
+    priv slots: Slots<Instance> = Slots {}, priv planned: Option<DrawDemand> = .None
+    objects: Objects = Objects {}, work: DeformWork = DeformWork {}, origin: RenderOrigin = RenderOrigin {}
+    static_edits: StaticEdits = StaticEdits {}, gi_edits: GiEdits = GiEdits {}
+    candidates: Candidates = Candidates {}, priv dirty: Set<InstanceId> = Set.new<InstanceId>()
+    priv frame_ids: Vec<InstanceId> = [], priv frame_static: u64 = 0, priv frame_source: u64 = 0, priv frame_origin: u64 = 0
+}
+fn Instances.resolve(t: Instances, id: InstanceId) -> u64 fails { SceneError } {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { fail .UnknownInstance }
+    i
+}
+pub fn Instances.get_view(t: Instances, id: InstanceId) -> view Instance fails { SceneError } {
+    t.slots.values[t.resolve(id)?]
+}
+fn Instances.touch(mut t: Instances, i: u64) {
+    let instance = t.slots.values[i]
+    let key = t.slots.keys[i]
+    let _ = t.dirty.insert(InstanceId {index:key.index,generation:key.generation})
+    if instance.mobility == .Static { t.static_edits.record(instance.bounds) }
+    if instance.mobility.contributes_to_gi() && instance.placement.capture_visible { t.gi_edits.record(instance.bounds,true) }
+}
+@derive(Copy, Eq)
+enum MapEdit { None, Surface, Coverage }
+fn Instances.material_edit(mut t: Instances, models: Models, mats: Materials, id: MaterialId,
+    old: SurfaceMaterial, values: SurfaceMaterial, maps: MapEdit) {
+    if !old.transport_changed(values) && maps == .None { return }
+    let structural = old.draws_other_geometry(values) || old.transmissive() != values.transmissive() ||
+        old.ray_alpha_cutoff != values.ray_alpha_cutoff ||
+        (values.ray_alpha_cutoff.is_some() && (old.base[3] != values.base[3] || maps == .Coverage))
+    let displacement = std.num.max(old.displacement(),values.displacement())
+    for i in 0..t.slots.len() {
+        let instance = t.slots.values[i]
+        let .Ok(model) = try models.get_view(instance.model) else { continue }
+        let affected = false
+        for j in 0..model.meshes.len() {
+            let mesh = model.meshes[j]
+            if mesh.material != id || mesh.ranges.sections == 0 { continue }
+            affected = true
+            if instance.mobility.contributes_to_gi() && instance.placement.capture_visible {
+                let b = if model.deforms() { instance.deformation.bounds[j] } else { mesh.ranges.nodes[0].bounds }
+                t.gi_edits.record(posed_bounds(grown(b,displacement),instance.pose),structural)
+            }
+        }
+        if affected && old.displacement() != values.displacement() {
+            let by = model.displacement(mats)
+            let b = posed_bounds(grown(instance.local_bounds,by),instance.pose)
+            if instance.mobility == .Static { t.static_edits.record(union_bounds(instance.bounds,b)) }
+            t.slots.values[i].displacement = by
+            t.slots.values[i].bounds = b
+        }
+    }
+}
+pub fn Instances.add(mut t: Instances, mut models: Models, mats: Materials, state: InstanceState, mobility: Mobility) -> InstanceId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = WorldPlacement.local(t.origin,state.pose)
+    p.visible = state.visible
+    p.capture_visible = state.capture_visible
+    t.add_world(mut models,mats,state.model,mobility,move p)?
+}
+pub fn Instances.add_world(mut t: Instances, mut models: Models, mats: Materials, id: ModelId, mobility: Mobility, move p: WorldPlacement) -> InstanceId needs { sgl.gpu.Driver } fails { SceneError } {
+    let mi = models.resolve(id)?
+    let m = models.slots.values[mi]
+    if m.deforms() && mobility == .Static { fail .DeformingModel }
+    let pose = p.relative(t.origin)?
+    let limit = storage_limit(models.gpu.device)
+    let index = if t.slots.free.is_empty() { t.slots.locations.len() } else { t.slots.free[0].to_u64() }
+    let _ = checked_count(index+1,ObjectUniform.BYTE_SIZE,limit)?
+    let demand = t.pending_demand(models,mats)?
+    demand.include(models,mats,m,p)?
+    demand.check(limit)?
+    let displacement = m.displacement(mats)
+    let instance = Instance {model:id,mobility,placement:move p,pose,local_bounds:m.bounds,displacement,
+        bounds:posed_bounds(grown(m.bounds,displacement),pose)}
+    if m.deforms() {
+        let initial = m.pose(Vec.filled(m.joints.to_u64(),math.Mat4.IDENTITY),Vec.filled(m.weights.to_u64(),0.0f32))?
+        instance.deformation.allocate(mut models.geometry.source,m.vertex_count,m.joints,m.weights,limit)?
+        instance.deformation.update(move initial)
+    }
+    t.planned = .Some(move demand)
+    models.slots.values[mi].references += 1
+    let k = t.slots.insert(move instance)
+    t.touch(t.slots.len()-1)
+    t.candidates.dirty = true
+    InstanceId {index:k.index,generation:k.generation}
+}
+pub fn Instances.set_transform(mut t: Instances, id: InstanceId, models: Models, mats: Materials, transform: Transform) needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = t.get_view(id)?.placement.clone()
+    p.pose = transform.matrix()
+    p.world = WorldPlacement.local(t.origin,p.pose).world
+    t.set(id,models,mats,move p)?
+}
+pub fn Instances.set(mut t: Instances, id: InstanceId, models: Models, mats: Materials, move p: WorldPlacement) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    let pose = p.relative(t.origin)?
+    let old = t.slots.values[i].placement
+    if old == p { return }
+    if old.visible != p.visible || old.capture_visible != p.capture_visible || old.casts_shadows != p.casts_shadows ||
+        old.visibility_group != p.visibility_group || old.lod_bias != p.lod_bias || old.material_override != p.material_override ||
+        (t.slots.values[i].pose.determinant() < 0.0) != (pose.determinant() < 0.0) {
+        let demand = t.demand(models,mats,.Some(i))?
+        demand.include(models,mats,models.get_view(t.slots.values[i].model)?,p)?
+        demand.check(storage_limit(models.gpu.device))?
+        t.planned = .Some(move demand)
+        t.candidates.dirty = true
+    }
+    t.touch(i)
+    t.slots.values[i].placement = move p
+    t.slots.values[i].pose = pose
+    t.slots.values[i].bounds = posed_bounds(grown(t.slots.values[i].local_bounds,t.slots.values[i].displacement),pose)
+    t.touch(i)
+}
+pub fn Instances.set_deformation(mut t: Instances, id: InstanceId, mut models: Models, joints: [math.Mat4], weights: [f32]) fails { SceneError } {
+    let i = t.resolve(id)?
+    let mi = models.resolve(t.slots.values[i].model)?
+    let posed = models.slots.values[mi].pose(joints,weights)?
+    if std.bytes.cmp(posed.palette,t.slots.values[i].deformation.palette) == .Equal { return }
+    let local = [math.Vec3.ZERO;2]
+    let first = true
+    for j in 0..posed.bounds.len() {
+        if models.slots.values[mi].meshes[j].vertex_count == 0 { continue }
+        local = if first { posed.bounds[j] } else { union_bounds(local,posed.bounds[j]) }
+        first = false
+    }
+    t.touch(i)
+    t.slots.values[i].local_bounds = local
+    t.slots.values[i].bounds = posed_bounds(grown(local,t.slots.values[i].displacement),t.slots.values[i].pose)
+    t.slots.values[i].deformation.update(move posed)
+    t.touch(i)
+}
+pub fn Instances.remove(mut t: Instances, id: InstanceId, mut models: Models) fails { SceneError } {
+    let i = t.resolve(id)?
+    let mi = models.resolve(t.slots.values[i].model)?
+    t.touch(i)
+    let _ = t.dirty.remove(id)
+    if id.index.to_u64()*ObjectUniform.BYTE_SIZE < t.objects.records.bytes.len() {
+        t.objects.records.write(id.index.to_u64()*ObjectUniform.BYTE_SIZE,ObjectUniform {}.pack_bytes())
+        t.objects.shader_data.write(id.index.to_u64()*32,[0u8;32])
+    }
+    let .Some(instance) = t.slots.remove(id.index,id.generation) else { fail .UnknownInstance }
+    t.planned = .None
+    let end = t.slots.locations.len()
+    while end > 0 && t.slots.locations[end-1].generation == 0 { end -= 1 }
+    t.objects.records.trim(end*ObjectUniform.BYTE_SIZE)
+    t.objects.shader_data.trim(end*32)
+    models.slots.values[mi].references -= 1
+    models.geometry.source.retire(instance.deformation.allocation,4)
+    t.candidates.dirty = true
+}
+pub fn Instances.move_origin(mut t: Instances, delta: [f64;3]) fails { SceneError } {
+    let next = t.origin
+    next.shift(delta)?
+    if next.revision == t.origin.revision { return }
+    for edit in t.static_edits.entries {
+        let b = rebased(edit.bounds,t.origin,next)
+        if !b[0].is_finite() || !b[1].is_finite() { fail .InvalidOrigin }
+    }
+    for instance in t.slots.values {
+        let pose = instance.placement.relative(next)?
+        let bounds = posed_bounds(grown(instance.local_bounds,instance.displacement),pose)
+        if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidOrigin }
+        if instance.drawn is .Some(p) { let _ = next.relative(p.world,p.pose)? }
+        if instance.frame is .Some(p) { let _ = next.relative(p.world,p.pose)? }
+    }
+    for i in 0..t.slots.len() {
+        let pose = t.slots.values[i].placement.relative(next)?
+        t.slots.values[i].pose = pose
+        t.slots.values[i].bounds = posed_bounds(grown(t.slots.values[i].local_bounds,t.slots.values[i].displacement),pose)
+        let k = t.slots.keys[i]
+        let _ = t.dirty.insert(InstanceId {index:k.index,generation:k.generation})
+    }
+    rebase_edits(mut t.static_edits.entries,t.origin,next)
+    rebase_edits(mut t.gi_edits.entries,t.origin,next)
+    t.origin = next
+}
+fn rebased(bounds: [math.Vec3;2], old: RenderOrigin, next: RenderOrigin) -> [math.Vec3;2] {
+    let out = bounds
+    for j in 0..2 {
+        let a = array3(bounds[j])
+        for k in 0..3 { a[k] = outward(a[k].to_f64()+(old.world[k]-next.world[k]),j == 1) }
+        out[j] = vec3(a)
+    }
+    out
+}
+fn rebase_edits(mut edits: Vec<Edit>, old: RenderOrigin, next: RenderOrigin) {
+    // Pending static edits already passed validation. GI also retains old
+    // edits beyond that frame, which may now extend outside f32 space.
+    let hi = math.Vec3.ONE.scale(std.f32.MAX)
+    let lo = hi.scale(-1.0)
+    for edit in mut edits {
+        let b = rebased(edit.bounds,old,next)
+        edit.bounds = [b[0].max(lo).min(hi),b[1].max(lo).min(hi)]
+    }
+}
+
+pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: Materials, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    t.frame_ids.clear()
+    t.frame_origin = t.origin.revision
+    t.frame_static = t.static_edits.revision
+    let limit = storage_limit(gpu.device)
+    if t.candidates.dirty || t.candidates.models_revision != models.revision || t.candidates.materials_revision != materials.draw_revision {
+        let demand = t.pending_demand(models,materials)?
+        demand.check(limit)?
+        t.planned = .Some(move demand)
+    }
+    for id in t.dirty.items_view() {
+        let i = t.resolve(id)?
+        if t.slots.values[i].deformation.revision == 0 { continue }
+        t.slots.values[i].deformation.prepare(mut models.geometry.source)
+        t.candidates.deformed(id.index,t.slots.values[i].deformation,models.get_view(t.slots.values[i].model)?)
+    }
+    models.geometry.upload(gpu)?
+    let source_revision = models.geometry.source.mirror.revision
+    let bytes = Vec.new<u8>()
+    t.work.count = 0
+    t.work.workgroups = 0
+    for i in 0..t.slots.len() {
+        let d = t.slots.values[i].deformation
+        if d.revision == 0 || (!d.dirty && t.work.source_revision == source_revision) { continue }
+        t.work.append(d,models.get_view(t.slots.values[i].model)?,mut bytes,limit)?
+    }
+    let header = DeformHeader {count:t.work.count,workgroups:t.work.workgroups}
+    t.work.dispatches.trim(DeformHeader.BYTE_SIZE+bytes.len())
+    t.work.dispatches.write(0,header.pack_bytes())
+    t.work.dispatches.write(DeformHeader.BYTE_SIZE,bytes)
+    t.work.dispatches.upload(gpu,128,DeformHeader.BYTE_SIZE+DeformDispatch.BYTE_SIZE)?
+    t.candidates.rebuild(t.slots,models,materials)?
+    t.candidates.upload(gpu)?
+    for id in t.dirty.items_view() {
+        let i = t.resolve(id)?
+        t.objects.write(id.index,t.slots.values[i],t.origin)?
+    }
+    t.objects.records.upload(gpu,128,ObjectUniform.BYTE_SIZE)?
+    t.objects.shader_data.upload(gpu,128,32)?
+    for id in t.dirty.items_view() {
+        let i = t.resolve(id)?
+        t.slots.values[i].frame = .Some(t.slots.values[i].placement.clone())
+        t.slots.values[i].frame_revision = t.slots.values[i].deformation.revision
+        t.slots.values[i].frame_positions = t.slots.values[i].deformation.positions
+        t.frame_ids.push(id)
+    }
+    t.frame_source = source_revision
+}
+pub fn Instances.finish_frame(mut t: Instances) {
+    t.static_edits.finish(t.frame_static)
+    t.work.source_revision = t.frame_source
+    for id in t.frame_ids {
+        let .Some(i) = t.slots.find(id.index,id.generation) else { continue }
+        let .Some(p) = t.slots.values[i].frame.take() else { continue }
+        let changed = t.slots.values[i].placement != p || t.slots.values[i].deformation.revision != t.slots.values[i].frame_revision
+        let settled = t.slots.values[i].drawn is .Some(old) && old == p &&
+            t.slots.values[i].deformation.previous == t.slots.values[i].frame_positions
+        if !changed && settled && t.frame_origin == t.origin.revision { let _ = t.dirty.remove(id) }
+        let visible = p.visible
+        t.slots.values[i].drawn = .Some(move p)
+        if t.slots.values[i].frame_revision != 0 {
+            t.slots.values[i].deformation.motion = visible
+            t.slots.values[i].deformation.committed = t.slots.values[i].frame_positions
+            t.slots.values[i].deformation.dirty = t.slots.values[i].frame_revision != t.slots.values[i].deformation.revision
+            if !t.slots.values[i].deformation.dirty { t.slots.values[i].deformation.pending = [] }
+        }
+    }
+    t.frame_ids.clear()
+}
+pub fn Instances.release(mut t: Instances, mut models: Models) needs { sgl.gpu.Driver } {
+    for instance in t.slots.values {
+        let id = instance.model
+        if models.slots.find(id.index,id.generation) is .Some(i) { models.slots.values[i].references -= 1 }
+        models.geometry.source.retire(instance.deformation.allocation,4)
+    }
+    t.candidates.release()
+    t.work.release()
+    t.objects.release()
+    t = Instances {}
+}
+
+pub struct Selections { priv slots: Slots<Vec<InstanceId>> = Slots {} }
+fn selected_instances(instances: Instances, list: [InstanceId]) -> Vec<InstanceId> fails { SceneError } {
+    let unique = Set.new<InstanceId>()
+    for id in list { let _ = instances.resolve(id)?; let _ = unique.insert(id) }
+    let out = unique.items_view().to_vec()
+    out.sort_by { a,b => a.index.cmp(b.index) }
+    move out
+}
+pub fn Selections.add(mut s: Selections, instances: Instances, list: [InstanceId]) -> SelectionId fails { SceneError } {
+    let k = s.slots.insert(selected_instances(instances,list)?)
+    SelectionId {index:k.index,generation:k.generation}
+}
+pub fn Selections.set(mut s: Selections, id: SelectionId, instances: Instances, list: [InstanceId]) fails { SceneError } {
+    let .Some(i) = s.slots.find(id.index,id.generation) else { fail .UnknownSelection }
+    s.slots.values[i] = selected_instances(instances,list)?
+}
+pub fn Selections.live(s: Selections, id: SelectionId, instances: Instances) -> Vec<InstanceId> fails { SceneError } {
+    let .Some(i) = s.slots.find(id.index,id.generation) else { fail .UnknownSelection }
+    let result = Vec.new<InstanceId>()
+    for item in s.slots.values[i] {
+        if instances.slots.find(item.index,item.generation).is_some() { result.push(item) }
+    }
+    move result
+}
+pub fn Selections.remove(mut s: Selections, id: SelectionId) fails { SceneError } {
+    if s.slots.remove(id.index,id.generation).is_none() { fail .UnknownSelection }
+}

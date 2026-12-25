@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct MaterialSources { textures: Textures, targets: RenderTextures = RenderTextures {}, shaders: Shaders = Shaders {} }
+pub fn MaterialSources.release(mut src: MaterialSources, mut resources: ShaderResources) needs { sgl.gpu.Driver } {
+    src.shaders.release(mut resources)
+    src.targets.release()
+    src.textures.release()
+}
+pub struct Material {
+    values: SurfaceMaterial, group: u64 = 0, uniform: u64 = 0, bindings: u64 = 0
+    this_frame: u64 = 0, previous_frame: u64 = 0
+    casts_shadow: bool, moving: bool = false, coated: bool = false
+    revision: u64 = 0, references: u64 = 0, untangented: u64 = 0, without_outline: u64 = 0
+    priv queue: u64, priv coverage_moves: bool = false
+    priv layout: u64 = 0, priv entries: Vec<u64> = []
+    priv owned: Handles = Handles {}, priv textures: Vec<TextureId> = []
+    priv uniform_bytes: Vec<u8> = [], priv bindings_bytes: Vec<u8> = []
+    priv base_texture: Option<TextureId> = .None, priv base_uv_state: Vec<u8> = []
+    priv params: Vec<u8> = [], priv submitted: bool = false
+    extra_maps: bool = false, priv committed: Option<Vec<u8>> = .None, priv frame: Option<Vec<u8>> = .None
+}
+fn validate_surface(m: SurfaceMaterial, a: AssetMaterial) fails { SceneError } {
+    if !unit_interval(m.anisotropy_strength) || !m.anisotropy_rotation.is_finite() { fail .InvalidAnisotropy }
+    if m.alpha is .Mask {cutoff} && !nonnegative([cutoff]) { fail .InvalidAlphaCutoff }
+    if !(m.ior >= 1.0) || !unit_interval(m.specular) || !nonnegative(m.specular_color) { fail .InvalidReflectance }
+    if !unit_interval(m.occlusion_strength) { fail .InvalidOcclusion }
+    if !unit_interval(m.iridescence) || !m.iridescence_ior.is_finite() || m.iridescence_ior < 1.0 ||
+        !nonnegative(m.iridescence_thickness) { fail .InvalidIridescence }
+    if !unit_interval(m.transmission) || (m.unlit && m.transmissive()) || !nonnegative([m.dispersion,m.thickness]) ||
+        !(m.attenuation_distance > 0.0) || !unit_color(m.attenuation_color) { fail .InvalidTransmission }
+    if !unit_color(m.sheen_color) || !unit_interval(m.sheen_roughness) { fail .InvalidSheen }
+    if !unit_interval(m.diffuse_transmission) || !nonnegative(m.diffuse_transmission_color) { fail .InvalidDiffuseTransmission }
+    if m.normal_layers is .Some(layers) {
+        let .Some(t) = a.normal_texture else { fail .InvalidNormalLayers }
+        if t.sampler.wrap != [.Repeat;2] { fail .InvalidNormalLayers }
+        for l in layers {
+            if !finite(l.velocity) || !l.strength.is_finite() || !l.scale.is_finite() || l.scale <= 0.0 { fail .InvalidNormalLayers }
+            for c in layer_cycles(l) { if std.f64.abs(c) > 16777216.0 { fail .InvalidNormalLayers } }
+        }
+    }
+    if m.shader is .Some(s) {
+        if !nonnegative([s.displacement_bound]) { fail .InvalidDisplacementBound }
+        if m.outline.is_some() && s.displacement_bound > 0.0 { fail .IncompatibleOutline }
+    }
+    if m.outline.is_some() && m.blended() { fail .IncompatibleOutline }
+    if m.micro_detail.is_some() && a.detail_image.is_none() { fail .MissingImage }
+    if m.planar_reflector.is_some() { fail .UnknownPlanarReflector }
+    if !m.valid() { fail .InvalidMaterialFactors }
+}
+fn Material.binding_flags(m: Material) -> u32 {
+    flag(m.untangented == 0,MATERIAL_BINDING_VERTEX_FRAMES) | flag(!m.casts_shadow,MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW)
+}
+fn Material.sync_flags(m: Material) needs { sgl.gpu.Driver } {
+    let bytes = Vec.new<u8>()
+    bytes.push_u32_le(m.binding_flags())
+    sgl.gpu.Driver.write(m.queue,m.bindings,bytes)
+}
+fn Material.build(gpu: UploadContext, layouts: BindLayouts, common: Samplers, src: MaterialSources,
+    authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) -> Material needs { sgl.gpu.Driver } fails { SceneError } {
+    validate_surface(values,authored)?
+    let authored_maps = authored.textures()
+    for i in 0..authored_maps.len() {
+        let map = authored_maps[i]
+        if map is .Some(t) {
+            if !t.transform.valid() { fail .InvalidMaterialFactors }
+            if i == 3 && values.emission_render_texture.is_some() { continue }
+            if t.image >= images.len() { fail .MissingImage }
+            let _ = src.textures.resolve(images[t.image])?
+        }
+    }
+    if authored.detail_image is .Some(i) && i >= images.len() { fail .MissingImage }
+    let m = Material {queue:gpu.queue,values:values.clone(),casts_shadow:authored.casts_directional_shadow,coated:values.clearcoat > 0.0}
+    if values.shader is .Some(shader) {
+        let program = src.shaders.get_view(shader.shader)?
+        m.params = Vec.filled(program.validated.layout.size.to_u64(),0u8)
+        m.coated = m.coated || program.validated.may_coat
+    }
+    let names: [MaterialMap;19] = [.Base,.MetallicRoughness,.Emission,.Normal,.Anisotropy,.Clearcoat,.CoatRoughness,
+        .CoatNormal,.Iridescence,.IridescenceThickness,.Transmission,.Thickness,.SheenColor,.SheenRoughness,
+        .DiffuseTransmission,.DiffuseTransmissionColor,.Occlusion,.Specular,.SpecularColor]
+    let a = authored
+    let maps = [a.base_texture,a.mr_texture,a.emissive_texture,a.normal_texture,a.anisotropy_texture,a.clearcoat_texture,
+        a.coat_roughness_texture,a.coat_normal_texture,a.iridescence_texture,a.iridescence_thickness_texture,
+        a.transmission_texture,a.thickness_texture,a.sheen_color_texture,a.sheen_roughness_texture,
+        a.diffuse_transmission_texture,a.diffuse_transmission_color_texture,a.occlusion_texture,a.specular_texture,a.specular_color_texture]
+    if maps[3].is_none() { maps[3] = a.bump_texture; names[3] = .Bump }
+    let flags = MaterialMaps {}
+    if a.packed_occlusion() { flags.bits |= MaterialMap.PackedOcclusion.bit(); maps[16] = .None }
+    let states: [Option<Sampler>;19] = [.None;19]
+    let group = Vec.new<u64>()
+    for i in 0..19 {
+        let b = MAP_BINDINGS[i]
+        if b.tier == .Extended && layouts.tier == .Basic { maps[i] = .None; continue }
+        let handle = if i == 3 || i == 7 {src.textures.normal} else {src.textures.white}
+        if i == 2 && values.emission_render_texture is .Some(id) {
+            handle = src.targets.get_view(id)?.sampled
+            flags.bits |= names[i].bit()
+            if maps[i] is .Some(t) { states[i] = .Some(t.sampler) }
+        } else if maps[i] is .Some(t) {
+            let id = images[t.image]
+            let v = src.textures.get_view(id)?
+            handle = if b.colour {v.srgb} else {v.linear}
+            if handle == 0 { fail .CompressedImageViews }
+            if i == 0 { m.base_texture = .Some(id) }
+            m.textures.push(id)
+            states[i] = .Some(t.sampler)
+            flags.bits |= names[i].bit()
+        }
+        group_entry(mut group,b.binding,3,handle)
+    }
+    m.extra_maps = maps[16].is_some() || maps[17].is_some() || maps[18].is_some()
+    let uvs = MapUvs.new(maps)
+    let samplers = MapSamplers.new(states)
+    let uniform = MaterialUniform.new(values,flags,samplers,uvs)
+    m.moving = uniform.surface_moves() || values.shader.is_some() || values.emission_render_texture.is_some()
+    m.coverage_moves = uniform.normal_layers_move()
+    let bindings = MaterialBindings.new(m.binding_flags(),samplers,uvs)
+    let uniform_bytes = uniform.pack_bytes()
+    let bindings_bytes = bindings.pack_bytes()
+    let base_uv_state = Vec.new<u8>()
+    let base_uvs = MapUvs.new([maps[0],.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None])
+    let base_samplers = MapSamplers.new([states[0],.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None,.None])
+    MaterialBindings.new(0,base_samplers,base_uvs).write_bytes(mut base_uv_state)
+    errdefer m.owned.release()
+    m.uniform = m.owned.buffer(gpu,uniform_bytes,64)?
+    m.bindings = m.owned.buffer(gpu,bindings_bytes,64)?
+    m.uniform_bytes = move uniform_bytes
+    m.bindings_bytes = move bindings_bytes
+    m.base_uv_state = move base_uv_state
+    m.this_frame = m.owned.buffer(gpu,m.params,64)?
+    m.previous_frame = if values.shader.is_some() { m.owned.buffer(gpu,m.params,64)? } else {m.this_frame}
+    let sampler = m.owned.keep(sgl.gpu.SAMPLER,samplers.bound.key(1).create(gpu.device))?
+    group_entry(mut group,GROUP2_MATERIAL,1,m.uniform)
+    group_entry(mut group,GROUP2_MATERIAL_BINDINGS,1,m.bindings)
+    group_entry(mut group,GROUP2_TEX_SAMPLER,2,sampler)
+    group_entry(mut group,GROUP2_SHADER_PARAMS,1,m.this_frame)
+    group_entry(mut group,GROUP2_PREVIOUS_SHADER_PARAMS,1,m.previous_frame)
+    let modifiers = Modifiers.of(values)
+    if modifiers.wet || modifiers.detail {
+        let buffer = m.owned.buffer(gpu,MaterialModifiers.new(values).pack_bytes(),64)?
+        group_entry(mut group,GROUP2_MODIFIERS,1,buffer)
+    }
+    if modifiers.detail && a.detail_image is .Some(image) {
+        let id = images[image]
+        m.textures.push(id)
+        group_entry(mut group,GROUP2_DETAIL_MAP,3,src.textures.get_view(id)?.linear)
+        group_entry(mut group,GROUP2_DETAIL_SAMPLER,2,common.trilinear)
+    }
+    m.layout = layouts.for_material(modifiers)
+    m.group = m.owned.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,m.layout,group))?
+    if values.emission_render_texture.is_some() { m.entries = move group }
+    move m
+}
+
+fn Material.replace_group(mut m: Material, group: u64, sampled: u64) needs { sgl.gpu.Driver } {
+    emission_view(mut m.entries,sampled)
+    for i in 0..m.owned.entries.len() {
+        let (kind,handle) = m.owned.entries[i]
+        if kind == sgl.gpu.GROUP && handle == m.group {
+            m.owned.entries[i] = (kind,group)
+            sgl.gpu.Driver.release(kind,handle)
+            m.group = group
+            return
+        }
+    }
+}

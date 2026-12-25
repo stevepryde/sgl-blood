@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq, Hash)
+pub struct TextureId { priv index: u32, priv generation: u64 }
+pub struct TextureViews {
+    linear: u64 = 0, srgb: u64 = 0, references: u64 = 0
+    priv owned: Handles = Handles {}
+}
+pub struct Textures {
+    priv slots: Slots<TextureViews> = Slots {}
+    white: u64 = 0, normal: u64 = 0, black: u64 = 0, clear: u64 = 0
+    priv fallback: Handles = Handles {}
+}
+fn Handles.image(mut h: Handles, gpu: UploadContext, w: u32, height: u32, layers: u32, mips: u32,
+    format: u32, usage: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if w == 0 || height == 0 { fail .EmptyImage }
+    if std.num.max(w,height).to_u64() > sgl.gpu.Driver.limit(gpu.device,0) ||
+        layers.to_u64() > sgl.gpu.Driver.limit(gpu.device,14) { fail .DeviceLimit }
+    h.keep(sgl.gpu.TEXTURE,sgl.gpu.Driver.texture_ex(gpu.device,w,height,layers,mips,format,1,usage))?
+}
+fn Handles.sampled(mut h: Handles, tex: u64, dim: u32, layers: u32, mips: u32, format: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    h.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view_ex(tex,dim,0,layers,0,mips,format,0))?
+}
+fn Handles.pixel(mut h: Handles, gpu: UploadContext, rgba: [u8;4]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let tex = h.image(gpu,1,1,1,1,1,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,tex,0,0,0,1,1,4,rgba)
+    h.sampled(tex,1,1,1,0)?
+}
+pub fn Textures.new(gpu: UploadContext) -> Textures needs { sgl.gpu.Driver } fails { SceneError } {
+    let t = Textures {}
+    errdefer t.fallback.release()
+    t.white = t.fallback.pixel(gpu,[255;4])?
+    t.normal = t.fallback.pixel(gpu,[128,128,255,255])?
+    t.black = t.fallback.pixel(gpu,[0,0,0,255])?
+    t.clear = t.fallback.pixel(gpu,[0;4])?
+    move t
+}
+fn Handles.rgba(mut h: Handles, gpu: UploadContext, levels: [image.Image], format: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if levels.len() == 0 || !valid_rgba(levels[0]) { fail .EmptyImage }
+    let tex = h.image(gpu,levels[0].w,levels[0].h,1,levels.len().to_u32(),format,6)?
+    for i in 0..levels.len() {
+        let p = levels[i]
+        sgl.gpu.Driver.write_texture_3d(gpu.queue,tex,0,0,0,i.to_u32(),p.w,p.h,1,p.w*4,p.h,p.pixels)
+    }
+    h.sampled(tex,1,1,levels.len().to_u32(),0)?
+}
+fn TextureViews.mips(mut v: TextureViews, gpu: UploadContext, chain: Rgba8MipChain) needs { sgl.gpu.Driver } fails { SceneError } {
+    v.linear = v.owned.rgba(gpu,chain.levels(false),1)?
+    v.srgb = v.owned.rgba(gpu,chain.levels(true),2)?
+}
+pub fn Textures.add(mut t: Textures, gpu: UploadContext, src: Image) -> TextureId needs { sgl.gpu.Driver } fails { SceneError } {
+    let v = TextureViews {}
+    errdefer v.owned.release()
+    match src {
+        .Rgba8(p) => {
+            let .Ok(chain) = try Rgba8MipChain.new(p) else { fail .EmptyImage }
+            v.mips(gpu,chain)?
+        }
+        .Rgba8Mips(chain) => v.mips(gpu,chain)?
+        .Compressed(p) => {
+            if !p.is_valid() { fail .InvalidCompressedImage }
+            let feature = match p.format { .Bc7 => 10u32, .Etc2Rgba8 => 11u32, .Astc4x4 => 12u32 }
+            if sgl.gpu.Driver.limit(gpu.device,feature) == 0 { fail .CompressionUnsupported }
+            let format = match p.format { .Bc7 => 24u32, .Etc2Rgba8 => 27u32, .Astc4x4 => 28u32 }
+            let n = p.levels.len().to_u32()
+            let tex = v.owned.image(gpu,p.width,p.height,1,n,format,6)?
+            for i in 0..p.levels.len() {
+                let w = (std.num.max(1u32,p.width >> i.to_u32())+3)/4
+                let height = (std.num.max(1u32,p.height >> i.to_u32())+3)/4
+                sgl.gpu.Driver.write_texture_3d(gpu.queue,tex,0,0,0,i.to_u32(),w*4,height*4,1,w*16,height,p.levels[i])
+            }
+            v.linear = v.owned.sampled(tex,1,1,n,0)?
+            if p.format == .Bc7 { v.srgb = v.owned.sampled(tex,1,1,n,25)? }
+            else if p.decoded_level_0 is .Some(pixels) {
+                let .Ok(chain) = try Rgba8MipChain.new(pixels) else { fail .InvalidCompressedImage }
+                v.srgb = v.owned.rgba(gpu,chain.levels(true),2)?
+            }
+        }
+    }
+    let k = t.slots.insert(move v)
+    TextureId {index:k.index,generation:k.generation}
+}
+fn Textures.resolve(t: Textures, id: TextureId) -> u64 fails { SceneError } {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { fail .UnknownTexture }
+    i
+}
+pub fn Textures.get_view(t: Textures, id: TextureId) -> view TextureViews fails { SceneError } {
+    t.slots.values[t.resolve(id)?]
+}
+pub fn Textures.remove(mut t: Textures, id: TextureId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    if t.slots.values[i].references > 0 { fail .TextureInUse }
+    t.slots.values[i].owned.release()
+    let _ = t.slots.remove(id.index,id.generation)
+}
+pub fn Textures.release(mut t: Textures) needs { sgl.gpu.Driver } {
+    for i in 0..t.slots.len() { t.slots.values[i].owned.release() }
+    t.fallback.release()
+    t = Textures {}
+}
+
+pub struct LookupTables { texture: u64 = 0, sampled: u64 = 0, priv owned: Handles = Handles {} }
+pub fn LookupTables.new(gpu: UploadContext) -> LookupTables needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(LIT_TABLES,.Standard) else { fail .InvalidEnvironmentMap }
+    let t = LookupTables {}
+    errdefer t.owned.release()
+    t.texture = t.owned.image(gpu,64,64,3,1,5,6)?
+    sgl.gpu.Driver.write_texture_3d(gpu.queue,t.texture,0,0,0,0,64,64,3,512,64,bytes)
+    t.sampled = t.owned.sampled(t.texture,2,3,1,0)?
+    move t
+}
+pub fn LookupTables.release(mut t: LookupTables) needs { sgl.gpu.Driver } {
+    t.owned.release()
+    t = LookupTables {}
+}

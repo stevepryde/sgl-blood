@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct Target {
+    texture: u64 = 0, sampled: u64 = 0, size: [u32;2], references: u64 = 0, pending: bool = true, changed: bool = false
+    priv owned: Handles = Handles {}
+}
+pub struct RenderTextures { priv slots: Slots<Target> = Slots {} }
+fn Target.create(gpu: UploadContext, desc: RenderTexture) -> Target needs { sgl.gpu.Driver } fails { SceneError } {
+    let target = Target {size:desc.size}
+    errdefer target.owned.release()
+    target.texture = target.owned.image(gpu,desc.size[0],desc.size[1],1,1,2,20)?
+    target.sampled = target.owned.sampled(target.texture,1,1,1,0)?
+    move target
+}
+pub fn RenderTextures.add(mut t: RenderTextures, gpu: UploadContext, desc: RenderTexture) -> RenderTextureId needs { sgl.gpu.Driver } fails { SceneError } {
+    let k = t.slots.insert(Target.create(gpu,desc)?)
+    RenderTextureId {index:k.index,generation:k.generation}
+}
+fn emission_view(mut entries: Vec<u64>, sampled: u64) {
+    for i in 0..entries.len()/5 {
+        if entries[i*5] == GROUP2_EMISSION_MAP.to_u64() { entries[i*5+2] = sampled; return }
+    }
+}
+pub fn RenderTextures.replace(mut t: RenderTextures, id: RenderTextureId, gpu: UploadContext, desc: RenderTexture,
+    mut materials: Materials) needs { sgl.gpu.Driver } fails { SceneError } {
+    let at = t.resolve(id)?
+    if t.slots.values[at].size == desc.size { return }
+    let next = Target.create(gpu,desc)?
+    errdefer next.owned.release()
+    next.references = t.slots.values[at].references
+    let groups = Handles {}
+    errdefer groups.release()
+    let users = Vec.new<u64>()
+    for i in 0..materials.slots.len() {
+        let m = materials.slots.values[i]
+        if m.values.emission_render_texture != .Some(id) { continue }
+        let entries = m.entries.clone()
+        emission_view(mut entries,next.sampled)
+        let _ = groups.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,m.layout,entries))?
+        users.push(i)
+    }
+    for j in 0..users.len() {
+        let i = users[j]
+        let (_,group) = groups.entries[j]
+        materials.slots.values[i].replace_group(group,next.sampled)
+    }
+    t.slots.values[at].owned.release()
+    t.slots.values[at] = move next
+}
+fn RenderTextures.resolve(t: RenderTextures, id: RenderTextureId) -> u64 fails { SceneError } {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { fail .UnknownRenderTexture }
+    i
+}
+pub fn RenderTextures.get_view(t: RenderTextures, id: RenderTextureId) -> view Target fails { SceneError } {
+    t.slots.values[t.resolve(id)?]
+}
+pub fn RenderTextures.drawn(mut t: RenderTextures, id: RenderTextureId) fails { SceneError } {
+    let i = t.resolve(id)?
+    t.slots.values[i].pending = true
+}
+pub fn RenderTextures.changed(t: RenderTextures, id: RenderTextureId) -> bool {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { return false }
+    t.slots.values[i].pending || t.slots.values[i].changed
+}
+pub fn RenderTextures.finish_frame(mut t: RenderTextures) {
+    for i in 0..t.slots.len() {
+        t.slots.values[i].changed = t.slots.values[i].pending
+        t.slots.values[i].pending = false
+    }
+}
+pub fn RenderTextures.remove(mut t: RenderTextures, id: RenderTextureId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    if t.slots.values[i].references > 0 { fail .RenderTextureInUse }
+    t.slots.values[i].owned.release()
+    let _ = t.slots.remove(id.index,id.generation)
+}
+pub fn RenderTextures.release(mut t: RenderTextures) needs { sgl.gpu.Driver } {
+    for i in 0..t.slots.len() { t.slots.values[i].owned.release() }
+    t = RenderTextures {}
+}
+
+pub struct Environment {
+    backdrop: u64 = 0, pmrem: u64 = 0, cube: bool = false
+    sh_dirty: bool = true, prefilter_dirty: bool = true
+    sh: [[f32;3];9] = [[0.0;3];9], priv filtered: Handles = Handles {}
+    priv owned: Handles = Handles {}
+}
+pub struct Environments {
+    priv slots: Slots<Environment> = Slots {}, priv neutral: Environment = Environment {}
+}
+pub fn Environments.new(gpu: UploadContext) -> Environments needs { sgl.gpu.Driver } fails { SceneError } {
+    let table = Environments {}
+    errdefer table.neutral.owned.release()
+    table.neutral.backdrop = table.neutral.owned.pixel(gpu,[0,0,0,255])?
+    let tex = table.neutral.owned.image(gpu,1,1,1,1,5,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,tex,0,0,0,1,1,8,[0u8;8])
+    table.neutral.pmrem = table.neutral.owned.sampled(tex,2,1,1,0)?
+    table.neutral.sh_dirty = false
+    table.neutral.prefilter_dirty = false
+    move table
+}
+pub fn Environments.frame(e: Environments, id: Option<EnvironmentId>) -> view Environment {
+    if id is .Some(key) && e.slots.find(key.index,key.generation) is .Some(i) { return e.slots.values[i] }
+    e.neutral
+}
+fn Environments.register(mut e: Environments, move value: Environment) -> EnvironmentId {
+    let k = e.slots.insert(move value)
+    EnvironmentId {index:k.index,generation:k.generation}
+}
+pub fn Environments.add(mut e: Environments, gpu: UploadContext, map: EnvironmentMap) -> EnvironmentId needs { sgl.gpu.Driver } fails { SceneError } {
+    if !valid_rgba(map.panorama) { fail .InvalidEnvironmentMap }
+    let env = Environment {prefilter_dirty:false}
+    errdefer env.owned.release()
+    let p = map.panorama
+    let backdrop = env.owned.image(gpu,p.w,p.h,1,1,2,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,backdrop,0,0,0,p.w,p.h,p.w*4,p.pixels)
+    env.backdrop = env.owned.sampled(backdrop,1,1,1,0)?
+    env.prefilter(gpu,map.filtered)?
+    e.register(move env)
+}
+fn Environment.prefilter(mut env: Environment, gpu: UploadContext, a: PmremAtlas) needs { sgl.gpu.Driver } fails { SceneError } {
+    if a.width == 0 || a.height == 0 || a.width > MAX_IMAGE_SIDE || a.height > MAX_IMAGE_SIDE ||
+        a.width.to_u64()*a.height.to_u64()*8 != a.rgba16.len() { fail .InvalidEnvironmentMap }
+    let owned = Handles {}
+    errdefer owned.release()
+    let tex = owned.image(gpu,a.width,a.height,1,1,5,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,tex,0,0,0,a.width,a.height,a.width*8,a.rgba16)
+    let sampled = owned.sampled(tex,2,1,1,0)?
+    env.filtered.release()
+    env.filtered = move owned
+    env.pmrem = sampled
+    env.prefilter_dirty = false
+}
+pub fn Environments.set_prefilter(mut e: Environments, id: EnvironmentId, gpu: UploadContext, atlas: PmremAtlas) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(i) = e.slots.find(id.index,id.generation) else { fail .UnknownEnvironment }
+    e.slots.values[i].prefilter(gpu,atlas)?
+}
+pub fn Environments.set_sh(mut e: Environments, id: EnvironmentId, sh: [[f32;3];9]) fails { SceneError } {
+    let .Some(i) = e.slots.find(id.index,id.generation) else { fail .UnknownEnvironment }
+    for row in sh { if !finite(row) { fail .InvalidEnvironmentMap } }
+    e.slots.values[i].sh = sh
+    e.slots.values[i].sh_dirty = false
+}
+pub fn Environments.add_cube(mut e: Environments, gpu: UploadContext, side: u32, rgba16: [u8]) -> EnvironmentId needs { sgl.gpu.Driver } fails { SceneError } {
+    if side == 0 || side > MAX_IMAGE_SIDE || rgba16.len() != side.to_u64()*side.to_u64()*48 { fail .InvalidEnvironmentMap }
+    let env = Environment {cube:true}
+    errdefer env.owned.release()
+    let tex = env.owned.image(gpu,side,side,6,1,5,6)?
+    sgl.gpu.Driver.write_texture_3d(gpu.queue,tex,0,0,0,0,side,side,6,side*8,side,rgba16)
+    env.backdrop = env.owned.sampled(tex,3,6,1,0)?
+    e.register(move env)
+}
+pub fn Environments.get_view(e: Environments, id: EnvironmentId) -> view Environment fails { SceneError } {
+    let .Some(i) = e.slots.find(id.index,id.generation) else { fail .UnknownEnvironment }
+    e.slots.values[i]
+}
+pub fn Environments.remove(mut e: Environments, id: EnvironmentId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(i) = e.slots.find(id.index,id.generation) else { fail .UnknownEnvironment }
+    e.slots.values[i].filtered.release()
+    e.slots.values[i].owned.release()
+    let _ = e.slots.remove(id.index,id.generation)
+}
+pub fn Environments.release(mut e: Environments) needs { sgl.gpu.Driver } {
+    for i in 0..e.slots.len() { e.slots.values[i].filtered.release(); e.slots.values[i].owned.release() }
+    e.neutral.owned.release()
+    e = Environments {}
+}

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct LiveMesh {
+    material: MaterialId, bounds: Bounds, ranges: MeshRanges, tangents: bool, outlined: bool
+    address: u32, vertices: u32, first: u32, vertex_count: u32
+    positions: UploadSpan, indices: UploadSpan, skin: u32, morph: u32
+    rest: Vec<math.Vec3>, deformation: MeshDeformation, lods: Vec<MeshLod> = []
+}
+pub struct Model {
+    bounds: [math.Vec3;2], meshes: Vec<LiveMesh> = [], source: UploadSpan = UploadSpan {}
+    joints: u32, weights: u32, vertex_count: u32, references: u64 = 0
+}
+fn SurfaceMaterial.displacement(v: SurfaceMaterial) -> f32 {
+    if v.shader is .Some(s) { return s.displacement_bound }
+    0.0
+}
+fn Model.displacement(m: Model, mats: Materials) -> f32 {
+    let bound = 0.0f32
+    for mesh in m.meshes {
+        if (try mats.get_view(mesh.material)) is .Ok(mat) { bound = std.num.max(bound,mat.values.displacement()) }
+    }
+    bound
+}
+pub fn Model.deforms(m: Model) -> bool { m.joints > 0 || m.weights > 0 }
+@derive(Copy)
+pub struct CasterShading { reads_time: bool = false, reads_sun: bool = false, parameters: u64 = 0 }
+// Local shadows ignore the authored directional-shadow switch. Only
+// displacement and masked coverage can change their caster geometry.
+pub fn Model.caster_shading(m: Model, p: WorldPlacement, mask: Option<u32>, materials: Materials,
+    shaders: Shaders, resources: ShaderResources) -> Option<CasterShading> fails { SceneError } {
+    let flags = CasterShading {}
+    let found = false
+    if !p.casts_shadows { return .None }
+    for mesh in m.meshes {
+        if mesh.ranges.sections == 0 { continue }
+        let mat = materials.get_view(mesh.material)?
+        let v = mat.values
+        if p.blends(v) { continue }
+        if mask is .Some(bits) && (v.visibility_group & bits) != v.visibility_group { continue }
+        let .Some(s) = v.shader else { continue }
+        let masked = v.alpha is .Mask {..}
+        if s.displacement_bound == 0.0 && !masked { continue }
+        let shader = shaders.get_view(s.shader)?
+        found = true
+        flags.reads_time = flags.reads_time || shader.validated.reads_time || (masked && mat.coverage_moves)
+        flags.reads_sun = flags.reads_sun || (masked && shader.validated.reads_sun)
+        flags.parameters = std.num.max(flags.parameters,std.num.max(mat.revision,shader.input_revision))
+        for id in shader.current {
+            flags.parameters = std.num.max(flags.parameters,resources.get_view(id)?.revision)
+        }
+    }
+    if found { .Some(flags) } else { .None }
+}
+pub struct Models {
+    gpu: UploadContext
+    priv slots: Slots<Model> = Slots {}
+    geometry: GeometryPool = GeometryPool {}, ray_data: RayData = .Enabled, revision: u64 = 0
+}
+fn Models.resolve(t: Models, id: ModelId) -> u64 fails { SceneError } {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { fail .UnknownModel }
+    i
+}
+pub fn Models.get_view(t: Models, id: ModelId) -> view Model fails { SceneError } {
+    t.slots.values[t.resolve(id)?]
+}
+priv fn Material.mesh_ref(mut m: Material, mesh: LiveMesh, add: bool) needs { sgl.gpu.Driver } {
+    let frames = m.untangented == 0
+    let missing = !mesh.outlined && mesh.indices.len() >= 3
+    if add {
+        m.references += 1
+        if !mesh.tangents { m.untangented += 1 }
+        if missing { m.without_outline += 1 }
+    } else {
+        m.references -= 1
+        if !mesh.tangents { m.untangented -= 1 }
+        if missing { m.without_outline -= 1 }
+    }
+    if frames != (m.untangented == 0) { m.sync_flags() }
+}
+fn Materials.model_refs(mut mats: Materials, model: Model, add: bool) needs { sgl.gpu.Driver } {
+    for mesh in model.meshes {
+        let id = mesh.material
+        if mats.slots.find(id.index,id.generation) is .Some(i) {
+            mats.slots.values[i].mesh_ref(mesh,add)
+        }
+    }
+}
+pub fn Models.add(mut t: Models, mut mats: Materials, move p: PreparedModel) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
+    if p.ray_data != t.ray_data { fail .RayDataMismatch }
+    for m in p.meshes {
+        let v = mats.get_view(m.material)?.values
+        if v.anisotropy_strength > 0.0 && !m.tangents { fail .MissingAnisotropyTangents }
+        if v.outline.is_some() && m.outline.is_empty() && m.indices.len() >= 12 { fail .MissingOutlineGeometry }
+    }
+    let model = t.geometry.place(t.gpu,move p)?
+    mats.model_refs(model,true)
+    let key = t.slots.insert(move model)
+    t.revision += 1
+    ModelId {index:key.index,generation:key.generation}
+}
+fn Models.lod_refs(mut t: Models, mut mats: Materials, material: MaterialId, levels: [MeshLod], add: bool) needs { sgl.gpu.Driver } {
+    let .Some(mi) = mats.slots.find(material.index,material.generation) else { return }
+    for lod in levels {
+        if t.slots.find(lod.model.index,lod.model.generation) is .Some(i) {
+            let mesh = t.slots.values[i].meshes[lod.mesh]
+            mats.slots.values[mi].mesh_ref(mesh,add)
+            if add { t.slots.values[i].references += 1 } else { t.slots.values[i].references -= 1 }
+        }
+    }
+}
+pub fn Models.set_lods(mut t: Models, mut mats: Materials, instances: Instances, id: ModelId, mesh: u64, levels: [MeshLod]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    let owner = t.slots.values[i]
+    if mesh >= owner.meshes.len() { fail .MissingMesh }
+    if owner.deforms() { fail .DeformingModel }
+    if levels.len() > MAX_MESH_LODS.to_u64() { fail .TooManyLods }
+    let material = owner.meshes[mesh].material
+    let mat = mats.get_view(material)?
+    let previous = owner.meshes[mesh].lods.clone()
+    let untangented = 0u64
+    for l in previous {
+        if !t.get_view(l.model)?.meshes[l.mesh].tangents { untangented += 1 }
+    }
+    let requires_tangents = mat.untangented == untangented
+    for l in levels {
+        if !nonnegative([l.max_error]) { fail .InvalidLod }
+        if l.model == id { fail .LodInSameModel }
+        let model = t.get_view(l.model)?
+        if model.deforms() { fail .DeformingModel }
+        if l.mesh >= model.meshes.len() { fail .MissingMesh }
+        let alt = model.meshes[l.mesh]
+        if requires_tangents && !alt.tangents { fail .MissingAnisotropyTangents }
+        if mat.values.outline.is_some() && !alt.outlined && alt.indices.len() >= 3 { fail .MissingOutlineGeometry }
+    }
+    t.slots.values[i].meshes[mesh].lods = levels.to_vec()
+    errdefer t.slots.values[i].meshes[mesh].lods = previous.clone()
+    instances.demand(t,mats,.None)?.check(storage_limit(t.gpu.device))?
+    t.lod_refs(mut mats,material,previous,false)
+    t.lod_refs(mut mats,material,levels,true)
+    t.revision += 1
+}
+pub fn Models.remove(mut t: Models, mut mats: Materials, id: ModelId) needs { sgl.gpu.Driver } fails { SceneError } {
+    if t.get_view(id)?.references > 0 { fail .ModelInUse }
+    let .Some(model) = t.slots.remove(id.index,id.generation) else { fail .UnknownModel }
+    for mesh in model.meshes { t.lod_refs(mut mats,mesh.material,mesh.lods,false) }
+    mats.model_refs(model,false)
+    t.geometry.free(model)
+    t.revision += 1
+}
+pub fn Models.release(mut t: Models, mut mats: Materials) needs { sgl.gpu.Driver } {
+    for i in 0..t.slots.len() {
+        for j in 0..t.slots.values[i].meshes.len() {
+            let material = t.slots.values[i].meshes[j].material
+            let lods = t.slots.values[i].meshes[j].lods.clone()
+            t.lod_refs(mut mats,material,lods,false)
+        }
+        mats.model_refs(t.slots.values[i],false)
+    }
+    t.geometry.release()
+    t = Models {gpu:t.gpu}
+}

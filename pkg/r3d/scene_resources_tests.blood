@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn mock_program(size: u32, buffer: bool) needs { sgl.gpu_mock.Record } {
+    let reply = Vec.new<u8>()
+    for word in [0u32,4,size,16,0] { reply.push_u32_le(word) }
+    if buffer {
+        for word in [1u32,4,4,1,1] { reply.push_u32_le(word) }
+    } else { reply.push_u32_le(0) }
+    reply.push_u32_le(0)
+    sgl.gpu_mock.Record.validation(reply)
+}
+
+test "scene material groups follow the tier and pin texture, target and shader across edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        let gpu = UploadContext {device:1,queue:1}
+        for limit in [16u64,48] {
+            sgl.gpu_mock.Record.reset(65536)
+            sgl.gpu_mock.Record.limit(6,limit)
+            let layouts = BindLayouts.new(1)?
+            errdefer BindLayouts.release(move layouts)
+            let samplers = Samplers.new(1)?
+            errdefer Samplers.release(move samplers)
+            let src = MaterialSources {textures:Textures.new(gpu)?}
+            let resources = ShaderResources {}
+            let textures = Image.Rgba8(image.Image {w:2,h:2,pixels:Vec.filled(16,170u8)})
+            let tex = src.textures.add(gpu,textures)?
+            let map = src.textures.get_view(tex)?.srgb
+            let target = src.targets.add(gpu,RenderTexture.new([32,32]))?
+            mock_program(16,false)
+            let shader = src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,layouts.tier,[])?
+            let a = AssetMaterial.default()
+            a.base_texture = .Some(MaterialTexture.new(0))
+            a.specular_texture = a.base_texture
+            let v = SurfaceMaterial.authored(a)
+            v.emission_render_texture = .Some(target)
+            v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+            v.clearcoat = 0.5
+            let materials = Materials {}
+            let id = materials.add(gpu,layouts,samplers,mut src,a,v,[tex])?
+            let m = materials.get_view(id)?
+            assert sgl.gpu_mock.Record.bound(m.group,GROUP2_BASE_MAP) == map
+            assert (sgl.gpu_mock.Record.bound(m.group,GROUP2_SPECULAR_MAP) != 0) == (limit == 48)
+            assert sgl.gpu_mock.Record.bound(m.group,GROUP2_EMISSION_MAP) == src.targets.get_view(target)?.sampled
+            let current = m.this_frame
+            let previous = m.previous_frame
+            assert (try src.textures.remove(tex)).err() is .Some(.TextureInUse)
+            assert (try src.targets.remove(target)).err() is .Some(.RenderTextureInUse)
+            assert (try src.shaders.remove(shader,mut resources)).err() is .Some(.ShaderInUse)
+            assert (try materials.set_params(id,1,[1u8;4])).err() is .Some(.ShaderParameters {..})
+            materials.set_params(id,1,[1u8;16])?
+            materials.prepare_frame(id)?
+            materials.finish_frame(1)
+            materials.set_params(id,1,[2u8;16])?
+            assert sgl.gpu_mock.Record.word(current,0) == 0x02020202
+            assert sgl.gpu_mock.Record.word(previous,0) == 0x01010101
+            assert materials.counts.coated == 1 && materials.take_edits().contains(id)
+            src.targets.drawn(target)?
+            src.targets.finish_frame()
+            assert src.targets.changed(target)
+            src.targets.finish_frame()
+            assert !src.targets.changed(target)
+            let models = Models {gpu}
+            let instances = Instances {}
+            v.clearcoat = -1.0
+            assert (try materials.set(id,models,mut instances,gpu,layouts,samplers,mut src,a,v,[tex])).err() is .Some(.InvalidMaterialFactors)
+            materials.set(id,models,mut instances,gpu,layouts,samplers,mut src,AssetMaterial.default(),SurfaceMaterial.default(),[])?
+            assert materials.counts.coated == 0
+            assert (try materials.set_params(id,1,[])).err() is .Some(.ShaderParameters {expected:0,given:0})
+            src.textures.remove(tex)?
+            src.targets.remove(target)?
+            src.shaders.remove(shader,mut resources)?
+            materials.release(mut src)
+            src.release(mut resources)
+            resources.release()
+            Samplers.release(move samplers)
+            BindLayouts.release(move layouts)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "scene shader bindings keep submitted vertex resources until the next submission" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let r = ShaderResources {}
+        let a = r.add_buffer(gpu,[5u8;16])?.id
+        let b = r.add_buffer(gpu,[9u8;16])?.id
+        let shaders = Shaders {}
+        mock_program(0,true)
+        let shader = shaders.add(mut r,gpu,WGSL_SHADER_DEFAULT,.Basic,[a])?
+        shaders.prepare_frame(shader,mut r)?
+        shaders.set_inputs(shader,mut r,[b])?
+        assert (try r.remove(a)).err() is .Some(.ShaderResourceInUse)
+        shaders.discard_frame(mut r)
+        assert r.get_view(a)?.pins == 0
+        shaders.set_inputs(shader,mut r,[a])?
+        shaders.prepare_frame(shader,mut r)?
+        shaders.set_inputs(shader,mut r,[b])?
+        assert (try r.remove(a)).err() is .Some(.ShaderResourceInUse)
+        shaders.finish(shader,mut r)?
+        assert (try r.remove(a)).err() is .Some(.ShaderResourceInUse)
+        let buffer = r.get_view(b)?.handle
+        shaders.bind(shader,r,1,[buffer;4])?
+        let group = shaders.get_view(shader)?.group
+        assert sgl.gpu_mock.Record.bound(group,4) == buffer
+        assert sgl.gpu_mock.Record.bound(group,5) == r.get_view(a)?.handle
+        shaders.prepare_frame(shader,mut r)?
+        shaders.finish(shader,mut r)?
+        r.remove(a)?
+        let c = r.add_buffer(gpu,[7u8;16])?.id
+        shaders.set_inputs(shader,mut r,[c])?
+        r.write(1,b,[4u8;16])?
+        r.remove(b)?
+        shaders.bind(shader,r,1,[r.get_view(c)?.handle;4])?
+        assert sgl.gpu_mock.Record.bound(shaders.get_view(shader)?.group,5) == r.get_view(c)?.handle
+        shaders.release(mut r)
+        let field = r.add_texture(gpu,[2,2,1],[8u8;16])?
+        assert (try r.add_fog(FogField.new(field.id))).err() is .Some(.InvalidShaderResource(_))
+        r.write(1,field.id,[77u8;16])?
+        let upload = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel[0] == 77
+        let v = r.add_volume(gpu,[2,2,2],[1u8;32])?
+        let fog = r.add_fog(FogField.new(v.id))?
+        r.upload_fog(gpu)?
+        assert (try r.remove(v.id)).err() is .Some(.ShaderResourceInUse)
+        let fog_layout = sgl.gpu.Driver.layout_ex(1,[0,4,1,0,1,4,18,0,2,4,18,0,3,4,18,0,4,4,18,0,5,4,18,0])
+        let fog_uniform = sgl.gpu.Driver.buffer(1,800,72)
+        r.bind_fog(1,fog_layout,fog_uniform)?
+        assert sgl.gpu_mock.Record.bound(r.fog_group,5) == r.get_view(v.id)?.handle
+        r.remove_fog(fog)?
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER,fog_uniform)
+        sgl.gpu.Driver.release(sgl.gpu.LAYOUT,fog_layout)
+        r.remove(v.id)?
+        r.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene validated effects, sky, glow and environment lifetimes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let r = ShaderResources {}
+        let sky = SkyLayers {}
+        let hdr = HdrEffects {}
+        let shaders = Shaders {}
+        sgl.gpu_mock.Record.validation([14,0,0,0,112,0,0,0,96,0,0,0])
+        assert (try sky.add(mut r,gpu,"invalid")).err() is .Some(.Shader(.ParamsTooLarge {..}))
+        mock_program(16,false)
+        let layer = sky.add(mut r,gpu,SKY_LAYER_IDENTITY)?
+        assert (try sky.set_params(layer,1,[1u8;4])).err() is .Some(.SkyLayerParameters {..})
+        let effect = hdr.add(mut r,gpu,HDR_EFFECT_IDENTITY,[])?
+        hdr.set_params(effect,1,[3u8;16])?
+        assert sgl.gpu_mock.Record.word(hdr.get_view(effect)?.params,0) == 0x03030303
+        let glow = shaders.add_glow(mut r,gpu,"glow",.Basic,[])?
+        shaders.hold_glow(GlowShader {shader:glow,parameters:Vec.filled(16,0u8)})?
+        assert (try shaders.remove_glow(glow,mut r)).err() is .Some(.GlowShaderInUse)
+        shaders.retire_glow(glow)?
+        shaders.remove_glow(glow,mut r)?
+        let maps = Environments.new(gpu)?
+        let cube = maps.add_cube(gpu,2,[0u8;192])?
+        assert maps.get_view(cube)?.prefilter_dirty
+        maps.set_sh(cube,[[0.0;3];9])?
+        maps.set_prefilter(cube,gpu,PmremAtlas {width:1,height:1,rgba16:Vec.filled(8,0u8)})?
+        assert !maps.get_view(cube)?.sh_dirty && !maps.get_view(cube)?.prefilter_dirty
+        let filtered = maps.get_view(cube)?.pmrem
+        assert (try maps.set_prefilter(cube,gpu,PmremAtlas {width:1,height:1,rgba16:[]})).err() is .Some(.InvalidEnvironmentMap)
+        assert maps.get_view(cube)?.pmrem == filtered
+        maps.remove(cube)?
+        assert maps.frame(.Some(cube)).pmrem != 0
+        let map = EnvironmentMap {panorama:image.Image {w:1,h:1,pixels:Vec.filled(4,255u8)},filtered:PmremAtlas {width:1,height:1,rgba16:Vec.filled(8,0u8)}}
+        let env = maps.add(gpu,map)?
+        assert maps.get_view(env)?.pmrem != 0
+        maps.release()
+        sky.release(mut r)
+        hdr.release(mut r)
+        shaders.release(mut r)
+        r.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene BC7 KTX2 upload requires device support and preserves block mip data" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(8192)
+        let gpu = UploadContext {device:1,queue:1}
+        let textures = Textures.new(gpu)?
+        let image = Image.Compressed(CompressedImage.from_ktx2(bc7())?)
+        assert (try textures.add(gpu,image)).err() is .Some(.CompressionUnsupported)
+        sgl.gpu_mock.Record.limit(10,1)
+        let id = textures.add(gpu,image)?
+        let v = textures.get_view(id)?
+        assert sgl.gpu_mock.Record.format(v.srgb) == 25 && sgl.gpu_mock.Record.format(v.linear) == 24
+        let upload = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.mip == 1 && upload.pixel[0] == 7 && upload.pitch == 16
+        textures.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene partial material and program failures roll back handles and resource references" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(8192)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let mats = Materials {}
+        let resources = ShaderResources {}
+        let field = resources.add_buffer(gpu,[0u8;16])?
+        mock_program(0,true)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert (try src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,.Basic,[field.id])).err() is .Some(.GpuAllocation)
+        resources.remove(field.id)?
+        // MaterialUniform fits. MaterialBindings does not. The first
+        // allocation has to be released even though there is no live ID.
+        sgl.gpu_mock.Record.limit(1,512)
+        let before = sgl.gpu_mock.Record.released()
+        assert (try mats.add(gpu,layouts,common,mut src,AssetMaterial.default(),SurfaceMaterial.default(),[])).err() is .Some(.DeviceLimit)
+        assert sgl.gpu_mock.Record.released() > before
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "render texture replacement swaps every live emission group or keeps the original picture" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let target = src.targets.add(gpu,RenderTexture.new([16,16]))?
+        assert src.targets.changed(target)
+        let original = src.targets.get_view(target)?.sampled
+        let a = AssetMaterial.default()
+        let emission = MaterialTexture.new(0)
+        emission.transform.offset[0] = 0.25
+        emission.uv_set = .Uv1
+        emission.sampler.mag_filter = .Nearest
+        a.emissive_texture = .Some(emission)
+        let v = SurfaceMaterial.authored(a)
+        v.emission_render_texture = .Some(target)
+        let first = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        let second = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        let m = mats.get_view(first)?
+        assert sgl.gpu_mock.Record.word(m.bindings,22) == 0.25f32.to_bits()
+        assert (sgl.gpu_mock.Record.word(m.uniform,38) & 4) != 0
+        assert ((sgl.gpu_mock.Record.word(m.uniform,56) >> 16) & MAG_LINEAR) == 0
+        src.targets.finish_frame()
+        src.targets.finish_frame()
+        let resized = RenderTexture.new([32,24])
+        // Fail the second group, after the texture, view and first group.
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try src.targets.replace(target,gpu,resized,mut mats)).err() is .Some(.GpuAllocation)
+        assert !src.targets.changed(target) && src.targets.get_view(target)?.sampled == original
+        for id in [first,second] { assert sgl.gpu_mock.Record.bound(mats.get_view(id)?.group,GROUP2_EMISSION_MAP) == original }
+        src.targets.replace(target,gpu,resized,mut mats)?
+        let updated = src.targets.get_view(target)?
+        assert updated.size == [32,24] && updated.sampled != original && updated.pending
+        for id in [first,second] { assert sgl.gpu_mock.Record.bound(mats.get_view(id)?.group,GROUP2_EMISSION_MAP) == updated.sampled }
+        mats.remove(first,mut src)?
+        assert (try src.targets.remove(target)).err() is .Some(.RenderTextureInUse)
+        mats.remove(second,mut src)?
+        src.targets.remove(target)?
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "detaching the last submitted shader user unpins history and new users do not inherit it" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let x = resources.add_buffer(gpu,[1u8;16])?.id
+        let y = resources.add_buffer(gpu,[2u8;16])?.id
+        mock_program(0,true)
+        let shader = src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,layouts.tier,[x])?
+        let mats = Materials {}
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.default()
+        v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        let mat_a = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        src.shaders.prepare_frame_for(shader,mat_a,mut resources)?
+        src.shaders.finish(shader,mut resources)?
+        let mat_b = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        // Before switching or detaching A, B is a fresh user and binds current as previous.
+        let y_handle = resources.get_view(y)?.handle
+        let x_handle = resources.get_view(x)?.handle
+        src.shaders.set_inputs(shader,mut resources,[y])?
+        let gb_live = src.shaders.bind_for(shader,mat_b,resources,1,[y_handle;4])?
+        assert sgl.gpu_mock.Record.bound(gb_live,4) == y_handle
+        assert sgl.gpu_mock.Record.bound(gb_live,5) == y_handle
+        let ga_live = src.shaders.bind_for(shader,mat_a,resources,1,[y_handle;4])?
+        assert sgl.gpu_mock.Record.bound(ga_live,5) == x_handle
+        // Detaching A releases the pinned history so X can be removed immediately.
+        mats.remove_with_resources(mat_a,mut src,mut resources)?
+        resources.remove(x)?
+        let gb_after = src.shaders.bind_for(shader,mat_b,resources,1,[y_handle;4])?
+        assert sgl.gpu_mock.Record.bound(gb_after,4) == y_handle
+        assert sgl.gpu_mock.Record.bound(gb_after,5) == y_handle
+        mats.remove_with_resources(mat_b,mut src,mut resources)?
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "replacing a static material base texture records surface or structural GI edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let img1 = Image.Rgba8(image.Image {w:1,h:1,pixels:[255,0,0,255]})
+        let img2 = Image.Rgba8(image.Image {w:1,h:1,pixels:[0,255,0,255]})
+        let t1 = src.textures.add(gpu,img1)?
+        let t2 = src.textures.add(gpu,img2)?
+        let mats = Materials {}
+        let a = AssetMaterial.default()
+        a.base_texture = .Some(MaterialTexture.new(0))
+        let v = SurfaceMaterial.authored(a)
+        let mat = mats.add(gpu,layouts,common,mut src,a,v,[t1])?
+        let models = Models {gpu}
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(triangle_mesh(mat))
+        let model = models.add(mut mats,PreparedModel.new(move meshes)?)?
+        let instances = Instances {}
+        let inst = instances.add(mut models,mats,InstanceState.new(model),.Static)?
+        let rev0 = instances.gi_edits.revision
+        // Replace base texture on opaque material with identical scalar SurfaceMaterial -> surface GI edit.
+        mats.set(mat,models,mut instances,gpu,layouts,common,mut src,a,v,[t2])?
+        let .Some(edits1) = instances.gi_edits.since(rev0) else { assert false; return }
+        assert !edits1.is_empty() && !edits1[0].structural
+        // Make it alpha-masked, then replace base texture -> structural GI edit.
+        v.alpha = .Mask {cutoff:0.5}
+        v.ray_alpha_cutoff = .Some(0.5)
+        mats.set(mat,models,mut instances,gpu,layouts,common,mut src,a,v,[t2])?
+        let rev1 = instances.gi_edits.revision
+        mats.set(mat,models,mut instances,gpu,layouts,common,mut src,a,v,[t1])?
+        let .Some(edits2) = instances.gi_edits.since(rev1) else { assert false; return }
+        assert !edits2.is_empty() && edits2[0].structural
+        instances.remove(inst,mut models)?
+        models.remove(mut mats,model)?
+        instances.release(mut models)
+        models.release(mut mats)
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+pub struct ShaderBufferId { id: ShaderResourceId }
+@derive(Copy, Eq)
+pub struct ShaderTextureId { id: ShaderResourceId }
+@derive(Copy, Eq)
+pub struct ShaderTexture3dId { id: ShaderResourceId }
+@derive(Copy, Eq)
+pub struct FogVolumeId { priv index: u32, priv generation: u64 }
+
+pub struct ShaderField {
+    kind: ShaderInputKind, handle: u64 = 0, texture: u64 = 0, size: [u32;3] = [0;3]
+    references: u64 = 0, priv pins: u64 = 0, revision: u64 = 0, priv owned: Handles = Handles {}
+}
+pub struct ShaderResources {
+    priv fields: Slots<ShaderField> = Slots {}
+    priv fog: Slots<FogField> = Slots {}
+    volumes: Mirror = Mirror {}, fog_group: u64 = 0
+}
+fn ShaderResources.resolve(r: ShaderResources, id: ShaderResourceId) -> u64 fails { SceneError } {
+    let .Some(i) = r.fields.find(id.index,id.generation) else { fail .UnknownShaderResource }
+    i
+}
+pub fn ShaderResources.get_view(r: ShaderResources, id: ShaderResourceId) -> view ShaderField fails { SceneError } {
+    r.fields.values[r.resolve(id)?]
+}
+fn ShaderResources.register(mut r: ShaderResources, move field: ShaderField) -> ShaderResourceId {
+    let k = r.fields.insert(move field)
+    ShaderResourceId {index:k.index,generation:k.generation}
+}
+pub fn ShaderResources.add_buffer(mut r: ShaderResources, gpu: UploadContext, bytes: [u8]) -> ShaderBufferId needs { sgl.gpu.Driver } fails { SceneError } {
+    if bytes.len() == 0 || bytes.len()%16 != 0 { fail .InvalidShaderResource("expected vec4 storage") }
+    let size = checked_count(bytes.len(),1,storage_limit(gpu.device))?
+    let f = ShaderField {kind:.Buffer,size:[size,1,1]}
+    f.handle = f.owned.buffer(gpu,bytes,128)?
+    ShaderBufferId {id:r.register(move f)}
+}
+fn ShaderResources.add_image(mut r: ShaderResources, gpu: UploadContext, size: [u32;3], volume: bool,
+    pixels: [u8]) -> ShaderResourceId needs { sgl.gpu.Driver } fails { SceneError } {
+    let w = size[0]
+    let h = size[1]
+    let d = size[2]
+    let limit = sgl.gpu.Driver.limit(gpu.device,if volume {13} else {0})
+    if w.to_u64() > limit || h.to_u64() > limit || d.to_u64() > (if volume {limit} else {sgl.gpu.Driver.limit(gpu.device,14)}) { fail .DeviceLimit }
+    if w == 0 || h == 0 || d == 0 || w.to_u64()*h.to_u64()*d.to_u64()*4 != pixels.len() {
+        fail .InvalidShaderResource("expected a nonempty RGBA8 image")
+    }
+    let kind: ShaderInputKind = if volume { .Texture3D } else if d > 1 { .Texture2DArray } else { .Texture2D }
+    let f = ShaderField {kind,size}
+    errdefer f.owned.release()
+    f.texture = if volume { f.owned.keep(sgl.gpu.TEXTURE,sgl.gpu.Driver.texture_3d(gpu.device,w,h,d,1,1,6))? }
+        else { f.owned.image(gpu,w,h,d,1,1,6)? }
+    sgl.gpu.Driver.write_texture_3d(gpu.queue,f.texture,0,0,0,0,w,h,d,w*4,h,pixels)
+    f.handle = f.owned.sampled(f.texture,if volume {5} else if d > 1 {2} else {1},if volume {1} else {d},1,0)?
+    r.register(move f)
+}
+pub fn ShaderResources.add_texture(mut r: ShaderResources, gpu: UploadContext, size: [u32;3], pixels: [u8]) -> ShaderTextureId needs { sgl.gpu.Driver } fails { SceneError } {
+    ShaderTextureId {id:r.add_image(gpu,size,false,pixels)?}
+}
+pub fn ShaderResources.add_volume(mut r: ShaderResources, gpu: UploadContext, size: [u32;3], pixels: [u8]) -> ShaderTexture3dId needs { sgl.gpu.Driver } fails { SceneError } {
+    ShaderTexture3dId {id:r.add_image(gpu,size,true,pixels)?}
+}
+pub fn ShaderResources.write(mut r: ShaderResources, queue: u64, id: ShaderResourceId, bytes: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = r.resolve(id)?
+    let f = r.fields.values[i]
+    let s = f.size
+    if f.kind == .Buffer {
+        if bytes.len() != s[0].to_u64() { fail .InvalidShaderResource("buffer size changed") }
+        sgl.gpu.Driver.write(queue,f.handle,bytes)
+    } else {
+        if bytes.len() != s[0].to_u64()*s[1].to_u64()*s[2].to_u64()*4 { fail .InvalidShaderResource("texture size changed") }
+        sgl.gpu.Driver.write_texture_3d(queue,f.texture,0,0,0,0,s[0],s[1],s[2],s[0]*4,s[1],bytes)
+    }
+    // All snapshots of the old contents became unreadable together.
+    r.fields.values[i].pins = 0
+    r.fields.values[i].revision = std.sync.next_unique_id()
+}
+@derive(Copy)
+struct InputSnapshot { id: ShaderResourceId, revision: u64 }
+fn ShaderResources.pin(mut r: ShaderResources, id: ShaderResourceId) -> InputSnapshot fails { SceneError } {
+    let i = r.resolve(id)?
+    r.fields.values[i].pins += 1
+    InputSnapshot {id,revision:r.fields.values[i].revision}
+}
+fn ShaderResources.readable(r: ShaderResources, s: InputSnapshot) -> bool {
+    let .Some(i) = r.fields.find(s.id.index,s.id.generation) else { return false }
+    r.fields.values[i].revision == s.revision
+}
+fn ShaderResources.unpin(mut r: ShaderResources, s: InputSnapshot) {
+    if r.fields.find(s.id.index,s.id.generation) is .Some(i) && r.fields.values[i].revision == s.revision {
+        r.fields.values[i].pins -= 1
+    }
+}
+fn ShaderResources.reference(mut r: ShaderResources, id: ShaderResourceId, add: bool) {
+    if r.fields.find(id.index,id.generation) is .Some(i) {
+        if add { r.fields.values[i].references += 1 } else { r.fields.values[i].references -= 1 }
+    }
+}
+pub fn ShaderResources.remove(mut r: ShaderResources, id: ShaderResourceId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = r.resolve(id)?
+    if r.fields.values[i].references > 0 || r.fields.values[i].pins > 0 { fail .ShaderResourceInUse }
+    r.fields.values[i].owned.release()
+    let _ = r.fields.remove(id.index,id.generation)
+}
+pub fn ShaderResources.add_fog(mut r: ShaderResources, move fog: FogField) -> FogVolumeId fails { SceneError } {
+    if r.fog.len() >= MAX_FIELDS.to_u64() { fail .DeviceLimit }
+    let v = fog.volume
+    if !v.center.is_finite() || !v.rotation.is_finite() || !(v.rotation.length_sq() > 0.0) ||
+        !v.size.is_finite() || v.size.x <= 0.0 || v.size.y <= 0.0 || v.size.z <= 0.0 ||
+        !nonnegative([v.density,v.edge_fade]) || !nonnegative(v.albedo) || !nonnegative(fog.emission) { fail .InvalidFogVolume }
+    if r.get_view(fog.texture)?.kind != .Texture3D { fail .InvalidShaderResource("fog requires a volume texture") }
+    r.reference(fog.texture,true)
+    let k = r.fog.insert(move fog)
+    FogVolumeId {index:k.index,generation:k.generation}
+}
+pub fn ShaderResources.remove_fog(mut r: ShaderResources, id: FogVolumeId) needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Some(f) = r.fog.remove(id.index,id.generation) else { fail .UnknownFogVolume }
+    r.clear_fog_group()
+    r.reference(f.texture,false)
+}
+pub fn ShaderResources.upload_fog(mut r: ShaderResources, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let bytes = Vec.new<u8>()
+    for f in r.fog.values {
+        let v = f.volume
+        let inv = v.rotation.normalize_or_identity().conjugate()
+        let local = math.Mat4.from_rotation_translation(inv,inv.mul_vec3(v.center.scale(-1.0)))
+        let half = v.size.scale(0.5)
+        let record = FogVolumeRecord {local_from_world:matrix_columns(local),half_size:array3(half),density:v.density,
+            albedo:v.albedo,edge_fade:v.edge_fade,center:array3(v.center),radius_squared:half.length_sq()}
+        record.write_bytes(mut bytes)
+    }
+    r.volumes.trim(bytes.len())
+    r.volumes.write(0,bytes)
+    r.volumes.upload(gpu,128,FogVolumeRecord.BYTE_SIZE)?
+}
+pub fn ShaderResources.fog_fields(r: ShaderResources) -> [FogField] { r.fog.values.view_of() }
+fn ShaderResources.clear_fog_group(mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    if r.fog_group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,r.fog_group); r.fog_group = 0 }
+}
+// Binding zero is the view's froxel bounds and volume uniform. Unused
+// texture slots repeat the first field, as in the fog injection stage.
+pub fn ShaderResources.bind_fog(mut r: ShaderResources, device: u64, layout: u64, uniform: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if r.fog.len() == 0 { r.clear_fog_group(); return }
+    let entries = Vec.new<u64>()
+    group_entry(mut entries,0,1,uniform)
+    for i in 0..MAX_FIELDS.to_u64() {
+        let field = r.fog.values[if i < r.fog.len() {i} else {0}]
+        group_entry(mut entries,i.to_u32()+1,3,r.get_view(field.texture)?.handle)
+    }
+    let group = sgl.gpu.Driver.group_ex(device,layout,entries)
+    if group == 0 { fail .GpuAllocation }
+    r.clear_fog_group()
+    r.fog_group = group
+}
+pub fn ShaderResources.release(mut r: ShaderResources) needs { sgl.gpu.Driver } {
+    r.clear_fog_group()
+    for i in 0..r.fields.len() { r.fields.values[i].owned.release() }
+    r.volumes.release()
+    r = ShaderResources {}
+}

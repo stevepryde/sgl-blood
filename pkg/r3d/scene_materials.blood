@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub struct FeatureCounts {
+    transmissive: i64 = 0, coated: i64 = 0, outlined: i64 = 0, moving: i64 = 0
+    receivers: i64 = 0, films: i64 = 0, toon: i64 = 0, sheens: i64 = 0, anisotropic: i64 = 0
+    diffuse_transmission: i64 = 0, occlusion_specular: i64 = 0
+}
+pub struct Materials {
+    priv slots: Slots<Material> = Slots {}
+    counts: FeatureCounts = FeatureCounts {}
+    revision: u64 = 0, priv draw_revision: u64 = 0, edited: Set<MaterialId> = Set.new<MaterialId>()
+}
+fn Material.account(m: Material, mut src: MaterialSources, mut c: FeatureCounts, by: i64) {
+    let v = m.values
+    if v.transmissive() { c.transmissive += by }
+    if m.coated { c.coated += by }
+    if v.outline.is_some() { c.outlined += by }
+    if m.moving && !v.blended() { c.moving += by }
+    if v.receives_screen_space_reflections() { c.receivers += by }
+    if v.iridescence > 0.0 { c.films += by }
+    if v.toon.is_some() { c.toon += by }
+    if v.sheen_color != [0.0;3] { c.sheens += by }
+    if v.anisotropy_strength > 0.0 || v.environment_scale != 1.0 { c.anisotropic += by }
+    if v.diffuse_transmission > 0.0 { c.diffuse_transmission += by }
+    if m.extra_maps { c.occlusion_specular += by }
+    for id in m.textures {
+        if src.textures.slots.find(id.index,id.generation) is .Some(i) {
+            if by > 0 { src.textures.slots.values[i].references += 1 } else { src.textures.slots.values[i].references -= 1 }
+        }
+    }
+    if v.shader is .Some(s) && src.shaders.surfaces.find(s.shader.index,s.shader.generation) is .Some(i) {
+        if by > 0 { src.shaders.surfaces.values[i].references += 1 } else { src.shaders.surfaces.values[i].references -= 1 }
+    }
+    if v.emission_render_texture is .Some(id) && src.targets.slots.find(id.index,id.generation) is .Some(i) {
+        if by > 0 { src.targets.slots.values[i].references += 1 } else { src.targets.slots.values[i].references -= 1 }
+    }
+}
+fn Materials.resolve(t: Materials, id: MaterialId) -> u64 fails { SceneError } {
+    let .Some(i) = t.slots.find(id.index,id.generation) else { fail .UnknownMaterial }
+    i
+}
+pub fn Materials.get_view(t: Materials, id: MaterialId) -> view Material fails { SceneError } {
+    t.slots.values[t.resolve(id)?]
+}
+fn Materials.mark(mut t: Materials, id: MaterialId) {
+    t.revision = std.sync.next_unique_id()
+    if t.slots.find(id.index,id.generation) is .Some(i) { t.slots.values[i].revision = t.revision }
+    let _ = t.edited.insert(id)
+}
+pub fn Materials.add(mut t: Materials, gpu: UploadContext, layouts: BindLayouts, common: Samplers,
+    mut src: MaterialSources, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) -> MaterialId needs { sgl.gpu.Driver } fails { SceneError } {
+    let m = Material.build(gpu,layouts,common,src,authored,values,images)?
+    m.account(mut src,mut t.counts,1)
+    let k = t.slots.insert(move m)
+    let id = MaterialId {index:k.index,generation:k.generation}
+    t.draw_revision += 1
+    t.mark(id)
+    id
+}
+fn Materials.fit_edit(mut t: Materials, i: u64, values: SurfaceMaterial, models: Models, instances: Instances)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    let before = std.mem.replace(mut t.slots.values[i].values,values.clone())
+    defer t.slots.values[i].values = move before
+    instances.demand(models,t,.None)?.check(storage_limit(models.gpu.device))?
+}
+pub fn Materials.set(mut t: Materials, id: MaterialId, models: Models, mut instances: Instances, gpu: UploadContext, layouts: BindLayouts, common: Samplers,
+    mut src: MaterialSources, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    let before = t.slots.values[i].values.clone()
+    if before.blended() != values.blended() || (before.alpha is .Opaque) != (values.alpha is .Opaque) {
+        t.fit_edit(i,values,models,instances)?
+    }
+    let old = t.slots.values[i]
+    if old.untangented > 0 && values.anisotropy_strength > 0.0 { fail .MissingAnisotropyTangents }
+    if old.without_outline > 0 && values.outline.is_some() { fail .MissingOutlineGeometry }
+    let m = Material.build(gpu,layouts,common,src,authored,values,images)?
+    let map_edit: MapEdit = if old.base_texture != m.base_texture || std.bytes.cmp(old.base_uv_state,m.base_uv_state) != .Equal { .Coverage }
+        else if old.textures != m.textures || std.bytes.cmp(old.uniform_bytes,m.uniform_bytes) != .Equal ||
+            std.bytes.cmp(old.bindings_bytes,m.bindings_bytes) != .Equal ||
+            old.values.emission_render_texture != values.emission_render_texture { .Surface }
+        else { .None }
+    m.references = old.references
+    m.without_outline = old.without_outline
+    m.untangented = old.untangented
+    if m.untangented > 0 { m.sync_flags() }
+    if old.values.shader is .Some(a) && values.shader is .Some(b) && a.shader == b.shader {
+        m.params = old.params.clone()
+        m.submitted = old.submitted
+        m.frame = old.frame.clone()
+        m.committed = old.committed.clone()
+        if !m.params.is_empty() {
+            sgl.gpu.Driver.write(gpu.queue,m.this_frame,m.params)
+            if m.committed is .Some(previous) { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,previous) }
+            else { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,m.params) }
+        }
+    }
+    old.account(mut src,mut t.counts,-1)
+    t.slots.values[i].owned.release()
+    m.account(mut src,mut t.counts,1)
+    t.slots.values[i] = move m
+    instances.material_edit(models,t,id,before,values,map_edit)
+    t.draw_revision += 1
+    t.mark(id)
+}
+pub fn Materials.set_params(mut t: Materials, id: MaterialId, queue: u64, data: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    let m = t.slots.values[i]
+    if m.params.is_empty() || data.len() != m.params.len() {
+        fail .ShaderParameters {expected:m.params.len().to_u32(),given:std.num.min(data.len(),std.u32.MAX.to_u64()).to_u32()}
+    }
+    if std.bytes.cmp(data,m.params) == .Equal { return }
+    sgl.gpu.Driver.write(queue,m.this_frame,data)
+    if !m.submitted { sgl.gpu.Driver.write(queue,m.previous_frame,data) }
+    t.slots.values[i].params = data.to_vec()
+    t.mark(id)
+}
+pub fn Materials.take_edits(mut t: Materials) -> Set<MaterialId> {
+    std.mem.replace(mut t.edited,Set.new<MaterialId>())
+}
+pub fn Materials.discard_frame(mut t: Materials) {
+    for i in 0..t.slots.len() { t.slots.values[i].frame = .None }
+}
+pub fn Materials.prepare_frame(mut t: Materials, id: MaterialId) fails { SceneError } {
+    let i = t.resolve(id)?
+    t.slots.values[i].frame = .Some(t.slots.values[i].params.clone())
+}
+pub fn Materials.finish_frame(mut t: Materials, queue: u64) needs { sgl.gpu.Driver } {
+    for i in 0..t.slots.len() {
+        if t.slots.values[i].frame.take() is .Some(data) {
+            if !data.is_empty() { sgl.gpu.Driver.write(queue,t.slots.values[i].previous_frame,data) }
+            t.slots.values[i].submitted = true
+            t.slots.values[i].committed = .Some(data.clone())
+        }
+    }
+}
+pub fn Materials.set_with_resources(mut t: Materials, id: MaterialId, models: Models, mut instances: Instances, gpu: UploadContext, layouts: BindLayouts, common: Samplers,
+    mut src: MaterialSources, mut resources: ShaderResources, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let old_shader = t.get_view(id)?.values.shader
+    t.set(id,models,mut instances,gpu,layouts,common,mut src,authored,values,images)?
+    if old_shader is .Some(a) && !(values.shader is .Some(b) && a.shader == b.shader) {
+        src.shaders.detach(a.shader,id,mut resources)
+    }
+}
+pub fn Materials.remove_with_resources(mut t: Materials, id: MaterialId, mut src: MaterialSources, mut resources: ShaderResources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let old_shader = t.get_view(id)?.values.shader
+    t.remove(id,mut src)?
+    if old_shader is .Some(a) { src.shaders.detach(a.shader,id,mut resources) }
+}
+pub fn Materials.remove(mut t: Materials, id: MaterialId, mut src: MaterialSources) needs { sgl.gpu.Driver } fails { SceneError } {
+    let i = t.resolve(id)?
+    if t.slots.values[i].references > 0 { fail .MaterialInUse }
+    t.slots.values[i].account(mut src,mut t.counts,-1)
+    t.slots.values[i].owned.release()
+    let _ = t.slots.remove(id.index,id.generation)
+    t.draw_revision += 1
+    t.mark(id)
+}
+pub fn Materials.release(mut t: Materials, mut src: MaterialSources) needs { sgl.gpu.Driver } {
+    for i in 0..t.slots.len() {
+        t.slots.values[i].account(mut src,mut t.counts,-1)
+        t.slots.values[i].owned.release()
+    }
+    t = Materials {}
+}

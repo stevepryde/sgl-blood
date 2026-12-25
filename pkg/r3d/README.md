@@ -316,6 +316,86 @@ accepts up to eight colors, optional resolves, independent depth and
 stencil operations, and timestamps. A depth-only pass has empty color
 slices. Supply 0.0 for reverse-Z depth clear.
 
+## Retained scene registries (Layer 3a)
+
+Use one set of registries per scene. Each ID includes a generation issued
+by the Blood runtime. Removing a resource frees its index for reuse. A
+stale ID or an ID from another registry cannot resolve to the replacement.
+Registry operations report `SceneError`.
+
+### Preparing geometry
+
+`PreparedModel` needs no driver. Build it on a worker from a vector of
+`ModelMesh` values with live material IDs, then transfer ownership to the
+render thread. Create the model registry with the same upload context as
+the materials so placement can check the device limits before allocating.
+
+```blood
+let models = Models {gpu}
+let prepared = PreparedModel.with_options(move meshes,PreparedModelOptions {outlines:true})?
+let model = models.add(mut materials,move prepared)?
+let instance = instances.add(mut models,materials,InstanceState.new(model),.Moving)?
+```
+
+`PreparedModel.new` uses default options. Enable `outlines` before
+uploading meshes that may draw ink, including their LOD alternatives.
+`with_shader_data` takes meshes, one vector per mesh and options. Each
+vector is empty or contains one four-float row per vertex. The model and
+registry must have the same `ray_data` setting. The ray layer supplies BVHs
+and material addresses separately.
+
+`Models.set_lods` takes up to eight alternatives from other rigid models.
+The base mesh supplies their material. A live instance or LOD reference
+pins a model, and models pin their materials. Deforming instances must
+move. `Instances.set_deformation` accepts joint matrices and morph weights.
+`WorldPlacement.world` supplies absolute f64 translation. Its pose supplies
+the rotation and scale. Use `WorldPlacement.local` for a matrix already
+relative to the render origin. `Instances.move_origin` takes a delta and
+rebases both current and submitted poses.
+
+### Uploads and frames
+
+- Pass the device and queue as `UploadContext`. Create `Textures.new(gpu)`
+  inside `MaterialSources`. Add images in asset order and give `Materials.add`
+  their IDs alongside the authored maps and `SurfaceMaterial` values.
+  For KTX2 use `Image.Compressed(CompressedImage.from_ktx2(bytes)?)`.
+  BC7 uses two views. ETC2 and ASTC colour sampling uses the decoded
+  companion when the driver only exposes a linear compressed format.
+- `MaterialSources` also owns `RenderTextures` and `Shaders`. Register
+  buffers and textures with `ShaderResources` and pass the returned
+  handles’ `.id` values in shader input order. Material, glow, sky and HDR
+  registration use the Layer 2b validators. Read parameter sizes and field
+  offsets from `get_view(id)?.validated.layout`.
+- `Instances.prepare_frame(mut models,materials,gpu)` uploads dirty geometry,
+  object and shader records, draw candidates, sets, chains and skinning
+  dispatches. Scene source offsets are in u32 words. The separate shadow
+  position and index ranges are in elements. Run the deform stage before
+  drawing. Bind the current buffers with `Objects.bind` or pass
+  `Objects.buffers` to `Shaders.bind` for custom inputs.
+- Call `Materials.prepare_frame` for each drawn material and
+  `Shaders.prepare_frame(id,mut resources)` for each drawn surface shader.
+  After submission,
+  call `Instances.finish_frame()`, `Materials.finish_frame(queue)`,
+  `RenderTextures.finish_frame()` and `Shaders.finish` for submitted material
+  shaders. On a discarded attempt skip those calls, release snapshots with
+  `Materials.discard_frame()` and `Shaders.discard_frame(mut resources)`,
+  then prepare again.
+- `RenderTextures.replace(id,gpu,desc,mut materials)` resizes a target
+  and rebinds its live materials. A failed resize keeps the previous picture.
+- `LookupTables.new(gpu)` uploads the LTC and DFG array. Use
+  `Environments.new(gpu)` for the neutral fallback, panorama and filtered
+  PMREM pairs, or cube faces awaiting filtering. `Selections.live` returns
+  the surviving members in instance index order.
+
+### Ownership
+
+Keep each GPU owner unique. Create shared layouts and samplers before
+materials. Release instances before models, models before materials, and
+materials before their sources. Release HDR effects, sky layers and
+material sources before shader resources. Release environments and lookup
+tables independently. Finish with the shared layouts and samplers.
+`release` takes a mutable registry and also works after a failed upload.
+
 ## Checks
 
 Run from the workspace root.

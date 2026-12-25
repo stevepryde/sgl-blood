@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "scene slots reject stale and foreign generations and reuse the lowest hole" {
+    let a = Slots<u32> {}
+    let b = Slots<u32> {}
+    let keys = Vec.new<SlotKey>()
+    for i in 0..8 { keys.push(a.insert(i.to_u32())) }
+    let other = b.insert(77u32)
+    assert a.get_view(other).is_none()
+    for i in [4u64,1,6,0,2] {
+        let k = keys[i]
+        assert a.remove(k.index,k.generation) == .Some(i.to_u32())
+    }
+    for i in [0u64,1,2,4,6] {
+        let k = a.insert(42u32)
+        assert k.index == i.to_u32() && a.get_view(keys[i]).is_none()
+    }
+    assert a.remove(keys[7].index,keys[7].generation) == .Some(7)
+}
+test "scene origin preserves submeter detail and dirty ranges merge across a bridge" {
+    let o = RenderOrigin {}
+    o.shift([1.0e12,0.0,-1.0e12])?
+    let p = o.relative([1.0e12+0.125,9.0,-1.0e12-0.25],math.Mat4.IDENTITY)?
+    assert p.w_axis == math.Vec4.new(0.125,9.0,-0.25,1.0)
+    assert (try o.shift([std.f64.INFINITY,0.0,0.0])).err() is .Some(.InvalidOrigin)
+    assert o.revision == 1
+    let d = DirtyRanges {}
+    d.mark(16,22)
+    d.mark(0,8)
+    d.mark(27,30)
+    d.mark(8,19)
+    assert d.spans.len() == 2 && d.spans[0] == UploadSpan {start:0,end:22}
+}
+test "scene lookup array uploads three layers and releases its view and texture" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        let gpu = UploadContext {device:1,queue:1}
+        sgl.gpu_mock.Record.reset(8192)
+        let t = LookupTables.new(gpu)?
+        let u = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut u)
+        assert u.depth == 3 && u.rows == 64
+        t.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+priv fn triangle_mesh(material: MaterialId) -> ModelMesh {
+    let vertices = Vec.new<Vertex>()
+    for p in [math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y] {
+        vertices.push(Vertex {position:array3(p),normal:[0.0,0.0,1.0],tangent:[1.0,0.0,0.0,1.0],
+            uv:[p.x,p.y],uv1:[0.0;2],color:[1.0;4]})
+    }
+    ModelMesh {vertices:move vertices,indices:[0,1,2],material,deformation:MeshDeformation.default()}
+}
+priv fn prepare_triangle(material: MaterialId, outline: bool) -> PreparedModel fails { SceneError } {
+    let meshes = Vec.new<ModelMesh>()
+    meshes.push(triangle_mesh(material))
+    PreparedModel.with_options(move meshes,PreparedModelOptions {outlines:outline})?
+}
+test "scene preparation welds split corners by angle and rejects invalid geometry before upload" {
+    let id = MaterialId {index:1,generation:1}
+    let m = triangle_mesh(id)
+    m.vertices.push(m.vertices[0].clone())
+    m.vertices.push(Vertex {position:[0.0,0.0,1.0],..m.vertices[1].clone()})
+    m.indices = [0,1,2,3,4,1]
+    let meshes = Vec.new<ModelMesh>()
+    meshes.push(move m)
+    let p = PreparedModel.with_options(move meshes,PreparedModelOptions {outlines:true})?
+    let mesh = p.meshes[0]
+    assert mesh.outline[0] == mesh.outline[3] && mesh.outline[0] == 0x40000000
+    assert mesh.bounds.max == math.Vec3.ONE && mesh.bounds.radius > 0.86
+    let bad = triangle_mesh(id)
+    bad.indices[2] = 10
+    let invalid = Vec.new<ModelMesh>()
+    invalid.push(move bad)
+    assert (try PreparedModel.new(move invalid)).err() is .Some(.IndexOutOfRange)
+}
+
+test "scene retained geometry drives LOD candidates, submission history, selection and rebasing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let samplers = Samplers.new(1)?
+        errdefer Samplers.release(move samplers)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let a = AssetMaterial.default()
+        let mat = mats.add(gpu,layouts,samplers,mut src,a,SurfaceMaterial.authored(a),[])?
+        let models = Models {gpu}
+        let base = models.add(mut mats,prepare_triangle(mat,true)?)?
+        let alt = models.add(mut mats,prepare_triangle(mat,true)?)?
+        assert (try mats.remove(mat,mut src)).err() is .Some(.MaterialInUse)
+        let instances = Instances {}
+        let lod = MeshLod {model:alt,mesh:0,max_error:-1.0}
+        assert (try models.set_lods(mut mats,instances,base,0,[lod])).err() is .Some(.InvalidLod)
+        lod.max_error = 0.25
+        models.set_lods(mut mats,instances,base,0,[lod])?
+        assert (try models.remove(mut mats,alt)).err() is .Some(.ModelInUse)
+        instances.move_origin([1.0e12,0.0,0.0])?
+        let placement = WorldPlacement {world:[1.0e12+0.125,0.0,0.0],shader_data:[2.0;4]}
+        let id = instances.add_world(mut models,mats,base,.Moving,placement.clone())?
+        let selection = Selections {}
+        let sel = selection.add(instances,[id,id])?
+        assert selection.live(sel,instances)?.len() == 1
+        assert (try models.remove(mut mats,base)).err() is .Some(.ModelInUse)
+        instances.prepare_frame(mut models,mats,gpu)?
+        let buffer = instances.objects.records.buffer
+        let ray_instances = sgl.gpu.Driver.buffer(1,256,128)
+        instances.objects.bind(1,layouts,models.geometry,ray_instances)?
+        assert sgl.gpu_mock.Record.bound(instances.objects.group,GROUP1_OBJECT_SHADER_DATA) == instances.objects.shader_data.buffer
+        let first = models.get_view(base)?.meshes[0].vertices
+        let source = models.geometry.source.mirror.buffer
+        assert sgl.gpu_mock.Record.word(source,first+7) == 1.0f32.to_bits()
+        assert sgl.gpu_mock.Record.word(source,first+12) == 65535
+        assert sgl.gpu_mock.Record.word(models.geometry.indices.mirror.buffer,2) == 2
+        assert sgl.gpu_mock.Record.word(models.geometry.outlines.buffer,0) == 2
+        assert sgl.gpu_mock.Record.word(buffer,12) == 0.125f32.to_bits()
+        assert instances.candidates.levels[0].levels[0].mesh == models.get_view(alt)?.meshes[0].address
+        instances.finish_frame()
+        // A settled record is normally retired by finish. This origin edit
+        // happened after submission, so it still needs a queue write.
+        instances.prepare_frame(mut models,mats,gpu)?
+        instances.move_origin([8.0,0.0,0.0])?
+        instances.finish_frame()
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert sgl.gpu_mock.Record.word(buffer,12) == (-7.875f32).to_bits()
+        assert sgl.gpu_mock.Record.word(buffer,28) == (-7.875f32).to_bits()
+        instances.finish_frame()
+        instances.move_origin([-8.0,0.0,0.0])?
+        placement.world[0] += 2.0
+        placement.shader_data[0] = 5.0
+        instances.set(id,models,mats,placement.clone())?
+        instances.move_origin([1.0,0.0,0.0])?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert sgl.gpu_mock.Record.word(buffer,12) == 1.125f32.to_bits()
+        assert sgl.gpu_mock.Record.word(buffer,28) == (-0.875f32).to_bits()
+        assert sgl.gpu_mock.Record.word(instances.objects.shader_data.buffer,4) == 2.0f32.to_bits()
+        instances.finish_frame()
+        placement.visible = false
+        placement.capture_visible = false
+        instances.set(id,models,mats,move placement)?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.candidates.draws.is_empty()
+        assert sgl.gpu_mock.Record.word(instances.candidates.records.buffer,8) == NO_SET
+        instances.remove(id,mut models)?
+        assert selection.live(sel,instances)?.is_empty()
+        let old = models.get_view(base)?.source
+        models.remove(mut mats,base)?
+        let again = models.add(mut mats,prepare_triangle(mat,false)?)?
+        assert models.get_view(again)?.source == old
+        let stationary = instances.add(mut models,mats,InstanceState.new(again),.Static)?
+        assert !instances.static_edits.entries.is_empty() && instances.gi_edits.revision > 0
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert (sgl.gpu_mock.Record.word(instances.candidates.records.buffer,11) & CANDIDATE_INDEXED_CASTER) == 0
+        let translated = Transform {translation:math.Vec3.X,..Transform.default()}
+        instances.set_transform(stationary,models,mats,translated)?
+        instances.finish_frame()
+        assert !instances.static_edits.entries.is_empty()
+        instances.remove(stationary,mut models)?
+        let far = instances.add_world(mut models,mats,again,.Static,WorldPlacement {world:[3.0e38,0.0,0.0]})?
+        instances.remove(far,mut models)?
+        let origin = instances.origin.world
+        let last = instances.static_edits.entries.len()-1
+        let pending = instances.static_edits.entries[last].bounds
+        assert (try instances.move_origin([-1.0e38,0.0,0.0])).err() is .Some(.InvalidOrigin)
+        assert instances.origin.world == origin && instances.static_edits.entries[last].bounds == pending
+        instances.move_origin([1.0e38,0.0,0.0])?
+        assert instances.static_edits.entries[last].bounds[1].x < 2.1e38
+        instances.prepare_frame(mut models,mats,gpu)?
+        instances.finish_frame()
+        // Only retired GI history remains. It clips to the representable range.
+        instances.move_origin([-2.0e38,0.0,0.0])?
+        assert instances.gi_edits.entries[instances.gi_edits.entries.len()-1].bounds[1].x == std.f32.MAX
+        instances.release(mut models)
+        sgl.gpu.Driver.release(sgl.gpu.BUFFER,ray_instances)
+        models.release(mut mats)
+        mats.remove(mat,mut src)?
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move samplers)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene deformation validates joint and morph data, updates bounds and rotates GPU position slots" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let samplers = Samplers.new(1)?
+        errdefer Samplers.release(move samplers)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let mat = mats.add(gpu,layouts,samplers,mut src,AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let m = triangle_mesh(mat)
+        m.deformation.influences = Vec.filled(3,Influence {joints:[0;4],weights:[0.5,0.5,0.0,0.0]})
+        let delta = MorphDelta {position:[0.0,0.0,1.0],normal:[0.0;3],tangent:[0.0;3]}
+        m.deformation.morph_targets.push(MorphTarget {weight:0,deltas:Vec.filled(3,delta)})
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(move m)
+        let models = Models {gpu}
+        let model = models.add(mut mats,PreparedModel.new(move meshes)?)?
+        let instances = Instances {}
+        assert (try instances.add(mut models,mats,InstanceState.new(model),.Static)).err() is .Some(.DeformingModel)
+        let id = instances.add(mut models,mats,InstanceState.new(model),.Moving)?
+        instances.prepare_frame(mut models,mats,gpu)?
+        let first = instances.get_view(id)?.deformation.positions
+        assert sgl.gpu_mock.Record.word(instances.work.dispatches.buffer,0) == 1
+        instances.finish_frame()
+        let joint = math.Mat4.from_translation(math.Vec3.X)
+        assert (try instances.set_deformation(id,mut models,[],[0.5f32])).err() is .Some(.DeformationMismatch)
+        assert (try instances.set_deformation(id,mut models,[joint],[std.f32.NAN])).err() is .Some(.DeformationMismatch)
+        instances.set_deformation(id,mut models,[joint],[0.5f32])?
+        instances.prepare_frame(mut models,mats,gpu)?
+        let d = instances.get_view(id)?.deformation
+        assert d.bounds[0][1] == math.Vec3.new(2.0,1.0,0.5) && d.positions != first && d.previous == first
+        assert sgl.gpu_mock.Record.word(instances.work.dispatches.buffer,9) == d.positions
+        assert sgl.gpu_mock.Record.word(instances.objects.records.buffer,34) == first
+        let submitted = d.positions
+        instances.set_deformation(id,mut models,[joint],[0.75f32])?
+        instances.finish_frame()
+        instances.prepare_frame(mut models,mats,gpu)?
+        let c = instances.get_view(id)?.deformation
+        assert c.positions != submitted && c.previous == submitted
+        assert sgl.gpu_mock.Record.word(instances.objects.records.buffer,34) == submitted
+        let source = models.geometry.source.mirror.bytes
+        assert std.bytes.load_u32_le(source,(submitted.to_u64()+2)*4) == 0.5f32.to_bits()
+        assert std.bytes.load_u32_le(source,(c.positions.to_u64()+2)*4) == 0.75f32.to_bits()
+        instances.finish_frame()
+        instances.set(id,models,mats,WorldPlacement {visible:false})?
+        instances.prepare_frame(mut models,mats,gpu)?
+        instances.set(id,models,mats,WorldPlacement {})?
+        instances.set_deformation(id,mut models,[joint],[1.0f32])?
+        instances.finish_frame()
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert sgl.gpu_mock.Record.word(instances.objects.records.buffer,34) == sgl.gpu_mock.Record.word(instances.objects.records.buffer,33)
+        instances.finish_frame()
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.work.count == 0
+        instances.release(mut models)
+        models.release(mut mats)
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move samplers)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "empty scene mirrors hold a complete shader element and failed growth leaves usable ranges" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let models = Models {gpu}
+        let instances = Instances {}
+        let mat = mats.add(gpu,layouts,common,mut src,AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        instances.prepare_frame(mut models,mats,gpu)?
+        instances.finish_frame()
+        // The mock rejects writes beyond the real allocated byte range.
+        sgl.gpu.Driver.write_offset(1,instances.candidates.chains.buffer,284,[0u8;4])
+        sgl.gpu.Driver.write_offset(1,instances.objects.records.buffer,172,[0u8;4])
+        sgl.gpu.Driver.write_offset(1,instances.candidates.records.buffer,44,[0u8;4])
+        sgl.gpu.Driver.write_offset(1,instances.candidates.sets.buffer,20,[0u8;4])
+        sgl.gpu_mock.Record.limit(2,320)
+        let base = models.add(mut mats,prepare_triangle(mat,false)?)?
+        let rejected = try models.add(mut mats,prepare_triangle(mat,false)?)
+        assert rejected.err() is .Some(.DeviceLimit)
+        let id = instances.add(mut models,mats,InstanceState.new(base),.Static)?
+        assert (try instances.add(mut models,mats,InstanceState.new(base),.Static)).err() is .Some(.DeviceLimit)
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.candidates.draws.len() == 1 && mats.get_view(mat)?.references == 1
+        instances.finish_frame()
+        instances.remove(id,mut models)?
+        models.remove(mut mats,base)?
+        sgl.gpu_mock.Record.limit(2,65536)
+        let big = models.add(mut mats,prepare_triangle(mat,true)?)?
+        let tail = models.add(mut mats,prepare_triangle(mat,true)?)?
+        models.remove(mut mats,tail)?
+        sgl.gpu_mock.Record.limit(2,320)
+        let next = instances.add(mut models,mats,InstanceState.new(big),.Static)?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert sgl.gpu_mock.Record.word(instances.candidates.records.buffer,3) == next.index
+        instances.release(mut models)
+        models.release(mut mats)
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "deformation rejects word address and stride overflow before reserving a range" {
+    let source = PoolBuffer {ranges:Ranges {end:4294967290}}
+    let d = Deformation {}
+    assert (try d.allocate(mut source,3,1,0,std.u64.MAX)).err() is .Some(.DeviceLimit)
+    assert source.ranges.end == 4294967290 && source.mirror.bytes.is_empty()
+    let pool = PoolBuffer {}
+    assert (try d.allocate(mut pool,400000000,0,1,std.u64.MAX)).err() is .Some(.DeviceLimit)
+    assert pool.ranges.end == 0
+}
+
+test "blended transmission and faded opaque draws stay out of the GPU population" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let models = Models {gpu}
+        let instances = Instances {}
+        let a = AssetMaterial.default()
+        let v = SurfaceMaterial.default()
+        let opaque = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        v.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+        let blend = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        v.alpha = .Opaque
+        v.transmission = 0.6
+        let glass = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        v.transmission = 0.0
+        v.alpha = .Mask {cutoff:0.5}
+        let mask = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        let meshes = Vec.new<ModelMesh>()
+        for mat in [blend,opaque,glass,mask] {
+            let m = triangle_mesh(mat)
+            if mat == mask { m.deformation.influences = Vec.filled(3,Influence {joints:[0;4],weights:[1.0,0.0,0.0,0.0]}) }
+            meshes.push(move m)
+        }
+        let model = models.add(mut mats,PreparedModel.new(move meshes)?)?
+        let p = WorldPlacement {material_override:.Some(MaterialOverride {alpha:0.5,..MaterialOverride.default()})}
+        let id = instances.add_world(mut models,mats,model,.Moving,move p)?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.candidates.blended.len() == 3 && instances.candidates.draws.len() == 1
+        assert instances.candidates.keys.len() == 1 && instances.candidates.keys[0].material == mask
+        instances.finish_frame()
+        instances.set_deformation(id,mut models,[math.Mat4.from_translation(math.Vec3.X)],[])?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert sgl.gpu_mock.Record.word(instances.candidates.records.buffer,0) == 1.0f32.to_bits()
+        assert sgl.gpu_mock.Record.word(instances.candidates.records.buffer,7) == models.get_view(model)?.meshes[3].address
+        instances.release(mut models)
+        models.release(mut mats)
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "empty meshes do not pull bounds to zero and posed bounds round outward" {
+    let mat = MaterialId {index:1,generation:1}
+    let meshes = Vec.new<ModelMesh>()
+    let empty = ModelMesh {vertices:[],indices:[],material:mat,deformation:MeshDeformation.default()}
+    meshes.push(empty.clone())
+    let m = triangle_mesh(mat)
+    for v in mut m.vertices { v.position[0] += 3.0 }
+    meshes.push(move m)
+    meshes.push(move empty)
+    let p = PreparedModel.new(move meshes)?
+    assert p.bounds[0].x == 3.0
+    let shifted = posed_bounds(p.bounds,math.Mat4.from_translation(math.Vec3.new(0.0000001,0.0,0.0)))
+    assert shifted[0].x.to_f64() <= 3.0000001 && shifted[1].x.to_f64() >= 4.0000001
+}
+
+test "model and LOD references update frame flags while material edits reach GI and local casters" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let gpu = UploadContext {device:1,queue:1}
+        let layouts = BindLayouts.new(1)?
+        errdefer BindLayouts.release(move layouts)
+        let common = Samplers.new(1)?
+        errdefer Samplers.release(move common)
+        let src = MaterialSources {textures:Textures.new(gpu)?}
+        let resources = ShaderResources {}
+        let mats = Materials {}
+        let models = Models {gpu}
+        let instances = Instances {}
+        let a = AssetMaterial.default()
+        a.casts_directional_shadow = false
+        let v = SurfaceMaterial.authored(a)
+        let mat = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        let other = mats.add(gpu,layouts,common,mut src,a,v,[])?
+        let base = models.add(mut mats,prepare_triangle(mat,false)?)?
+        let alt_mesh = triangle_mesh(other)
+        alt_mesh.vertices[0].tangent = [0.0;4]
+        let meshes = Vec.new<ModelMesh>()
+        meshes.push(move alt_mesh)
+        let alt = models.add(mut mats,PreparedModel.new(move meshes)?)?
+        let bindings = mats.get_view(mat)?.bindings
+        let other_bindings = mats.get_view(other)?.bindings
+        assert sgl.gpu_mock.Record.word(other_bindings,0) == MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW
+        let lod = MeshLod {model:alt,mesh:0,max_error:2.0}
+        assert (try models.set_lods(mut mats,instances,base,0,[lod])).err() is .Some(.MissingAnisotropyTangents)
+        let missing = triangle_mesh(mat)
+        missing.vertices[0].tangent = [0.0;4]
+        let plain = Vec.new<ModelMesh>()
+        plain.push(move missing)
+        let temp = models.add(mut mats,PreparedModel.new(move plain)?)?
+        models.set_lods(mut mats,instances,base,0,[lod,MeshLod {max_error:0.0,..lod}])?
+        models.remove(mut mats,temp)?
+        assert sgl.gpu_mock.Record.word(bindings,0) == MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW
+        let invalid = WorldPlacement {lod_bias:std.f32.MAX}
+        assert (try instances.add_world(mut models,mats,base,.Static,move invalid)).err() is .Some(.InvalidLod)
+        // Two objects fit, but two differently biased LOD chains do not.
+        sgl.gpu_mock.Record.limit(2,512)
+        let first = instances.add_world(mut models,mats,base,.Static,WorldPlacement {})?
+        let second = WorldPlacement {lod_bias:2.0}
+        assert (try instances.add_world(mut models,mats,base,.Static,move second)).err() is .Some(.DeviceLimit)
+        let shared = instances.add_world(mut models,mats,base,.Static,WorldPlacement {})?
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.candidates.levels.len() == 1 && instances.candidates.draws.len() == 2
+        instances.finish_frame()
+        instances.remove(first,mut models)?
+        instances.remove(shared,mut models)?
+        sgl.gpu_mock.Record.limit(2,65536)
+        models.set_lods(mut mats,instances,base,0,[])?
+        models.remove(mut mats,alt)?
+        for b in [bindings,other_bindings] {
+            assert sgl.gpu_mock.Record.word(b,0) == (MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW | MATERIAL_BINDING_VERTEX_FRAMES)
+        }
+        let p = WorldPlacement {world:[10.0,0.0,0.0]}
+        let id = instances.add_world(mut models,mats,base,.Static,p.clone())?
+        let mark = instances.gi_edits.revision
+        v.base[0] = 0.25
+        mats.set(mat,models,mut instances,gpu,layouts,common,mut src,a,v,[])?
+        let .Some(surface) = instances.gi_edits.since(mark) else { fail SceneError.InvalidPose }
+        assert surface.len() == 1 && !surface[0].structural && surface[0].bounds[0].x == 10.0
+        let field = resources.add_buffer(gpu,[1u8;16])?.id
+        mock_program(0,true)
+        let shader = src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,layouts.tier,[field])?
+        v.shader = .Some(MaterialShader {shader,displacement_bound:2.0})
+        let before = instances.gi_edits.revision
+        mats.set(mat,models,mut instances,gpu,layouts,common,mut src,a,v,[])?
+        let .Some(changes) = instances.gi_edits.since(before) else { fail SceneError.InvalidPose }
+        assert changes.len() == 1 && changes[0].structural && changes[0].bounds[1].x == 13.0
+        assert instances.get_view(id)?.bounds[0].x == 8.0
+        instances.prepare_frame(mut models,mats,gpu)?
+        assert instances.candidates.casters.is_empty()
+        let model = models.get_view(base)?
+        let .Some(old) = model.caster_shading(p,.None,mats,src.shaders,resources)? else { fail SceneError.InvalidPose }
+        resources.write(1,field,[2u8;16])?
+        let .Some(new) = model.caster_shading(p,.None,mats,src.shaders,resources)? else { fail SceneError.InvalidPose }
+        assert new.parameters > old.parameters
+        instances.release(mut models)
+        models.release(mut mats)
+        mats.release(mut src)
+        src.release(mut resources)
+        resources.release()
+        Samplers.release(move common)
+        BindLayouts.release(move layouts)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
