@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT
+// Adapted from bcdec 3b29f8f (see LICENSE-bcdec.txt).
+namespace bcdec
+
+fn sign_extend(value: i32, width: i32) -> i32 {
+    let sign = 1i32 << (width - 1)
+    (value ^ sign) - sign
+}
+
+fn unquantize(value: i32, width: i32, is_signed: bool) -> i32 {
+    if width == 16 || value == 0 { return value }
+    if !is_signed {
+        if value == (1i32 << width) - 1 { return 65535 }
+        return ((value << 16) + 32768) >> width
+    }
+    let magnitude = value.abs()
+    let full = if magnitude >= (1i32 << (width - 1)) - 1 {
+        32767i32
+    } else {
+        ((magnitude << 15) + 16384) >> (width - 1)
+    }
+    if value < 0 { -full } else { full }
+}
+
+// Subnormals are multiples of 2^-24. Rebase the binary16 exponent for
+// binary32, preserving infinity for mode 14's signed minimum (-32768).
+fn finish_unquantize(value: i32, is_signed: bool) -> f32 {
+    let magnitude = (value.abs() * 31) >> (if is_signed { 5 } else { 6 })
+    let half = magnitude.to_u32()
+    let f = if half < 1024 {
+        half.to_f32() / 16777216.0f32
+    } else {
+        let bias = if half >= 0x7c00 { 224u32 } else { 112u32 }
+        std.f32.from_bits((half << 13) + (bias << 23))
+    }
+    if value < 0 && half != 0 { -f } else { f }
+}
+
+fn Bits.reversed(mut bits: Bits, width: u64) -> i32 {
+    let value = 0i32
+    for _ in 0..width { value = (value << 1) | bits.read(1) }
+    value
+}
+
+pub fn bc6h_float(block: [u8], mut dst: [f32], dst_pitch_floats: u64, is_signed: bool) fails { Error } {
+    check_block(block, BC6H_BLOCK_SIZE, dst.len, dst_pitch_floats, 12)?
+    let bits = Bits.new(block)
+    let code = bits.read(2)
+    if code > 1 { code |= bits.read(3) << 2 }
+    let endpoints: [[i32; 4]; 3] = [[0; 4]; 3]
+    let widths = unpack(mut bits, code, mut endpoints)
+    let width = widths[0]
+    if width == 0 {
+        for y in 0..4u64 { for x in 0..12u64 { dst[y*dst_pitch_floats+x] = 0.0 } }
+        return
+    }
+    let single = (code & 3) == 3
+    let count = if single { 2u64 } else { 4u64 }
+    let partition = if single { SINGLE } else { PARTITIONS2[bits.read(5).to_u64()] }
+    // Modes 10 and 11 store absolute endpoints. All other modes add
+    // signed deltas modulo the base endpoint's precision.
+    let delta = code != 30 && code != 3
+    for c in 0..3u64 {
+        let base = endpoints[c][0]
+        for e in 0..count {
+            let v = endpoints[c][e]
+            if e != 0 && delta {
+                v = (base + sign_extend(v, widths[c+1])) & ((1i32 << width) - 1)
+            }
+            if is_signed { v = sign_extend(v, width) }
+            endpoints[c][e] = unquantize(v, width, is_signed)
+        }
+    }
+    let index_bits = if single { 4u64 } else { 3u64 }
+    for i in 0..16u64 {
+        let weight = bits.weight(index_bits, (partition >> (32+i)) & 1)
+        let e = ((partition >> (2*i)) & 1) * 2
+        let start = i/4 * dst_pitch_floats + i%4 * 3
+        for c in 0..3u64 {
+            let v = interpolate(endpoints[c][e], endpoints[c][e+1], weight)
+            dst[start+c] = finish_unquantize(v, is_signed)
+        }
+    }
+}
+
+const R: u64 = 0
+const G: u64 = 1
+const B: u64 = 2
+
+// Each mode interleaves endpoint fragments differently. Read them in
+// wire order and return the base precision followed by the R/G/B widths.
+fn unpack(mut bits: Bits, code: i32, mut ep: [[i32; 4]; 3]) -> [i32; 4] {
+    match code {
+        0 => { // Mode 1 (00)
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][2] |= bits.read(1) << 4
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(5)
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 3
+            [10, 5, 5, 5]
+        }
+        1 => { // Mode 2 (01)
+            ep[G][2] |= bits.read(1) << 5
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][3] |= bits.read(1) << 5
+            ep[R][0] |= bits.read(7)
+            ep[B][3] |= bits.read(1)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(7)
+            ep[B][2] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 2
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(7)
+            ep[B][3] |= bits.read(1) << 3
+            ep[B][3] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(6)
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(6)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(6)
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(6)
+            ep[R][3] |= bits.read(6)
+            [7, 6, 6, 6]
+        }
+        2 => { // Mode 3 (00010)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(5)
+            ep[R][0] |= bits.read(1) << 10
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(4)
+            ep[G][0] |= bits.read(1) << 10
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(4)
+            ep[B][0] |= bits.read(1) << 10
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 3
+            [11, 5, 4, 4]
+        }
+        6 => { // Mode 4 (00110)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(4)
+            ep[R][0] |= bits.read(1) << 10
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(5)
+            ep[G][0] |= bits.read(1) << 10
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(4)
+            ep[B][0] |= bits.read(1) << 10
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(4)
+            ep[B][3] |= bits.read(1)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(4)
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][3] |= bits.read(1) << 3
+            [11, 4, 5, 4]
+        }
+        10 => { // Mode 5 (01010)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(4)
+            ep[R][0] |= bits.read(1) << 10
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(4)
+            ep[G][0] |= bits.read(1) << 10
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(5)
+            ep[B][0] |= bits.read(1) << 10
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(4)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(4)
+            ep[B][3] |= bits.read(1) << 4
+            ep[B][3] |= bits.read(1) << 3
+            [11, 4, 4, 5]
+        }
+        14 => { // Mode 6 (01110)
+            ep[R][0] |= bits.read(9)
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(9)
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(9)
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(5)
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 3
+            [9, 5, 5, 5]
+        }
+        18 => { // Mode 7 (10010)
+            ep[R][0] |= bits.read(8)
+            ep[G][3] |= bits.read(1) << 4
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(8)
+            ep[B][3] |= bits.read(1) << 2
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(8)
+            ep[B][3] |= bits.read(1) << 3
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(6)
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(6)
+            ep[R][3] |= bits.read(6)
+            [8, 6, 5, 5]
+        }
+        22 => { // Mode 8 (10110)
+            ep[R][0] |= bits.read(8)
+            ep[B][3] |= bits.read(1)
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(8)
+            ep[G][2] |= bits.read(1) << 5
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(8)
+            ep[G][3] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(5)
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(6)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 3
+            [8, 5, 6, 5]
+        }
+        26 => { // Mode 9 (11010)
+            ep[R][0] |= bits.read(8)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(8)
+            ep[B][2] |= bits.read(1) << 5
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(8)
+            ep[B][3] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(5)
+            ep[G][3] |= bits.read(1) << 4
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(5)
+            ep[B][3] |= bits.read(1)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(6)
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 2
+            ep[R][3] |= bits.read(5)
+            ep[B][3] |= bits.read(1) << 3
+            [8, 5, 5, 6]
+        }
+        30 => { // Mode 10 (11110)
+            ep[R][0] |= bits.read(6)
+            ep[G][3] |= bits.read(1) << 4
+            ep[B][3] |= bits.read(1)
+            ep[B][3] |= bits.read(1) << 1
+            ep[B][2] |= bits.read(1) << 4
+            ep[G][0] |= bits.read(6)
+            ep[G][2] |= bits.read(1) << 5
+            ep[B][2] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 2
+            ep[G][2] |= bits.read(1) << 4
+            ep[B][0] |= bits.read(6)
+            ep[G][3] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 3
+            ep[B][3] |= bits.read(1) << 5
+            ep[B][3] |= bits.read(1) << 4
+            ep[R][1] |= bits.read(6)
+            ep[G][2] |= bits.read(4)
+            ep[G][1] |= bits.read(6)
+            ep[G][3] |= bits.read(4)
+            ep[B][1] |= bits.read(6)
+            ep[B][2] |= bits.read(4)
+            ep[R][2] |= bits.read(6)
+            ep[R][3] |= bits.read(6)
+            [6, 6, 6, 6]
+        }
+        3 => { // Mode 11 (00011)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(10)
+            ep[G][1] |= bits.read(10)
+            ep[B][1] |= bits.read(10)
+            [10, 10, 10, 10]
+        }
+        7 => { // Mode 12 (00111)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(9)
+            ep[R][0] |= bits.read(1) << 10
+            ep[G][1] |= bits.read(9)
+            ep[G][0] |= bits.read(1) << 10
+            ep[B][1] |= bits.read(9)
+            ep[B][0] |= bits.read(1) << 10
+            [11, 9, 9, 9]
+        }
+        11 => { // Mode 13 (01011)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(8)
+            ep[R][0] |= bits.reversed(2) << 10
+            ep[G][1] |= bits.read(8)
+            ep[G][0] |= bits.reversed(2) << 10
+            ep[B][1] |= bits.read(8)
+            ep[B][0] |= bits.reversed(2) << 10
+            [12, 8, 8, 8]
+        }
+        15 => { // Mode 14 (01111)
+            ep[R][0] |= bits.read(10)
+            ep[G][0] |= bits.read(10)
+            ep[B][0] |= bits.read(10)
+            ep[R][1] |= bits.read(4)
+            ep[R][0] |= bits.reversed(6) << 10
+            ep[G][1] |= bits.read(4)
+            ep[G][0] |= bits.reversed(6) << 10
+            ep[B][1] |= bits.read(4)
+            ep[B][0] |= bits.reversed(6) << 10
+            [16, 4, 4, 4]
+        }
+        _ => [0; 4] // Reserved mode
+    }
+}
