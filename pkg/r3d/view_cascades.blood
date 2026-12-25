@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+pub const SHADOW_CASCADE_OVERLAP: f32 = 0.2
+pub const SHADOW_PANCAKE_SIZE: f32 = 20.0
+pub struct Cascades {
+    list: Vec<ShadowCascadeUniform> = []
+}
+pub struct FrameShadow {
+    light: Option<u64> = .None, cascades: Cascades = Cascades {}, filter: ShadowFilter = .Gaussian, frame_count: u32 = 0
+}
+@derive(Copy, Eq)
+pub enum ShadowFilter { Hardware, Gaussian, Soft }
+pub fn next_near_bound(far: f32) -> f32 { far-SHADOW_CASCADE_OVERLAP*std.f32.abs(far) }
+fn snap_center(center: f32, origin: f64, step: f32) -> f32 {
+    let offset = (origin%step.to_f64()).to_f32()
+    std.f32.round((center+offset)/step)*step-offset
+}
+fn light_offset(axis: math.Vec4, origin: [f64;3]) -> f64 {
+    axis.x.to_f64()*origin[0]+axis.y.to_f64()*origin[1]+axis.z.to_f64()*origin[2]
+}
+fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f32, size: u32,
+    origin: [f64;3], coarse: bool) -> ShadowCascadeUniform {
+    let center = math.Vec3.ZERO
+    for p in corners { center = center.add(p.scale(0.125)) }
+    let radius = 0.0f32
+    let lo = std.f32.MAX
+    let hi = -std.f32.MAX
+    let basis = light.mul(world)
+    for p in corners {
+        radius = std.num.max(radius,p.distance(center))
+        let z = basis.transform_point3(p).z
+        lo = std.num.min(lo,z)
+        hi = std.num.max(hi,z)
+    }
+    let c = basis.transform_point3(center)
+    let side = std.num.max(size,2).to_f32()
+    let stride = if coarse { std.num.max(1,size/32).to_f32() } else { 1.0f32 }
+    // Reserve half a snap step on each edge before rounding outwards.
+    let diameter = std.f32.ceil(2.0*radius*side/(side-stride))
+    let texel = diameter/side
+    let step = texel*stride
+    let axes = light.transpose()
+    let x = snap_center(c.x,light_offset(axes.x_axis,origin),step)
+    let y = snap_center(c.y,light_offset(axes.y_axis,origin),step)
+    hi += SHADOW_PANCAKE_SIZE
+    if coarse {
+        let offset = (light_offset(axes.z_axis,origin)%step.to_f64()).to_f32()
+        hi = std.f32.ceil((hi+offset)/step)*step-offset
+        lo = std.f32.floor((lo-3.0*texel+offset)/step)*step-offset
+    }
+    let m = light
+    m.w_axis = math.Vec4.new(-x,-y,-hi,1.0)
+    let clip = math.Mat4.from_scale(math.Vec3.new(2.0/diameter,2.0/diameter,1.0/(hi-lo)))
+    clip.w_axis.z = 1.0
+    ShadowCascadeUniform {clip_from_world:matrix_columns(clip.mul(m)),texel_size:texel,far_bound:far}
+}
+priv fn shadow_slices(camera: Camera, capture: bool, direction: math.Vec3, shadow: DirectionalShadow, size: u32,
+    origin: [f64;3], stabilize: bool) -> Cascades {
+    let result = Cascades {}
+    if size == 0 || direction.normalize_or_zero() == math.Vec3.ZERO { return move result }
+    let .Some(world) = camera.view.try_inverse() else { return move result }
+    let projection = camera.lens()
+    let .Some(inv) = projection.try_inverse() else { return move result }
+    let front = inv.mul_vec4(math.Vec4.new(0.0,0.0,1.0,1.0))
+    let near = if capture { 0.0f32 } else { -front.z/front.w }
+    let requested = if shadow.distance.is_nan() { 0.0f32 } else { shadow.distance }
+    let distance = std.num.max(near+0.001,std.num.min(requested,8192.0))
+    let count = std.num.clamp(shadow.cascades,1,MAX_SHADOW_CASCADES)
+    let dir = direction.normalize_or_zero()
+    let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let light = math.Mat4.look_to_rh(math.Vec3.ZERO,dir,up)
+    let start = near
+    for i in 0..count {
+        let far = if i+1 == count { distance } else { near+[0.1f32,0.2,0.5][i.to_u64()]*(distance-near) }
+        let corners = [math.Vec3.ZERO;8]
+        for j in 0..8 {
+            let x = if (j & 1) == 0 { -1.0f32 } else { 1.0 }
+            let y = if (j & 2) == 0 { -1.0f32 } else { 1.0 }
+            if capture { corners[j] = math.Vec3.new(x*far,y*far,if j < 4 { far } else { -far }); continue }
+            let z = if j < 4 { start } else { far }
+            let clip = projection.mul_vec4(math.Vec4.new(0.0,0.0,-z,1.0))
+            let p = inv.mul_vec4(math.Vec4.new(x,y,clip.z/clip.w,1.0))
+            corners[j] = p.truncate().scale(1.0/p.w)
+        }
+        result.list.push(fit_shadow(corners,light,world,far,size,origin,stabilize && i >= 2))
+        start = next_near_bound(far)
+    }
+    move result
+}
+pub fn Cascades.camera(c: Camera, direction: math.Vec3, shadow: DirectionalShadow, size: u32, origin: [f64;3], stabilize: bool) -> Cascades {
+    shadow_slices(c,false,direction,shadow,size,origin,stabilize)
+}
+pub fn Cascades.capture(center: math.Vec3, direction: math.Vec3, shadow: DirectionalShadow, size: u32, origin: [f64;3]) -> Cascades {
+    shadow_slices(Camera {view:math.Mat4.from_translation(center.scale(-1.0)),projection:math.Mat4.IDENTITY,eye:center},
+        true,direction,shadow,size,origin,false)
+}

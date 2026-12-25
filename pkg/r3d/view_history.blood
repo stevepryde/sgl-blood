@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct Jitter { ndc: [f32;2] = [0.0;2], mip_bias: f32 = 0.0 }
+fn radical_inverse(index: u32, base: u32) -> f32 {
+    let n = index
+    let scale = 1.0f32
+    let value = 0.0f32
+    while n > 0 {
+        scale /= base.to_f32()
+        value += (n%base).to_f32()*scale
+        n /= base
+    }
+    value
+}
+pub fn Jitter.halton(frame: u32, size: [u32;2], period: u32, bias: f32) -> Jitter {
+    if size[0] == 0 || size[1] == 0 || period == 0 { return Jitter {} }
+    let n = frame%period+1
+    Jitter {ndc:[(2.0*radical_inverse(n,2)-1.0)/size[0].to_f32(),(2.0*radical_inverse(n,3)-1.0)/size[1].to_f32()],mip_bias:bias}
+}
+// FSR supplies pixel offsets in top-down image coordinates.
+pub fn Jitter.fsr(pixels: [f32;2], size: [u32;2], bias: f32) -> Jitter {
+    if size[0] == 0 || size[1] == 0 { return Jitter {} }
+    Jitter {ndc:[2.0*pixels[0]/size[0].to_f32(),-2.0*pixels[1]/size[1].to_f32()],mip_bias:bias}
+}
+pub fn sobol2(seed: u32) -> [u32;2] {
+    let m = (seed & 0xfffffffc) | (((seed & 3)+((seed >> 2) & 3)) & 3)
+    let v = 0x80000000u32
+    let bit = v
+    let x = 0u32
+    let y = 0u32
+    while m != 0 {
+        if (m & 1) != 0 { x |= bit; y ^= v }
+        bit >>= 1
+        v ^= v >> 1
+        m >>= 1
+    }
+    [x,y]
+}
+pub struct CameraFrame {
+    view: math.Mat4, projection: math.Mat4, unclipped: Option<math.Mat4> = .None, eye: math.Vec3, jitter: Jitter,
+    origin: [f64;3], elapsed_seconds: f64, visibility_mask: u32, backdrop_yaw: Option<f32>,
+    primary_sun: [u32;6] = [0;6]
+}
+pub fn CameraFrame.jittered_projection(c: CameraFrame) -> math.Mat4 {
+    math.Mat4.from_translation(math.Vec3.new(c.jitter.ndc[0],c.jitter.ndc[1],0.0)).mul(c.projection)
+}
+pub struct HistoryFrame {
+    camera: CameraFrame, previous_camera: Option<CameraFrame> = .None,
+    valid: bool = false, frames: u32 = 0, stable: math.Mat4, previous: math.Mat4,
+    origin_delta: [f64;3] = [0.0;3], previous_elapsed_seconds: f64, previous_backdrop_yaw: f32,
+    visibility_changed: bool = false, primary_sun_changed: bool = false
+}
+pub struct ViewHistory {
+    priv committed: Option<CameraFrame> = .None, priv pending: Option<CameraFrame> = .None,
+    frames: u32 = 0, priv next: u32 = 0
+}
+fn translated_row(row: math.Vec4, d: [f64;3]) -> f32 {
+    (row.w.to_f64()+row.x.to_f64()*d[0]+row.y.to_f64()*d[1]+row.z.to_f64()*d[2]).to_f32()
+}
+// Only the committed camera participates in retries. A positive teleport
+// distance is measured in world units after compensating for rebasing.
+pub fn ViewHistory.begin(mut h: ViewHistory, input: FrameInput, jitter: Jitter, origin: [f64;3], teleport: f32) -> HistoryFrame {
+    let c = input.camera
+    let now = CameraFrame {view:c.view,projection:c.projection,unclipped:c.unclipped,eye:c.eye,jitter,origin,elapsed_seconds:input.elapsed_seconds,
+        visibility_mask:input.visibility_mask,backdrop_yaw:backdrop_yaw(input)}
+    let stable = c.projection.mul(c.view)
+    let f = HistoryFrame {camera:now.clone(),stable,previous:stable,previous_elapsed_seconds:input.elapsed_seconds,
+        previous_backdrop_yaw:now.backdrop_yaw.unwrap_or(0.0)}
+    if !input.camera_cut && h.committed is .Some(old) {
+        let p = old.clone()
+        let d = [origin[0]-p.origin[0],origin[1]-p.origin[1],origin[2]-p.origin[2]]
+        p.eye = math.Vec3.new((p.eye.x.to_f64()-d[0]).to_f32(),(p.eye.y.to_f64()-d[1]).to_f32(),(p.eye.z.to_f64()-d[2]).to_f32())
+        let rows = p.view.transpose()
+        p.view.w_axis = math.Vec4.new(translated_row(rows.x_axis,d),translated_row(rows.y_axis,d),translated_row(rows.z_axis,d),translated_row(rows.w_axis,d))
+        let previous = p.projection.mul(p.view)
+        if previous.is_finite() && p.eye.is_finite() && stable.is_finite() && (teleport <= 0.0 || c.eye.distance(p.eye) <= teleport) {
+            f.origin_delta = d
+            f.previous = previous
+            f.valid = true
+            f.frames = h.frames
+            f.previous_elapsed_seconds = p.elapsed_seconds
+            f.visibility_changed = now.visibility_mask != p.visibility_mask
+            if now.backdrop_yaw is .Some(_) && p.backdrop_yaw is .Some(yaw) { f.previous_backdrop_yaw = yaw }
+            f.previous_camera = .Some(move p)
+        }
+    }
+    h.pending = .Some(move now)
+    h.next = ((f.frames.to_u64()+1) & 0xffffffff).to_u32()
+    move f
+}
+pub fn ViewHistory.apply(mut h: ViewHistory, mut f: HistoryFrame, mut uniform: FrameUniform) {
+    uniform.previous_elapsed_seconds = f.previous_elapsed_seconds.to_f32()
+    uniform.previous_animation_phase = animation_phase(f.previous_elapsed_seconds)
+    uniform.previous_backdrop_yaw = f.previous_backdrop_yaw
+    f.camera.primary_sun = uniform.primary_sun.bits()
+    if f.previous_camera is .Some(prev) { f.primary_sun_changed = prev.primary_sun != f.camera.primary_sun }
+    h.pending = .Some(f.camera.clone())
+}
+pub fn ViewHistory.settle(mut h: ViewHistory, finished: bool) {
+    if h.pending.take() is .Some(p) && finished { h.committed = .Some(move p); h.frames = h.next }
+}
+pub fn ViewHistory.forget(mut h: ViewHistory) { h = ViewHistory {} }
+@derive(Copy)
+pub struct StageRun { count: u32, current: u32 }
+@derive(Copy)
+pub struct StageHistory { committed: Option<StageRun> = .None, pending: Option<StageRun> = .None }
+pub fn StageHistory.begin(mut h: StageHistory, f: HistoryFrame, restart: bool) -> StageRun {
+    let run = StageRun {count:0,current:0}
+    if h.committed is .Some(last) {
+        run.current = 1-last.current
+        if f.valid && !restart { run.count = if last.count == std.u32.MAX { 1u32 } else { last.count+1 } }
+    }
+    h.pending = .Some(run)
+    run
+}
+pub fn StageHistory.settle(mut h: StageHistory, finished: bool) {
+    if finished { h.committed = h.pending }
+    h.pending = .None
+}
+fn stable_wide(c: CameraFrame) -> [[f64;4];4] {
+    let p = matrix_columns(c.projection)
+    let v = matrix_columns(c.view)
+    let m = [[0.0f64;4];4]
+    for i in 0..4 {
+        for j in 0..4 {
+            for k in 0..4 { m[i][j] += p[k][j].to_f64()*v[i][k].to_f64() }
+        }
+    }
+    m
+}
+// Reduce the current matrix to identity by pivoted column operations.
+// Applying them to the previous matrix gives previous * inverse(current)
+// without narrowing either camera's translation before it cancels.
+fn reproject_clip(previous: CameraFrame, current: CameraFrame) -> Option<math.Mat4> {
+    let a = stable_wide(current)
+    let b = stable_wide(previous)
+    for i in 0..4 {
+        let pivot = i
+        for j in i+1..4 {
+            if std.f64.abs(a[j][i]) > std.f64.abs(a[pivot][i]) { pivot = j }
+        }
+        let divisor = a[pivot][i]
+        if divisor == 0.0 || !divisor.is_finite() { return .None }
+        let x = a[pivot]
+        let y = b[pivot]
+        a[pivot] = a[i]
+        b[pivot] = b[i]
+        for k in 0..4 { a[i][k] = x[k]/divisor; b[i][k] = y[k]/divisor }
+        for j in 0..4 {
+            if j == i { continue }
+            let scale = a[j][i]
+            for k in 0..4 { a[j][k] -= scale*a[i][k]; b[j][k] -= scale*b[i][k] }
+        }
+    }
+    let result = [[0.0f32;4];4]
+    for i in 0..4 { for j in 0..4 { result[i][j] = b[i][j].to_f32() } }
+    .Some(view_matrix(result))
+}
+pub struct Reprojection { clip: math.Mat4, near: f32, previous_near: f32 }
+pub fn HistoryFrame.reprojection(f: HistoryFrame, continues: bool) -> Reprojection {
+    let near = f.camera.unclipped.unwrap_or(f.camera.projection).w_axis.z
+    if continues && f.valid && f.previous_camera is .Some(prev) && reproject_clip(prev,f.camera) is .Some(clip) {
+        return Reprojection {clip,near,previous_near:prev.unclipped.unwrap_or(prev.projection).w_axis.z}
+    }
+    Reprojection {clip:math.Mat4.IDENTITY,near,previous_near:near}
+}

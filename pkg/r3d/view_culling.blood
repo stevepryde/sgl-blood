@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy, Eq)
+pub enum Relation { Outside, Crossing, Inside }
+pub struct Frustum { planes: [math.Vec4;6], errors: [math.Vec4;6] }
+fn abs_matrix(m: math.Mat4) -> math.Mat4 {
+    math.Mat4.from_cols(m.x_axis.abs(),m.y_axis.abs(),m.z_axis.abs(),m.w_axis.abs())
+}
+fn clip_planes(view: math.Mat4, projection: math.Mat4, pose: math.Mat4, jitter: [f32;2]) -> Frustum {
+    let shift = math.Mat4.from_translation(math.Vec3.new(jitter[0]*2.0,jitter[1]*2.0,0.0))
+    let r = shift.mul(projection).mul(view).mul(pose).transpose()
+    let m = abs_matrix(shift).mul(abs_matrix(projection)).mul(abs_matrix(view)).mul(abs_matrix(pose)).transpose()
+    let w = r.w_axis
+    let x = m.w_axis.add(m.x_axis)
+    let y = m.w_axis.add(m.y_axis)
+    let f = Frustum {planes:[w.add(r.x_axis),w.sub(r.x_axis),w.add(r.y_axis),w.sub(r.y_axis),r.z_axis,w.sub(r.z_axis)],
+        errors:[x,x,y,y,m.z_axis,m.w_axis.add(m.z_axis)]}
+    for e in mut f.errors { e = e.scale(0.000003814697266) }
+    move f
+}
+pub fn Frustum.new(view: math.Mat4, projection: math.Mat4, pose: math.Mat4, jitter: [f32;2]) -> Frustum {
+    let f = clip_planes(view,projection,pose,jitter)
+    for i in 0..6 {
+        let len = f.planes[i].truncate().length()
+        // Infinite reverse-Z has no far plane.
+        if len > 0.0 && len.is_finite() {
+            f.planes[i] = f.planes[i].scale(1.0/len)
+            f.errors[i] = f.errors[i].scale(1.0/len)
+        } else { f.planes[i] = math.Vec4.ZERO; f.errors[i] = math.Vec4.ZERO }
+    }
+    move f
+}
+pub fn Frustum.from_clip(clip: math.Mat4) -> Frustum {
+    Frustum.new(math.Mat4.IDENTITY,clip,math.Mat4.IDENTITY,[0.0;2])
+}
+pub fn ViewData.frustum(v: ViewData, pose: math.Mat4) -> Frustum {
+    Frustum.new(view_matrix(v.uniform.view),view_matrix(v.uniform.projection),pose,v.uniform.jitter)
+}
+pub fn Frustum.classify(f: Frustum, bounds: [math.Vec3;2]) -> Relation {
+    let lo = bounds[0]
+    let hi = bounds[1]
+    if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return .Crossing }
+    let center = lo.add(hi).scale(0.5).extend(1.0)
+    let extent = hi.sub(lo).scale(0.5).extend(0.0)
+    let largest = lo.abs().max(hi.abs()).extend(1.0)
+    let result = Relation.Inside
+    for i in 0..6 {
+        let p = f.planes[i]
+        if p == math.Vec4.ZERO { continue }
+        let distance = p.dot(center)
+        let radius = p.abs().dot(extent)
+        let tolerance = f.errors[i].dot(largest)
+        if distance+radius < -tolerance { return .Outside }
+        if distance-radius <= tolerance { result = .Crossing }
+    }
+    result
+}
+pub fn Frustum.reaches(f: Frustum, bounds: [math.Vec3;2]) -> bool { f.classify(bounds) != .Outside }
+pub fn Frustum.sphere(f: Frustum, center: math.Vec3, radius: f32) -> bool {
+    if !center.is_finite() || !radius.is_finite() || radius < 0.0 { return true }
+    for i in 0..6 {
+        if f.planes[i].dot(center.extend(1.0))+radius < -f.errors[i].dot(center.abs().extend(1.0)) { return false }
+    }
+    true
+}
+pub fn MeshRanges.visible(tree: MeshRanges, frustum: Option<Frustum>, grow: f32, mut out: Vec<UploadSpan>) {
+    out.clear()
+    let at = 0u64
+    while at < tree.nodes.len() {
+        let node = tree.nodes[at]
+        let relation = if frustum is .Some(f) { f.classify(grown(node.bounds,grow)) } else { Relation.Inside }
+        if relation == .Crossing && node.end > at+1 { at += 1; continue }
+        at = node.end
+        if relation == .Outside { continue }
+        let n = out.len()
+        if n > 0 && out[n-1].end == node.indices.start { out[n-1].end = node.indices.end }
+        else { out.push(node.indices) }
+    }
+}
+pub struct LodSelector { view: math.Mat4, projection: math.Mat4, size: [u32;2], bias: f32 = 1.0 }
+pub fn LodSelector.select(s: LodSelector, mesh: LiveMesh, models: Models, pose: math.Mat4) -> Option<MeshLod> {
+    if s.size[0] == 0 || s.size[1] == 0 || mesh.ranges.nodes.is_empty() { return .None }
+    for i in 0..mesh.lods.len() {
+        let lod = mesh.lods[mesh.lods.len()-1-i]
+        let .Ok(model) = try models.get_view(lod.model) else { continue }
+        let alt = model.meshes[lod.mesh].ranges.nodes
+        let bounds = mesh.ranges.nodes[0].bounds
+        if !alt.is_empty() { bounds = union_bounds(bounds,alt[0].bounds) }
+        if projected_error([pose,s.view,s.projection],bounds,lod.max_error*s.bias,s.size) <= LOD_PIXELS.to_f64() { return .Some(lod) }
+    }
+    .None
+}

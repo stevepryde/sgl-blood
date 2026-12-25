@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn view_model(mut s: Scene, blended: bool) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
+    let v = SurfaceMaterial.default()
+    if blended { v.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false} }
+    let id = s.add_material(AssetMaterial.default(),v,[])?
+    s.add_model(prepare_triangle(id,false)?)?
+}
+fn view_place(mut s: Scene, model: ModelId, z: f32) -> InstanceId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = InstanceState.new(model)
+    p.pose = math.Mat4.from_translation(math.Vec3.new(-0.5,-0.5,z))
+    s.add_instance(p,.Static)?
+}
+test "view clusters place local lights decals and fog in exact tiles and depth slices" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let l = Light.default()
+        l.range = 0.25
+        l.position = math.Vec3.new(-1.0,0.0,-2.0)
+        let _ = s.add_light(l)?
+        l.position.x = 1.0
+        l.shape = .Spot {direction:math.Vec3.NEG_Z,inner_angle:0.1,outer_angle:0.2,radius:0.01}
+        let _ = s.add_light(l)?
+        l.position = math.Vec3.new(3.0,0.0,-8.0)
+        l.shape = .Rect {direction:math.Vec3.Z,width_axis:math.Vec3.X,width:0.1,height:0.1}
+        let _ = s.add_light(l)?
+        l.position.z = 5.0
+        let _ = s.add_light(l)?
+        let d = Decal.new(s.add_decal_image(scene_pixels())?)
+        d.position = math.Vec3.new(-2.0,0.0,-8.0)
+        d.size = math.Vec3.splat(0.2)
+        let _ = s.add_decal(d)?
+        let fog = FogVolume.default()
+        fog.center = math.Vec3.new(0.0,0.0,-2.0)
+        fog.size = math.Vec3.splat(0.5)
+        s.update_fog_volumes([fog])?
+        let c = Clusters {}
+        let slices = ClusterSlices {screen:[64,32],near:1.0,far:16.0,count:2}
+        let camera = test_camera(math.Vec3.ZERO)
+        c.frustum(s,camera,slices,true)?
+        assert slices.index(3.9) == 0 && slices.index(4.1) == 1
+        for i in 0..4 {
+            let at = 8u32+3*i.to_u32()
+            let first = sgl.gpu_mock.Record.word(c.buffer(),at)
+            let lights = sgl.gpu_mock.Record.word(c.buffer(),at+1)
+            let decals = sgl.gpu_mock.Record.word(c.buffer(),at+2)
+            assert lights+decals == 1 && (decals == 1) == (i == 2)
+            assert sgl.gpu_mock.Record.word(c.buffer(),8+first) == [0u32,1,0,2][i]
+            assert sgl.gpu_mock.Record.word(c.fog_buffer(),9+2*i.to_u32()) == [1u32,1,0,0][i]
+        }
+        c.tiles(s,test_view(),[64,32],true)?
+        assert c.candidates == 4 && c.has_decals
+        // The candidates and two headers fit exactly, with no room for
+        // per-tile indices. Both masked and frustum ranges must still
+        // reach all three visible lights and the decal.
+        c.release()
+        sgl.gpu_mock.Record.limit(2,132)
+        c.tiles(s,test_view(),[64,32],true)?
+        for header in [15u32,18,24,27] {
+            let first = 8+sgl.gpu_mock.Record.word(c.buffer(),header)
+            assert sgl.gpu_mock.Record.word(c.buffer(),header+1) == 3
+            assert sgl.gpu_mock.Record.word(c.buffer(),header+2) == 1
+            for j in 0..4 { assert sgl.gpu_mock.Record.word(c.buffer(),first+j.to_u32()) == [0u32,1,2,0][j] }
+        }
+        sgl.gpu_mock.Record.limit(2,1048576)
+        c.world(s,[math.Vec3.new(-4.0,-2.0,-8.0),math.Vec3.new(4.0,2.0,0.0)],true)?
+        let outside = 3*cell_count(c.grid.dimensions)
+        assert c.words[outside+1] == 3 && c.words[outside+2] == 1
+        sgl.gpu_mock.Record.limit(2,43)
+        assert (try c.list(s,Frustum.from_clip(camera.projection),false)) is .Err(.DeviceLimit)
+        c.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "view sector and oriented box tests reject shapes whose bounding sphere overlaps" {
+    let f = Frustum.from_clip(math.Mat4.IDENTITY)
+    let l = Light.default()
+    l.position = math.Vec3.new(1.2,0.0,0.5)
+    l.range = 1.0
+    assert f.reaches_light(l)
+    l.shape = .Spot {direction:math.Vec3.X,inner_angle:0.1,outer_angle:0.3,radius:0.01}
+    assert !f.reaches_light(l)
+    l.shape = .Rect {direction:math.Vec3.X,width_axis:math.Vec3.Y,width:0.1,height:0.1}
+    assert !f.reaches_light(l)
+    let size = math.Vec3.new(1.0,0.1,0.1)
+    assert f.reaches_box(l.position,size,math.Quat.IDENTITY)
+    assert !f.reaches_box(l.position,size,math.Quat.from_rotation_z(1.570796327))
+}
+test "view draw list selects LOD culls geometry batches and splits transparency at sprite depths" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let alt = view_model(mut s,false)?
+        s.set_mesh_lods(model,0,[MeshLod {model:alt,mesh:0,max_error:0.1}])?
+        let near = view_place(mut s,model,-2.0)?
+        let _ = view_place(mut s,model,-2.5)?
+        let far = view_place(mut s,model,-100.0)?
+        let _ = view_place(mut s,model,3.0)?
+        let glass = view_model(mut s,true)?
+        let front = view_place(mut s,glass,-2.0)?
+        let back = view_place(mut s,glass,-6.0)?
+        let v = test_view()
+        let d = DrawInstances {}
+        let list = DrawList {}
+        let lod = LodSelector {view:math.Mat4.IDENTITY,projection:test_camera(math.Vec3.ZERO).projection,size:[128,128]}
+        list.build(mut d,s,v,DrawOptions {population:.Opaque,lod:.Some(move lod)})?
+        assert list.batches.len() == 2 && list.stats.total() == (2,3)
+        assert d.entries[0].object == near.index && d.entries[2].object == far.index
+        assert d.entries[2].mesh == s.models.get_view(alt)?.meshes[0].address
+        list.build(mut d,s,v,DrawOptions {population:.Blended,barriers:[-4.0]})?
+        assert list.batches.len() == 2 && list.batches[0].depth < list.batches[1].depth
+        assert d.entries[3].object == back.index && d.entries[4].object == front.index
+        list.build(mut d,s,v,DrawOptions {population:.Blended})?
+        assert list.stats.total() == (1,2) && list.batches[0].first_instance == 5
+        list.build(mut d,s,v,DrawOptions {population:.LocalShadow,position:math.Vec3.NEG_Z.scale(2.0),range:0.25})?
+        assert list.stats.total() == (1,1)
+        list.build(mut d,s,v,DrawOptions {population:.Selection,selection:[front,far]})?
+        assert list.stats.total() == (2,2)
+        d.upload(s.gpu)?
+        assert sgl.gpu_mock.Record.word(d.records.buffer,15) == back.index
+        d.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "view sprites sort masked and blended batches and footprints track submitted departures" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-2.0)?
+        let b = SpriteBatch.new(s.add_sprite_image(scene_pixels())?)
+        for z in [-2.0f32,-6.0,3.0,-4.0] {
+            if z == -4.0 { b.blend = .Masked {cutoff:0.5} }
+            let batch = s.add_sprite_batch(b)?
+            s.set_sprites(batch,[Sprite.new(math.Vec3.Z.scale(z),math.Vec2.ONE)])?
+        }
+        let sprites = ViewSprites {}
+        let f = FootprintList {}
+        let drawn = DrawInstances {}
+        let frame = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        sprites.build(s,test_view(),false)
+        assert sprites.batches.len() == 3 && sprites.masked_count == 1 && sprites.batches[0].masked
+        assert sprites.depths.len() == 2 && sprites.depths[0] == -6.0 && sprites.depths[1] == -2.0
+        f.build(mut drawn,s,test_view(),0)?
+        assert f.stands.len() == 1 && f.stands[0].vertices == 3
+        assert s.finish_frame(frame)
+        s.remove_instance(id)?
+        let next = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        f.build(mut drawn,s,test_view(),0)?
+        assert f.stands.is_empty() && f.vacated.len() == 1
+        assert f.vacated[0].pixels[0] == (48,32) && f.vacated[0].pixels[1] == (48,32)
+        assert s.discard_frame(next)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+fn section_model(mut s: Scene, pairs: bool) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
+    let id = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+    let m = triangle_mesh(id)
+    m.indices.clear()
+    for _ in 0..65 {
+        for i in [0u32,1,2] { m.indices.push(i) }
+        m.indices.push(0)
+        m.indices.push(if pairs { 2 } else { 1 })
+        m.indices.push(if pairs { 1 } else { 2 })
+    }
+    let meshes = Vec.new<ModelMesh>()
+    meshes.push(move m)
+    s.add_model(PreparedModel.new(move meshes)?)?
+}
+test "view indirect draws address early late paired indexed and scatter buffers and deduplicate groups" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = section_model(mut s,false)?
+        let _ = view_place(mut s,model,-3.0)?
+        let _ = s.add_scatter(model,[ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(0.0,0.0,-5.0))),
+            ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(50.0,0.0,-5.0)))])?
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let v = test_view()
+        let flags = CULL_FRUSTUM|CULL_PAIRED|CULL_NEAR|CULL_CANDIDATE_STATISTICS
+        let g = GpuDrawList {}
+        let alive = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        // The uniform fits, but the following storage binding does not.
+        sgl.gpu_mock.Record.limit(2,80)
+        assert (try g.prepare(s,v.cull_view(0,flags),true,.None)) is .Err(.DeviceLimit)
+        assert sgl.gpu_mock.Record.created() > alive && sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == alive
+        sgl.gpu_mock.Record.limit(2,1048576)
+        g.prepare(s,v.cull_view(0,flags),true,.None)?
+        assert g.sets.len() == 1
+        let buffers = g.bindings()
+        g.prepare_scatter(s,v.cull_view(0,flags),[math.Vec3.ZERO;2])?
+        assert g.scatter.len() == 1
+        let run = g.scatter[0]
+        let copies = sgl.gpu_mock.Record.copies()
+        g.encode_reset(1)
+        let transfer = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(copies,mut transfer)
+        assert transfer.dst == run.arguments() && transfer.size == 32
+        assert sgl.gpu_mock.Record.word(transfer.src,0) == 390 && sgl.gpu_mock.Record.word(transfer.src,4) == 390
+        assert sgl.gpu_mock.Record.word(run.parameters(),20) == 2
+        sgl.gpu_mock.Record.copy_region(copies+1,mut transfer)
+        assert transfer.dst == buffers.draws && transfer.size == 84
+        assert sgl.gpu_mock.Record.word(transfer.src,4) == 384 && sgl.gpu_mock.Record.word(transfer.src,5) == 0
+        let clear = sgl.gpu_mock.Clear {}
+        sgl.gpu_mock.Record.clear(sgl.gpu_mock.Record.clears()-1,mut clear)
+        assert clear.buffer == buffers.lists && clear.size == 64
+        let indexed = IndirectRuns {}
+        indexed.indexed_casters(s,v,0)?
+        let scatter = IndirectRuns {}
+        scatter.scatter(s,v,DrawOptions {population:.Opaque},math.Vec3.ZERO)?
+        assert indexed.runs.len() == 1 && sgl.gpu_mock.Record.word(indexed.arguments(),0) == 390
+        assert scatter.runs.len() == 1 && sgl.gpu_mock.Record.word(scatter.arguments(),1) == 1
+        let d = DrawInstances {}
+        let cpu = DrawList {}
+        cpu.build(mut d,s,v,DrawOptions {population:.ProbeFace})?
+        d.upload(s.gpu)?
+        let shader = sgl.gpu.Driver.shader(1,"@vertex fn vs()->@builtin(position) vec4f{return vec4f();}")
+        let pipeline = sgl.gpu.Driver.pipeline_3d(1,shader,[],"vs","",[],[1,0,2,0,23,1,2,0,0,1],"",[])
+        let depth = sgl.gpu.Driver.texture(1,4,4,1,23,1,16)
+        let z = sgl.gpu.Driver.view_ex(depth,1,0,1,0,1,0,0)
+        let pass = sgl.gpu.Driver.begin_render_3d(1,[],[],[],[],z,[0,1,0,0,1,0],0.0,0,0,0,0)
+        let b = Binder.new(pass)
+        let material = s.materials.get_view(g.sets[0].key.material)?.group
+        let scene_group = s.instances.objects.group
+        let binding = DrawBinding {pipeline,groups:[0,scene_group,material,0]}
+        assert b.bind(binding)
+        assert sgl.gpu_mock.Record.render_group(0) == material
+        binding.groups[0] = scene_group
+        assert b.bind(binding)
+        // Rebinding unchanged slots 1 and 2 would leave the material last.
+        assert sgl.gpu_mock.Record.render_group(0) == scene_group
+        cpu.draw(mut b,d,[binding])?
+        g.draw(mut b,.Early,[binding])?
+        g.draw(mut b,.Late,[binding])?
+        g.draw(mut b,.Paired,[binding])?
+        indexed.draw(mut b,s,[binding])?
+        scatter.draw(mut b,s,[binding])?
+        run.draw(mut b,.Late,binding)
+        sgl.gpu.Driver.end(pass)
+        let draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(0,0,mut draw)
+        assert draw.count == 390 && draw.instances == 1 && draw.indexed == 0
+        for i in 0..3 {
+            sgl.gpu_mock.Record.draw(0,i.to_u32()+1,mut draw)
+            assert draw.indirect == buffers.draws && draw.offset == [16u64,36,56][i]
+            assert (draw.indexed == 1) == (i == 2)
+        }
+        sgl.gpu_mock.Record.draw(0,4,mut draw)
+        assert draw.indirect == indexed.arguments() && draw.indexed == 1
+        sgl.gpu_mock.Record.draw(0,5,mut draw)
+        assert draw.indirect == scatter.arguments() && draw.indexed == 0
+        sgl.gpu_mock.Record.draw(0,6,mut draw)
+        assert draw.indirect == run.arguments() && draw.offset == 16
+        let read = StatisticsReadback {}
+        read.encode_copy(s.gpu,1,g,cpu.stats)?
+        let mapped = Vec.new<u8>()
+        for word in [1u32,8,2,13,300000,50000,0,0,3,0,0,0] { mapped.push_u32_le(word) }
+        read.finish(mapped,true)?
+        assert read.latest is .Some(stats) && stats.total() == (50004,5000000151)
+        read.release()
+        sgl.gpu.Driver.release(sgl.gpu.PIPELINE,pipeline)
+        sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+        sgl.gpu.Driver.release(sgl.gpu.VIEW,z)
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,depth)
+        d.release()
+        scatter.release()
+        indexed.release()
+        g.release()
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "view frame prepares shared camera shadow and sky buffers and retires inactive cascades" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-3.0)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        input.outline = .Some(Outline.new(s.add_selection([id])?))
+        input.elapsed_seconds = 2.0
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        sun.shadow = .Some(DirectionalShadow {distance:40.0,cascades:2})
+        input.directional_lights[0] = .Some(sun)
+        mock_program(16,false)
+        let layer = SkyLayer {id:s.add_sky_layer(SKY_LAYER_IDENTITY)?,parameters:[5;96]}
+        let sky = Sky.default()
+        sky.layer = .Some(layer.clone())
+        input.environment = .Sky(move sky)
+        let before = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try SkyBindings.new(s,layer.id)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == before
+        let bindings = SkyBindings.new(s,layer.id)?
+        let views = FrameViews {}
+        let history = ViewHistory {}
+        for i in 0..2 {
+            let attempt = s.begin_frame()
+            s.prepare_view(input.camera,[128;2])?
+            let effective = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+            let frame = FrameContext.prepare(mut history,input,move effective,[128;2],[256;2],s.render_origin(),Jitter {},10.0,.None,VoxelGiUniform {})
+            views.prepare(s,input,frame,.None)?
+            assert views.selection.stats.total() == (1,1)
+            assert views.cascades.len() == (if i == 0 { 2u64 } else { 0u64 })
+            if i == 0 {
+                bindings.upload(1,layer,frame.uniform)?
+                assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(bindings.group,0),3) == 0x40000000
+                assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(bindings.group,1),0) == 0x05050505
+                assert frame.uniform.sky_discs[0][0] > 0.0 && frame.uniform.primary_sun.sun_dir[1] > 0.99
+            } else { assert frame.history.primary_sun_changed && frame.history.valid }
+            assert s.finish_frame(attempt)
+            history.settle(true)
+            input.directional_lights[0] = .None
+        }
+        views.release()
+        bindings.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "view GPU growth preserves old buffers on failed resize and rejects invalid readback" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let g = GpuDrawList {}
+        let v = test_view()
+        let first = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        g.prepare(s,v.camera_cull(0,true),false,.None)?
+        let old = g.bindings()
+        assert s.finish_frame(first)
+        let model = view_model(mut s,false)?
+        for _ in 0..8 { let _ = view_place(mut s,model,-5.0)? }
+        let next = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        sgl.gpu_mock.Record.limit(1,1024)
+        assert (try g.prepare(s,v.cascade_cull(0),true,.None)) is .Err(.DeviceLimit)
+        assert g.bindings().regions == old.regions && g.bindings().lists == old.lists
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        sgl.gpu_mock.Record.limit(1,1048576)
+        g.prepare(s,v.camera_cull(0,true),true,.None)?
+        assert g.bindings().regions != old.regions && g.bindings().lists != old.lists
+        let calls = [0u32,0,0,0,384,1,0,0,0]
+        let entries = g.appended(.Early,calls,[3,24,6,2,9])?
+        assert entries.len() == 1 && entries[0].object == 3 && entries[0].triangles == 2
+        calls[5] = 9
+        assert (try g.appended(.Early,calls,[0u32;45])) is .Err(.InvalidFrame)
+        g.release()
+        assert s.discard_frame(next)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "view CPU shadows bind each deformed stream and rebind all geometry when the pass changes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let _ = view_model(mut s,false)?
+        let rigid = view_model(mut s,false)?
+        let _ = view_place(mut s,rigid,-3.0)?
+        let material = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let skin = s.add_model(regression_triangle(material,1.0,true)?)?
+        let state = InstanceState.new(skin)
+        state.pose = math.Mat4.from_translation(math.Vec3.NEG_Z.scale(3.0))
+        let a = s.add_instance(state,.Moving)?
+        let b = s.add_instance(state,.Moving)?
+        s.set_instance_deformation(b,[math.Mat4.from_translation(math.Vec3.X)],[])?
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let shader = sgl.gpu.Driver.shader(1,"@vertex fn vs()->@builtin(position) vec4f{return vec4f();}")
+        let pipeline = sgl.gpu.Driver.pipeline_3d(1,shader,[],"vs","",[],[1,0,2,0,23,1,2,0,0,1],"",[])
+        let depth = sgl.gpu.Driver.texture(1,4,4,1,23,1,16)
+        let z = sgl.gpu.Driver.view_ex(depth,1,0,1,0,1,0,0)
+        let binding = DrawBinding {pipeline,groups:[0,s.instances.objects.group,0,0]}
+        let binder = Binder.new(0)
+        let d = DrawInstances {}
+        let list = DrawList {}
+        for pass_index in 0..2 {
+            d.clear()
+            let population = if pass_index == 0 { Population.LocalShadow } else { Population.CaptureShadow }
+            list.build(mut d,s,test_view(),DrawOptions {population,range:10.0})?
+            assert list.batches.len() == 3
+            d.upload(s.gpu)?
+            let pass = sgl.gpu.Driver.begin_render_3d(1,[],[],[],[],z,[0,1,0,0,1,0],0.0,0,0,0,0)
+            binder.begin_pass(pass)
+            // Draw the same deformed batch on both sides of the pass boundary.
+            list.draw_batches(mut binder,d,[binding;3],UploadSpan {start:2,end:3})?
+            list.draw(mut binder,d,[binding;3])?
+            sgl.gpu.Driver.end(pass)
+            assert sgl.gpu_mock.Record.render_group(pass_index.to_u32()) == s.instances.objects.group
+            let draw = sgl.gpu_mock.Draw {}
+            for j in 0..4 {
+                sgl.gpu_mock.Record.draw(pass_index.to_u32(),j.to_u32(),mut draw)
+                assert draw.pipeline == pipeline && draw.instances_buffer == d.records.buffer
+                assert draw.indexed == 1 && draw.instances == 1 && draw.count == 3
+                assert draw.indices == s.models.geometry.indices.mirror.buffer && draw.index_bytes == 12
+                assert draw.position_bytes == 36 && d.entries[draw.first.to_u64()].first_vertex == 0
+                if j == 1 {
+                    assert draw.positions == s.models.geometry.positions.mirror.buffer
+                    assert draw.position_offset == 36 && draw.index_offset == 12
+                } else {
+                    let id = if j == 2 { a } else { b }
+                    assert draw.positions == s.models.geometry.source.mirror.buffer && draw.index_offset == 24
+                    assert draw.position_offset == s.instance(id)?.deformation.positions.to_u64()*4
+                }
+            }
+        }
+        d.release()
+        sgl.gpu.Driver.release(sgl.gpu.PIPELINE,pipeline)
+        sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+        sgl.gpu.Driver.release(sgl.gpu.VIEW,z)
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,depth)
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "view directional culling partitions static unpaired meshes from moving paired and single section casters" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let large = section_model(mut s,false)?
+        let state = InstanceState.new(large)
+        state.pose = math.Mat4.from_translation(math.Vec3.NEG_Z.scale(3.0))
+        state.visible = false
+        let indexed = s.add_instance(state,.Static)?
+        state.visible = true
+        let moving = s.add_instance(state,.Moving)?
+        let paired = section_model(mut s,true)?
+        let pairs = view_place(mut s,paired,-3.0)?
+        let small = view_model(mut s,false)?
+        let single = view_place(mut s,small,-3.0)?
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let v = test_view()
+        let g = GpuDrawList {}
+        g.prepare(s,v.cascade_cull(0),false,.None)?
+        let runs = IndirectRuns {}
+        runs.indexed_casters(s,v,0)?
+        assert runs.runs.len() == 1 && sgl.gpu_mock.Record.word(runs.instances(),0) == indexed.index
+        assert sgl.gpu_mock.Record.word(runs.arguments(),0) == 390
+        // The shader reads the dispatch bound at word 82 of CullView.
+        assert sgl.gpu_mock.Record.uniform(82).to_bits() == 3
+        let records = s.instances.candidates.records.buffer
+        for i in 0..4 {
+            let at = 12*i.to_u32()
+            let object = sgl.gpu_mock.Record.word(records,at+3)
+            let marked = (sgl.gpu_mock.Record.word(records,at+11) & CANDIDATE_INDEXED_CASTER) != 0
+            assert object == [moving.index,pairs.index,single.index,indexed.index][i]
+            assert marked == (object == indexed.index)
+        }
+        g.prepare(s,v.cull_view(0,CULL_FRUSTUM|CULL_PAIRED),false,.None)?
+        assert sgl.gpu_mock.Record.uniform(82).to_bits() == 4
+        g.release()
+        runs.release()
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+    }
+}
+
+test "view 4K tile lists size for projected light coverage and retain candidates at storage limits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let l = Light.default()
+        l.range = 0.05
+        for i in 0..2100 {
+            l.position = math.Vec3.new((i%60).to_f32()-30.0,(i/60).to_f32()-17.0,-50.0)
+            let _ = s.add_light(l)?
+        }
+        let c = Clusters {}
+        let view = test_view()
+        c.tiles(s,view,[3840,2160],true)?
+        assert c.candidates == 2100 && c.grid.kind == CLUSTER_TILES
+        assert c.buffers[0].capacity < 1048576 && c.buffers[0].capacity > 300000
+        c.release()
+        sgl.gpu_mock.Record.limit(2,320000)
+        c.tiles(s,view,[3840,2160],true)?
+        assert c.grid.kind == CLUSTER_TILES && c.buffers[0].capacity == 320000
+        assert sgl.gpu_mock.Record.word(c.buffer(),9) == 2100 && c.dropped == 0
+        c.release()
+        sgl.gpu_mock.Record.limit(2,16384)
+        c.tiles(s,view,[3840,2160],true)?
+        assert c.grid.kind == CLUSTER_LIST && sgl.gpu_mock.Record.word(c.buffer(),9) == 2100
+        c.release()
+        Scene.release(move s)
+    }
+}
+
+test "view masked sprite edits and departures keep only submitted visible coverage through retries" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let b = SpriteBatch.new(s.add_sprite_image(scene_pixels())?)
+        b.blend = .Masked {cutoff:0.5}
+        let edit = s.add_sprite_batch(b)?
+        let empty = s.add_sprite_batch(b)?
+        let removed = s.add_sprite_batch(b)?
+        let hidden = s.add_sprite_batch(b)?
+        let restyled = s.add_sprite_batch(b)?
+        for id in [edit,empty,removed,restyled] {
+            s.set_sprites(id,[Sprite.new(math.Vec3.NEG_Z.scale(4.0),math.Vec2.ONE)])?
+        }
+        s.set_sprites(hidden,[Sprite.new(math.Vec3.Z.scale(5.0),math.Vec2.ONE)])?
+        let camera = test_camera(math.Vec3.ZERO)
+        let first = s.begin_frame()
+        s.prepare_view(camera,[128;2])?
+        let old = s.sprite_batch(removed)?.records.buffer
+        assert s.finish_frame(first)
+        s.set_sprites(edit,[Sprite.default()])?
+        s.set_sprites(edit,[Sprite.new(math.Vec3.NEG_Z.scale(2.0),math.Vec2.ONE)])?
+        s.set_sprites(empty,[])?
+        s.remove_sprite_batch(removed)?
+        s.remove_sprite_batch(hidden)?
+        b.blend = .Blended
+        s.set_sprite_batch(restyled,b)?
+        let sprites = ViewSprites {}
+        for i in 0..2 {
+            let frame = s.begin_frame()
+            s.prepare_view(camera,[128;2])?
+            sprites.build(s,test_view(),false)
+            assert sprites.footprints.len() == 4 && sprites.masked_count == 1
+            let found = false
+            for index in sprites.footprints {
+                let mark = s.sprites.footprints[index]
+                assert mark.id != hidden && mark.list.sprites[0].position.z == -4.0
+                assert mark.departed == (mark.id == removed || mark.id == restyled)
+                if mark.id == removed { found = mark.list.records.buffer == old }
+            }
+            assert found
+            if i == 0 { assert s.discard_frame(frame) } else { assert s.finish_frame(frame) }
+        }
+        sprites.build(s,test_view(),false)
+        assert sprites.footprints.is_empty()
+        let late = s.begin_frame()
+        s.prepare_view(camera,[128;2])?
+        s.remove_sprite_batch(edit)?
+        assert s.finish_frame(late)
+        sprites.build(s,test_view(),false)
+        assert sprites.footprints.len() == 1 && s.sprites.footprints[sprites.footprints[0]].id == edit
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "view frame uploads HDR mask and gates glow and changed instances on resolved effects and history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let history = ViewHistory {}
+        let views = FrameViews {}
+        let settings = Settings.default()
+        settings.antialiasing = .Taa
+        mock_program(16,false)
+        let effect = s.add_hdr_effect(HDR_EFFECT_IDENTITY,[])?
+        let glow = Glow {position:[0.0,0.0,-2.0],uv:[0.0;2],color:[1.0;4],kind:.Uniform,soft_distance:0.0}
+        for i in 0..3 {
+            let _ = view_place(mut s,model,-3.0)?
+            s.update_effects([GlowBatch {vertices:Vec.filled(3,glow),blend:.Blended,shader:.None}])?
+            settings.diagnostics.disable.effects = i == 1
+            if i == 1 { input.hdr_effect = .Some(HdrEffect.new(effect,[0u8;16])?) }
+            else { input.hdr_effect = .None }
+            if i == 2 { settings.antialiasing = .Off }
+            let attempt = s.begin_frame()
+            s.prepare_view(input.camera,[128;2])?
+            let e = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+            let frame = FrameContext.prepare(mut history,input,move e,[128;2],[128;2],s.render_origin(),Jitter {},0.0,.None,VoxelGiUniform {})
+            views.prepare(s,input,frame,.None)?
+            // FrameUniform.flags follows visibility_mask at byte 532.
+            assert ((std.bytes.load_u32_le(views.frame.bytes,532) & FRAME_HDR_EFFECT_MASK) != 0) == (i == 1)
+            assert views.sprites.order.is_empty() == (i == 1)
+            assert views.footprints.stands.len() == (if i == 1 { 1u64 } else { 0u64 })
+            assert s.finish_frame(attempt)
+            history.settle(true)
+        }
+        views.release()
+        Scene.release(move s)
+    }
+}
+
+test "discarded masked sprite edits release abandoned marks on next preparation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let img = s.add_sprite_image(Image.Rgba8(image.Image {w:2,h:2,pixels:Vec.filled(16,255u8)}))?
+        let batch = SpriteBatch.new(img)
+        batch.blend = .Masked {cutoff:0.5}
+        let id = s.add_sprite_batch(batch)?
+        let p = Sprite.new(math.Vec3.new(0.0,0.0,-3.0),math.Vec2.ONE)
+        s.set_sprites(id,[p.clone()])?
+        let camera = test_camera(math.Vec3.ZERO)
+        for i in 0..4 {
+            let attempt = s.begin_frame()
+            s.prepare_view(camera,[128;2])?
+            assert s.sprites.footprints.is_empty()
+            p.position.x = (i+1).to_f32()
+            s.set_sprites(id,[p.clone()])?
+            assert s.discard_frame(attempt)
+        }
+        let final_attempt = s.begin_frame()
+        s.prepare_view(camera,[128;2])?
+        assert s.sprites.footprints.is_empty()
+        assert s.finish_frame(final_attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

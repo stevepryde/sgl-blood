@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn test_camera(eye: math.Vec3) -> Camera {
+    Camera {eye,view:math.Mat4.from_translation(eye.scale(-1.0)),projection:perspective(1.570796327,1.0,0.1)}
+}
+fn test_view() -> ViewData {
+    let history = ViewHistory {}
+    let frame = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+    ViewData.camera(frame,[128,128],[128,128])
+}
+test "view reverse depth and Halton offset agree with the raster and stable cameras" {
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    let history = ViewHistory {}
+    let f = history.begin(input,Jitter.halton(0,[100,50],8,0.0),[0.0;3],0.0)
+    let v = ViewData.camera(f,[100,50],[200,100])
+    let p = math.Vec4.new(0.0,0.0,-0.1,1.0)
+    let near = v.view_projection().mul_vec4(p)
+    assert std.f32.abs(near.z/near.w-1.0) < 0.00001
+    assert std.f32.abs(near.y/near.w+1.0/150.0) < 0.00001
+    assert f.stable.mul_vec4(p).y == 0.0
+    let far = v.view_projection().mul_vec4(math.Vec4.new(0.0,0.0,-100.0,1.0))
+    assert std.f32.abs(far.z/far.w-0.001) < 0.00001
+    assert view_matrix(v.uniform.inverse_view_projection).mul_vec4(near).truncate().distance(p.truncate()) < 0.0001
+    let cube = ViewData.local_shadow_face(0,math.Vec3.ZERO,5.0)
+    let edge = cube.view_projection().mul_vec4(math.Vec4.new(5.0,0.0,0.0,1.0))
+    assert edge.w > 0.0 && std.f32.abs(edge.z) < 0.00001
+    assert ViewData.probe_face(math.Vec3.ZERO,4).view_projection().mul_vec4(p).w > 0.0
+}
+test "view attempts rebase the last submitted camera and ignore failed frames and jitter" {
+    let h = ViewHistory {}
+    let input = FrameInput.new(test_camera(math.Vec3.X.scale(10.0)))
+    input.elapsed_seconds = 3.0
+    let first = h.begin(input,Jitter.halton(0,[64;2],8,0.0),[1.0e12,0.0,0.0],5.0)
+    assert !first.valid
+    h.settle(true)
+    input.elapsed_seconds = 5.0
+    input.camera = test_camera(math.Vec3.X.scale(100.0))
+    let discarded = h.begin(input,Jitter {},[1.0e12,0.0,0.0],5.0)
+    assert !discarded.valid && discarded.frames == 0
+    h.settle(false)
+    input.camera = test_camera(math.Vec3.ZERO)
+    let retry = h.begin(input,Jitter.halton(1,[64;2],8,0.0),[1.0e12+10.0,0.0,0.0],5.0)
+    assert retry.valid && retry.frames == 1 && retry.previous_elapsed_seconds == 3.0
+    assert retry.origin_delta[0] == 10.0 && retry.previous_camera is .Some(p) && p.eye == math.Vec3.ZERO
+    let clip = math.Vec4.new(0.2,-0.4,0.1,1.0)
+    assert retry.reprojection(true).clip.mul_vec4(clip).truncate().distance(clip.truncate()) < 0.00001
+    h.settle(true)
+    input.camera = test_camera(math.Vec3.X)
+    let next = h.begin(input,Jitter {},[1.0e12+10.0,0.0,0.0],5.0)
+    let prior = next.reprojection(true).clip.mul_vec4(math.Vec4.new(0.0,0.0,0.05,1.0))
+    assert std.f32.abs(prior.x/prior.w-0.5) < 0.00001
+    h.settle(true)
+    input.camera_cut = true
+    let cut = h.begin(input,Jitter {},[1.0e12+10.0,0.0,0.0],5.0)
+    assert !cut.valid && cut.previous == cut.stable && cut.previous_camera.is_none()
+}
+test "view planar mirror maps the eye below water and clips submerged geometry" {
+    let c = test_camera(math.Vec3.Y)
+    let reflection = reflected_camera(c,math.Vec4.new(0.0,1.0,0.0,0.0),ReflectionRect {}).get()?
+    let vp = reflection.camera.projection.mul(reflection.camera.view)
+    assert reflection.camera.eye == math.Vec3.NEG_Y
+    let above = vp.mul_vec4(math.Vec4.new(0.0,0.5,-4.0,1.0))
+    let below = vp.mul_vec4(math.Vec4.new(0.0,-0.5,-4.0,1.0))
+    assert above.z < above.w && above.z > 0.0 && below.z > below.w
+    assert reflected_camera(c,math.Vec4.ZERO,ReflectionRect {}).is_none()
+}
+test "view frustum rejects behind and outside while retaining crossings and uncertain bounds" {
+    let f = Frustum.from_clip(test_camera(math.Vec3.ZERO).projection)
+    assert f.sphere(math.Vec3.NEG_Z,0.2)
+    assert !f.sphere(math.Vec3.Z,0.1)
+    assert !f.sphere(math.Vec3.new(3.0,0.0,-1.0),0.5)
+    assert f.sphere(math.Vec3.new(1.1,0.0,-1.0),0.1)
+    assert f.sphere(math.Vec3.splat(std.f32.NAN),0.0)
+    assert f.classify(grown([math.Vec3.NEG_Z;2],0.1)) == .Inside
+    assert f.classify(grown([math.Vec3.Z;2],0.1)) == .Outside
+    assert f.classify(grown([math.Vec3.new(0.0,0.0,-0.1);2],0.01)) == .Crossing
+    assert f.classify([math.Vec3.splat(std.f32.INFINITY);2]) == .Crossing
+    assert f.reaches([math.Vec3.NEG_Z.scale(1.0e7);2])
+}
+test "view shadow cascades cover overlapping frustum slices and stay fixed below a texel" {
+    let camera = test_camera(math.Vec3.ZERO)
+    let s = DirectionalShadow.default()
+    let a = Cascades.camera(camera,math.Vec3.NEG_Y,s,1024,[0.0;3],true)
+    assert a.list.len() == 4
+    let shifted = test_camera(math.Vec3.X.scale(a.list[0].texel_size*0.05))
+    let b = Cascades.camera(shifted,math.Vec3.NEG_Y,s,1024,[0.0;3],true)
+    let previous = 0.1f32
+    for i in 0..4 {
+        let far = a.list[i].far_bound
+        assert far > previous
+        let near = if i == 0 { previous } else { previous*0.8 }
+        let clip = view_matrix(a.list[i].clip_from_world)
+        assert clip == view_matrix(b.list[i].clip_from_world)
+        for depth in [near,far] {
+            for x in [-depth,depth] {
+                for y in [-depth,depth] {
+                    let p = clip.mul_vec4(math.Vec4.new(x,y,-depth,1.0))
+                    assert std.f32.abs(p.x) <= 1.00001 && std.f32.abs(p.y) <= 1.00001 && p.z >= -0.00001 && p.z <= 1.00001
+                }
+            }
+        }
+        previous = far
+    }
+    assert previous == 150.0
+}
+test "view presets cap shadow atlases and resolve temporal effects and binding tiers" {
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    input.atmosphere = true
+    input.fog.density = 0.1
+    let settings = Settings.default()
+    settings.dynamic_gi = .Preset
+    settings.screen_space_reflections = .Preset
+    settings.motion_blur = .Full
+    settings.depth_of_field = .High
+    for preset in [RenderPreset.Low,.Medium,.High] {
+        settings.preset = preset
+        for tier in [BindingTier.Basic,.Extended] {
+            let e = EffectiveConfig.resolve(settings,input,tier,ViewCapabilities {max_texture:3072,fsr:false})
+            assert e.taa && !e.fsr && e.motion_blur.is_some() && e.depth_of_field.is_some()
+            assert e.volume_paths == (tier == .Extended)
+            assert e.dynamic_gi == .Some(preset)
+            match preset {
+                .Low => { assert e.shadow_filter == .Hardware && !e.bloom && e.screen_space == .Off && e.atlas_size == 2048 }
+                .Medium => { assert e.shadow_filter == .Gaussian && e.bloom && e.screen_space == .Half && e.atlas_size == 3072 }
+                .High => { assert e.shadow_filter == .Soft && e.fog == .Some(.High) && e.screen_space == .Full }
+            }
+        }
+    }
+    input.camera.projection = math.Mat4.IDENTITY
+    let off = EffectiveConfig.resolve(settings,input,.Extended,ViewCapabilities {fsr:false})
+    assert off.smaa && !off.taa && off.motion_blur.is_none() && off.fog.is_none() && off.depth_of_field.is_none()
+}
+test "view frame packs shadow ownership sun radiance ambient floor and fog" {
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    let sun = DirectionalLight.default()
+    sun.illuminance = 10.0
+    sun.color = [0.5,0.25,0.0]
+    sun.shadow = .Some(DirectionalShadow.default())
+    input.directional_lights[1] = .Some(sun)
+    input.ambient_floor.intensity = std.f32.PI
+    input.ambient_floor.sky_color = [1.0,-1.0,std.f32.NAN]
+    input.backdrop = .Color([0.1,0.2,0.3])
+    let shadow = FrameShadow.camera(input,1024,.Hardware,12,[0.0;3],true)
+    let u = frame_uniform(input,math.Vec3.ZERO,shadow,.Some(FogLayout.new(.Some((16,100.0)),false)),.None,VoxelGiUniform {})
+    assert u.primary_sun.sun_color == [5.0,2.5,0.0] && u.directional_lights[1].flags == 1
+    assert u.shadow_cascade_count == 4 && u.fog.fog_slices == 16
+    assert (u.flags & 2089) == 2089 && u.ambient_floor_sky[0] > 0.99 && u.ambient_floor_sky[1] == 0.0 && u.ambient_floor_sky[2] == 0.0
+}
+
+test "view horizontal reflection fits directional cascades and keeps oblique raster clipping" {
+    let reflection = reflected_camera(test_camera(math.Vec3.Y),math.Vec4.new(0.0,1.0,0.0,0.0),ReflectionRect {}).get()?
+    let input = FrameInput.new(reflection.camera.clone())
+    let sun = DirectionalLight.default()
+    sun.shadow = .Some(DirectionalShadow.default())
+    input.directional_lights[0] = .Some(sun)
+    let history = ViewHistory {}
+    let settings = Settings.default()
+    settings.antialiasing = .Taa
+    let e = EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {})
+    let frame = FrameContext.prepare(mut history,input,move e,[128;2],[128;2],[0.0;3],Jitter {},0.0,.None,VoxelGiUniform {})
+    assert frame.effective.taa && frame.uniform.shadow_cascade_count == 4
+    assert std.f32.abs(frame.shadow.cascades.list[0].far_bound-15.09) < 0.00001
+    for slice in frame.shadow.cascades.list {
+        assert slice.texel_size > 0.0 && view_matrix(slice.clip_from_world).is_finite()
+    }
+    let above = math.Vec3.new(0.0,0.5,-4.0)
+    let below = math.Vec3.new(0.0,-0.5,-4.0)
+    let f = frame.view.frustum(math.Mat4.IDENTITY)
+    assert f.sphere(above,0.01) && !f.sphere(below,0.01)
+    let lod = view_matrix(frame.view.camera_cull(0,true).lod_clip_from_world)
+    let clip = lod.mul_vec4(below.extend(1.0))
+    assert std.f32.abs(clip.z/clip.w-0.025) < 0.00001
+    let raster = frame.view.view_projection().mul_vec4(below.extend(1.0))
+    assert raster.z > raster.w
+}
+
+test "view cascade bounds use fixed range shares with positive perspective and orthographic near" {
+    let camera = test_camera(math.Vec3.ZERO)
+    for projection in [camera.projection,math.Mat4.orthographic_rh_zo(-2.0,2.0,-1.0,1.0,200.0,0.1)] {
+        camera.projection = projection
+        let c = Cascades.camera(camera,math.Vec3.NEG_Y,DirectionalShadow.default(),1024,[0.0;3],false)
+        for i in 0..4 {
+            assert std.f32.abs(c.list[i].far_bound-[15.09f32,30.08,75.05,150.0][i]) < 0.0001
+        }
+    }
+}
+
+test "view FSR pixel jitter moves down the image and reprojection preserves small motion at large origins" {
+    let history = ViewHistory {}
+    let input = FrameInput.new(test_camera(math.Vec3.X.scale(1000000.0)))
+    input.camera.projection = perspective(1.1,1.5,0.1)
+    let first = history.begin(input,Jitter.fsr([0.25,0.25],[100,50],-1.0),[0.0;3],0.0)
+    let pixel = first.camera.jittered_projection().mul_vec4(math.Vec3.NEG_Z.extend(1.0))
+    assert std.f32.abs(pixel.x-0.005) < 0.000001 && std.f32.abs(pixel.y+0.01) < 0.000001
+    history.settle(true)
+    input.camera.eye.x += 0.125
+    input.camera.view.w_axis.x = -input.camera.eye.x
+    let next = history.begin(input,Jitter {},[0.0;3],0.0)
+    // A point on the current optical axis two metres ahead used to be
+    // 12.5 cm right of centre, independent of the camera's world position.
+    let old = next.reprojection(true).clip.mul_vec4(math.Vec4.new(0.0,0.0,0.05,1.0))
+    let expected = input.camera.projection.mul_vec4(math.Vec4.new(0.125,0.0,-2.0,1.0))
+    assert std.f32.abs(old.x/old.w-expected.x/expected.w) < 0.000001
+}
+
+test "view AO supports shifted capture lenses but rejects unsupported camera depth and off-center projections" {
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    let settings = Settings.default()
+    settings.ambient_occlusion = .High
+    input.camera.projection.z_axis.x = 0.1
+    assert EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {}).ambient_occlusion == .Off
+    assert EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {capture:true}).ambient_occlusion == .High
+    input.camera.projection.z_axis.x = 0.0
+    input.camera.projection.z_axis.z = -1.0
+    assert EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {}).ambient_occlusion == .Off
+}
+
+test "view oblique reflected camera reprojection uses clipped raster projection" {
+    let history = ViewHistory {}
+    let plane = math.Vec4.new(0.0,1.0,0.0,0.0)
+    let base0 = test_camera(math.Vec3.Y)
+    base0.projection = perspective(std.f32.HALF_PI,1.0,0.1)
+    let ref0 = reflected_camera(base0,plane,ReflectionRect {}).get()?
+    let _ = history.begin(FrameInput.new(ref0.camera),Jitter {},[0.0;3],0.0)
+    history.settle(true)
+    let base1 = test_camera(math.Vec3.new(1.0,1.0,0.0))
+    base1.projection = perspective(std.f32.HALF_PI,1.0,0.1)
+    let ref1 = reflected_camera(base1,plane,ReflectionRect {}).get()?
+    let next = history.begin(FrameInput.new(ref1.camera.clone()),Jitter {},[0.0;3],0.0)
+    let world = math.Vec3.new(1.0,0.5,-4.0).extend(1.0)
+    let cur = ref1.camera.projection.mul(ref1.camera.view).mul_vec4(world)
+    let ndc = math.Vec4.new(cur.x/cur.w,cur.y/cur.w,cur.z/cur.w,1.0)
+    let prev = next.reprojection(true).clip.mul_vec4(ndc)
+    assert std.f32.abs(prev.x/prev.w+0.25) < 0.001
+}

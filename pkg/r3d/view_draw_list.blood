@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn empty_stats() -> (u64,u64) { (0,0) }
+@derive(Copy)
+pub struct GeometryStats { static_instances: (u64,u64) = empty_stats(), moving_instances: (u64,u64) = empty_stats() }
+pub fn GeometryStats.total(s: GeometryStats) -> (u64,u64) {
+    (s.static_instances.0+s.moving_instances.0,s.static_instances.1+s.moving_instances.1)
+}
+pub fn GeometryStats.add(mut s: GeometryStats, mobility: Mobility, count: u64, triangles: u64) {
+    if mobility == .Static { s.static_instances = (s.static_instances.0+count,s.static_instances.1+triangles) }
+    else { s.moving_instances = (s.moving_instances.0+count,s.moving_instances.1+triangles) }
+}
+pub struct DrawInstances { entries: Vec<DrawInstance> = [], records: Mirror = Mirror {} }
+pub fn DrawInstances.clear(mut d: DrawInstances) { d.entries.clear() }
+pub fn DrawInstances.upload(mut d: DrawInstances, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    let _ = checked_count(d.entries.len(),DrawInstance.BYTE_SIZE,sgl.gpu.Driver.limit(gpu.device,1))?
+    let bytes = Vec.new<u8>()
+    for entry in d.entries { entry.write_bytes(mut bytes) }
+    d.records.replace_bytes(gpu,bytes,32,DrawInstance.BYTE_SIZE)?
+}
+pub fn DrawInstances.release(mut d: DrawInstances) needs { sgl.gpu.Driver } { d.records.release() }
+@derive(Copy, Eq)
+struct IndexedGeometry {
+    positions: u64, offset: u64, bytes: u64, indices: u64, index_offset: u64
+}
+pub struct DrawBatch {
+    priv geometry: Option<IndexedGeometry> = .None
+    key: DrawKey, mobility: Mobility, mesh: u32, first_index: u32, count: u32, depth: f32, first_instance: u32, instances: u32 = 1
+}
+struct ListedDraw { geometry: Option<IndexedGeometry>, key: DrawKey, mobility: Mobility, entry: DrawInstance, depth: f32 }
+pub struct DrawList { batches: Vec<DrawBatch> = [], stats: GeometryStats = GeometryStats {} }
+fn collect_mesh(mut out: Vec<ListedDraw>, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
+    view: ViewData, options: DrawOptions, grow: f32, pool: GeometryPool) {
+    if mesh.ranges.nodes.is_empty() { return }
+    let f = view.frustum(item.pose)
+    let bounds = if key.deforming { item.deformation.bounds[index] } else { mesh.ranges.nodes[0].bounds }
+    if options.cull && !f.reaches(grown(bounds,grow)) { return }
+    if options.population == .LocalShadow && !within_light(posed_bounds(grown(bounds,grow),item.pose),options.position,options.range) { return }
+    let depth = view_matrix(view.uniform.view).mul(item.pose).transform_point3(bounds[0].add(bounds[1]).scale(0.5)).z
+    let ranges = Vec.new<UploadSpan>()
+    if options.cull && !key.deforming && options.population != .Blended {
+        mesh.ranges.visible(.Some(move f),grow,mut ranges)
+    } else { ranges.push(mesh.ranges.nodes[0].indices) }
+    let indexed = options.population == .CaptureShadow || options.population == .LocalShadow
+    for span in ranges {
+        let geometry: Option<IndexedGeometry> = .None
+        // Direct draws have base vertex zero. Slice both slabs at the
+        // mesh (or deformed instance) and the visible index range.
+        if indexed {
+            let positions = if key.deforming { pool.source.mirror.buffer } else { pool.positions.mirror.buffer }
+            let offset = if key.deforming { 4*item.deformation.positions.to_u64()+12*mesh.first.to_u64() } else { 12*mesh.positions.start }
+            geometry = .Some(IndexedGeometry {positions,offset,bytes:12*mesh.vertex_count.to_u64(),
+                indices:pool.indices.mirror.buffer,index_offset:4*(mesh.indices.start+span.start)})
+        }
+        let entry = DrawInstance {object,mesh:mesh.address,first_index:span.start.to_u32(),triangles:(span.len()/3).to_u32(),
+            first_vertex:if indexed || key.deforming { 0 } else { mesh.positions.start.to_u32() }}
+        out.push(ListedDraw {geometry,key,mobility:item.mobility,entry,depth})
+    }
+}
+pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData, options: DrawOptions) fails { SceneError } {
+    let draws = Vec.new<ListedDraw>()
+    let slots = scene.instances.slots
+    for slot in slots.locations {
+        if slot.generation == 0 { continue }
+        let object = slots.keys[slot.dense].index
+        let item = slots.values[slot.dense]
+        if !options.shows(item,InstanceId {index:object,generation:slot.generation}) { continue }
+        let model = scene.models.get_view(item.model)?
+        let p = item.placement
+        for i in 0..model.meshes.len() {
+            let m = model.meshes[i]
+            let mat = scene.materials.get_view(m.material)?
+            let blended = p.blends(mat.values)
+            if !options.accepts(mat,blended) { continue }
+            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+            let key = DrawKey {material:m.material,class,mirrored:item.pose.determinant() < 0.0,deforming:model.deforms(),
+                stationary:item.mobility == .Static,visibility_group:p.visibility_group|mat.values.visibility_group,
+                shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
+            if !key.deforming && options.lod is .Some(selector) {
+                let lod = selector.clone()
+                lod.bias *= p.lod_bias
+                if lod.select(m,scene.models,item.pose) is .Some(alt) {
+                    let other = scene.models.get_view(alt.model)?
+                    collect_mesh(mut draws,other.meshes[alt.mesh],item,i,object,key,view,options,mat.values.displacement(),scene.models.geometry)
+                    continue
+                }
+            }
+            collect_mesh(mut draws,m,item,i,object,key,view,options,mat.values.displacement(),scene.models.geometry)
+        }
+    }
+    let blended = options.population == .Blended
+    draws.sort_by { a,b =>
+        if blended && a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } }
+        else if !blended && a.key.material.index != b.key.material.index { a.key.material.index.cmp(b.key.material.index) }
+        else if !blended && a.entry.mesh != b.entry.mesh { a.entry.mesh.cmp(b.entry.mesh) }
+        else if !blended && a.entry.first_index != b.entry.first_index { a.entry.first_index.cmp(b.entry.first_index) }
+        else if !blended && a.key.stationary != b.key.stationary { if a.key.stationary { .Less } else { .Greater } }
+        else if !blended && a.key.mirrored != b.key.mirrored { if a.key.mirrored { .Less } else { .Greater } }
+        else { a.entry.object.cmp(b.entry.object) }
+    }
+    if drawn.entries.len()+draws.len() > std.u32.MAX.to_u64() { fail .DeviceLimit }
+    list.batches.clear()
+    list.stats = GeometryStats {}
+    let previous = -std.f32.MAX
+    for draw in draws {
+        let n = list.batches.len()
+        let first = drawn.entries.len().to_u32()
+        let e = draw.entry
+        drawn.entries.push(e)
+        let split = false
+        if blended { for barrier in options.barriers { if previous < barrier && barrier <= draw.depth { split = true; break } } }
+        previous = draw.depth
+        if n > 0 && !split {
+            let last = list.batches[n-1]
+            if last.geometry == draw.geometry && last.key == draw.key && last.mesh == e.mesh && last.first_index == e.first_index && last.count == 3*e.triangles && last.mobility == draw.mobility {
+                list.batches[n-1].instances += 1
+                continue
+            }
+        }
+        list.batches.push(DrawBatch {geometry:draw.geometry,key:draw.key,mobility:draw.mobility,mesh:e.mesh,first_index:e.first_index,
+            count:3*e.triangles,first_instance:first,depth:draw.depth})
+    }
+    for batch in list.batches { list.stats.add(batch.mobility,1,(batch.count/3).to_u64()*batch.instances.to_u64()) }
+}
+// Pipeline and group handles are borrowed from the pass compiler.
+@derive(Copy)
+pub struct DrawBinding { pipeline: u64, groups: [u64;4] = [0;4] }
+pub struct Binder {
+    priv pass: u64, priv pipeline: u64 = 0, priv groups: [u64;4] = [0;4],
+    priv vertices: [[u64;3];2] = [[0;3];2], priv indices: [u64;3] = [0;3]
+}
+pub fn Binder.new(pass: u64) -> Binder { Binder {pass} }
+pub fn Binder.begin_pass(mut b: Binder, pass: u64) { b = Binder.new(pass) }
+pub fn Binder.bind(mut b: Binder, binding: DrawBinding) -> bool needs { sgl.gpu.Driver } {
+    if binding.pipeline == 0 { return false }
+    if b.pipeline != binding.pipeline {
+        sgl.gpu.Driver.set_pipeline(b.pass,binding.pipeline)
+        b.pipeline = binding.pipeline
+    }
+    for i in 0..4 {
+        if binding.groups[i] != 0 && binding.groups[i] != b.groups[i] {
+            sgl.gpu.Driver.set_group(b.pass,i.to_u32(),binding.groups[i])
+            b.groups[i] = binding.groups[i]
+        }
+    }
+    true
+}
+pub fn Binder.vertex(mut b: Binder, slot: u32, handle: u64, offset: u64, bytes: u64) needs { sgl.gpu.Driver } {
+    let slice = [handle,offset,bytes]
+    if b.vertices[slot.to_u64()] == slice { return }
+    sgl.gpu.Driver.vertex_ex(b.pass,slot,handle,offset,bytes)
+    b.vertices[slot.to_u64()] = slice
+}
+pub fn Binder.index(mut b: Binder, handle: u64, offset: u64, bytes: u64) needs { sgl.gpu.Driver } {
+    let slice = [handle,offset,bytes]
+    if b.indices == slice { return }
+    sgl.gpu.Driver.index_ex(b.pass,handle,offset,bytes,1)
+    b.indices = slice
+}
+pub fn DrawList.draw(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding]) needs { sgl.gpu.Driver } fails { SceneError } {
+    list.draw_batches(mut binder,drawn,bindings,UploadSpan {end:list.batches.len()})?
+}
+pub fn DrawList.draw_batches(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding], batches: UploadSpan) needs { sgl.gpu.Driver } fails { SceneError } {
+    if bindings.len() != list.batches.len() || batches.start > batches.end || batches.end > list.batches.len() { fail .InvalidFrame }
+    if batches.start == batches.end { return }
+    binder.vertex(DRAW_INSTANCE_SLOT,drawn.records.buffer,0,drawn.records.capacity)
+    for i in batches.start..batches.end {
+        let batch = list.batches[i]
+        if !binder.bind(bindings[i]) { continue }
+        if batch.geometry is .Some(g) {
+            binder.vertex(CASTER_SLOT,g.positions,g.offset,g.bytes)
+            binder.index(g.indices,g.index_offset,4*batch.count.to_u64())
+        }
+        sgl.gpu.Driver.draw(binder.pass,flag(batch.geometry.is_some(),1),batch.count,batch.instances,batch.first_instance)
+    }
+}

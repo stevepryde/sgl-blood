@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+@derive(Copy)
+pub struct ProjectedBounds { rect: ReflectionRect, nearest: f32 }
+fn ProjectedBounds.include(mut b: ProjectedBounds, clip: math.Vec4) {
+    if clip.w <= 0.0 { return }
+    let point = math.Vec2.new(clip.x/clip.w,clip.y/clip.w)
+    b.rect.min = b.rect.min.min(point)
+    b.rect.max = b.rect.max.max(point)
+    b.nearest = std.num.max(b.nearest,clip.z/clip.w)
+}
+// Include near-plane intersections along all twelve box edges. Dividing
+// corners behind the eye would put them on the opposite side of the image.
+pub fn projected_bounds(clip: math.Mat4, bounds: [math.Vec3;2], margin: math.Vec2) -> Option<ProjectedBounds> {
+    let b = ProjectedBounds {rect:ReflectionRect {min:math.Vec2.splat(std.f32.MAX),max:math.Vec2.splat(-std.f32.MAX)},nearest:-std.f32.MAX}
+    let corners = [math.Vec4.ZERO;8]
+    for i in 0..8 {
+        let p = math.Vec4.new(bounds[i & 1].x,bounds[(i >> 1) & 1].y,bounds[i >> 2].z,1.0)
+        corners[i] = clip.mul_vec4(p)
+    }
+    for i in 0..8 {
+        let a = corners[i]
+        let da = a.w-a.z
+        if da >= 0.0 { b.include(a) }
+        for bit in [1u64,2,4] {
+            if (i & bit) != 0 { continue }
+            let other = corners[i | bit]
+            let db = other.w-other.z
+            if (da < 0.0) != (db < 0.0) { b.include(a.add(other.sub(a).scale(da/(da-db)))) }
+        }
+    }
+    b.rect.min = b.rect.min.sub(margin).max(math.Vec2.splat(-1.0))
+    b.rect.max = b.rect.max.add(margin).min(math.Vec2.ONE)
+    if b.rect.min.x >= b.rect.max.x || b.rect.min.y >= b.rect.max.y { return .None }
+    .Some(b)
+}
+fn pixel_span(lo: f32, hi: f32, side: u32, pad: u32) -> (u32,u32) {
+    let size = side.to_f32()
+    let first = std.num.max(0.0,std.f32.floor((lo*0.5+0.5)*size-pad.to_f32())).to_u32()
+    let end = std.num.min(size,std.f32.ceil((hi*0.5+0.5)*size+pad.to_f32())).to_u32()
+    (first,std.num.max(1,std.num.max(first,end)-first))
+}
+pub fn ReflectionRect.pixels(r: ReflectionRect, size: [u32;2], pad: [u32;2]) -> [(u32,u32);2] {
+    [pixel_span(r.min.x,r.max.x,size[0],pad[0]),pixel_span(-r.max.y,-r.min.y,size[1],pad[1])]
+}
+@derive(Copy)
+pub struct ReflectionCrop { size: [u32;2], rect: ReflectionRect, fade: math.Vec2 }
+pub fn ReflectionRect.crop(r: ReflectionRect, full: [u32;2], held: Option<[u32;2]>) -> ReflectionCrop {
+    let guard = [(std.num.max(1,full[0])-1)/16+1,(std.num.max(1,full[1])-1)/16+1]
+    let spans = r.pixels(full,guard)
+    let size = [0u32;2]
+    let low = [0.0f32;2]
+    let high = [0.0f32;2]
+    let fade = [0.0f32;2]
+    for i in 0..2 {
+        let side = std.num.max(1,full[i])
+        let step = (side-1)/8+1
+        size[i] = std.num.min(side,((spans[i].1-1)/step+1)*step)
+        if held is .Some(last) && last[i] >= size[i] && last[i]-size[i] < 2*step { size[i] = std.num.min(last[i],side) }
+        let start = std.num.min(spans[i].0,side-size[i])
+        low[i] = 2.0*start.to_f32()/side.to_f32()-1.0
+        high[i] = 2.0*(start+size[i]).to_f32()/side.to_f32()-1.0
+        fade[i] = std.num.max(1.0,guard[i].to_f32()*0.5)/size[i].to_f32()
+    }
+    ReflectionCrop {size,rect:ReflectionRect {min:math.Vec2.new(low[0],-high[1]),max:math.Vec2.new(high[0],-low[1])},fade:math.Vec2.new(fade[0],fade[1])}
+}
+@derive(Copy)
+pub struct Vacated { pixels: [(u32,u32);2], nearest: f32 }
+@derive(Copy)
+pub struct FootprintDraw { instance: u32, vertices: u32 }
+pub struct FootprintList { stands: Vec<FootprintDraw> = [], vacated: Vec<Vacated> = [] }
+pub fn FootprintList.build(mut list: FootprintList, mut drawn: DrawInstances, scene: Scene, view: ViewData, mask: u32) fails { SceneError } {
+    list.stands.clear()
+    list.vacated.clear()
+    let u = view.uniform
+    let size = [u.viewport[0].to_u32(),u.viewport[1].to_u32()]
+    if scene.footprints.overflowed { list.vacated.push(Vacated {pixels:[(0,size[0]),(0,size[1])],nearest:1.0}); return }
+    let clip = view_matrix(u.stable_view_projection)
+    for mark in scene.footprints.departures {
+        if (mark.group & mask) != mark.group { continue }
+        let margin = math.Vec2.new(2.0*mark.reach/std.num.max(1.0,u.output_size[0]),2.0*mark.reach/std.num.max(1.0,u.output_size[1]))
+        if projected_bounds(clip.mul(mark.pose),mark.bounds,margin) is .Some(b) && b.nearest >= 0.0 {
+            list.vacated.push(Vacated {pixels:b.rect.pixels(size,[0;2]),nearest:std.num.min(1.0,b.nearest)})
+        }
+    }
+    for stand in scene.footprints.stands {
+        let .Ok(item) = try scene.instances.get_view(stand.id) else { continue }
+        if !item.placement.visible || !view.frustum(math.Mat4.IDENTITY).reaches(item.bounds) { continue }
+        let mesh = scene.models.get_view(item.model)?.meshes[stand.mesh]
+        let group = scene.materials.get_view(mesh.material)?.values.visibility_group|item.placement.visibility_group
+        if (mask & group) != group || mesh.indices.len() == 0 { continue }
+        list.stands.push(FootprintDraw {instance:drawn.entries.len().to_u32(),vertices:mesh.indices.len().to_u32()})
+        drawn.entries.push(DrawInstance {object:stand.id.index,mesh:mesh.address,triangles:(mesh.indices.len()/3).to_u32()})
+    }
+}
+pub fn FootprintList.draw(list: FootprintList, mut binder: Binder, drawn: DrawInstances, binding: DrawBinding) needs { sgl.gpu.Driver } {
+    if list.stands.is_empty() || !binder.bind(binding) { return }
+    binder.vertex(DRAW_INSTANCE_SLOT,drawn.records.buffer,0,drawn.records.capacity)
+    for stand in list.stands { sgl.gpu.Driver.draw(binder.pass,0,stand.vertices,1,stand.instance) }
+}
+@derive(Copy)
+pub struct ListedBatch { id: SpriteBatchId, masked: bool, depth: f32, count: u32 }
+@derive(Copy)
+pub struct BlendedBatch { glow: bool, index: u64, depth: f32 }
+fn SpriteList.visible_depth(b: SpriteList, view: ViewData, f: Frustum, v: math.Mat4) -> Option<f32> {
+    let lo = math.Vec3.splat(std.f32.MAX)
+    let hi = math.Vec3.splat(-std.f32.MAX)
+    for s in b.sprites {
+        let h = s.size.y
+        if b.batch.facing is .Velocity {stretch_seconds} { h += s.velocity.length()*stretch_seconds }
+        let radius = std.f32.hypot((std.f32.abs(s.pivot.x-0.5)+0.5)*s.size.x,(std.f32.abs(s.pivot.y-0.5)+0.5)*h)
+        if b.batch.sizing == .Fixed && view.uniform.projection[2][3] == -1.0 {
+            radius *= std.f32.abs(v.transform_point3(s.position).z)
+        }
+        let extent = math.Vec3.splat(radius)
+        lo = lo.min(s.position.sub(extent))
+        hi = hi.max(s.position.add(extent))
+    }
+    if !f.reaches([lo,hi]) { return .None }
+    .Some(v.transform_point3(lo.add(hi).scale(0.5)).z)
+}
+pub struct ViewSprites {
+    // Indices into scene.sprites.footprints, valid until submission.
+    footprints: Vec<u64> = []
+    batches: Vec<ListedBatch> = [], masked_count: u64 = 0, order: Vec<BlendedBatch> = [], depths: Vec<f32> = []
+}
+pub fn ViewSprites.build(mut list: ViewSprites, scene: Scene, view: ViewData, glow: bool) {
+    list.batches.clear()
+    list.masked_count = 0
+    list.order.clear()
+    list.depths.clear()
+    let slots = scene.sprites.batches
+    let f = view.frustum(math.Mat4.IDENTITY)
+    let v = view_matrix(view.uniform.view)
+    list.footprints.clear()
+    for i in 0..scene.sprites.footprints.len() {
+        let mark = scene.sprites.footprints[i]
+        if mark.list.submitted && mark.list.visible_depth(view,f,v).is_some() { list.footprints.push(i) }
+    }
+    for i in 0..slots.len() {
+        let b = slots.values[i]
+        if b.sprites.is_empty() { continue }
+        let .Some(depth) = b.visible_depth(view,f,v) else { continue }
+        let key = slots.keys[i]
+        let id = SpriteBatchId {index:key.index,generation:key.generation}
+        let masked = b.batch.blend is .Masked {..}
+        if masked { list.masked_count += 1 }
+        list.batches.push(ListedBatch {id,masked,depth,count:b.sprites.len().to_u32()})
+    }
+    list.batches.sort_by { a,b =>
+        if a.masked != b.masked { if a.masked { .Less } else { .Greater } }
+        else if a.depth == b.depth { a.id.index.cmp(b.id.index) }
+        else if (a.depth < b.depth) != a.masked { .Less } else { .Greater }
+    }
+    for i in list.masked_count..list.batches.len() {
+        list.order.push(BlendedBatch {glow:false,index:i,depth:list.batches[i].depth})
+    }
+    if glow {
+        for i in 0..scene.transient.batches.len() {
+            let b = scene.transient.batches[i]
+            if b.blend != .Blended || b.vertices.is_empty() { continue }
+            let lo = math.Vec3.splat(std.f32.MAX)
+            let hi = math.Vec3.splat(-std.f32.MAX)
+            for p in b.vertices { lo = lo.min(vec3(p.position)); hi = hi.max(vec3(p.position)) }
+            list.order.push(BlendedBatch {glow:true,index:i,depth:v.transform_point3(lo.add(hi).scale(0.5)).z})
+        }
+        list.order.sort_by { a,b =>
+            if a.depth < b.depth { .Less } else if a.depth > b.depth { .Greater }
+            else if a.glow != b.glow { if a.glow { .Greater } else { .Less } } else { a.index.cmp(b.index) }
+        }
+    }
+    for b in list.order { list.depths.push(b.depth) }
+}
+// Capture and backdrop share one frame/parameter group. The per-view
+// buffers keep two views using the same sky program independent.
+pub struct SkyBindings {
+    layout: u64, group: u64, id: SkyLayerId, backdrop: str,
+    priv frame: u64, priv params: u64, priv owned: Handles
+}
+pub fn SkyBindings.new(scene: Scene, id: SkyLayerId) -> SkyBindings needs { sgl.gpu.Driver } fails { SceneError } {
+    let shader = scene.sky.get_view(id)?
+    let gpu = scene.gpu
+    let owned = Handles {}
+    errdefer owned.release()
+    let layout = owned.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(gpu.device,[0,6,1,0,1,6,1,0]))?
+    let frame = owned.buffer(gpu,[0u8;32],64)?
+    let params = owned.buffer(gpu,[0u8;96],64)?
+    let group = owned.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,layout,[0,1,frame,0,0,1,1,params,0,0]))?
+    SkyBindings {layout,group,id,frame,params,owned:move owned,backdrop:sky_layer_program(.Backdrop,shader.validated.source)}
+}
+pub fn SkyBindings.upload(b: SkyBindings, queue: u64, layer: SkyLayer, uniform: FrameUniform) needs { sgl.gpu.Driver } fails { SceneError } {
+    if b.id != layer.id { fail .InvalidFrame }
+    let frame = SkyLayerFrame {sun_dir:uniform.primary_sun.sun_dir,time:uniform.elapsed_seconds,phase:uniform.animation_phase}
+    sgl.gpu.Driver.write(queue,b.frame,frame.pack_bytes())
+    sgl.gpu.Driver.write(queue,b.params,layer.parameters)
+}
+pub fn SkyBindings.release(mut b: SkyBindings) needs { sgl.gpu.Driver } { b.owned.release() }

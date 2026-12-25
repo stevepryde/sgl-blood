@@ -534,6 +534,46 @@ Call `discard_frame(attempt)` for an abandoned encoder. A discarded
 bake remains dirty for the next attempt. An origin change invalidates a
 prepared view and the next prepare rebases both instance trees.
 
+## Views and draw lists (Layer 4a)
+
+Keep one `ViewHistory` and one `FrameViews` per camera. After
+`Scene.prepare_view`, resolve `EffectiveConfig.for_scene` and call
+`FrameContext.prepare` with the render and output sizes, render origin,
+jitter and teleport distance. A nonpositive distance disables automatic
+teleport resets. `camera_cut` always starts fresh. Use `ViewHistory.settle`
+with the submission result, including `false` for abandoned attempts.
+
+- `view_camera`, `view_history` and `view_effective` build stable, jittered,
+  reflected, cube and shadow views and pack the frame lighting. The shader
+  offsets clip coordinates by twice the jitter stored in the view uniform.
+  Use `Jitter.halton` for TAA and `Jitter.fsr` for FSR pixel offsets.
+  A reflected camera keeps its unclipped lens for depth, LOD and shadows.
+- `view_culling` and `view_cascades` select visible mesh ranges and LODs
+  and fit overlapping, texel-snapped directional shadows. Each split
+  uses 10%, 20% or 50% of the range from the camera near plane to the
+  shadow distance, in order. The final cascade ends at that distance.
+- `view_clusters` supports camera tile candidates, one culled list,
+  cubic world cells and logarithmic frustum slices. For the sliced path,
+  pass `frustum_cluster_module()` to `compose_with`. The grid precedes
+  three-word headers and light then decal indices. The separate fog
+  buffer uses two-word headers and dense retained then transient indices.
+- `view_population`, `view_extras` and `view_draw_list` gather geometry,
+  sprites, glow and departure marks. `FrameViews.prepare` builds the CPU
+  batches, uploads their shared instances and prepares camera and cascade
+  buffers. Create pass bindings after preparation, since growth may
+  replace handles. Create a `Binder` with `Binder.new(pass)` and call
+  `begin_pass(pass)` to reset cached bindings for each new pass.
+- `view_draw_gpu` provides indirect command, dispatch, visible-instance,
+  indexed caster and scatter buffers. Call `encode_reset` before the cull
+  dispatches. Supply the compiled pipeline and groups through `DrawBinding`.
+  Draw each cascade’s `indexed` runs alongside its GPU list. Use
+  `IndirectRuns` for CPU-selected indexed or scatter draws. For
+  statistics, `encode_copy` records a staging copy and `finish` accepts
+  the host-mapped bytes after submission. The driver has no mapping API.
+
+Call `release` on `FrameViews` and separately owned lists, sky bindings and
+readback buffers. The scene owns the material groups and placement buffers.
+
 ## Checks
 
 Run from the workspace root.
