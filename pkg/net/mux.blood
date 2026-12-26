@@ -10,7 +10,12 @@ pub linear enum ServerSource {
     ThreadedUdp(ThreadedUdpServer),
     WebSocket(NativeWebSocketServer)
 }
-fn ServerSource.release(move source: ServerSource) {
+pub fn ServerSource.memory(move io: MemoryServerIo) -> ServerSource { .Memory(move io) }
+pub fn ServerSource.simulated_udp(move io: ServerEndpoint<SimulatedTransport>) -> ServerSource { .SimulatedUdp(move io) }
+pub fn ServerSource.udp(move io: UdpServer) -> ServerSource { .Udp(move io) }
+pub fn ServerSource.threaded_udp(move io: ThreadedUdpServer) -> ServerSource { .ThreadedUdp(move io) }
+pub fn ServerSource.web_socket(move io: NativeWebSocketServer) -> ServerSource { .WebSocket(move io) }
+pub fn ServerSource.release(move source: ServerSource) {
     match move source {
         .Memory(io) => io.release(),
         .SimulatedUdp(io) => io.release(),
@@ -19,15 +24,32 @@ fn ServerSource.release(move source: ServerSource) {
         .WebSocket(io) => io.release()
     }
 }
+fn ServerSource.poll_into(mut s: ServerSource, now_ms: u64, mut out: Vec<ServerEvent>) {
+    match move s {
+        .Memory(io) => { io.poll_into(now_ms,mut out); s = .Memory(move io) },
+        .SimulatedUdp(io) => { io.poll_into(now_ms,mut out); s = .SimulatedUdp(move io) },
+        .Udp(io) => { io.poll_into(now_ms,mut out); s = .Udp(move io) },
+        .ThreadedUdp(io) => { io.poll_into(now_ms,mut out); s = .ThreadedUdp(move io) },
+        .WebSocket(io) => { io.poll_into(now_ms,mut out); s = .WebSocket(move io) }
+    }
+}
+fn ServerSource.recycle_tail(s: ServerSource, mut events: Vec<ServerEvent>, keep: u64) {
+    if s is .Memory(io) { io.recycle_tail(mut events,keep) } else { events.truncate(keep) }
+}
 impl ServerIo for ServerSource {
-    fn poll(mut s: ServerSource, now_ms: u64) -> Vec<ServerEvent> {
+    fn poll_each(mut s: ServerSource, now_ms: u64, visit: (ServerEvent) -> ()) {
         match move s {
-            .Memory(io) => { let result = io.poll(now_ms); s = .Memory(move io); result },
-            .SimulatedUdp(io) => { let result = io.poll(now_ms); s = .SimulatedUdp(move io); result },
-            .Udp(io) => { let result = io.poll(now_ms); s = .Udp(move io); result },
-            .ThreadedUdp(io) => { let result = io.poll(now_ms); s = .ThreadedUdp(move io); result },
-            .WebSocket(io) => { let result = io.poll(now_ms); s = .WebSocket(move io); result }
+            .Memory(io) => { io.poll_each(now_ms) { event => visit(event) }; s = .Memory(move io) },
+            .SimulatedUdp(io) => { io.poll_each(now_ms) { event => visit(event) }; s = .SimulatedUdp(move io) },
+            .Udp(io) => { io.poll_each(now_ms) { event => visit(event) }; s = .Udp(move io) },
+            .ThreadedUdp(io) => { io.poll_each(now_ms) { event => visit(event) }; s = .ThreadedUdp(move io) },
+            .WebSocket(io) => { io.poll_each(now_ms) { event => visit(event) }; s = .WebSocket(move io) }
         }
+    }
+    fn poll(mut s: ServerSource, now_ms: u64) -> Vec<ServerEvent> {
+        let out: Vec<ServerEvent> = []
+        s.poll_into(now_ms,mut out)
+        out
     }
     fn send(mut s: ServerSource, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
         let sent = match move s {
@@ -82,7 +104,8 @@ struct Child { source: u64, conn: ConnectionId }
 struct Route { child: Child, closing: bool = false }
 struct Orphan { child: Child, first: u64, message: Message }
 pub linear struct ServerIoMux {
-    priv sources: Vec<ServerSource>,
+    priv sources: Vec<ServerSource>, priv pending: Vec<ServerEvent> = [], priv scratch: Vec<ServerEvent> = [],
+    priv spans: Vec<u64> = [],
     priv routes: Map<ConnectionId,Route> = Map.new(), priv reverse: Map<Child,ConnectionId> = Map.new(),
     priv retired: Map<Child,u64> = Map.new(), priv orphans: Vec<Orphan> = [],
     priv bytes: u64 = 0, priv generation: u64 = 0, priv admitting: bool = true
@@ -160,14 +183,37 @@ fn ServerIoMux.expire(mut m: ServerIoMux, now: u64) {
     let generation = m.generation
     m.retired.retain { _, until => until > generation }
 }
+fn ServerIoMux.poll_source(mut s: ServerIoMux, i: u64, now: u64, mut out: Vec<ServerEvent>) {
+    s.sources[i].poll_into(now,mut s.pending)
+    // Move events in order while retaining the child batch for the next source.
+    for j in 0..s.pending.len() {
+        let event = std.mem.replace(mut s.pending[j],.Connected { conn: SOLO_CONNECTION })
+        s.translate(i,move event,now,mut out)
+    }
+    s.pending.clear()
+}
 impl ServerIo for ServerIoMux {
+    fn poll_each(mut s: ServerIoMux, now_ms: u64, visit: (ServerEvent) -> ()) {
+        s.generation = s.generation.saturating_add(1)
+        let out = std.mem.replace(mut s.scratch,[])
+        s.spans.clear()
+        for i in 0..s.source_count() {
+            s.spans.push(out.len())
+            s.poll_source(i,now_ms,mut out)
+        }
+        s.expire(now_ms)
+        for event in out { visit(event) }
+        let i = s.source_count()
+        while i > 0 {
+            i -= 1
+            s.sources[i].recycle_tail(mut out,s.spans[i])
+        }
+        s.scratch = move out
+    }
     fn poll(mut s: ServerIoMux, now_ms: u64) -> Vec<ServerEvent> {
         s.generation = s.generation.saturating_add(1)
         let out: Vec<ServerEvent> = []
-        for i in 0..s.source_count() {
-            let events = s.sources[i].poll(now_ms)
-            for event in move events { s.translate(i,move event,now_ms,mut out) }
-        }
+        for i in 0..s.source_count() { s.poll_source(i,now_ms,mut out) }
         s.expire(now_ms)
         out
     }

@@ -11,6 +11,13 @@ and lane limits. See [pkg/net](../pkg/net/README.md) for setup.
   messages. A server connection ID belongs to one transport lifetime.
   A mux assigns a separate ID to each source and child connection pair.
   Stop admission leaves existing connections available.
+- `poll` transfers an owned event vector. `poll_each` consumes the same
+  events in order, lending each event and payload only for the callback.
+  Visitors run outside transport locks. Established memory routes, including
+  through the mux, reuse queue slots, event storage and bounded payload pools.
+  Once warmed, send, flush and borrowed polling allocate no heap storage
+  for a recurring batch that fits those pools. New routes, larger batches
+  and transport-specific packet processing can allocate.
 - Send admits a whole payload or returns UnknownConnection, Disconnected,
   PayloadTooLarge or WouldBlock. Capacity is advisory. Flush releases queued
   work. A threaded UDP worker also wakes on commands and flushes itself.

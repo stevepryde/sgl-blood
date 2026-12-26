@@ -12,11 +12,16 @@ fn loopback_udp(addr: std.sys.SocketAddr, config: EndpointConfig, body: |mut Udp
         EndpointError.NonceZero | EndpointError.ZeroCookieKey | EndpointError.PeerIdExhausted => false
     }
 }
-fn udp_exchange(mut s: UdpServer, mut c: UdpClient) -> bool {
-    let _ = s.poll(0)
-    let _ = c.poll(0)
-    let events = s.poll(1)
-    if events.len() != 1 || c.poll(1)[0] != .Connected { return false }
+fn udp_exchange(mut s: UdpServer, mut c: UdpClient) -> bool needs { std.sys.Clock } {
+    // Nonblocking loopback sends can become readable on a later poll.
+    let start = monotonic_ms()
+    let events: Vec<ServerEvent> = []
+    let connected = false
+    while (events.is_empty() || !connected) && monotonic_ms()-start < 2000 {
+        events.append_move(s.poll(1))
+        c.poll_each(1) { event => if event is .Connected { connected = true } }
+    }
+    if events.len() != 1 || !connected { return false }
     let .Connected { conn } = events[0] else { return false }
     let long = Vec.filled(7000,35u8)
     let fast = Delivery.Unreliable(Lane { value: 3 })
@@ -24,17 +29,19 @@ fn udp_exchange(mut s: UdpServer, mut c: UdpClient) -> bool {
        (try c.send(.LatestState,[9],1)).is_err() { return false }
     c.flush(1)
     let received = s.poll(2)
+    while received.len() < 3 && monotonic_ms()-start < 2000 { received.append_move(s.poll(2)) }
     if received.len() != 3 || !received.contains(.Message { conn, delivery: fast, payload: [8] }) ||
        !received.contains(.Message { conn, delivery: RELIABLE_ORDERED, payload: move long }) ||
        !received.contains(.Message { conn, delivery: .LatestState, payload: [9] }) { return false }
     s.disconnect(conn,3)
     let local = s.poll(3)
     let remote = c.poll(4)
+    while remote.is_empty() && monotonic_ms()-start < 2000 { remote = c.poll(4) }
     local.len() == 1 && local[0] is .Disconnected { reason: .Local, .. } &&
         remote.len() == 1 && remote[0] is .Disconnected { reason: .Peer }
 }
 test "native UDP handshake, fragments, unreliable, latest and close" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let result = UdpServer.bind(std.sys.SocketAddr.localhost(0),settings()) { move s =>
             defer s.release()
             loopback_udp(s.local_addr(),settings()) { mut c => udp_exchange(mut s,mut c) }
@@ -101,16 +108,23 @@ test "threaded UDP holds slow ingress, resumes across lanes and drains local shu
     }
 }
 
+fn next_datagram(mut socket: UdpSocketTransport, mut buf: [u8]) -> Result<Option<(u64,std.sys.SocketAddr)>,DatagramError> needs { std.sys.Clock } {
+    let start = monotonic_ms()
+    loop {
+        let packet = try socket.receive(mut buf,0)
+        if packet != .Ok(.None) || monotonic_ms()-start >= 2000 { return packet }
+    }
+}
 test "native IPv6 UDP drops only the oversized datagram" {
-    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let ok = UdpSocketTransport.bind(std.sys.SocketAddr.localhost_v6(0)) { move socket =>
             defer socket.release()
             let addr = socket.local_addr()
             let buf: [u8;4] = [0;4]
             let a = try socket.send(addr,[1,2,3,4,5],0)
             let b = try socket.send(addr,[6,7],0)
-            let first = try socket.receive(mut buf,0)
-            let second = try socket.receive(mut buf,0)
+            let first = next_datagram(mut socket,mut buf)
+            let second = next_datagram(mut socket,mut buf)
             a.is_ok() && b.is_ok() && first is .Err(.TooLarge) && second == .Ok(.Some((2,addr))) && buf[0] == 6 && buf[1] == 7
         }?
         assert ok

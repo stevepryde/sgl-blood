@@ -29,6 +29,7 @@ struct WsPeer {
     activity: bool = false, pong: bool = false, reported: bool = false, samples: RttEstimator = RttEstimator {}
 }
 struct WsHub {
+    active: std.VecDeque<u64> = std.VecDeque.new(),
     peers: Vec<WsPeer> = [], cursor: u64 = 0, now: u64 = 0, admitting: bool = true, stop: bool = false,
     ping_ms: u64, timeout_ms: u64, limit: u64, magic: [u8;3]
 }
@@ -60,15 +61,14 @@ fn WsHub.advance(mut h: WsHub, now: u64) -> bool {
     }
     wake
 }
-fn WsHub.poll(mut h: WsHub, latest: bool) -> Vec<ServerEvent> {
-    let out: Vec<ServerEvent> = []
+fn WsHub.poll_into(mut h: WsHub, latest: bool, mut out: Vec<ServerEvent>) {
     let n = h.peers.len()
-    if n == 0 { return out }
-    let active = std.VecDeque.new<u64>()
-    for step in 0..n { active.push_back((h.cursor+step)%n) }
+    if n == 0 { return }
+    h.active.clear()
+    for step in 0..n { h.active.push_back((h.cursor+step)%n) }
     let next = (h.cursor+1)%n
     while out.len() < h.limit {
-        let .Some(i) = active.pop_front() else { break }
+        let .Some(i) = h.active.pop_front() else { break }
         let conn = h.peers[i].id
         // Start after the first peer served, even if this poll fills a whole round.
         if out.is_empty() { next = (i+1)%n }
@@ -82,28 +82,36 @@ fn WsHub.poll(mut h: WsHub, latest: bool) -> Vec<ServerEvent> {
             h.peers[i].reported = true
             continue
         } else { continue }
-        active.push_back(i)
+        h.active.push_back(i)
     }
     h.cursor = 0
     for i in 0..next { if !h.peers[i].reported { h.cursor += 1 } }
     h.peers.retain { peer => !peer.reported }
-    out
 }
-linear struct WsHandle { hub: std.sync.Shared<std.sync.Mutex<WsHub>>, driver: Driver }
+linear struct WsHandle { scratch: Vec<ServerEvent> = [], hub: std.sync.Shared<std.sync.Mutex<WsHub>>, driver: Driver }
 fn WsHandle.release(move h: WsHandle) {
-    let WsHandle { hub, driver } = move h
+    let WsHandle { hub, driver, .. } = move h
     hub.with_mutex { mut state => state.stop = true }
     driver.join()
     hub.release_mutex()
 }
-fn WsHandle.poll(handle: WsHandle, now: u64, server: bool) -> Vec<ServerEvent> {
-    let (events,wake) = handle.hub.with_mutex { mut h =>
+fn WsHandle.poll_into(handle: WsHandle, now: u64, server: bool, mut out: Vec<ServerEvent>) {
+    let wake = handle.hub.with_mutex { mut h =>
         let wake = h.advance(now)
-        let events = h.poll(server)
-        (move events,wake)
+        h.poll_into(server,mut out)
+        wake
     }
-    if wake || !events.is_empty() { handle.driver.wake.wake() }
-    events
+    if wake || !out.is_empty() { handle.driver.wake.wake() }
+}
+fn WsHandle.emit_events(mut handle: WsHandle, now: u64, server: bool, emit: |move ServerEvent| -> ()) {
+    let events = std.mem.replace(mut handle.scratch,[])
+    handle.poll_into(now,server,mut events)
+    for slot in mut events {
+        let event = std.mem.replace(mut slot,.Connected { conn: SOLO_CONNECTION })
+        emit(move event)
+    }
+    events.clear()
+    handle.scratch = move events
 }
 fn WsHandle.capacity(handle: WsHandle, id: ConnectionId, l: Lane) -> ReliableCapacity {
     handle.hub.with_mutex { mut h =>
@@ -142,8 +150,18 @@ pub fn NativeWebSocketClient.release(move c: NativeWebSocketClient) {
     let NativeWebSocketClient { handle } = move c
     handle.release()
 }
+fn NativeWebSocketServer.poll_into(s: NativeWebSocketServer, now_ms: u64, mut out: Vec<ServerEvent>) {
+    s.handle.poll_into(now_ms,true,mut out)
+}
 impl ServerIo for NativeWebSocketServer {
-    fn poll(mut s: NativeWebSocketServer, now_ms: u64) -> Vec<ServerEvent> { s.handle.poll(now_ms,true) }
+    fn poll_each(mut s: NativeWebSocketServer, now_ms: u64, visit: (ServerEvent) -> ()) {
+        s.handle.emit_events(now_ms,true) { move event => visit(event) }
+    }
+    fn poll(mut s: NativeWebSocketServer, now_ms: u64) -> Vec<ServerEvent> {
+        let out: Vec<ServerEvent> = []
+        s.poll_into(now_ms,mut out)
+        out
+    }
     fn send(mut s: NativeWebSocketServer, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
         s.handle.send(conn,delivery,payload)?
     }
@@ -156,17 +174,22 @@ impl ServerIo for NativeWebSocketServer {
         s.stopped.with { latch => latch.wait() }
     }
 }
+fn NativeWebSocketClient.emit_events(mut c: NativeWebSocketClient, now: u64, emit: |move ClientEvent| -> ()) {
+    c.handle.emit_events(now,false) { move event =>
+        match move event {
+            .Connected { .. } => emit(.Connected),
+            .Message { delivery, payload, .. } => emit(.Message { delivery, payload: move payload }),
+            .Disconnected { reason, .. } => emit(.Disconnected { reason })
+        }
+    }
+}
 impl ClientIo for NativeWebSocketClient {
+    fn poll_each(mut c: NativeWebSocketClient, now_ms: u64, visit: (ClientEvent) -> ()) {
+        c.emit_events(now_ms) { move event => visit(event) }
+    }
     fn poll(mut c: NativeWebSocketClient, now_ms: u64) -> Vec<ClientEvent> {
         let out: Vec<ClientEvent> = []
-        let events = c.handle.poll(now_ms,false)
-        for event in move events {
-            match move event {
-                .Connected { .. } => out.push(.Connected),
-                .Message { delivery, payload, .. } => out.push(.Message { delivery, payload: move payload }),
-                .Disconnected { reason, .. } => out.push(.Disconnected { reason })
-            }
-        }
+        c.emit_events(now_ms) { move event => out.push(move event) }
         out
     }
     fn send(mut c: NativeWebSocketClient, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {

@@ -6,7 +6,52 @@ struct MemoryLane {
     pending_unreliable: MessageQueue = MessageQueue {}, unreliable: MessageQueue = MessageQueue {},
     unreliable_turn: bool = false
 }
+// Each direction keeps its own free list. Limit retained capacity even when
+// successive polls alternate large messages and deep queues of tiny ones.
+struct PayloadPool {
+    free: Vec<Vec<Vec<u8>>> = [], bytes: u64 = 0, limit: u64 = 0
+}
+fn PayloadPool.take(mut pool: PayloadPool, data: [u8]) -> Vec<u8> {
+    if data.is_empty() { return [] }
+    // Match by size so a small packet cannot claim the only large buffer.
+    let bucket = 64-(data.len()-1).leading_zeros()
+    if pool.free.len() <= bucket {
+        pool.free.reserve(bucket+1-pool.free.len())
+        while pool.free.len() <= bucket { pool.free.push([]) }
+    }
+    let bytes = if pool.free[bucket].try_pop() is .Some(buf) {
+        pool.bytes -= buf.cap()
+        move buf
+    } else { Vec.with_capacity_u8(1u64 << bucket) }
+    bytes.clear()
+    bytes.push_bytes(data)
+    bytes
+}
+fn PayloadPool.recycle(mut pool: PayloadPool, move bytes: Vec<u8>) {
+    if bytes.is_empty() || bytes.cap() > pool.limit { return }
+    let cap = bytes.cap()
+    let bucket = 64-(bytes.len()-1).leading_zeros()
+    if pool.free.len() <= bucket {
+        pool.free.reserve(bucket+1-pool.free.len())
+        while pool.free.len() <= bucket { pool.free.push([]) }
+    }
+    // Evict unused buffers from other size classes so historical bursts cannot
+    // crowd out a new recurring batch while preserving the aggregate limit.
+    let evict = pool.free.len()
+    while cap > pool.limit-pool.bytes && evict > 0 {
+        evict -= 1
+        if evict == bucket { continue }
+        while cap > pool.limit-pool.bytes {
+            if pool.free[evict].try_pop() is .Some(old) { pool.bytes -= old.cap() }
+            else { break }
+        }
+    }
+    if cap > pool.limit-pool.bytes { return }
+    pool.bytes += cap
+    pool.free[bucket].push(move bytes)
+}
 struct Pipe {
+    pool: PayloadPool = PayloadPool {},
     lanes: Vec<MemoryLane> = [MemoryLane {},MemoryLane {},MemoryLane {},MemoryLane {}],
     pending_latest: Option<Message> = .None, latest: Option<Message> = .None,
     scheduler: LaneScheduler = LaneScheduler {}, announced: bool = false, ended: bool = false
@@ -27,14 +72,22 @@ fn Duplex.queue(mut d: Duplex, side: u64, delivery: Delivery, data: [u8]) fails 
         .Reliable(l) => {
             let room = d.capacity(side,l)
             if room.messages == 0 || data.len() > room.bytes { fail .WouldBlock }
-            d.pipes[side].lanes[l.index()].pending.push(Message { delivery, payload: data.to_vec() })
+            let payload = d.pipes[side].pool.take(data)
+            d.pipes[side].lanes[l.index()].pending.push(Message { delivery, payload: move payload })
         },
         .Unreliable(l) => {
             let i = l.index()
             if d.pipes[side].lanes[i].pending_unreliable.full(d.config.lanes[i],data.len()) { fail .WouldBlock }
-            d.pipes[side].lanes[i].pending_unreliable.push(Message { delivery, payload: data.to_vec() })
+            let payload = d.pipes[side].pool.take(data)
+            d.pipes[side].lanes[i].pending_unreliable.push(Message { delivery, payload: move payload })
         },
-        .LatestState => { d.pipes[side].pending_latest = .Some(Message { delivery, payload: data.to_vec() }) }
+        .LatestState => {
+            if std.mem.replace(mut d.pipes[side].pending_latest,.None) is .Some(old) {
+                d.pipes[side].pool.recycle(move old.payload)
+            }
+            let payload = d.pipes[side].pool.take(data)
+            d.pipes[side].pending_latest = .Some(Message { delivery, payload: move payload })
+        }
     }
 }
 fn Pipe.publish(mut p: Pipe, config: ReliableConfig, now: u64) {
@@ -45,12 +98,15 @@ fn Pipe.publish(mut p: Pipe, config: ReliableConfig, now: u64) {
         }
         while p.lanes[i].pending_unreliable.pop() is .Some(m) {
             m.sent = now
-            p.lanes[i].unreliable.keep(move m,config.lanes[i])
+            while p.lanes[i].unreliable.full(config.lanes[i],m.payload.len()) {
+                if p.lanes[i].unreliable.pop() is .Some(old) { p.pool.recycle(move old.payload) }
+            }
+            p.lanes[i].unreliable.push(move m)
         }
     }
     if std.mem.replace(mut p.pending_latest,.None) is .Some(m) {
         m.sent = now
-        p.latest = .Some(move m)
+        if std.mem.replace(mut p.latest,.Some(move m)) is .Some(old) { p.pool.recycle(move old.payload) }
     }
 }
 fn Duplex.flush(mut d: Duplex, side: u64, now: u64, close: bool) {
@@ -58,8 +114,7 @@ fn Duplex.flush(mut d: Duplex, side: u64, now: u64, close: bool) {
     d.pipes[side].publish(d.config,now)
     if close { d.closed_by = .Some(side) }
 }
-fn Pipe.drain(mut p: Pipe, config: ReliableConfig) -> Vec<Message> {
-    let out: Vec<Message> = []
+fn Pipe.drain(mut p: Pipe, config: ReliableConfig, emit: |move Message| -> ()) {
     loop {
         let ready = [false;4]
         for i in 0..RELIABLE_LANES { ready[i] = !p.lanes[i].ready.items.is_empty() || !p.lanes[i].unreliable.items.is_empty() }
@@ -67,16 +122,15 @@ fn Pipe.drain(mut p: Pipe, config: ReliableConfig) -> Vec<Message> {
         let unreliable = !p.lanes[i].unreliable.items.is_empty()
         if unreliable && (p.lanes[i].unreliable_turn || p.lanes[i].ready.items.is_empty()) {
             p.lanes[i].unreliable_turn = false
-            if p.lanes[i].unreliable.pop() is .Some(m) { out.push(move m) }
+            if p.lanes[i].unreliable.pop() is .Some(m) { emit(move m) }
         } else {
             p.lanes[i].unreliable_turn = unreliable
-            if p.lanes[i].ready.pop() is .Some(m) { out.push(move m) }
+            if p.lanes[i].ready.pop() is .Some(m) { emit(move m) }
         }
     }
-    if std.mem.replace(mut p.latest,.None) is .Some(m) { out.push(move m) }
-    out
+    if std.mem.replace(mut p.latest,.None) is .Some(m) { emit(move m) }
 }
-fn Duplex.take(mut d: Duplex, side: u64) -> (bool,Vec<Message>,Option<DisconnectReason>) {
+fn Duplex.begin(mut d: Duplex, side: u64) -> (bool,Option<DisconnectReason>) {
     let first = !d.pipes[side].announced
     d.pipes[side].announced = true
     let end: Option<DisconnectReason> = .None
@@ -86,13 +140,20 @@ fn Duplex.take(mut d: Duplex, side: u64) -> (bool,Vec<Message>,Option<Disconnect
             end = .Some(if by == side { DisconnectReason.Local } else { DisconnectReason.Peer })
         }
     }
-    (first,d.pipes[1-side].drain(d.config),end)
+    (first,end)
 }
 
-pub linear struct MemoryClientIo { priv state: Shared<std.sync.Mutex<Duplex>>, priv samples: RttEstimator = RttEstimator {} }
-pub linear struct MemoryServerIo { priv state: Shared<std.sync.Mutex<Duplex>> }
+pub linear struct MemoryClientIo { priv state: Shared<std.sync.Mutex<Duplex>>, priv scratch: Vec<ClientEvent> = [], priv samples: RttEstimator = RttEstimator {} }
+pub linear struct MemoryServerIo { priv state: Shared<std.sync.Mutex<Duplex>>, priv scratch: Vec<ServerEvent> = [] }
 fn new_duplex(config: ReliableConfig) -> (MemoryClientIo,MemoryServerIo) {
-    let state = Shared.new_mutex(Duplex { config: config.clone() })
+    let duplex = Duplex { config: config.clone() }
+    let bound = 2*MAX_LATEST_STATE_BYTES
+    for lane in config.lanes {
+        bound += std.num.max(lane.outbound_bytes,config.max_message_bytes) + 2*lane.unreliable_bytes
+    }
+    // Vec capacity can round up to the next power of two.
+    for pipe in mut duplex.pipes { pipe.pool.limit = 2*bound }
+    let state = Shared.new_mutex(move duplex)
     (MemoryClientIo { state: state.share() },MemoryServerIo { state: move state })
 }
 pub fn memory_duplex() -> (MemoryClientIo,MemoryServerIo) { new_duplex(ReliableConfig {}) }
@@ -106,11 +167,32 @@ pub fn MemoryClientIo.release(move c: MemoryClientIo) {
     state.release_mutex()
 }
 pub fn MemoryServerIo.release(move s: MemoryServerIo) {
-    let MemoryServerIo { state } = move s
+    let MemoryServerIo { state, .. } = move s
     state.with_mutex { mut d => if d.closed_by is .None { d.closed_by = .Some(1) } }
     state.release_mutex()
 }
 pub fn MemoryServerIo.connection(s: MemoryServerIo) -> ConnectionId { SOLO_CONNECTION }
+fn MemoryClientIo.poll_into(mut c: MemoryClientIo, now_ms: u64, mut out: Vec<ClientEvent>) {
+    let samples = c.samples
+    c.state.with_mutex { mut d =>
+        let (first,end) = d.begin(0)
+        if first { out.push(.Connected) }
+        d.pipes[1].drain(d.config) { move m =>
+            samples.sample(now_ms.saturating_sub(m.sent))
+            out.push(.Message { delivery: m.delivery, payload: move m.payload })
+        }
+        if end is .Some(reason) { out.push(.Disconnected { reason }) }
+    }
+    c.samples = samples
+}
+fn MemoryClientIo.recycle(c: MemoryClientIo, mut events: Vec<ClientEvent>) {
+    if events.is_empty() { return }
+    c.state.with_mutex { mut d =>
+        while events.try_pop() is .Some(event) {
+            if move event is .Message { payload, .. } { d.pipes[1].pool.recycle(move payload) }
+        }
+    }
+}
 impl ClientIo for MemoryClientIo {
     fn send(mut c: MemoryClientIo, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
         c.state.with_mutex { mut d => d.queue(0,delivery,payload)? }
@@ -118,20 +200,44 @@ impl ClientIo for MemoryClientIo {
     fn capacity(c: MemoryClientIo, lane: Lane) -> ReliableCapacity {
         c.state.with_mutex { mut d => d.capacity(0,lane) }
     }
+    fn poll_each(mut c: MemoryClientIo, now_ms: u64, visit: (ClientEvent) -> ()) {
+        let events = std.mem.replace(mut c.scratch,[])
+        c.poll_into(now_ms,mut events)
+        for event in events { visit(event) }
+        c.recycle(mut events)
+        c.scratch = move events
+    }
     fn poll(mut c: MemoryClientIo, now_ms: u64) -> Vec<ClientEvent> {
-        let (first,items,end) = c.state.with_mutex { mut d => d.take(0) }
         let out: Vec<ClientEvent> = []
-        if first { out.push(.Connected) }
-        for m in move items {
-            c.samples.sample(now_ms.saturating_sub(m.sent))
-            out.push(.Message { delivery: m.delivery, payload: move m.payload })
-        }
-        if end is .Some(reason) { out.push(.Disconnected { reason }) }
+        c.poll_into(now_ms,mut out)
         out
     }
     fn flush(mut c: MemoryClientIo, now_ms: u64) { c.state.with_mutex { mut d => d.flush(0,now_ms,false) } }
     fn disconnect(mut c: MemoryClientIo, now_ms: u64) { c.state.with_mutex { mut d => d.flush(0,now_ms,true) } }
     fn rtt(c: MemoryClientIo) -> RttEstimate { c.samples.estimate() }
+}
+fn MemoryServerIo.poll_into(mut s: MemoryServerIo, now_ms: u64, mut out: Vec<ServerEvent>) {
+    s.state.with_mutex { mut d =>
+        let (first,end) = d.begin(1)
+        if first { out.push(.Connected { conn: SOLO_CONNECTION }) }
+        d.pipes[0].drain(d.config) { move m =>
+            out.push(.Message { conn: SOLO_CONNECTION, delivery: m.delivery, payload: move m.payload })
+        }
+        if end is .Some(reason) { out.push(.Disconnected { conn: SOLO_CONNECTION, reason }) }
+    }
+}
+fn MemoryServerIo.recycle_tail(s: MemoryServerIo, mut events: Vec<ServerEvent>, keep: u64) {
+    if events.len() <= keep { return }
+    s.state.with_mutex { mut d =>
+        while events.len() > keep {
+            if events.try_pop() is .Some(event) {
+                if move event is .Message { payload, .. } { d.pipes[0].pool.recycle(move payload) }
+            }
+        }
+    }
+}
+fn MemoryServerIo.recycle(s: MemoryServerIo, mut events: Vec<ServerEvent>) {
+    s.recycle_tail(mut events,0)
 }
 impl ServerIo for MemoryServerIo {
     fn send(mut s: MemoryServerIo, conn: ConnectionId, delivery: Delivery, payload: [u8], now_ms: u64) fails { SendError } {
@@ -142,12 +248,16 @@ impl ServerIo for MemoryServerIo {
         if conn != SOLO_CONNECTION { return ReliableCapacity {} }
         s.state.with_mutex { mut d => d.capacity(1,lane) }
     }
+    fn poll_each(mut s: MemoryServerIo, now_ms: u64, visit: (ServerEvent) -> ()) {
+        let events = std.mem.replace(mut s.scratch,[])
+        s.poll_into(now_ms,mut events)
+        for event in events { visit(event) }
+        s.recycle(mut events)
+        s.scratch = move events
+    }
     fn poll(mut s: MemoryServerIo, now_ms: u64) -> Vec<ServerEvent> {
-        let (first,items,end) = s.state.with_mutex { mut d => d.take(1) }
         let out: Vec<ServerEvent> = []
-        if first { out.push(.Connected { conn: SOLO_CONNECTION }) }
-        for m in move items { out.push(.Message { conn: SOLO_CONNECTION, delivery: m.delivery, payload: move m.payload }) }
-        if end is .Some(reason) { out.push(.Disconnected { conn: SOLO_CONNECTION, reason }) }
+        s.poll_into(now_ms,mut out)
         out
     }
     fn flush(mut s: MemoryServerIo, now_ms: u64) { s.state.with_mutex { mut d => d.flush(1,now_ms,false) } }

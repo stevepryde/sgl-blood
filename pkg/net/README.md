@@ -8,6 +8,21 @@ Drive `ClientIo` or `ServerIo` with monotonic milliseconds. Poll for events,
 send whole payloads and flush each tick. Retry `WouldBlock` later. Keep polling
 after `disconnect` to finish a graceful close. Release each linear owner once.
 
+Use `poll(now_ms)` to own the events or `poll_each(now_ms)` to borrow them.
+The callback receives a read-only `ClientEvent` or `ServerEvent`. Process
+payload bytes before returning; exclusive borrowing prevents calling `send`
+or `disconnect` on the polled handle inside its own visitor, while opposite
+endpoints remain safe to drive. Warmed memory connections reuse payload
+buffers and event storage with `poll_each`, including through a mux.
+
+```blood
+server.poll_each(now_ms) { event =>
+    if event is .Message { conn, delivery, payload } {
+        receive(conn,delivery,payload)
+    }
+}
+```
+
 | Transport | Entry point |
 | --- | --- |
 | Local play | `memory_duplex()` returns a client and server. Use `memory_duplex_with(config)` for custom lanes. |
@@ -40,9 +55,11 @@ Caller-polled UDP needs only Net, Random and Tasks. Its scoped socket owner
 executes individual nonblocking requests over a channel. The caller drives
 all protocol work. Native WebSocket clients also need `std.sys.Dns.Live`.
 
-For mixed servers, push `.Memory`, `.Udp`, `.ThreadedUdp`, `.SimulatedUdp` or
-`.WebSocket` sources into `ServerIoMux.new()`. Route replies with the IDs
-from the mux. Release the mux **inside the innermost native callback** so all
+For mixed servers, create a `ServerIoMux.new()` and call
+`mux.push(sgl.net.ServerSource.memory(move server))`. The other constructors
+are `simulated_udp`, `udp`, `threaded_udp` and `web_socket`. The mux owns pushed
+sources. Call `source.release()` for an unpushed source. Route replies with
+the mux IDs. Release the mux **inside the innermost native callback** so all
 its workers can join. See the [live routing test](ws_native_tests.blood).
 
 ## Browser host

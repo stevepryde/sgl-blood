@@ -60,3 +60,130 @@ test "releasing an end preserves flushed messages, abandons staged work and clos
     assert got[2] is .Disconnected { reason: .Peer }
     assert c.poll(5).is_empty()
 }
+
+fn exchange_tick<S: ?Discard + ServerIo>(mut client: MemoryClientIo, mut server: S, id: ConnectionId, tick: u64) -> bool fails { SendError } {
+    let lane = Lane { value: 0 }
+    let modes = [Delivery.Reliable(lane),Delivery.Unreliable(lane),Delivery.LatestState]
+    let sizes = [128u64,17u64,3u64]
+    let data: [u8;128] = [0;128]
+    for i in 0..3 {
+        data[0] = i.to_u8()
+        let n = sizes[i]
+        data[n-1] = tick.to_u8()
+        client.send(modes[i],data[0..n],tick)?
+        data[n-1] += 1
+        server.send(id,modes[i],data[0..n],tick)?
+    }
+    client.flush(tick)
+    server.flush(tick)
+    let received = 0u64
+    let replies = 0u64
+    let valid = true
+    let copies = std.perf.buffer_copies()
+    server.poll_each(tick) { event =>
+        if event is .Message { conn, delivery, payload } {
+            valid = valid && conn == id && received < 3 && delivery == modes[received] &&
+                payload.len() == sizes[received] && payload[0].to_u64() == received &&
+                payload[payload.len()-1].to_u64() == tick
+            received += 1
+        } else { valid = false }
+    }
+    client.poll_each(tick) { event =>
+        if event is .Message { delivery, payload } {
+            valid = valid && replies < 3 && delivery == modes[replies] &&
+                payload.len() == sizes[replies] && payload[0].to_u64() == replies &&
+                payload[payload.len()-1].to_u64() == tick+1
+            replies += 1
+        } else { valid = false }
+    }
+    valid && received == 3 && replies == 3 && std.perf.buffer_copies() == copies
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed_exchange<S: ?Discard + ServerIo>(mut client: MemoryClientIo, mut server: S, id: ConnectionId) -> bool fails { SendError } {
+    for tick in 1..51u64 {
+        if !exchange_tick(mut client,mut server,id,tick)? { return false }
+    }
+    true
+}
+
+test "warmed memory duplex visits three classes both ways for 50 ticks without allocating" {
+    let (c,s) = memory_duplex()
+    defer c.release()
+    defer s.release()
+    let _ = c.poll(0)
+    let _ = s.poll(0)
+    assert exchange_tick(mut c,mut s,SOLO_CONNECTION,0)?
+    let before = std.perf.heap_allocs()
+    let delivered = warmed_exchange(mut c,mut s,SOLO_CONNECTION)?
+    let delta = std.perf.heap_allocs()-before
+    assert delivered
+    assert delta == 0
+}
+
+test "unreliable eviction followed by growth preserves wrapped message order" {
+    let config = ReliableConfig {}
+    config.lanes[0].unreliable_bytes = 1168
+    let (c,s) = memory_duplex_with(config)?
+    defer c.release()
+    defer s.release()
+    let lane = Delivery.Unreliable(Lane { value: 0 })
+    let large: [u8;800] = [0;800]
+    c.send(lane,large,0)?
+    c.send(lane,[1],0)?
+    c.flush(0)
+    let next: [u8;400] = [2;400]
+    c.send(lane,next,1)?
+    c.send(lane,[3],1)?
+    c.flush(1)
+    let events = s.poll(2)
+    assert events.len() == 4 && events[0] is .Connected { .. }
+    for i in 1..4u64 {
+        let .Message { payload, .. } = events[i] else { assert false; return }
+        assert payload[0].to_u64() == i
+    }
+}
+
+test "historical large bursts evict stale size buckets so recurring small batches stay allocation-free" {
+    let (c,s) = memory_duplex()
+    defer c.release()
+    defer s.release()
+    let _ = c.poll(0)
+    let _ = s.poll(0)
+    let big = Vec.filled(33000,1u8)
+    let med = Vec.filled(17000,2u8)
+    let small: [u8;128] = [3;128]
+    for lane_idx in 0..RELIABLE_LANES {
+        let lane = Delivery.Reliable(Lane { value: lane_idx })
+        for _ in 0..7u64 { c.send(lane,big,1)? }
+    }
+    c.flush(1)
+    s.poll_each(2) { _ => () }
+    for lane_idx in 0..RELIABLE_LANES {
+        let lane = Delivery.Reliable(Lane { value: lane_idx })
+        for _ in 0..15u64 { c.send(lane,med,3)? }
+    }
+    c.flush(3)
+    s.poll_each(4) { _ => () }
+    // Warm the new recurring working set (16 x 128-byte messages per lane).
+    for step in 5..8u64 {
+        for lane_idx in 0..RELIABLE_LANES {
+            let lane = Delivery.Reliable(Lane { value: lane_idx })
+            for _ in 0..16u64 { c.send(lane,small,step)? }
+        }
+        c.flush(step)
+        s.poll_each(step) { _ => () }
+    }
+    let before = std.perf.heap_allocs()
+    let seen = 0u64
+    for step in 10..20u64 {
+        for lane_idx in 0..RELIABLE_LANES {
+            let lane = Delivery.Reliable(Lane { value: lane_idx })
+            for _ in 0..16u64 { c.send(lane,small,step)? }
+        }
+        c.flush(step)
+        s.poll_each(step) { event => if event is .Message { payload, .. } && payload.len() == 128 { seen += 1 } }
+    }
+    assert seen == 640
+    assert std.perf.heap_allocs()-before == 0
+}
