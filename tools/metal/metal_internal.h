@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#pragma once
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <stdatomic.h>
+#include "../../pkg/gpu/driver.h"
+#include "../../pkg/host/gpu_host.h"
+#include "shader_bridge.h"
+
+// Created handles transfer one ARC reference. Host-owned handles and pass
+// pointers are borrowed. Metal command buffers retain their encoded resources.
+#define SGL_OBJECT(type, h) ((__bridge type)(void *)(uintptr_t)(h))
+static inline SglHandle borrowed(id obj) {
+    return (uintptr_t)(__bridge void *)obj;
+}
+static inline SglHandle owned(id obj) {
+    return (uintptr_t)CFBridgingRetain(obj);
+}
+typedef id<MTLBuffer> SglBuffer;
+typedef id<MTLTexture> SglTexture;
+typedef id<MTLTexture> SglView;
+typedef id<MTLSamplerState> SglSampler;
+enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
+
+@interface SglDevice : NSObject {
+  @public
+    id<MTLDevice> metal;
+    id<MTLBinaryArchive> archive;
+    NSURL *archiveURL;
+    atomic_bool failed;
+    SglBuffer accelScratch; // Tracked scratch shared by serial builds on the host queue.
+}
+@end
+static inline SglHandle fail(SglDevice *device, NSString *reason) {
+    if (device)
+        atomic_store(&device->failed, true);
+    NSLog(@"sgl.metal %@", reason);
+    return 0;
+}
+static inline SglHandle resource(SglDevice *device, id obj, NSString *reason) {
+    return obj ? owned(obj) : fail(device, reason);
+}
+
+@class SglUploadPage;
+@interface SglQueue : NSObject {
+  @public
+    SglDevice *device;
+    id<MTLCommandQueue> metal;
+    id<MTLCommandBuffer> last, uploads;
+    id<MTLBlitCommandEncoder> blit;
+    NSMutableArray<SglUploadPage *> *pages;
+    SglUploadPage *current;
+    atomic_uint inFlight;
+}
+@end
+typedef struct {
+    id<MTLCounterSampleBuffer> samples;
+    id<MTLCommandBuffer> submitted;
+    uint32_t count;
+} SglTiming;
+@interface SglHost : NSObject {
+  @public
+    SglDevice *device; // Single atomic error flag shared by host, queue and device.
+    SglQueue *queue;
+    id<MTLCounterSet> timestamps;
+    SglTiming ring[SGL_HOST_TIMING_SLOTS];
+    uint32_t first, busy, capacity;
+    CAMetalLayer *layer;
+    bool configured, capturing;
+    id<CAMetalDrawable> drawable;
+    SglHandle frame;
+}
+@end
+
+typedef enum { WGSL, MSL, Slang } SglLanguage;
+@interface SglShader : NSObject {
+  @public
+    NSData *source;
+    SglLanguage language;
+}
+@end
+typedef struct {
+    uint32_t binding, format, arrayCount;
+    uint8_t visibility, kind, resourceKind, dynamicIndex;
+} SglEntry;
+@interface SglLayout : NSObject {
+  @public
+    uint32_t count, dynamics;
+    SglEntry entries[MaxEntries]; // sorted by binding, including dynamic uniforms
+}
+@end
+typedef struct {
+    id object;
+    NSUInteger offset, length;
+} SglBinding;
+@interface SglGroup : NSObject {
+  @public
+    SglLayout *layout;
+    SglBinding bindings[MaxEntries];
+}
+@end
+
+typedef struct {
+    uint8_t entry, kind, index, dynamicIndex;
+} SglSlot;
+typedef struct {
+    uint8_t group, entry;
+} SglSizeRef;
+typedef struct {
+    SglSlot slots[MaxGroups][MaxEntries];
+    uint8_t count[MaxGroups];
+    uint8_t sizesSlot, sizesCount;
+    uint32_t sizesMask;
+    SglSizeRef sizes[MaxSizes];
+} SglPlan;
+@interface SglRenderPipeline : NSObject {
+  @public
+    id<MTLRenderPipelineState> state;
+    id<MTLDepthStencilState> depth;
+    MTLPrimitiveType primitive;
+    MTLCullMode cull;
+    MTLWinding winding;
+    MTLDepthClipMode clip;
+    float bias, slope;
+    SglPlan vertex, fragment;
+}
+@end
+@interface SglComputePipeline : NSObject {
+  @public
+    id<MTLComputePipelineState> state;
+    MTLSize threads;
+    uint32_t sharedBytes[31], sharedMask;
+    SglPlan plan;
+}
+@end
+
+@class SglEncoder, SglInstancePage, SglTlasRead;
+typedef struct {
+    __unsafe_unretained SglEncoder *recorder; // pass storage belongs to the encoder
+    SglGroup *groups[MaxGroups];
+    uint32_t offsets[MaxGroups][MaxEntries];
+    uint8_t dirty;
+    bool invalid;
+} SglBindings;
+typedef struct {
+    id<MTLRenderCommandEncoder> metal;
+    SglRenderPipeline *pipeline;
+    SglBindings bound;
+    SglBuffer index;
+    NSUInteger offset;
+    MTLIndexType type;
+} SglRenderPass;
+typedef struct {
+    id<MTLComputeCommandEncoder> metal;
+    SglComputePipeline *pipeline;
+    SglBindings bound;
+} SglComputePass;
+@interface SglEncoder : NSObject {
+  @public
+    SglDevice *device;
+    id<MTLCommandBuffer> command;
+    id<MTLBlitCommandEncoder> blit;
+    // Reuse descriptors and inline pass storage across all passes in this frame.
+    MTLRenderPassDescriptor *renderDesc;
+    MTLComputePassDescriptor *computeDesc;
+    SglInstancePage *pendingBuilds, *lastBuild;
+    SglTlasRead *tlasReads;
+    SglRenderPass render;
+    SglComputePass compute;
+}
+@end
+void sgl_metal_end_blit(SglEncoder *encoder);
+void sgl_metal_flush_uploads(SglQueue *queue);
+void sgl_metal_commit(SglQueue *queue, id<MTLCommandBuffer> command);
+MTLPixelFormat sgl_metal_format(uint32_t code);
+MTLCompareFunction sgl_metal_compare(uint32_t code);
+
+uint64_t sgl_metal_rt_limits(SglDevice *device, uint32_t which);
+bool sgl_metal_tlas_reads_valid(SglEncoder *encoder);
+void sgl_metal_settle_builds(SglEncoder *encoder, bool submitted);
+void sgl_metal_bind_accel_resources(SglEncoder *encoder, uint32_t stage, SglSlot slot, id object);
+uint32_t sgl_metal_transfer_format(SglTexture texture);

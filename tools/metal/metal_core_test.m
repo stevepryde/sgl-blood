@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Run from the repository root after tools/metal/build.sh.
+#import "metal_internal.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+static uint64_t host, device, queue;
+enum { CopySrc = 4, CopyDst = 8, Vertex = 32, Uniform = 64, Storage = 128, Readback = 9, Target = 17 };
+
+static void headlessFrames(void) {
+    uint64_t src = sgl_buffer(device, 4, CopySrc | CopyDst), dst = sgl_buffer(device, 400, Readback);
+    for (uint32_t i = 0; i < 100; i++) {
+        sgl_write(queue, src, (const uint8_t *)&i, sizeof(i));
+        uint64_t enc = sgl_host_encoder_new(host);
+        sgl_copy_buffer(enc, src, 0, dst, 4 * i, 4);
+        assert(sgl_host_encoder_submit(host, enc));
+        enc = sgl_host_encoder_new(host);
+        sgl_clear_buffer(enc, dst, 0, 400);
+        sgl_host_encoder_drop(enc);
+    }
+    uint32_t values[100];
+    assert(sgl_host_read_buffer(host, dst, sizeof(values), (uint8_t *)values, sizeof(values)));
+    for (unsigned i = 0; i < COUNT(values); i++)
+        assert(values[i] == i);
+    sgl_release(1, src);
+    sgl_release(1, dst);
+    puts("PASS 100 headless frames without an outer autorelease pool");
+}
+
+static void transfers(void) {
+    uint64_t bc = sgl_texture_ex(device, 4, 4, 1, 3, 24, 1, 3);
+    uint64_t depth = sgl_texture(device, 1, 1, 1, 23, 1, 19);
+    uint64_t dst = sgl_buffer(device, 256, Readback);
+    assert(bc && depth && dst);
+    uint8_t block[16] = {64,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}, result[16];
+    sgl_write_texture_3d(queue, bc, 0, 0, 0, 2, 4, 4, 1, 16, 1, block, sizeof(block));
+    uint64_t enc = sgl_host_encoder_new(host);
+    sgl_copy_texture_to_buffer(enc, bc, 2, 0, 0, 0, 4, 4, dst, 0, 256, 1);
+    assert(sgl_host_encoder_submit(host, enc));
+    assert(sgl_host_read_buffer(host, dst, sizeof(result), result, sizeof(result)));
+    assert(!memcmp(result, block, sizeof(result)));
+    // A rejected upload must leave the idle queue alone. A rejected
+    // download must preserve the previous payload in the destination.
+    sgl_write_texture(queue, depth, 0, 0, 0, 1, 1, 8, block, 8);
+    assert(!SGL_OBJECT(SglQueue *, queue)->uploads);
+    enc = sgl_host_encoder_new(host);
+    sgl_copy_texture_to_buffer(enc, depth, 0, 0, 0, 0, 1, 1, dst, 0, 256, 1);
+    assert(sgl_host_encoder_submit(host, enc));
+    assert(sgl_host_read_buffer(host, dst, sizeof(result), result, sizeof(result)));
+    assert(!memcmp(result, block, sizeof(result)));
+    sgl_release(1, dst);
+    sgl_release(4, bc);
+    sgl_release(4, depth);
+    puts("PASS 1x1 BC7 tail mip and combined depth/stencil transfer rejection");
+}
+
+static void ordering(void) {
+    uint64_t input = sgl_buffer(device, 16, CopySrc | CopyDst);
+    uint64_t result = sgl_buffer(device, 32, Readback);
+    const float data[][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
+    for (unsigned i = 0; i < 2; i++) {
+        sgl_rows(queue, input, &data[i], 1);
+        uint64_t enc = sgl_host_encoder_new(host);
+        sgl_copy_buffer(enc, input, 0, result, 16 * i, 16);
+        assert(sgl_host_encoder_submit(host, enc));
+        assert(sgl_host_queue_track(host));
+    }
+    sgl_release(1, input);
+    float out[8];
+    assert(sgl_host_read_buffer(host, result, sizeof(out), (uint8_t *)out, sizeof(out)));
+    assert(!memcmp(out, data, sizeof(data)));
+    assert(!sgl_host_queue_in_flight(host));
+    sgl_release(1, result);
+    puts("PASS queued writes across two frames");
+}
+
+static void checkPixels(uint64_t readback, const uint8_t *expected, size_t count) {
+    uint8_t data[2 * 256 * 4];
+    size_t len = count * 256 * 4;
+    assert(sgl_host_read_buffer(host, readback, len, data, sizeof(data)));
+    for (unsigned i = 0; i < count; i++)
+        for (unsigned y = 0; y < 4; y++)
+            for (unsigned x = 0; x < 4; x++) {
+                const uint8_t *pixel = data + (i * 4 + y) * 256 + x * 4;
+                if (memcmp(pixel, expected + i * 4, 4)) {
+                    fprintf(stderr, "attachment %u pixel %u,%u = %u %u %u %u\n", i, x, y, pixel[0], pixel[1],
+                            pixel[2], pixel[3]);
+                    abort();
+                }
+            }
+}
+
+static void render(void) {
+    static const char source[] =
+        "@group(0) @binding(7) var<uniform> color:vec4f;\n"
+        "@vertex fn vs(@location(0) pos:vec2f)->@builtin(position) vec4f {return vec4f(pos,color.w,1);}\n"
+        "struct Colors {@location(0) a:vec4f,@location(2) b:vec4f}\n"
+        "@fragment fn fs()->Colors {return Colors(vec4f(color.xyz,1),vec4f(color.yzx,1));}";
+    uint32_t words[] = {7, 3, 28, 0};
+    uint64_t layout = sgl_layout_ex(device, words, COUNT(words));
+    uint64_t uniform = sgl_buffer(device, 768, Uniform | CopyDst);
+    const float colors[][4] = {{1, 0, 0, 0.25}, {0, 1, 0, 0.75}};
+    sgl_write_offset(queue, uniform, 512, (const uint8_t *)colors[0], 16);
+    sgl_write_offset(queue, uniform, 256, (const uint8_t *)colors[1], 16);
+    uint64_t bindings[] = {7, 1, uniform, 256, 16};
+    uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
+    sgl_release(1, uniform);
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint32_t targets[] = {1, 2, 15, 0, 0, 0, 1, 0, 15};
+    uint32_t state[] = {1, 0, 0, 0, 6, 1, 4, 0, 0, 0};
+    uint32_t attrs[] = {0, 8, 0, 0, 0, 1};
+    uint64_t pipe = sgl_pipeline_3d(device, shader, &layout, 1, TEXT("vs"), TEXT("fs"), targets, COUNT(targets),
+                                    state, COUNT(state), NULL, 0, attrs, COUNT(attrs));
+    assert(pipe && group);
+    sgl_release(5, shader);
+    sgl_release(6, layout);
+    float positions[] = {-1, -1, 3, -1, -1, 3};
+    uint64_t vertex = sgl_buffer(device, sizeof(positions), Vertex | CopyDst);
+    sgl_write(queue, vertex, (const uint8_t *)positions, sizeof(positions));
+    uint64_t textures[] = {sgl_texture(device, 4, 4, 1, 1, 1, Target),
+                           sgl_texture(device, 4, 4, 1, 1, 1, Target)};
+    uint64_t views[] = {sgl_view(textures[0], 0, 1), 0, sgl_view(textures[1], 0, 1)};
+    uint64_t depth = sgl_texture(device, 4, 4, 1, 6, 1, 16), z = sgl_view(depth, 0, 1);
+    sgl_release(4, depth);
+    uint64_t readback = sgl_buffer(device, 2048, Readback);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint32_t ops[] = {0, 1, 0, 0, 0, 1}, zops[] = {0, 0, 0};
+    float clear[12] = {0, 0, 1, 0};
+    uint64_t pass = sgl_begin(enc, views[0], 0, 0, 0, 1, 0, 0, 0);
+    assert(pass);
+    // Base 256 plus offset reaches the end, leaving no room for the uniform.
+    uint32_t offset = 512;
+    sgl_set_group_dynamic(pass, 0, group, &offset, 1);
+    sgl_end(pass);
+    assert(!sgl_host_encoder_submit(host, enc) && sgl_host_gpu_error(host));
+    sgl_host_gpu_clear_error(host);
+    enc = sgl_host_encoder_new(host);
+    pass = sgl_begin_render_3d(enc, views, 3, NULL, 0, ops, 6, clear, 12, z, zops, 3, 1, 0, 0, 0, 0);
+    assert(pass);
+    sgl_vertex(pass, 0, vertex);
+    offset = 256;
+    sgl_set_group_dynamic(pass, 0, group, &offset, 1);
+    sgl_set_pipeline(pass, pipe);
+    sgl_release(8, pipe);
+    sgl_draw_vertices(pass, 0, 3);
+    // Green is behind red. A missing depth write or compare changes both targets.
+    offset = 0;
+    sgl_set_group_dynamic(pass, 0, group, &offset, 1);
+    sgl_release(7, group);
+    sgl_draw(pass, 0, 3, 1, 0);
+    sgl_end(pass);
+    for (unsigned i = 0; i < 2; i++) {
+        sgl_copy_texture_to_buffer(enc, textures[i], 0, 0, 0, 0, 4, 4, readback, 1024 * i, 256, 4);
+        sgl_release(3, views[i * 2]);
+        sgl_release(4, textures[i]);
+    }
+    sgl_release(3, z);
+    sgl_release(1, vertex);
+    assert(sgl_host_encoder_submit(host, enc));
+    checkPixels(readback, (const uint8_t[]){255, 0, 255, 255, 0, 0, 255, 255}, 2);
+    sgl_release(1, readback);
+    puts("PASS MRT, dynamic uniform bounds, vertex stream, blend and depth");
+}
+
+static void computeAndTiming(void) {
+    static const char source[] =
+        "enable subgroups;\nenable f16;\n"
+        "var<workgroup> shared_values:array<u32,8>;override WIDTH:u32=4;\n"
+        "@group(0) @binding(9) var<storage,read> input:array<u32>;\n"
+        "@group(0) @binding(1) var<storage,read_write> result:array<u32>;\n"
+        "@compute @workgroup_size(WIDTH) fn cs(@builtin(local_invocation_index) i:u32) {\n"
+        "shared_values[i]=input[i]; workgroupBarrier(); let total=subgroupAdd(u32(f16(shared_values[7-i])));\n"
+        "if(i==0){ result[0]=arrayLength(&input); result[1]=arrayLength(&result); result[2]=total; } }";
+    uint32_t words[] = {9, 4, 2, 0, 1, 4, 8, 0};
+    uint64_t layout = sgl_layout_ex(device, words, COUNT(words));
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, TEXT("cs"), TEXT("WIDTH=8"));
+    assert(pipe);
+    uint64_t input = sgl_buffer(device, 128, Storage | CopyDst);
+    uint64_t output = sgl_buffer(device, 64, Storage | CopySrc);
+    uint32_t values[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    sgl_write(queue, input, (const uint8_t *)values, sizeof(values));
+    uint64_t bindings[] = {1, 1, output, 0, 12, 9, 1, input, 0, 32};
+    uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
+    assert(group);
+    sgl_release(1, input);
+    sgl_release(6, layout);
+    sgl_release(5, shader);
+    assert(sgl_host_timing_init(host, 2));
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t slot;
+        uint64_t query = sgl_host_timing_acquire(host, &slot);
+        assert(query && slot == i);
+        uint64_t enc = sgl_host_encoder_new(host);
+        uint64_t pass = sgl_begin_compute(enc, query, 0, 1);
+        assert(pass);
+        sgl_set_compute_pipeline(pass, pipe);
+        sgl_set_compute_group(pass, 0, group);
+        sgl_dispatch(pass, 1, 1, 1);
+        sgl_end_compute(pass);
+        assert(sgl_host_encoder_submit(host, enc));
+        sgl_host_timing_mark_submitted(host, slot, 2);
+    }
+    assert(sgl_host_timing_busy(host) == 4 && !sgl_host_timing_acquire(host, NULL));
+    uint32_t result[3];
+    assert(sgl_host_read_buffer(host, output, sizeof(result), (uint8_t *)result, sizeof(result)));
+    assert(result[0] == 8 && result[1] == 3 && result[2] == 36);
+    puts("PASS storage lengths, override, subgroups and f16");
+    assert(sgl_host_timing_poll(host));
+    uint32_t slot;
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t ticks[2];
+        assert(sgl_host_timing_read(host, &slot, ticks, 2) == 2 && slot == i);
+        assert(ticks[0] && ticks[1] != UINT64_MAX && ticks[1] > ticks[0]);
+        printf("slot %u: %.0f ns\n", slot, (ticks[1] - ticks[0]) * (double)sgl_host_gpu_timestamp_period(host));
+    }
+    assert(!sgl_host_timing_busy(host) && sgl_host_timing_acquire(host, &slot) && slot == 0);
+    // The GPU start/end times come from Metal in seconds independently
+    // of the sample counter. Amortize command overhead over many dispatches.
+    uint64_t query = sgl_host_timing_acquire(host, &slot);
+    uint64_t enc = sgl_host_encoder_new(host);
+    id<MTLCommandBuffer> command = SGL_OBJECT(SglEncoder *, enc)->command;
+    uint64_t pass = sgl_begin_compute(enc, query, 0, 1);
+    sgl_set_compute_pipeline(pass, pipe);
+    sgl_set_compute_group(pass, 0, group);
+    for (unsigned i = 0; i < 1024; i++)
+        sgl_dispatch(pass, 1, 1, 1);
+    sgl_end_compute(pass);
+    uint64_t start = sgl_host_now_ns();
+    assert(sgl_host_encoder_submit(host, enc));
+    sgl_host_timing_mark_submitted(host, slot, 2);
+    sgl_host_gpu_poll(host, 1);
+    uint64_t elapsed = sgl_host_now_ns() - start, samples[2];
+    assert(sgl_host_timing_read(host, NULL, samples, 2) == 2);
+    double ns = (samples[1] - samples[0]) * (double)sgl_host_gpu_timestamp_period(host);
+    double gpu = (command.GPUEndTime - command.GPUStartTime) * 1e9;
+    printf("1024 dispatches: %.0f ns counters, %.0f ns command, %llu ns wall\n", ns, gpu, elapsed);
+    assert(ns <= elapsed && ns > gpu * 0.5 && ns < gpu * 1.1);
+    puts("PASS timestamp ring and nanosecond conversion");
+    sgl_release(7, group);
+    sgl_release(1, output);
+    sgl_release(9, pipe);
+}
+
+static void slang(void) {
+    static const char source[] = "//sgl:slang\n"
+                                 "[shader(\"vertex\")] float4 vs(uint i:SV_VertexID):SV_Position {"
+                                 "return float4(float(i&1)*4-1,float(i>>1)*4-1,0,1);}\n"
+                                 "struct Tint {float4 color;};\n"
+                                 "[[vk::binding(7,1)]] ConstantBuffer<Tint> tint : register(b4);\n"
+                                 "[[vk::binding(3,0)]] Texture2D<float4> albedo : register(t6);\n"
+                                 "[[vk::binding(5,0)]] SamplerState filt : register(s3);\n"
+                                 "[shader(\"fragment\")] float4 fs():SV_Target {"
+                                 "return albedo.Sample(filt,float2(1.25,0.5))*tint.color;}";
+    assert(sgl_slang_available());
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t l0 = sgl_layout(device, (uint32_t[]){5,2,3, 3,2,5}, 6);
+    uint64_t l1 = sgl_layout(device, (uint32_t[]){7,2,1}, 3);
+    uint64_t tex = sgl_texture(device, 2, 1, 1, 1, 1, 6);
+    uint8_t pixels[] = {200,160,40,255, 0,255,255,255};
+    sgl_write_texture(queue, tex, 0, 0, 0, 2, 1, 8, pixels, sizeof(pixels));
+    uint64_t sampled = sgl_view(tex, 0, 1), sampler = sgl_sampler_filter(device, 0, 0, 1, 1);
+    uint64_t uniform = sgl_buffer(device, 16, Uniform | CopyDst);
+    const float tint[] = {0.5f, 0.25f, 1, 1};
+    sgl_write(queue, uniform, (const uint8_t *)tint, sizeof(tint));
+    uint64_t g0 = sgl_group(device, l0, (uint64_t[]){3,3,sampled, 5,2,sampler}, 6);
+    uint64_t g1 = sgl_group(device, l1, (uint64_t[]){7,1,uniform}, 3);
+    assert(g0 && g1);
+    assert(!sgl_pipeline(device, shader, l0, 0, TEXT("vs"), TEXT("fs"), 1, 1, 0, 0, NULL, 0, NULL, 0));
+    sgl_host_gpu_clear_error(host);
+    uint64_t pipe = sgl_pipeline(device, shader, l0, l1, TEXT("vs"), TEXT("fs"), 1, 1, 0, 0, NULL, 0, NULL, 0);
+    assert(pipe);
+    uint64_t t = sgl_texture(device, 4, 4, 1, 1, 1, Target);
+    uint64_t view = sgl_view(t, 0, 1);
+    uint64_t result = sgl_buffer(device, 1024, Readback);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint64_t pass = sgl_begin(enc, view, 0, 0, 0, 1, 0, 0, 0);
+    assert(pass);
+    sgl_set_pipeline(pass, pipe);
+    sgl_set_group(pass, 0, g0);
+    sgl_set_group(pass, 1, g1);
+    sgl_draw(pass, 0, 3, 1, 0);
+    sgl_end(pass);
+    sgl_copy_texture_to_buffer(enc, t, 0, 0, 0, 0, 4, 4, result, 0, 256, 4);
+    assert(sgl_host_encoder_submit(host, enc));
+    checkPixels(result, (const uint8_t[]){100, 40, 40, 255}, 1);
+    sgl_release(7, g0);
+    sgl_release(7, g1);
+    sgl_release(6, l0);
+    sgl_release(6, l1);
+    sgl_release(1, uniform);
+    sgl_release(2, sampler);
+    sgl_release(3, sampled);
+    sgl_release(4, tex);
+    sgl_release(3, view);
+    sgl_release(4, t);
+    sgl_release(1, result);
+    sgl_release(5, shader);
+    sgl_release(8, pipe);
+    puts("PASS Slang uniform, texture and sampler across two groups");
+}
+
+int main(void) {
+    @autoreleasepool {
+        host = sgl_host_gpu_open_headless();
+        device = sgl_host_gpu_device(host);
+        queue = sgl_host_gpu_queue(host);
+        assert(host && device && queue);
+        id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+        assert(sgl_limit(device, 1) == gpu.maxBufferLength && sgl_limit(device, 0) >= 16384);
+        assert(sgl_host_gpu_has_timestamps(host) && sgl_host_gpu_timestamp_period(host) > 0);
+        printf("PASS headless host on %s\n", gpu.name.UTF8String);
+        ordering();
+        transfers();
+        render();
+        computeAndTiming();
+        slang();
+        assert(!sgl_host_gpu_error(host));
+    }
+    headlessFrames();
+    sgl_host_gpu_close(host);
+    return 0;
+}

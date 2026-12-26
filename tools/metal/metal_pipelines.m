@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#import "metal_internal.h"
+@implementation SglRenderPipeline
+@end
+@implementation SglComputePipeline
+@end
+
+static NSString *utf8(const void *bytes, size_t len) {
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+}
+
+static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint8_t stage,
+                      const SglMslResult *result) {
+    bool buffers[31] = {0}, textures[128] = {0}, samplers[16] = {0};
+    for (size_t j = 0; j < result->bindings_len; j++) {
+        SglMslBinding b = result->bindings[j];
+        if (b.group >= count)
+            return false;
+        SglLayout *layout = SGL_OBJECT(SglLayout *, layouts[b.group]);
+        unsigned i = 0;
+        while (i < layout->count && layout->entries[i].binding != b.binding)
+            i++;
+        if (i == layout->count)
+            return false;
+        SglEntry e = layout->entries[i];
+        if (!(e.visibility & stage) || e.resourceKind != b.resource_kind)
+            return false;
+        bool *used = e.resourceKind == 2 ? textures : e.resourceKind == 3 ? samplers : buffers;
+        unsigned limit = used == textures ? 128 : used == samplers ? 16 : stage == 1 ? 23 : 31;
+        if (b.metal_index >= limit || used[b.metal_index])
+            return false;
+        used[b.metal_index] = true;
+        SglSlot *slots = plan->slots[b.group];
+        for (unsigned k = 0; k < plan->count[b.group]; k++)
+            if (slots[k].entry == i)
+                return false;
+        slots[plan->count[b.group]++] = (SglSlot){i, e.resourceKind, b.metal_index, e.dynamicIndex};
+    }
+    return true;
+}
+
+// Compile one independent argument table per stage. Slots 23..30 are
+// reserved for vertex streams, so even a sizes table can never alias one.
+static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t *layouts, size_t count,
+                                uint8_t stage, const uint8_t *entry, size_t len, const uint8_t *overrides,
+                                size_t bytes, SglPlan *plan, MTLSize *threads) {
+    if (!shader || !len || !entry || (bytes && !overrides) || count > MaxGroups || (count && !layouts))
+        return nil;
+    SglMslBinding map[MaxGroups * MaxEntries];
+    unsigned n = 0, buffers = 0, textures = 0, samplers = 0;
+    bool storage = false;
+    for (unsigned g = 0; g < count; g++) {
+        SglLayout *l = SGL_OBJECT(SglLayout *, layouts[g]);
+        if (!l)
+            return nil;
+        if (shader->language == Slang)
+            continue;
+        for (unsigned i = 0; i < l->count; i++) {
+            SglEntry e = l->entries[i];
+            if (!(e.visibility & stage))
+                continue;
+            unsigned slot = e.resourceKind == 2 ? textures++ : e.resourceKind == 3 ? samplers++ : buffers++;
+            storage |= e.kind == 2 || e.kind == 8;
+            bool writable =
+                e.kind == 8 || e.kind == 13 || e.kind == 15 || e.kind == 24 || e.kind == 25 || e.kind == 27;
+            map[n++] = (SglMslBinding){g, e.binding, stage, e.resourceKind, writable, 0, slot, e.arrayCount};
+            plan->slots[g][plan->count[g]++] = (SglSlot){i, e.resourceKind, slot, e.dynamicIndex};
+        }
+    }
+    if (buffers > (stage == 1 ? 22 : 31 - storage) || textures > 128 || samplers > 16)
+        return nil;
+    NSString *name = utf8(entry, len);
+    NSString *defs = utf8(overrides, bytes);
+    if (!name || !defs)
+        return nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    options.mathMode = MTLMathModeFast;
+    options.preserveInvariance = YES;
+    NSString *source = nil;
+    if (shader->language == MSL) {
+        source = utf8(shader->source.bytes, shader->source.length);
+        if (bytes) {
+            NSMutableDictionary *macros = [NSMutableDictionary new];
+            for (NSString *line in [defs componentsSeparatedByString:@"\n"]) {
+                if (!line.length)
+                    continue;
+                NSArray *parts = [line componentsSeparatedByString:@"="];
+                if (parts.count != 2)
+                    return nil;
+                macros[parts[0]] = parts[1];
+            }
+            options.preprocessorMacros = macros;
+        }
+        // Raw MSL kernels specify no WGSL-style workgroup dimensions.
+        if (threads)
+            *threads = MTLSizeMake(1, 1, 1);
+    } else {
+        SglMslResult result = {0};
+        bool ok = shader->language == Slang
+                      ? sgl_slang_to_msl(shader->source.bytes, shader->source.length, stage, name.UTF8String,
+                                         defs.UTF8String, &result)
+                      : sgl_wgsl_to_msl(shader->source.bytes, shader->source.length, stage, entry, len,
+                                        overrides, bytes, map, n, storage ? (int32_t)buffers : -1, 0, &result);
+        if (ok && shader->language == Slang)
+            ok = slangPlan(plan, layouts, count, stage, &result);
+        if (ok) {
+            source = utf8(result.msl_source, result.msl_len);
+            name = @(result.entry_name);
+            if (threads)
+                *threads =
+                    MTLSizeMake(result.workgroup_size[0], result.workgroup_size[1], result.workgroup_size[2]);
+            plan->sizesCount = result.sizes_count;
+            plan->sizesMask = result.needs_sizes_mask;
+            plan->sizesSlot = result.sizes_buffer_slot;
+            for (unsigned k = 0; k < result.sizes_count; k++) {
+                if (!(result.needs_sizes_mask & (1u << k)))
+                    continue;
+                unsigned g = result.sizes_groups[k];
+                if (g >= count) {
+                    ok = false;
+                    break;
+                }
+                SglLayout *l = SGL_OBJECT(SglLayout *, layouts[g]);
+                unsigned i = 0;
+                while (i < l->count && l->entries[i].binding != result.sizes_bindings[k])
+                    i++;
+                if (i == l->count || result.sizes_buffer_slot < 0) {
+                    ok = false;
+                    break;
+                }
+                plan->sizes[k] = (SglSizeRef){g, i};
+            }
+        } else if (result.error)
+            NSLog(@"sgl.metal %@: %s", name, result.error);
+        sgl_msl_free(&result);
+        if (!ok)
+            return nil;
+    }
+    if (!source)
+        return nil;
+    NSError *err = nil;
+    id<MTLLibrary> library = [d->metal newLibraryWithSource:source options:options error:&err];
+    id<MTLFunction> fn = [library newFunctionWithName:name];
+    if (!fn)
+        NSLog(@"sgl.metal %@: %@", name, err);
+    return fn;
+}
+
+uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
+                                 const uint8_t *entry, size_t len, const uint8_t *overrides, size_t bytes) {
+    SglDevice *d = SGL_OBJECT(SglDevice *, device);
+    if (!d)
+        return 0;
+    @autoreleasepool {
+        SglComputePipeline *p = [SglComputePipeline new];
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = function(d, SGL_OBJECT(SglShader *, shader), layouts, count, 4, entry, len,
+                                        overrides, bytes, &p->plan, &p->threads);
+        if (!desc.computeFunction)
+            return fail(d, @"compute function creation failed");
+        NSError *err = nil;
+        if (d->archive) {
+            if (![d->archive addComputePipelineFunctionsWithDescriptor:desc error:&err])
+                NSLog(@"sgl.metal archive: %@", err);
+            desc.binaryArchives = @[ d->archive ];
+        }
+        MTLComputePipelineReflection *reflection = nil;
+        p->state = [d->metal newComputePipelineStateWithDescriptor:desc
+                                                           options:MTLPipelineOptionBindingInfo
+                                                        reflection:&reflection
+                                                             error:&err];
+        // Naga lowers WGSL workgroup variables to dynamic threadgroup arguments.
+        // Metal requires each allocation to be a multiple of 16 bytes.
+        for (id<MTLBinding> binding in reflection.bindings) {
+            if (binding.type != MTLBindingTypeThreadgroupMemory)
+                continue;
+            id<MTLThreadgroupBinding> memory = (id)binding;
+            p->sharedBytes[binding.index] = (memory.threadgroupMemoryDataSize + 15) & ~(NSUInteger)15;
+            p->sharedMask |= 1u << binding.index;
+        }
+        if (!p->state)
+            return fail(d, err.localizedDescription);
+        if (!p->threads.width || !p->threads.height || !p->threads.depth ||
+            p->threads.width * p->threads.height * p->threads.depth > p->state.maxTotalThreadsPerThreadgroup)
+            return fail(d, @"invalid workgroup size");
+        return owned(p);
+    }
+}
+
+uint64_t sgl_compute_pipeline(uint64_t d, uint64_t s, uint64_t l0, uint64_t l1, const uint8_t *entry,
+                              size_t len, const uint8_t *overrides, size_t bytes) {
+    uint64_t layouts[] = {l0, l1};
+    return sgl_compute_pipeline_ex(d, s, layouts, l1 ? 2 : !!l0, entry, len, overrides, bytes);
+}
+
+static void target(MTLRenderPipelineColorAttachmentDescriptor *a, uint32_t format, uint32_t blend,
+                   uint32_t mask) {
+    a.pixelFormat = sgl_metal_format(format);
+    a.writeMask = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) |
+                  (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0);
+    if (!blend)
+        return;
+    const MTLBlendFactor one = MTLBlendFactorOne, zero = MTLBlendFactorZero, alpha = MTLBlendFactorSourceAlpha,
+                         inv = MTLBlendFactorOneMinusSourceAlpha, constant = MTLBlendFactorBlendColor;
+    const MTLBlendFactor factors[][4] = {{alpha, inv, zero, one},
+                                         {one, one, one, one},
+                                         {one, inv, one, inv},
+                                         {alpha, inv, one, inv},
+                                         {alpha, one, one, inv},
+                                         {one, inv, one, zero},
+                                         {MTLBlendFactorOneMinusDestinationColor, one, one, zero},
+                                         {one, one, one, zero},
+                                         {constant, MTLBlendFactorOneMinusBlendColor, zero, one},
+                                         {zero, alpha, zero, alpha},
+                                         {constant, zero, MTLBlendFactorBlendAlpha, zero}};
+    const MTLBlendFactor *f = factors[blend - 1];
+    a.blendingEnabled = YES;
+    a.sourceRGBBlendFactor = f[0];
+    a.destinationRGBBlendFactor = f[1];
+    a.sourceAlphaBlendFactor = f[2];
+    a.destinationAlphaBlendFactor = f[3];
+}
+
+static bool attributes(MTLRenderPipelineDescriptor *desc, const uint32_t *a, size_t n) {
+    if (n % 6 || n > 16 * 6 || (n && !a))
+        return false;
+    if (!n)
+        return true;
+    const MTLVertexFormat formats[] = {0,
+                                       MTLVertexFormatFloat2,
+                                       MTLVertexFormatFloat3,
+                                       MTLVertexFormatFloat4,
+                                       MTLVertexFormatUShort4Normalized,
+                                       MTLVertexFormatFloat,
+                                       MTLVertexFormatUInt};
+    const uint32_t sizes[] = {0, 8, 12, 16, 8, 4, 4};
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
+    for (size_t i = 0; i < n; i += 6) {
+        uint32_t slot = a[i], stride = a[i + 1], step = a[i + 2], loc = a[i + 3], off = a[i + 4],
+                 fmt = a[i + 5];
+        if (slot >= 8 || (!i && slot) || (i && (slot < a[i - 6] || slot > a[i - 6] + 1)) ||
+            (i && slot == a[i - 6] && (stride != a[i - 5] || step != a[i - 4])) || step > 1 || loc >= 31 ||
+            !fmt || fmt > 6 || stride % 4 || off % 4 || off > stride || sizes[fmt] > stride - off ||
+            vd.attributes[loc].format)
+            return false;
+        vd.layouts[30 - slot].stride = stride;
+        vd.layouts[30 - slot].stepFunction =
+            step ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        vd.attributes[loc].format = formats[fmt];
+        vd.attributes[loc].offset = off;
+        vd.attributes[loc].bufferIndex = 30 - slot;
+    }
+    desc.vertexDescriptor = vd;
+    return true;
+}
+
+static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
+                               const uint8_t *vs, size_t vn, const uint8_t *fs, size_t fn,
+                               const uint32_t *targets, size_t tn, const uint32_t *s, const uint8_t *overrides,
+                               size_t bytes, const uint32_t *attrs, size_t an, bool extended) {
+    SglDevice *d = SGL_OBJECT(SglDevice *, device);
+    SglShader *module = SGL_OBJECT(SglShader *, shader);
+    if (!d || !module || !s || !vn || vn > 256 || fn > 256 || tn % 3 || tn > MaxColors * 3 ||
+        (tn && (!targets || !fn)) || ![d->metal supportsTextureSampleCount:s[0]] || s[1] > 1 || s[2] > 2 ||
+        s[3] > 3 || s[5] > 1 || s[6] > 6 || s[9] > 3 || (s[9] && s[4] < 22) || (!tn && !s[4]) ||
+        (s[4] && s[4] != 6 && s[4] != 22 && s[4] != 23) ||
+        ((s[4] == 0 || s[4] == 22) && (s[5] || s[6] || s[7] || s[8])))
+        return 0;
+    @autoreleasepool {
+        SglRenderPipeline *p = [SglRenderPipeline new];
+        MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+        desc.rasterSampleCount = s[0];
+        p->primitive = s[1] ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+        p->cull = s[2] == 2 ? MTLCullModeBack : s[2] ? MTLCullModeFront : MTLCullModeNone;
+        p->winding = s[3] & 1 ? MTLWindingClockwise : MTLWindingCounterClockwise;
+        p->clip = s[3] & 2 ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+        p->bias = (int32_t)s[7];
+        memcpy(&p->slope, &s[8], 4);
+        if (!isfinite(p->slope) || !attributes(desc, attrs, an))
+            return 0;
+        for (size_t i = 0; i < tn; i += 3) {
+            uint32_t f = targets[i], blend = targets[i + 1], mask = targets[i + 2];
+            if (f > 21 || f == 6 || blend > (extended ? 11 : 3) || mask > 15 ||
+                (!f && (!extended || blend || mask)))
+                return 0;
+            if (f)
+                target(desc.colorAttachments[i / 3], f, blend, !extended && !mask ? 15 : mask);
+        }
+        MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
+        if (s[4] == 6 || s[4] == 23) {
+            desc.depthAttachmentPixelFormat = sgl_metal_format(s[4]);
+            depth.depthWriteEnabled = s[5];
+            depth.depthCompareFunction = sgl_metal_compare(s[6]);
+        }
+        if (s[4] >= 22)
+            desc.stencilAttachmentPixelFormat = sgl_metal_format(s[4]);
+        if (s[9]) {
+            MTLStencilDescriptor *st = [MTLStencilDescriptor new];
+            st.stencilCompareFunction = s[9] == 1   ? MTLCompareFunctionAlways
+                                        : s[9] == 2 ? MTLCompareFunctionEqual
+                                                    : MTLCompareFunctionNotEqual;
+            st.depthStencilPassOperation = s[9] == 1 ? MTLStencilOperationReplace : MTLStencilOperationKeep;
+            st.readMask = 0xff;
+            st.writeMask = s[9] == 1 ? 0xff : 0;
+            depth.frontFaceStencil = depth.backFaceStencil = st;
+        }
+        p->depth = [d->metal newDepthStencilStateWithDescriptor:depth];
+        if (!p->depth)
+            return fail(d, @"depth state creation failed");
+        desc.vertexFunction =
+            function(d, module, layouts, count, 1, vs, vn, overrides, extended ? bytes : 0, &p->vertex, NULL);
+        if (fn)
+            desc.fragmentFunction =
+                function(d, module, layouts, count, 2, fs, fn, overrides, bytes, &p->fragment, NULL);
+        if (!desc.vertexFunction || (fn && !desc.fragmentFunction))
+            return fail(d, @"render function creation failed");
+        NSError *err = nil;
+        if (d->archive) {
+            if (![d->archive addRenderPipelineFunctionsWithDescriptor:desc error:&err])
+                NSLog(@"sgl.metal archive: %@", err);
+            desc.binaryArchives = @[ d->archive ];
+        }
+        p->state = [d->metal newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!p->state)
+            return fail(d, err.localizedDescription);
+        return owned(p);
+    }
+}
+
+uint64_t sgl_pipeline_3d(uint64_t d, uint64_t shader, const uint64_t *layouts, size_t count, const uint8_t *vs,
+                         size_t vn, const uint8_t *fs, size_t fn, const uint32_t *targets, size_t tn,
+                         const uint32_t *state, size_t sn, const uint8_t *overrides, size_t bytes,
+                         const uint32_t *attrs, size_t an) {
+    if (sn != 10 || !state || (state[0] != 1 && state[0] != 4) || bytes > 8192)
+        return 0;
+    return renderPipeline(d, shader, layouts, count, vs, vn, fs, fn, targets, tn, state, overrides, bytes,
+                          attrs, an, true);
+}
+
+uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, const uint8_t *vs, size_t vn,
+                         const uint8_t *fs, size_t fn, const uint32_t *targets, size_t tn, uint32_t samples,
+                         uint32_t depth, const uint8_t *overrides, size_t bytes, const uint32_t *attrs,
+                         size_t an) {
+    if (!tn || tn > 12)
+        return 0;
+    uint64_t layouts[] = {l0, l1};
+    uint32_t state[] = {samples, 0, 0, 0, depth ? 6 : 0, depth >= 2, !!depth, depth == 3, 0, 0};
+    float slope = depth == 3 ? 1.2f : 0;
+    memcpy(&state[8], &slope, 4);
+    return renderPipeline(d, shader, layouts, l1 ? 2 : !!l0, vs, vn, fs, fn, targets, tn, state, overrides,
+                          bytes, attrs, an, false);
+}
+
+uint64_t sgl_pipeline(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, const uint8_t *vs, size_t vn,
+                      const uint8_t *fs, size_t fn, uint32_t format, uint32_t samples, uint32_t depth,
+                      uint32_t blend, const uint8_t *name, size_t len, const uint32_t *attrs, size_t an) {
+    uint32_t targets[] = {format, blend, 0};
+    if (len && !name)
+        return 0;
+    NSString *defs = len ? [utf8(name, len) stringByAppendingString:@"=1"] : @"";
+    return sgl_pipeline_ex(d, shader, l0, l1, vs, vn, fs, fn, targets, 3, samples, depth,
+                           (const uint8_t *)defs.UTF8String,
+                           [defs lengthOfBytesUsingEncoding:NSUTF8StringEncoding], attrs, an);
+}
