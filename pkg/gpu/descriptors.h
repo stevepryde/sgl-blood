@@ -115,9 +115,9 @@ static inline int overrides(const uint8_t *data, size_t length, Override *entrie
     if (!count || ((!data || !entries) && length)) return 0;
     size_t n = 0;
     while (length) {
-        const uint8_t *nl = memchr(data, '\n', length);
+        const uint8_t *nl = (const uint8_t *)memchr(data, '\n', length);
         size_t line = nl ? (size_t)(nl - data) : length;
-        const uint8_t *eq = memchr(data, '=', line);
+        const uint8_t *eq = (const uint8_t *)memchr(data, '=', line);
         if (!eq || eq == data || n == 32) return 0;
         size_t key = (size_t)(eq - data), digits = line - key - 1;
         char number[64], *end;

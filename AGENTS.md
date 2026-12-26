@@ -18,8 +18,10 @@ This file is the primary entry point for AI coding agents working **with** or **
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | `examples/` | `examples/host_smoke` (pure-Blood `sgl.host` + `sgl.r3d` app), `examples/velox` (native + Wasm/WebGPU demo), and `examples/thalassa` |
 | `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with offline Slang MSL 3.1 shaders, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
-| `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for validating custom game WGSL |
-| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) used on non-macOS or when `SGL_BACKEND=wgpu` is set on macOS; unlocks HW RT (BLAS/TLAS), bindless ray maps, subgroups, pipeline cache & MetalFX |
+| `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`) + Naga WGSL→SPIR-V, dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
+| `tools/d3d12/` | Direct C++17 Direct3D 12 native GPU backend (`libsgl_d3d12.a`, default on Windows via `scripts/sgl-cc`) with Slang HLSL SM 6.6 (`//sgl:hlsl`, `//sgl:slang`, `//sgl:dxil`) + dynamic DXC (`dxcompiler.dll`+`dxil.dll`) + Naga WGSL→HLSL, DXR Tier 1.1 inline RT, bindless ray maps & disk DXIL cache |
+| `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for custom game WGSL validation and WGSL→MSL/SPIR-V/HLSL translation |
+| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) available as fallback on any desktop OS when `SGL_BACKEND=wgpu` is set |
 | `scripts/` | `scripts/sgl-cc` (`BLOOD_CC` wrapper for `sgl.host` executables), `scripts/build` (Velox/Thalassa), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
@@ -87,12 +89,12 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.core` | `pkg/core` | [README](pkg/core/README.md) | [core.md](specs/core.md) | None | Pure Blood; deterministic across native & wasm32 |
 | `sgl.net` | `pkg/net` | [README](pkg/net/README.md) | [netcode.md](specs/netcode.md) | `caps: [.Net, .Random, .Clock, .Scheduler]` (varies by transport) | No FFI; memory, simulated, UDP, WebSocket |
 | `sgl.physics` | `pkg/physics` | [README](pkg/physics/README.md) | [physics.md](specs/physics.md) | None | Pure Blood; depends on `sgl.core` & `math` |
-| `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (macOS native) | macOS GameController/CoreHaptics + browser JS bridge |
-| `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (macOS native) | Headless/offline need no FFI; macOS AudioToolbox + Web Audio |
+| `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (native) | macOS GameController/CoreHaptics, Linux `evdev`+`FF_RUMBLE`, Windows XInput + browser JS bridge |
+| `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (native) | Headless/offline need no FFI; macOS AudioToolbox, Linux PulseAudio/PipeWire+ALSA, Windows WASAPI + Web Audio |
 | `sgl.capture` | `pkg/capture` | [README](pkg/capture/README.md) | [capture.md](specs/capture.md) | `caps: [.Fs, .Process]` | Native FFmpeg (`libx264`) on `PATH`; types are Wasm-portable |
-| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; Direct Metal (`tools/metal`), Rust `wgpu 30` (`tools/wgpu`) & browser WebGPU (`web.mjs`) backends |
+| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; Direct Metal (`tools/metal`), Direct Vulkan 1.3 (`tools/vulkan`), Direct D3D12 (`tools/d3d12`), Rust `wgpu 30` (`tools/wgpu`) & browser WebGPU (`web.mjs`) backends |
 | `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Self-contained, dynamically sized headless recording mock for GPU tests |
-| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS Metal/AppKit window + headless GPU (`tools/metal` default on macOS, `tools/wgpu` via `SGL_BACKEND=wgpu`), MetalFX, capture & 4-slot timing host |
+| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS/Linux/Windows native window + headless GPU (`tools/metal` on macOS, `tools/vulkan` on Linux & Windows, `tools/d3d12` on Windows, `tools/wgpu` via `SGL_BACKEND=wgpu`), MetalFX, capture & 4-slot timing host |
 | `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
 | `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |
@@ -130,8 +132,8 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 
 ## 5. Known Platform Limits & Tracked Issues
 
-- **Linux & Windows native gamepads:** tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4) (currently macOS + browser).
-- **Linux & Windows native audio output:** tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5) (currently macOS + browser + headless/offline).
+- **Linux & Windows native gamepads (#4):** Implemented via Linux `evdev` + `FF_RUMBLE` (`pkg/input/linux.c`) and Windows XInput (`pkg/input/win32.c`).
+- **Linux & Windows native audio output (#5):** Implemented via Linux PulseAudio/PipeWire with ALSA fallback (`pkg/audio/linux.c`) and Windows WASAPI (`pkg/audio/win32.c`).
 - **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.22` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
 - **Hardware ray queries / BLAS+TLAS (#7):** Implemented natively via Direct Metal (`tools/metal`) and [`tools/wgpu`](tools/wgpu/README.md) (`wgpu 30` BLAS/TLAS + ray queries in `sgl.r3d`), with automatic fallback to the portable WGSL two-level BVH walker on WebGPU and non-RT devices.
 

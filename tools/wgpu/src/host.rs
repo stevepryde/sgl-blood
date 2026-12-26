@@ -85,7 +85,116 @@ pub fn ray_maps_capacity(features: wgpu::Features, limits: &wgpu::Limits) -> u32
         / 2
 }
 
-fn open_gpu(metal_layer: *mut c_void) -> Option<Box<SglGpuHost>> {
+enum NativeSurface {
+    None,
+    Metal(*mut c_void),
+    Xlib(*mut c_void, u64),
+    Wayland(*mut c_void, *mut c_void),
+    Win32(*mut c_void, *mut c_void),
+}
+
+fn make_wgpu_surface(instance: &wgpu::Instance, target: NativeSurface) -> Option<wgpu::Surface<'static>> {
+    match target {
+        NativeSurface::None => None,
+        NativeSurface::Metal(layer) => {
+            #[cfg(target_os = "macos")]
+            {
+                if layer.is_null() {
+                    return None;
+                }
+                unsafe {
+                    instance
+                        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = layer;
+                None
+            }
+        }
+        NativeSurface::Xlib(dpy, win) => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ptr::NonNull;
+                use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle};
+                if dpy.is_null() || win == 0 {
+                    return None;
+                }
+                let raw_display_handle = RawDisplayHandle::Xlib(XlibDisplayHandle::new(NonNull::new(dpy), 0));
+                let raw_window_handle = RawWindowHandle::Xlib(XlibWindowHandle::new(win as _));
+                unsafe {
+                    instance
+                        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                            raw_display_handle,
+                            raw_window_handle,
+                        })
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (dpy, win);
+                None
+            }
+        }
+        NativeSurface::Wayland(dpy, surf) => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ptr::NonNull;
+                use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+                let (Some(d), Some(s)) = (NonNull::new(dpy), NonNull::new(surf)) else {
+                    return None;
+                };
+                let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(d));
+                let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(s));
+                unsafe {
+                    instance
+                        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                            raw_display_handle,
+                            raw_window_handle,
+                        })
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (dpy, surf);
+                None
+            }
+        }
+        NativeSurface::Win32(hinst, hwnd) => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::num::NonZeroIsize;
+                use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle};
+                let Some(nz_hwnd) = NonZeroIsize::new(hwnd as isize) else {
+                    return None;
+                };
+                let mut wh = Win32WindowHandle::new(nz_hwnd);
+                wh.hinstance = NonZeroIsize::new(hinst as isize);
+                let raw_display_handle = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
+                let raw_window_handle = RawWindowHandle::Win32(wh);
+                unsafe {
+                    instance
+                        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                            raw_display_handle,
+                            raw_window_handle,
+                        })
+                        .ok()
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (hinst, hwnd);
+                None
+            }
+        }
+    }
+}
+
+fn open_gpu(target: NativeSurface) -> Option<Box<SglGpuHost>> {
     let backends = if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else if cfg!(target_os = "windows") {
@@ -98,28 +207,11 @@ fn open_gpu(metal_layer: *mut c_void) -> Option<Box<SglGpuHost>> {
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
 
-    #[cfg(target_os = "macos")]
-    let surface = if !metal_layer.is_null() {
-        match unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-                metal_layer,
-            ))
-        } {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("sgl.host: cannot create Metal surface: {e}");
-                return None;
-            }
-        }
-    } else {
-        None
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let surface: Option<wgpu::Surface<'static>> = {
-        let _ = metal_layer;
-        None
-    };
+    let wants_surface = !matches!(target, NativeSurface::None);
+    let surface = make_wgpu_surface(&instance, target);
+    if wants_surface && surface.is_none() {
+        return None;
+    }
 
     let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -353,7 +445,7 @@ impl SglGpuHost {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sgl_host_gpu_open_headless() -> SglHandle {
-    match open_gpu(std::ptr::null_mut()) {
+    match open_gpu(NativeSurface::None) {
         Some(h) => Box::into_raw(h) as usize as u64,
         None => 0,
     }
@@ -361,7 +453,31 @@ pub extern "C" fn sgl_host_gpu_open_headless() -> SglHandle {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sgl_host_gpu_open_metal_layer(layer: *mut c_void) -> SglHandle {
-    match open_gpu(layer) {
+    match open_gpu(NativeSurface::Metal(layer)) {
+        Some(h) => Box::into_raw(h) as usize as u64,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_gpu_open_xlib(display: *mut c_void, window: u64) -> SglHandle {
+    match open_gpu(NativeSurface::Xlib(display, window)) {
+        Some(h) => Box::into_raw(h) as usize as u64,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_gpu_open_wayland(display: *mut c_void, surface: *mut c_void) -> SglHandle {
+    match open_gpu(NativeSurface::Wayland(display, surface)) {
+        Some(h) => Box::into_raw(h) as usize as u64,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_gpu_open_win32(hinstance: *mut c_void, hwnd: *mut c_void) -> SglHandle {
+    match open_gpu(NativeSurface::Win32(hinstance, hwnd)) {
         Some(h) => Box::into_raw(h) as usize as u64,
         None => 0,
     }
@@ -818,30 +934,34 @@ pub extern "C" fn sgl_host_surface_configure(
     i32::from(host.surface_configured)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn sgl_host_surface_recreate_metal(h: SglHandle, layer: *mut c_void) -> i32 {
+fn recreate_wgpu_surface(h: SglHandle, target: NativeSurface) -> i32 {
     let Some(host) = (unsafe { box_borrow_mut::<SglGpuHost>(h) }) else {
         return 0;
     };
     host.drop_active_frame();
     host.surface_configured = false;
-    #[cfg(target_os = "macos")]
-    {
-        if layer.is_null() {
-            return 0;
-        }
-        host.surface = unsafe {
-            host.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .ok()
-        };
-        i32::from(host.surface.is_some())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = layer;
-        0
-    }
+    host.surface = make_wgpu_surface(&host.instance, target);
+    i32::from(host.surface.is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_surface_recreate_metal(h: SglHandle, layer: *mut c_void) -> i32 {
+    recreate_wgpu_surface(h, NativeSurface::Metal(layer))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_surface_recreate_xlib(h: SglHandle, display: *mut c_void, window: u64) -> i32 {
+    recreate_wgpu_surface(h, NativeSurface::Xlib(display, window))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_surface_recreate_wayland(h: SglHandle, display: *mut c_void, surface: *mut c_void) -> i32 {
+    recreate_wgpu_surface(h, NativeSurface::Wayland(display, surface))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_surface_recreate_win32(h: SglHandle, hinstance: *mut c_void, hwnd: *mut c_void) -> i32 {
+    recreate_wgpu_surface(h, NativeSurface::Win32(hinstance, hwnd))
 }
 
 /// Returns 1=ready, 0=skip(occluded/timeout), 2=outdated, 3=lost, -1=error.

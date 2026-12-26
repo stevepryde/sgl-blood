@@ -3,11 +3,15 @@
 Poll gamepads from the game's event loop. The game chooses players, focus
 policy, bindings and dead zones. No renderer or Steam session is required.
 
-## macOS 11.3 and later
+## Native (macOS, Linux, Windows)
 
 Grant the dependency `allow_ffi: true` and provide `sgl.input.Driver` at
 the root. Keep the owner on the main thread. Create it once, poll each frame
 even when unfocused, and release it before the event loop stops.
+
+- **macOS (`macos.m`):** `GameController` + `CoreHaptics` (macOS 11.3+).
+- **Linux (`linux.c`):** Linux `evdev` (`/dev/input/event*` + `inotify` hotplug) + `FF_RUMBLE` force feedback.
+- **Windows (`win32.c`):** XInput (`xinput1_4.dll` / `xinput9_1_0.dll`) + dual-motor rumble.
 
 ```blood
 provide { sgl.input.Driver } {
@@ -26,9 +30,8 @@ provide { sgl.input.Driver } {
 Blood 0.0.22 requires pure trait methods. The native entry point returns
 `NativeGamepads`, whose operations carry the required service effect and use
 the same state machine as `Gamepads.with_backend(...)`. Opening off the main
-thread fails with `Error.MainThreadRequired`. Native Linux and Windows
-support is tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4).
-Unsupported hosts return `Error.Unsupported`.
+thread fails with `Error.MainThreadRequired`. Unsupported hosts return
+`Error.Unsupported`.
 
 ## Browser
 

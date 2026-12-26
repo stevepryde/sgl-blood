@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    char *hlsl_source;
+    size_t hlsl_len;
+    char *entry_name;
+    char *error;
+    uint32_t workgroup_size[3];
+} SglHlslResult;
+
+uint32_t sgl_wgsl_to_hlsl(const uint8_t *wgsl_source, size_t wgsl_len, uint32_t stage,
+                          const uint8_t *entry_point, size_t entry_len,
+                          const uint8_t *overrides, size_t overrides_len,
+                          SglHlslResult *out);
+void sgl_hlsl_free(SglHlslResult *result);
+
+uint32_t sgl_slang_d3d12_available(void);
+uint32_t sgl_slang_to_hlsl(const uint8_t *slang_src, size_t len, uint32_t stage,
+                           const char *entry, const char *overrides, SglHlslResult *out);
+
+typedef struct {
+    uint8_t *dxil_bytes;
+    size_t dxil_len;
+    char *error;
+} SglDxilResult;
+
+uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
+                          const char *entry, const char *overrides, SglDxilResult *out);
+void sgl_dxil_free(SglDxilResult *result);
+
+#ifdef __cplusplus
+}
+#endif

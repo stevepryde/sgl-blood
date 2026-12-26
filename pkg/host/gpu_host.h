@@ -45,9 +45,12 @@ typedef struct {
     uint32_t _pad;
 } SglHostFrameResult;
 
-// GPU + surface FFI shared by tools/metal and tools/wgpu.
+// GPU + surface FFI shared by tools/metal, tools/vulkan, tools/d3d12 and tools/wgpu.
 uint64_t sgl_host_gpu_open_headless(void);
 uint64_t sgl_host_gpu_open_metal_layer(void *metal_layer);
+uint64_t sgl_host_gpu_open_xlib(void *display, uint64_t window);
+uint64_t sgl_host_gpu_open_wayland(void *display, void *surface);
+uint64_t sgl_host_gpu_open_win32(void *hinstance, void *hwnd);
 void sgl_host_gpu_close(uint64_t host);
 uint64_t sgl_host_gpu_device(uint64_t host);
 uint64_t sgl_host_gpu_queue(uint64_t host);
@@ -78,10 +81,13 @@ uint32_t sgl_host_timing_busy(uint64_t host);
 
 int32_t sgl_host_surface_configure(uint64_t host, uint32_t width, uint32_t height, uint32_t format_code);
 int32_t sgl_host_surface_recreate_metal(uint64_t host, void *metal_layer);
+int32_t sgl_host_surface_recreate_xlib(uint64_t host, void *display, uint64_t window);
+int32_t sgl_host_surface_recreate_wayland(uint64_t host, void *display, void *surface);
+int32_t sgl_host_surface_recreate_win32(uint64_t host, void *hinstance, void *hwnd);
 int32_t sgl_host_surface_begin_frame(uint64_t host, uint64_t *out_encoder, uint64_t *out_view);
 void sgl_host_surface_end_frame(uint64_t host, int32_t submit, uint32_t *out_submitted, uint32_t *out_presented, uint32_t *out_ok);
 
-// Window FFI exported by window_macos.m.
+// Window FFI exported by window_macos.m / window_linux.c / window_win32.c.
 uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height,
                               uint32_t min_w, uint32_t min_h, uint32_t flags);
 void sgl_host_window_close(uint64_t win);

@@ -2,7 +2,11 @@
 //! Velox style and SGL3D contract validation. See README.md for source and ABI.
 mod loops;
 #[cfg(not(target_arch = "wasm32"))]
+mod hlsl;
+#[cfg(not(target_arch = "wasm32"))]
 mod msl;
+#[cfg(not(target_arch = "wasm32"))]
+mod spv;
 mod r3d;
 pub use r3d::sgl_r3d_validate;
 

@@ -36,6 +36,9 @@ static void openArchive(SglDevice *d) {
 uint64_t sgl_host_gpu_open_headless(void) {
     return sgl_host_gpu_open_metal_layer(NULL);
 }
+uint64_t sgl_host_gpu_open_xlib(void *d, uint64_t w) { (void)d; (void)w; return 0; }
+uint64_t sgl_host_gpu_open_wayland(void *d, void *s) { (void)d; (void)s; return 0; }
+uint64_t sgl_host_gpu_open_win32(void *h, void *w) { (void)h; (void)w; return 0; }
 
 uint64_t sgl_host_gpu_open_metal_layer(void *layer) {
     @autoreleasepool {
@@ -378,6 +381,9 @@ int32_t sgl_host_surface_recreate_metal(uint64_t h, void *layer) {
     HOST(h)->layer = (__bridge CAMetalLayer *)layer;
     return layer != NULL;
 }
+int32_t sgl_host_surface_recreate_xlib(uint64_t h, void *d, uint64_t w) { (void)h; (void)d; (void)w; return 0; }
+int32_t sgl_host_surface_recreate_wayland(uint64_t h, void *d, void *s) { (void)h; (void)d; (void)s; return 0; }
+int32_t sgl_host_surface_recreate_win32(uint64_t h, void *i, void *w) { (void)h; (void)i; (void)w; return 0; }
 
 int32_t sgl_host_surface_begin_frame(uint64_t h, uint64_t *encoder, uint64_t *view) {
     SglHost *host = HOST(h);

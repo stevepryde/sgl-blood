@@ -24,13 +24,17 @@ and positive finite range. Set the listener before `update(dt_secs)` each
 game frame. Use `set_spatialization(.Binaural)` for headphones. Enabling it
 first prepares the KEMAR filters, so do this outside the render loop.
 
-## macOS
+## Native (macOS, Linux, Windows)
 
 For native calls, grant the dependency `allow_ffi: true` and provide
 `sgl.audio.Driver`. Create an `Output` for the same rate as the offline
 engine. Keep it across game frames and call `pump` regularly. At 48 kHz
 the ring holds about 43 ms and a 60 Hz game can pump once per frame.
-The callback fills underruns with silence. Release the owner at shutdown.
+The callback fills underruns with smooth fade-out silence. Release the owner at shutdown.
+
+- **macOS (`macos.c`):** AudioToolbox (`AudioQueue` + `ExtAudioFile` codec decoding).
+- **Linux (`linux.c`):** PulseAudio/PipeWire (`libpulse-simple.so.0` via `dlopen`) with automatic ALSA (`libasound.so.2`) fallback; built-in WAV decoder + optional `libsndfile.so.1` decoding.
+- **Windows (`win32.c`):** WASAPI shared-mode stereo float32 (`IAudioClient`) with automatic sample-rate conversion; built-in WAV decoder.
 
 ```blood
 provide { sgl.audio.Driver } {
@@ -41,11 +45,6 @@ provide { sgl.audio.Driver } {
     output.release()
 }
 ```
-
-`engine.load_native(name, bytes)` uses AudioToolbox to decode into stereo
-PCM. Format support depends on installed codecs, including for MP3, AAC,
-FLAC and Ogg. Use the pure WAV path to preserve mono. Linux and Windows
-device output are tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5).
 
 ## Browser
 
