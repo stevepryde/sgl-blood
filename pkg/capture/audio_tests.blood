@@ -2,7 +2,7 @@
 namespace sgl.capture
 
 // Stereo PCM fixture from the Rust tests, with opposite channel polarity.
-fn stereo_wav(frames: u32, silent_prefix: u32) -> Vec<u8> {
+fn stereo_wav(frames: u32, silent_prefix: u32, rate: u32 = 48000) -> Vec<u8> {
     let wav = std.bytes.Bytes.new()
     wav.push_str("RIFF")
     wav.push_u32_le(36 + frames * 4)
@@ -10,8 +10,8 @@ fn stereo_wav(frames: u32, silent_prefix: u32) -> Vec<u8> {
     wav.push_u32_le(16)
     wav.push_u16_le(1)
     wav.push_u16_le(2)
-    wav.push_u32_le(48000)
-    wav.push_u32_le(192000)
+    wav.push_u32_le(rate)
+    wav.push_u32_le(rate * 4)
     wav.push_u16_le(4)
     wav.push_u16_le(16)
     wav.push_str("data")
@@ -45,12 +45,14 @@ test "audio validation precedes probe and follows symbolic and hard links" {
     }
 }
 
-fn mux(wav: str, output: str, fps: u32, frames: u32) -> u64 needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
-    let writer = VideoWriter.open_with_audio(VideoConfig.new(32, 32, fps, output), wav)?
+fn mux(wav: str, output: str, fps: u32, frames: u32, deferred: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { VideoError } {
+    let config = VideoConfig.new(32, 32, fps, output)
+    let writer = if deferred { VideoWriter.open(config)? } else { VideoWriter.open_with_audio(config, wav)? }
     let frame = black_frame()
     for _ in 0u32..frames {
         try { writer.write_frame(frame[0..4096])? } catch { e => { VideoWriter.abort(move writer); fail e } }
     }
+    if deferred { return VideoWriter.finish_with_audio(move writer, wav)? }
     VideoWriter.finish(move writer)?
 }
 
@@ -78,6 +80,33 @@ fn peak(pcm: [u8]) -> i32 {
     result
 }
 
+fn check_last_interval(fps: u32, frames: u32, rate: u32, start: u32, end: u32)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VideoError, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move dir)?
+    let wav = dir.join("tail.wav")?
+    let path = dir.join("tail.mp4")?
+    std.sys.Fs.write(wav, stereo_wav(end, start, rate))?
+    let _ = mux(wav, path, fps, frames, true)?
+    let streams = probe(path, "codec_name,nb_read_frames")?.lines()
+    assert streams.len() == 2 && streams[0] == "h264,$frames"
+    let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "$rate"])?
+    let limit = std.num.min(pcm.len(), end.to_u64() * 4)
+    assert limit > start.to_u64() * 4 && peak(pcm[start.to_u64() * 4..limit]) > 2000
+}
+
+test "deferred mux retains 100 frames at 144 fps and the final 48 kHz tick" {
+    provide { std.sys.Host } { check_last_interval(144, 100, 48000, 33000, 33334)? }
+}
+
+test "deferred mux retains one frame at 60 fps with 8 kHz audio" {
+    provide { std.sys.Host } { check_last_interval(60, 1, 8000, 0, 134)? }
+}
+
+test "deferred mux retains audio beyond sample 1024 in one 24 fps frame" {
+    provide { std.sys.Host } { check_last_interval(24, 1, 44100, 1024, 1838)? }
+}
+
 test "AAC preserves sound confined to the last 60 Hz tick" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -85,10 +114,13 @@ test "AAC preserves sound confined to the last 60 Hz tick" {
         let wav = dir.join("last.wav")?
         let path = dir.join("last.mp4")?
         std.sys.Fs.write(wav, stereo_wav(48000, 47200))?
-        assert mux(wav, path, 60, 60)? == 60
-        let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000"])?
-        assert pcm.len() >= 48000 * 4
-        assert peak(pcm[47200 * 4..48000 * 4]) > 2000
+        for deferred in [false, true] {
+            assert mux(wav, path, 60, 60, deferred)? == 60
+            assert probe(path, "codec_name,nb_read_frames")?.lines()[0] == "h264,60"
+            let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000"])?
+            assert pcm.len() >= 48000 * 4
+            assert peak(pcm[47200 * 4..48000 * 4]) > 2000
+        }
     }
 }
 
@@ -103,27 +135,29 @@ test "short and long stereo WAV match one second of video in faststart MP4" {
             let wav = "$root/$frames.wav"
             let path = "$root/$frames.mp4"
             std.sys.Fs.write(wav, stereo_wav(frames, 0))?
-            assert mux(wav, path, 60, 60)? == 60
-            let streams = probe(path, "codec_name,channels,duration,nb_read_frames")?.lines()
-            assert streams.len() == 2
-            let video = streams[0].split(",")
-            let audio = streams[1].split(",")
-            assert video[0] == "h264" && video[2] == "60"
-            assert audio[0] == "aac" && audio[1] == "2"
-            let duration = std.num.parse_f64(video[1])?
-            assert (duration - 1.0).abs() < 0.001
-            let audio_seconds = std.num.parse_f64(audio[2])?
-            assert audio_seconds >= duration && audio_seconds - duration <= 1024.0 / 48000.0
-            let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000"])?
-            assert pcm.len() >= 48000 * 4
-            assert peak(pcm[0..800 * 4]) > 2000
-            if frames < 48000 {
-                // Allow AAC ringing just beyond the end of the source.
-                assert peak(pcm[12000 * 4..48000 * 4]) < 100
-            } else {
-                assert peak(pcm[47200 * 4..48000 * 4]) > 2000
+            for deferred in [false, true] {
+                assert mux(wav, path, 60, 60, deferred)? == 60
+                let streams = probe(path, "codec_name,channels,duration,nb_read_frames")?.lines()
+                assert streams.len() == 2
+                let video = streams[0].split(",")
+                let audio = streams[1].split(",")
+                assert video[0] == "h264" && video[2] == "60"
+                assert audio[0] == "aac" && audio[1] == "2"
+                let duration = std.num.parse_f64(video[1])?
+                assert (duration - 1.0).abs() < 0.001
+                let audio_seconds = std.num.parse_f64(audio[2])?
+                assert audio_seconds >= duration && audio_seconds - duration <= 1024.0 / 48000.0
+                let pcm = decode(path, ["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000"])?
+                assert pcm.len() >= 48000 * 4
+                assert peak(pcm[0..800 * 4]) > 2000
+                if frames < 48000 {
+                    // Allow AAC ringing just beyond the end of the source.
+                    assert peak(pcm[12000 * 4..48000 * 4]) < 100
+                } else {
+                    assert peak(pcm[47200 * 4..48000 * 4]) > 2000
+                }
+                assert fast_start(std.sys.Fs.read(path)?)
             }
-            assert fast_start(std.sys.Fs.read(path)?)
         }
     }
 }
@@ -134,10 +168,19 @@ test "invalid header and truncated PCM fail encoding" {
         defer std.r#test.TempDir.close(move dir)?
         let wav = dir.join("bad.wav")?
         let output = dir.join("bad.mp4")?
-        std.sys.Fs.write(wav, std.bytes.of_str("invalid"))?
-        assert (try mux(wav, output, 30, 6)) is .Err(.EncodeFailed(_))
-        std.sys.Fs.write(wav, stereo_wav(4800, 0).slice(0, 145))?
-        assert (try mux(wav, output, 30, 6)) is .Err(.EncodeFailed(_))
+        let truncated = stereo_wav(4800, 0).slice(0, 145)
+        for deferred in [false, true] {
+            std.sys.Fs.write(output, std.bytes.of_str("previous recording"))?
+            std.sys.Fs.write(wav, std.bytes.of_str("invalid"))?
+            assert (try mux(wav, output, 30, 6, deferred)) is .Err(.EncodeFailed(_))
+            assert std.sys.Fs.read(output)? == std.bytes.of_str("previous recording")
+            std.sys.Fs.remove(output)?
+            std.sys.Fs.write(wav, truncated)?
+            for _ in 0..30 {
+                assert (try mux(wav, output, 30, 60, deferred)) is .Err(.EncodeFailed(_))
+                assert std.sys.Fs.list(dir.path())?.len() == 1 && std.sys.Fs.read(wav)? == truncated
+            }
+        }
     }
 }
 
@@ -169,5 +212,76 @@ test "slow video input trims a longer WAV at the last frame" {
         assert video[1] == "2"
         let audio_seconds = std.num.parse_f64(streams[1].split(",")[0])?
         assert (audio_seconds - std.num.parse_f64(video[0])?).abs() < 0.06
+    }
+}
+
+test "deferred mux rejects linked WAV inputs and aborts an already audio-enabled encoder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let wav = dir.join("source.wav")?
+        let bytes = stereo_wav(4800, 0)
+        std.sys.Fs.write(wav, bytes)?
+        let c = VideoConfig.new(64, 32, 30, dir.join("out.mp4")?)
+        let subdir = dir.join("nested")?
+        std.sys.Fs.make_dir_all(subdir)?
+        let symbolic = dir.join("symbolic.mp4")?
+        std.sys.Fs.symlink(wav, symbolic)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wav), std.path.OsPath.from_str(c.path))?
+        for alias in [c.path.clone(), symbolic, "$subdir/../source.wav"] {
+            let writer = VideoWriter.open(VideoConfig.new(64, 32, 30, alias))?
+            let frame = black_frame()
+            try {
+                for _ in 0..32 { writer.write_frame(frame)? }
+            } catch { e => { VideoWriter.abort(move writer); fail e } }
+            assert (try VideoWriter.finish_with_audio(move writer, wav)) is .Err(.InvalidConfig(_))
+            assert std.sys.Fs.read(wav)? == bytes && std.sys.Fs.read(alias)? == bytes
+            assert std.sys.Fs.list(dir.path())?.len() == 4
+        }
+        std.sys.Fs.remove(c.path)?
+        for path in ["", dir.path(), dir.join("missing.wav")?] {
+            let writer = VideoWriter.open(c)?
+            assert (try VideoWriter.finish_with_audio(move writer, path)) is .Err(.InvalidConfig(_))
+        }
+        let writer = VideoWriter.open_with_audio(c, wav)?
+        let pid = match writer.child { .Some(child) => child.pid().to_u64(), .None => 0u64 }
+        assert (try VideoWriter.finish_with_audio(move writer, wav)) is .Err(.InvalidConfig(_))
+        assert (try std.sys.Process.kill(pid, 0)) is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+    }
+}
+
+test "a WAV completed after streaming preserves the encoded H264 packets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let program = dir.join("encoder")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(r#"#!/bin/sh
+if [ "$1" = "-version" ]; then exec ffmpeg "$@"; fi
+ffmpeg "$@" || exit $?
+for last do :; done
+if [ ! -f "$0.saved" ]; then cp "$last" "$0.saved"; else touch "$0.muxed"; fi
+"#))?
+        }
+        let wav = dir.join("late.wav")?
+        let path = dir.join("clip.mp4")?
+        let c = VideoConfig.new(64, 32, 30, path)
+        c.quality = .Lossless
+        let w = VideoWriter.open_with_program(c, program, .None)?
+        let frame = black_frame()
+        try {
+            for i in 0u64..8 {
+                frame[4*i] = 255
+                w.write_frame(frame)?
+            }
+            std.sys.Fs.write(wav, stereo_wav(12800, 0))?
+        } catch { e => { VideoWriter.abort(move w); fail e } }
+        assert VideoWriter.finish_with_audio(move w, wav)? == 8
+        let before = decode("$program.saved", ["-an", "-c:v", "copy", "-f", "h264"])?
+        let after = decode(path, ["-an", "-c:v", "copy", "-f", "h264"])?
+        assert !before.is_empty() && before == after
+        assert std.sys.Fs.exists("$program.muxed")? && std.sys.Fs.list(dir.path())?.len() == 5
     }
 }

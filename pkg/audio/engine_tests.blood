@@ -215,3 +215,96 @@ test "unrendered binaural one-shot bursts stay bounded" {
     }
     assert e.mixer.voices.len() == 64
 }
+
+priv fn spatial_pair() -> AudioEngine fails { PcmError } {
+    let e = AudioEngine.offline(48000)
+    e.set_spatialization(.Binaural)
+    e.set_listener(Listener3d { position: math.Vec3.new(0.1, 1.0, 3.0) })
+    let clip = e.load_pcm("pair", Vec.filled(2048, 0.3f32), .Mono, 48000)?
+    e.sync_emitter(4, EmitterState {
+        clip, playing: true, looping: true, position: .Some(math.Vec3.new(1.2, 2.0, 0.0)),
+        range: 10.0, air_absorption: 0.9,
+    })
+    assert e.play_oneshot_with(clip, Oneshot { spatial: .Some((math.Vec3.NEG_Z, 12.0)) })
+    move e
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_shifts(mut a: AudioEngine, mut b: AudioEngine) {
+    let reference: [f32; 256] = [0.0; 256]
+    let shifted: [f32; 256] = [0.0; 256]
+    for i in 0..10 {
+        a.render_frames(mut reference)
+        b.render_frames(mut shifted)
+        assert reference == shifted && energy(reference) > 0.0
+        b.move_origin(math.Vec3.new(3.0, std.f32.NAN, 1.0))
+        b.move_origin(math.Vec3.new(std.f32.INFINITY, 1.0, 0.0))
+        b.move_origin(math.Vec3.new(2.0, 0.0, -std.f32.INFINITY))
+        b.move_origin(math.Vec3.new(1024.0, 8.0, -32.0))
+        a.update(0.0)
+        b.update(0.0)
+        let original = a.emitter_mix(4) ?? SpatialMix.SILENT
+        let current = b.emitter_mix(4) ?? SpatialMix.SILENT
+        assert original.gain == current.gain && original.direction == current.direction
+        assert a.emitter_cutoff_hz(4) == b.emitter_cutoff_hz(4)
+    }
+}
+
+test "a shift overflowing the listener or a spatial one-shot leaves every position intact" {
+    let extreme = math.Vec3.new(std.f32.MAX, 0.0, 0.0)
+    for overflow_listener in [true, false] {
+        let e = AudioEngine.offline(48000)
+        let listener = if overflow_listener { extreme } else { math.Vec3.ZERO }
+        let shot = if overflow_listener { math.Vec3.ZERO } else { extreme }
+        e.set_listener(Listener3d { position: listener })
+        let clip = e.load_pcm("tone", [0.5], .Mono, 48000)?
+        e.sync_emitter(1, EmitterState { clip, playing: true, position: .Some(math.Vec3.Y) })
+        assert e.play_oneshot_with(clip, Oneshot { spatial: .Some((shot, 12.0)) })
+        e.move_origin(math.Vec3.new(-std.f32.MAX, 1.0, 0.0))
+        assert e.listener().position == listener
+        assert e.mixer.voices[0].state.position == .Some(math.Vec3.Y)
+        assert e.mixer.voices[1].state.position == .Some(shot)
+        for voice in e.mixer.voices { assert voice.relative.is_none() }
+    }
+}
+
+test "origin shifts preserve binaural emitter and one-shot samples during ramps" {
+    let reference = spatial_pair()?
+    let e = spatial_pair()?
+    compare_shifts(mut reference, mut e)
+    assert e.listener().position == math.Vec3.new(-10239.9, -79.0, 323.0)
+    assert e.mixer.voices[1].state.position == .Some(math.Vec3.new(-10240.0, -80.0, 319.0))
+    let pos = e.mixer.voices[0].state.position ?? math.Vec3.ZERO
+    e.set_listener(Listener3d { position: pos })
+    e.update(0.0)
+    assert (e.emitter_mix(4) ?? SpatialMix.SILENT).gain == 1.0
+}
+
+test "immediate replacement cuts shots and fading revisions and restarts only the retained emitter" {
+    let e = AudioEngine.offline(48000)
+    let samples = Vec.filled(1200, 0.25f32)
+    let clip = e.replace_pcm_immediate("tone", samples, .Mono, 48000)?
+    let other = e.load_pcm("other", samples, .Mono, 48000)?
+    e.sync_emitter(1, EmitterState { clip, playing: true, looping: true })
+    assert e.play_oneshot(clip, 1.0) && e.play_oneshot(other, 1.0)
+    let out: [f32; 480] = [0.0; 480]
+    e.render_frames(mut out)
+    assert out[478] == 0.75
+    assert (try e.replace_pcm_immediate("tone", [std.f32.NAN], .Mono, 48000)) is .Err(.InvalidSample)
+    e.render_frames(mut out)
+    assert out[0] == 0.75 && out[478] == 0.75
+    assert e.play_oneshot(clip, 0.5)
+    let _ = e.load_pcm("tone", samples, .Mono, 48000)?
+    e.render_frames(mut out[0..64])
+    assert e.replace_pcm_immediate("tone", [-0.5], .Mono, 48000)? == clip
+    assert e.mixer.voices.len() == 2
+    for bank in e.mixer.banks { assert bank.current || bank.pcm.samples.is_empty() }
+    e.render_frames(mut out)
+    assert out[0] < 0.25 && out[0] > 0.24 && out[478] == -0.25
+    assert e.replace_clip_immediate("tone", wave(1, 1, 16, [0,64])) == clip
+    e.render_frames(mut out)
+    assert out[0] > 0.25 && out[478] == 0.75
+    assert e.replace_clip_immediate("tone", [0]) == clip && !e.play_oneshot(clip, 1.0)
+    e.render_frames(mut out)
+    assert out[0] == 0.25 && out[478] == 0.0
+}

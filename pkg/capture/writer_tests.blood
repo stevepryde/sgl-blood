@@ -113,6 +113,7 @@ test "abort reaps an active encoder and its process group" {
         let result = try w.write_frame(black_frame())
         VideoWriter.abort(move w)
         assert result is .Ok(_)
+        assert std.sys.Fs.list(dir.path())?.is_empty()
         assert (try std.sys.Process.kill(pid, 0)) is .Err(std.os.Errno { code }) && code == std.os.ESRCH
         let wrapper = dir.join("wrapper")?
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(wrapper), .CreateNew, 448)?
@@ -137,7 +138,7 @@ test "abort reaps an active encoder and its process group" {
     }
 }
 
-test "stderr flood before stdin and escaped dash output" {
+test "stderr flood before stdin is drained and truncated" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -147,14 +148,12 @@ test "stderr flood before stdin and escaped dash output" {
             defer std.sys.Fs.close(move fd)?
             std.sys.Fs.write_all(fd, std.bytes.of_str(r#"#!/bin/sh
 if [ "$1" = "-version" ]; then exit 0; fi
-for last do :; done
-if [ "$last" != "./-dash.mp4" ]; then exit 2; fi
 awk 'BEGIN {for(i=0;i<10000;i++) print "encoder diagnostic 0123456789"}' >&2
 cat >/dev/null
 exit 1
 "#))?
         }
-        let w = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, "-dash.mp4"), script, .None)?
+        let w = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, dir.join("flood.mp4")?), script, .None)?
         let frame = black_frame()
         for _ in 0..32 {
             try { w.write_frame(frame)? } catch { e => { VideoWriter.abort(move w); fail e } }
@@ -165,6 +164,39 @@ exit 1
     }
 }
 
+test "a progress message allows a slow successful flush with escaped sibling paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let script = dir.join("encoder")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(r#"#!/bin/sh
+if [ "$1" = "-version" ]; then exit 0; fi
+ffmpeg "$@" || exit $?
+echo progress >&2
+for last do :; done
+case "$last" in *file:clip*) exec 2>&- ;; esac
+sleep 1.3
+"#))?
+        }
+        let (pid, seed) = std.sys.Fs.temp_seed("capture")
+        for prefix in ["-dash", "file:clip"] {
+            let link = "$prefix-$pid-$seed"
+            std.sys.Fs.symlink(dir.path(), link)?
+            defer std.sys.Fs.remove(link)?
+            let config = VideoConfig.new(64, 32, 30, "$link/-dash.mp4")
+            let writer = VideoWriter.open_with_program(config, script, .None)?
+            try { writer.write_frame(black_frame())? } catch { e => { VideoWriter.abort(move writer); fail e } }
+            assert VideoWriter.finish(move writer)? == 1
+            let output = dir.join("-dash.mp4")?
+            assert probe(output, "nb_read_frames")? == "1"
+            std.sys.Fs.remove(output)?
+        }
+    }
+}
+
 test "finishing without a frame fails even if the encoder succeeds" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -172,6 +204,7 @@ test "finishing without a frame fails even if the encoder succeeds" {
         let config = VideoConfig.new(64, 32, 30, dir.join("empty.mp4")?)
         let writer = VideoWriter.open_with_program(config, "true", .None)?
         assert (try VideoWriter.finish(move writer)) is .Err(.EncodeFailed(_))
+        assert std.sys.Fs.list(dir.path())?.is_empty()
     }
 }
 
@@ -213,5 +246,88 @@ test "output alias through uncreated parent directory cannot overwrite WAV" {
         std.sys.Fs.link_os(std.path.OsPath.from_str(wav), std.path.OsPath.from_str(alias))?
         let sneaky = "${dir.path()}/missing/../alias.mp4"
         assert open_error(VideoConfig.new(64, 32, 30, sneaky), "true", .Some(wav)) is .InvalidConfig(_)
+    }
+}
+
+test "a stalled encoder after an error or stderr EOF is killed and reaped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        for closed in [false, true] {
+            let script = dir.join(if closed { "closed" } else { "stalled" })?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 448)?
+            {
+                defer std.sys.Fs.close(move fd)?
+                let action = if closed { "exec 2>&-" } else { "cat >/dev/null\necho corrupt >&2" }
+                std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\n$action\nexec sleep 10\n"))?
+            }
+            let config = VideoConfig.new(64, 32, 30, dir.join("out.mp4")?)
+            let wav = dir.join("input.wav")?
+            std.sys.Fs.write(wav, stereo_wav(4800, 0))?
+            let w = VideoWriter.open_with_program(config, script, if closed { .None } else { .Some(wav) })?
+            let pid = match w.child { .Some(child) => child.pid().to_u64(), .None => 0u64 }
+            let frame = black_frame()
+            if closed {
+                let failed = false
+                for _ in 0..128 {
+                    if (try w.write_frame(frame)) is .Err(.EncodeFailed(_)) { failed = true; break }
+                }
+                VideoWriter.abort(move w)
+                assert failed
+            } else {
+                try { w.write_frame(frame)? } catch { e => { VideoWriter.abort(move w); fail e } }
+                assert (try VideoWriter.finish(move w)) is .Err(.EncodeFailed("corrupt"))
+            }
+            assert (try std.sys.Process.kill(pid, 0)) is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+        }
+    }
+}
+
+test "progress stderr on slow audio wrappers succeeds and empty encoder output preserves existing MP4" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let wav = dir.join("input.wav")?
+        std.sys.Fs.write(wav, stereo_wav(4800, 0))?
+
+        let wrapper = dir.join("slow_progress")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(wrapper), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            let body = r#"#!/bin/sh
+if [ "$1" = "-version" ]; then exit 0; fi
+cat >/dev/null
+echo progress >&2
+sleep 1.3
+for last; do out="$last"; done
+printf 'MP4!' > "$out"
+"#
+            std.sys.Fs.write_all(fd, std.bytes.of_str(body))?
+        }
+        let frame = black_frame()
+        let out_a = dir.join("progress_direct.mp4")?
+        let wa = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, out_a), wrapper, .Some(wav.clone()))?
+        try { wa.write_frame(frame)? } catch { e => { VideoWriter.abort(move wa); fail e } }
+        assert VideoWriter.finish(move wa)? == 1
+        assert std.sys.Fs.read(out_a)? == std.bytes.of_str("MP4!")
+
+        let out_b = dir.join("progress_deferred.mp4")?
+        let wb = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, out_b), wrapper, .None)?
+        try { wb.write_frame(frame)? } catch { e => { VideoWriter.abort(move wb); fail e } }
+        assert VideoWriter.finish_with_audio(move wb, wav)? == 1
+        assert std.sys.Fs.read(out_b)? == std.bytes.of_str("MP4!")
+
+        let noop = dir.join("noop_encoder")?
+        let nfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(noop), .CreateNew, 448)?
+        {
+            defer std.sys.Fs.close(move nfd)?
+            std.sys.Fs.write_all(nfd, std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\ncat >/dev/null\nexit 0\n"))?
+        }
+        let prior = dir.join("existing.mp4")?
+        std.sys.Fs.write(prior, std.bytes.of_str("VALID-MP4-DATA"))?
+        let wn = VideoWriter.open_with_program(VideoConfig.new(64, 32, 30, prior), noop, .None)?
+        try { wn.write_frame(frame)? } catch { e => { VideoWriter.abort(move wn); fail e } }
+        assert (try VideoWriter.finish(move wn)) is .Err(.EncodeFailed(_))
+        assert std.sys.Fs.read(prior)? == std.bytes.of_str("VALID-MP4-DATA")
     }
 }

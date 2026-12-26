@@ -10,8 +10,11 @@ buffer. Both modes apply the listener pose and reap finished voices during
 `update`. Voice and filter preparation happens outside rendering.
 
 Clip names map to stable IDs across replacement and removal. Loading WAV or
-PCM replaces the current samples and restarts retained emitters using that ID.
-Active one-shots retain their old samples until they end. Removal stops
+PCM with `load_clip` or `load_pcm` crossfades rendered emitters over 5 ms.
+Active one-shots keep their old samples until they end.
+`replace_clip_immediate` and `replace_pcm_immediate` cut all one-shots and
+outgoing fades for that ID, restart retained emitters in place with the
+normal start ramp and release all superseded banks immediately. Removal stops
 playback and hides the ID from lookup until the name is loaded again.
 Invalid PCM preserves the previous registration. An undecodable encoded file
 registers an unavailable clip.
@@ -39,6 +42,11 @@ source-to-output rate ratio. Linear interpolation stays inside the selected
 region and wraps at a loop boundary.
 
 ## Spatial mix and effects
+
+`move_origin(delta)` subtracts a finite delta from the listener and every
+positioned voice, including one-shots. It allocates nothing and preserves
+relative offsets, playback, filters and ramps across repeated shifts.
+If the delta or any resulting position is non-finite, the entire shift is ignored.
 
 Listener axes are +X right, +Y up and -Z ahead. Finite positive range
 uses squared linear distance falloff with exact silence at and beyond the

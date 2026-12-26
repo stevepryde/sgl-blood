@@ -23,8 +23,22 @@ fn save(frames: Vec<Vec<u8>>) -> u64
 ```
 
 Use `VideoWriter.open_with_audio(config, wav_path)` for AAC audio from
-frame zero. Keep the WAV readable through finish. FFmpeg overwrites an
-existing output. Aborting can leave an incomplete file.
+frame zero. Keep the WAV readable through finish.
+
+If the WAV is being recorded alongside the video, open with
+`VideoWriter.open(config)`, stream frames as usual, close the WAV, then
+call `VideoWriter.finish_with_audio(move writer, wav_path)?`. Use a separate
+WAV file from the start. The writer streams directly to H.264, then copies
+that video into the final MP4 with padded or trimmed AAC audio. Corrupt
+audio returns `EncodeFailed` even if FFmpeg stalls while shutting down.
+
+## Ownership
+
+Consume every writer with `finish`, `finish_with_audio` or `abort`, including
+after a write error. All three need `std.sys.Fs` and `std.sys.Process`.
+Encoding uses private files beside the destination. A successful finish
+atomically replaces the destination. Abort or failed finish removes the
+temporary files and leaves any previous output intact.
 
 The configuration, quality tiers and errors are portable to Wasm. Encoding
 requires a native host. See the [capture contract](../../specs/capture.md).

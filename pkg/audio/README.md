@@ -18,11 +18,22 @@ name, but playback returns false. A failed `load_pcm` leaves the old clip
 intact. To play a portion, use `r#region: .Some(sgl.audio.ClipRegion.from_frames(start, end, rate))`
 in an `EmitterState` or `Oneshot` literal. The end frame is exclusive.
 
+Use `replace_clip_immediate(name, bytes)` or
+`replace_pcm_immediate(name, samples, channels, rate)` to keep the clip ID,
+cut its one-shots and fades, and restart retained emitters in place.
+Invalid PCM leaves playback unchanged. An undecodable WAV makes the clip
+unavailable.
+
 Call `sync_emitter(id, state)` to start or change a retained voice. Set
 `playing` to true and supply a clip. For positional sound, supply a position
 and positive finite range. Set the listener before `update(dt_secs)` each
 game frame. Use `set_spatialization(.Binaural)` for headphones. Enabling it
 first prepares the KEMAR filters, so do this outside the render loop.
+
+When rebasing the world, call `move_origin(delta)` once. It subtracts
+`delta` from the listener, emitters and spatial one-shots without changing
+the mix. A non-finite delta or an overflow cancels the whole shift.
+After a successful shift, supply positions in the new coordinates.
 
 ## Native (macOS, Linux, Windows)
 

@@ -86,7 +86,7 @@ priv fn AudioMixer.reap(mut m: AudioMixer) {
     }
 }
 
-fn AudioEngine.register(mut e: AudioEngine, name: str, move pcm: DecodedPcm, frames: u64) -> ClipId {
+fn AudioEngine.register(mut e: AudioEngine, name: str, move pcm: DecodedPcm, frames: u64, immediate: bool = false) -> ClipId {
     let id = e.ids.lookup(name) ?? ClipId.NONE
     if id.is_none() {
         id = ClipId { raw: e.slots.len()+1 }
@@ -94,6 +94,11 @@ fn AudioEngine.register(mut e: AudioEngine, name: str, move pcm: DecodedPcm, fra
         e.slots.push(.None)
     }
     if e.slot(id) is .Some(old) { e.mixer.banks[old].current = false }
+    if immediate {
+        // Reap shots and outgoing fades from every revision. Retained voices
+        // survive reap and restart in place because they are already done.
+        for v in mut e.mixer.voices { if v.state.clip == id { v.done = true } }
+    }
     e.mixer.reap()
     let index = e.mixer.banks.len()
     for i in 0..index {
@@ -115,15 +120,27 @@ fn AudioEngine.register(mut e: AudioEngine, name: str, move pcm: DecodedPcm, fra
     id
 }
 pub fn AudioEngine.load_pcm(mut e: AudioEngine, name: str, samples: [f32], channels: PcmChannels, rate: u32) -> ClipId fails { PcmError } {
+    e.register_pcm(name, samples, channels, rate, false)?
+}
+pub fn AudioEngine.replace_pcm_immediate(mut e: AudioEngine, name: str, samples: [f32], channels: PcmChannels, rate: u32) -> ClipId fails { PcmError } {
+    e.register_pcm(name, samples, channels, rate, true)?
+}
+priv fn AudioEngine.register_pcm(mut e: AudioEngine, name: str, samples: [f32], channels: PcmChannels, rate: u32, immediate: bool) -> ClipId fails { PcmError } {
     let frames = validate_pcm(samples, channels, rate)?
     let pcm = DecodedPcm { channels, rate }
     if !e.is_headless() { pcm.samples = samples.to_vec() }
-    e.register(name, move pcm, frames)
+    e.register(name, move pcm, frames, immediate)
 }
 pub fn AudioEngine.load_clip(mut e: AudioEngine, name: str, bytes: [u8]) -> ClipId {
+    e.register_wav(name, bytes, false)
+}
+pub fn AudioEngine.replace_clip_immediate(mut e: AudioEngine, name: str, bytes: [u8]) -> ClipId {
+    e.register_wav(name, bytes, true)
+}
+priv fn AudioEngine.register_wav(mut e: AudioEngine, name: str, bytes: [u8], immediate: bool) -> ClipId {
     let pcm = decode_wav(bytes) ?? DecodedPcm {}
     let frames = pcm.samples.len()/pcm.channels.count()
-    e.register(name, move pcm, frames)
+    e.register(name, move pcm, frames, immediate)
 }
 pub fn AudioEngine.remove_clip(mut e: AudioEngine, name: str) {
     let .Some(id) = e.clip_id(name) else { return }
@@ -137,7 +154,31 @@ pub fn AudioEngine.remove_clip(mut e: AudioEngine, name: str) {
 priv fn AudioEngine.refresh(mut e: AudioEngine) {
     for v in mut e.mixer.voices { v.refresh(e.controls, e.mixer.rate, e.mixer.hrtf, false) }
 }
-pub fn AudioEngine.set_listener(mut e: AudioEngine, listener: Listener3d) { e.controls.listener = listener }
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.move_origin(mut e: AudioEngine, delta: math.Vec3) {
+    if !delta.is_finite() { return }
+    let origin = e.controls.listener.position
+    let shifted = origin.sub(delta)
+    if !shifted.is_finite() { return }
+    // Reject the whole shift before changing any position or cached offset.
+    for v in e.mixer.voices {
+        if v.state.position is .Some(p) && !p.sub(delta).is_finite() { return }
+    }
+    for v in mut e.mixer.voices {
+        if v.state.position is .Some(p) {
+            // Float rounding after a large shift must not retarget a filter.
+            if v.relative.is_none() { v.relative = .Some(p.sub(origin)) }
+            v.state.position = .Some(p.sub(delta))
+        }
+    }
+    e.controls.listener.position = shifted
+}
+pub fn AudioEngine.set_listener(mut e: AudioEngine, listener: Listener3d) {
+    if listener.position != e.controls.listener.position {
+        for v in mut e.mixer.voices { v.relative = .None }
+    }
+    e.controls.listener = listener
+}
 pub fn AudioEngine.listener(e: AudioEngine) -> Listener3d { e.controls.listener }
 pub fn AudioEngine.set_master_volume(mut e: AudioEngine, volume: f32) { e.controls.master.volume = positive(volume); e.refresh() }
 pub fn AudioEngine.set_muted(mut e: AudioEngine, muted: bool) {
@@ -173,7 +214,7 @@ priv fn AudioEngine.find(e: AudioEngine, id: u64) -> Option<u64> {
 }
 priv fn AudioMixer.restart(mut m: AudioMixer, i: u64) -> u64 {
     if m.rate == 0 || m.voices[i].done || !m.voices[i].rendered { return i }
-    let replacement = Voice { emitter: m.voices[i].emitter, state: m.voices[i].state.clone() }
+    let replacement = Voice { emitter: m.voices[i].emitter, relative: m.voices[i].relative, state: m.voices[i].state.clone() }
     m.voices[i].stop(m.rate)
     m.voices.push(move replacement)
     m.voices.len()-1
@@ -188,6 +229,7 @@ pub fn AudioEngine.sync_emitter(mut e: AudioEngine, id: u64, state: EmitterState
         if restart { index = e.mixer.restart(index) }
     }
     let bank = e.slot(state.clip) ?? e.mixer.banks.len()
+    if e.mixer.voices[index].state.position != state.position { e.mixer.voices[index].relative = .None }
     e.mixer.voices[index].state = state.clone()
     if restart { e.mixer.voices[index].start(bank, e.mixer.banks) }
     e.mixer.voices[index].refresh(e.controls, e.mixer.rate, e.mixer.hrtf, restart)
