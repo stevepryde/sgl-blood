@@ -8,11 +8,9 @@
 @interface VeloxView : NSView <NSApplicationDelegate> {
     CADisplayLink *displayLink;
     AVAudioPlayer *score;
-    WGPUInstance instance;
-    WGPUAdapter adapter;
-    WGPUDevice device;
-    WGPUQueue queue;
-    WGPUSurface surface;
+    uint64_t host;
+    uint64_t device;
+    uint64_t queue;
     uint64_t renderer;
     uint32_t width, height;
     BOOL paused, dirty, reportSize;
@@ -52,29 +50,17 @@
     } else [super keyDown:event];
 }
 
-- (WGPUSurface)makeSurface {
-    WGPUSurfaceSourceMetalLayer source = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
-    source.layer = (__bridge void *)self.layer;
-    WGPUSurfaceDescriptor desc = WGPU_SURFACE_DESCRIPTOR_INIT;
-    desc.nextInChain = &source.chain;
-    return wgpuInstanceCreateSurface(instance, &desc);
-}
-
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     if (blood_thread_enter() != 0) exit(1);
     self.wantsLayer = YES;
-    instance = wgpuCreateInstance(NULL);
-    surface = [self makeSurface];
-    WGPURequestAdapterOptions options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    options.backendType = WGPUBackendType_Metal;
-    options.compatibleSurface = surface;
-    adapter = request_adapter(instance, &options);
-    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-    if (wgpuAdapterGetInfo(adapter, &info) != WGPUStatus_Success || info.backendType != WGPUBackendType_Metal) {
-        fputs("Metal adapter unavailable\n", stderr);
+    host = sgl_host_gpu_open_metal_layer((__bridge void *)self.layer);
+    if (!host) {
+        fputs("Metal GPU host unavailable\n", stderr);
         exit(1);
     }
+    device = sgl_host_gpu_device(host);
+    queue = sgl_host_gpu_queue(host);
     NSBundle *bundle = NSBundle.mainBundle;
     if ([bundle objectForInfoDictionaryKey:@"ThalassaTour"]) {
         NSURL *url = [bundle URLForResource:@"score" withExtension:@"wav"];
@@ -86,12 +72,8 @@
         }
         score.numberOfLoops = -1;
     }
-    self.window.title = [NSString stringWithFormat:@"%@ · Blood · Metal — %.*s",
-                         score ? @"Thalassa Sanctum" : @"Velox",
-                         (int)info.device.length, info.device.data];
-    wgpuAdapterInfoFreeMembers(info);
-    device = request_device(instance, adapter, false);
-    queue = wgpuDeviceGetQueue(device);
+    self.window.title = [NSString stringWithFormat:@"%@ · Blood · Metal",
+                         score ? @"Thalassa Sanctum" : @"Velox"];
 
     [self.window makeFirstResponder:self];
     [self.window makeKeyAndOrderFront:nil];
@@ -101,16 +83,12 @@
 }
 
 - (void)configure:(NSSize)size {
-    width = size.width;
-    height = size.height;
-    WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
-    config.device = device;
-    config.format = WGPUTextureFormat_BGRA8Unorm;
-    config.width = width;
-    config.height = height;
-    config.presentMode = WGPUPresentMode_Fifo;
-    config.alphaMode = WGPUCompositeAlphaMode_Opaque;
-    wgpuSurfaceConfigure(surface, &config);
+    width = (uint32_t)size.width;
+    height = (uint32_t)size.height;
+    if (!sgl_host_surface_configure(host, width, height, SGL_FMT_BGRA8)) {
+        fprintf(stderr, "Metal surface configuration failed (%u x %u)\n", width, height);
+        exit(1);
+    }
 
     if (renderer) {
         check_blood("demo_window_resize", demo_window_resize(renderer, width, height));
@@ -119,11 +97,10 @@
             renderer = load_tour(device, queue, NSBundle.mainBundle.resourceURL, width, height);
         }
     } else {
-        WGPUTextureView coast = solid(device, queue, WGPUTextureFormat_RGBA8Unorm,
-                                      (uint8_t[]){255, 255, 255, 255});
-        renderer = demo_window_create(HANDLE(device), HANDLE(queue), HANDLE(coast), width, height);
+        uint64_t coast = solid(device, queue, SGL_FMT_RGBA8, (uint8_t[]){255, 255, 255, 255});
+        renderer = demo_window_create(device, queue, coast, width, height);
         check_blood("demo_window_create", renderer);
-        wgpuTextureViewRelease(coast);
+        sgl_release(SGL_KIND_VIEW, coast);
     }
     dirty = reportSize = YES;
 }
@@ -138,46 +115,31 @@
     }
     NSSize size = [self convertRectToBacking:self.bounds].size;
     if (size.width < 1 || size.height < 1) return;
-    if (size.width != width || size.height != height) [self configure:size];
+    if ((uint32_t)size.width != width || (uint32_t)size.height != height) [self configure:size];
     if (paused && !dirty) return;
 
-    WGPUSurfaceTexture frame = WGPU_SURFACE_TEXTURE_INIT;
-    wgpuSurfaceGetCurrentTexture(surface, &frame);
-    switch (frame.status) {
-        case WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal:
-        case WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal:
-            break;
-        case WGPUSurfaceGetCurrentTextureStatus_Timeout:
-            return;
-        case WGPUSurfaceGetCurrentTextureStatus_Lost:
-            wgpuSurfaceRelease(surface);
-            surface = [self makeSurface];
-            width = 0;
-            return;
-        case WGPUSurfaceGetCurrentTextureStatus_Outdated:
-            width = 0;
-            return;
-        default:
-            fprintf(stderr, "Metal drawable acquisition failed (%d)\n", frame.status);
+    uint64_t encoder = 0, target = 0;
+    int32_t status = sgl_host_surface_begin_frame(host, &encoder, &target);
+    if (status == 0) return;
+    if (status < 0) {
+        if (sgl_host_gpu_error(host)) {
+            fputs("Metal drawable acquisition failed\n", stderr);
             exit(1);
+        }
+        width = 0;
+        return;
     }
 
     // The score is the tour clock, including after pause, seek and loop.
     if (score) seconds = score.currentTime;
-    WGPUTextureView target = wgpuTextureCreateView(frame.texture, NULL);
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
-    check_blood("demo_window_frame", demo_window_frame(renderer, HANDLE(queue), HANDLE(encoder),
-                                                       HANDLE(target), seconds, yaw, pitch, 0));
-    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-    wgpuQueueSubmit(queue, 1, &commands);
-    if (wgpuSurfacePresent(surface) != WGPUStatus_Success) {
+    check_blood("demo_window_frame", demo_window_frame(renderer, queue, encoder, target,
+                                                       seconds, yaw, pitch, 0));
+    uint32_t submitted = 0, presented = 0, ok = 0;
+    sgl_host_surface_end_frame(host, 1, &submitted, &presented, &ok);
+    if (!ok) {
         fputs("Metal presentation failed\n", stderr);
         exit(1);
     }
-    wgpuCommandBufferRelease(commands);
-    wgpuCommandEncoderRelease(encoder);
-    wgpuTextureViewRelease(target);
-    wgpuTextureRelease(frame.texture);
     if (score && !paused && !score.playing && ![score play]) {
         fputs("Cannot start Thalassa playback\n", stderr);
         exit(1);
@@ -202,12 +164,7 @@
         demo_window_drop(renderer);
         check_blood("demo_window_drop", 1);
     }
-    if (width) wgpuSurfaceUnconfigure(surface);
-    wgpuSurfaceRelease(surface);
-    wgpuQueueRelease(queue);
-    wgpuDeviceRelease(device);
-    wgpuAdapterRelease(adapter);
-    wgpuInstanceRelease(instance);
+    sgl_host_gpu_close(host);
     blood_thread_leave();
 }
 @end

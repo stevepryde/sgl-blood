@@ -25,15 +25,15 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
      │ font  mikktspace  │  │
      └───────────────────┘  │
                             ▼
-         ┌────────────────────────────────────────┐
-         │         sgl.gpu  (Driver FFI)          │
-         ├───────────────────┬────────────────────┤
-         │ native.c (wgpu)   │ web.mjs (WebGPU)   │
-         │ + tools/wgsl      │ + sgl_wgsl.wasm    │
-         │ (Naga 30)         │                    │
-         ├───────────────────┴────────────────────┤
-         │  sgl.gpu_mock (recording host, tests)  │
-         └────────────────────────────────────────┘
+         ┌─────────────────────────────────────────────┐
+         │           sgl.gpu  (Driver FFI)             │
+         ├────────────────────────┬────────────────────┤
+         │ tools/metal (Metal 3)  │ web.mjs (WebGPU)   │
+         │ tools/wgpu  (wgpu 30)  │ + sgl_wgsl.wasm    │
+         │ + tools/wgsl (Naga 30) │                    │
+         ├────────────────────────┴────────────────────┤
+         │    sgl.gpu_mock (recording host, tests)     │
+         └─────────────────────────────────────────────┘
 ```
 
 ### Dependency Summary
@@ -58,9 +58,9 @@ Every rendering package follows the same explicit ownership boundary:
 
 ---
 
-## Custom WGSL Validation (`tools/wgsl`)
+## Shaders & Custom WGSL Validation (`tools/wgsl`)
 
-All built-in WGSL shaders for `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `fidelity` ship embedded inside their Blood packages as string constants.
+All built-in shaders for `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `fidelity` are authored in Slang and compiled offline to both **MSL 3.1** (for Direct Metal) and **WGSL** (for WebGPU / `wgpu`), embedded inside their Blood packages.
 
 When a game supplies **custom WGSL** (a Velox style or an `sgl.r3d` material, glow, sky layer, HDR effect, emission, or displacement shader), `sgl.gpu.Driver` routes it through [`tools/wgsl`](../tools/wgsl/README.md) — a small Rust crate wrapping Naga 30 and SGL's counted-loop analysis. It validates syntax, types, forbidden declarations, input binding budgets, and loop bounds before pipelines are created, both on native hosts (`libsgl_wgsl.a`) and in the browser (`sgl_wgsl.wasm`).
 
@@ -77,7 +77,7 @@ Because Blood `0.0.22` extern services cannot be implemented in pure Blood, GPU-
 | Subsystem | macOS | Linux / Windows | Browser (Wasm + WebGPU) |
 | --- | --- | --- | --- |
 | Pure Blood (`sgl.core`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`) | Supported | Supported | Supported |
-| GPU rendering (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, `fidelity`) | Supported (`wgpu-native`) | `wgpu-native` C adapter (native build script exercised on macOS arm64) | Supported (`pkg/gpu/web.mjs`) |
+| GPU rendering (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, `fidelity`) | Supported (Direct Metal 3 default; `SGL_BACKEND=wgpu` optional) | Rust `wgpu 30` backend (`tools/wgpu`) | Supported (`pkg/gpu/web.mjs`) |
 | Networking (`sgl.net`) | Supported | Supported | Browser WebSocket bridge (`pkg/net/web.mjs`) |
 | Audio (`sgl.audio`) | Headless, offline & CoreAudio/AudioToolbox | Headless & offline (native output tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5)) | Headless, offline & Web Audio (`pkg/audio/web.mjs`) |
 | Input (`sgl.input`) | GameController & CoreHaptics | Tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4) | Gamepad API (`pkg/input/web.mjs`) |
@@ -85,4 +85,4 @@ Because Blood `0.0.22` extern services cannot be implemented in pure Blood, GPU-
 
 Additional tracked limits:
 - **External glTF directory symlink TOCTOU:** [#6](https://github.com/stevepryde/sgl-blood/issues/6) (Blood `0.0.22` lacks descriptor-relative `openat`; use `load_slice` or protected directories).
-- **Hardware ray queries / BLAS+TLAS:** [#7](https://github.com/stevepryde/sgl-blood/issues/7) (`sgl.r3d` currently uses the portable WGSL two-level BVH walker on all targets).
+- **Hardware ray queries / BLAS+TLAS:** [#7](https://github.com/stevepryde/sgl-blood/issues/7) (implemented natively via Direct Metal in `tools/metal` and Rust `wgpu 30` in `tools/wgpu`; `sgl.r3d` automatically falls back to the portable WGSL two-level BVH walker on WebGPU and non-RT devices).

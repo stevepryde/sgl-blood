@@ -8,12 +8,11 @@ avoiding per-game Objective-C/C host boilerplate, `--emit staticlib`,
 `std.hot.box_*` handles, and Blood 0.0.22's static-archive framework workaround
 for `sgl.audio` and `sgl.input`.
 
-> **Switch-back note (`wgpu-native`):** The optional wgpu backend uses [`tools/wgpu`](../../tools/wgpu/README.md)
-> (`libsgl_wgpu.a`, built on Rust `wgpu 30`) because `wgpu-native` v29.0.1.1 does
-> not expose BLAS/TLAS acceleration-structure C symbols, `ExperimentalFeatures`,
-> or MetalFX HAL interop. The `sgl.gpu.Driver` C ABI (`pkg/gpu/driver.h`) is
-> backend-agnostic so `sgl-blood` can switch back to `wgpu-native` whenever full
-> ray-query / bindless / subgroup support lands upstream.
+> **Backends:** On macOS, `scripts/sgl-cc` defaults to the direct Objective-C
+> Metal 3 backend ([`tools/metal`](../../tools/metal/), `libsgl_metal.a` + `libsgl_wgsl.a`).
+> Set `SGL_BACKEND=wgpu` (or build on non-macOS) to link the Rust `wgpu 30`
+> backend ([`tools/wgpu`](../../tools/wgpu/README.md), `libsgl_wgpu.a`) instead.
+> Both implement the same `sgl_*` / `sgl_host_*` C ABI.
 
 ## Quickstart (Pure Blood `main`)
 

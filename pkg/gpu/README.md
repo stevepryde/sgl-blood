@@ -15,13 +15,13 @@ descriptor encodings are documented in [driver.h](driver.h). For custom
 adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 16-byte rows, each containing four little-endian f32 values.
 
-- Native hosts link [`tools/wgpu`](../../tools/wgpu/README.md) (`libsgl_wgpu.a`,
-  wrapping Rust `wgpu 30` and re-exporting `sgl_validate`/`sgl_r3d_validate`
-  from [`tools/wgsl`](../../tools/wgsl/)), or the legacy C bridge [native.c](native.c)
-  + `wgpu-native` for basic examples (`scripts/build`). `tools/wgpu` unlocks
+- Native hosts link either the Direct Metal 3 backend [`tools/metal`](../../tools/metal/)
+  (`libsgl_metal.a` + `libsgl_wgsl.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`)
+  or the Rust `wgpu 30` backend [`tools/wgpu`](../../tools/wgpu/README.md) (`libsgl_wgpu.a`,
+  re-exporting `sgl_validate`/`sgl_r3d_validate` from [`tools/wgsl`](../../tools/wgsl/), used on
+  non-macOS or when `SGL_BACKEND=wgpu` is set on macOS). Both backends expose
   hardware ray tracing (BLAS/TLAS), bindless ray-map arrays, compute subgroups,
-  pipeline caching, and MetalFX temporal upscaling while preserving a clean
-  switch-back path to `wgpu-native` once upstream C bindings catch up.
+  pipeline caching, and MetalFX temporal upscaling behind the same `sgl_*` ABI.
 - Browser hosts create one [webGPU](web.mjs) bridge per Wasm instance.
   Pass its env imports when instantiating Blood. Velox also needs the shader validator.
   Call hold(object) to get a BigInt handle and release(id) after its last use.

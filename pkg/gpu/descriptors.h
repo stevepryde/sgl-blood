@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Shared by wgpu-native and the recording driver. See driver.h for wire formats.
+// Shared C descriptor decoders for the sgl.gpu wire format. See driver.h.
 #pragma once
 #include "driver.h"
 #include <math.h>

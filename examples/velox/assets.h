@@ -16,24 +16,21 @@ static NSData *asset(NSURL *root, NSString *name, size_t stride) {
     return data;
 }
 
-static WGPUTexture sampled(WGPUDevice device, WGPUTextureFormat format, uint32_t side, uint32_t levels) {
-    WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    d.format = format;
-    d.size = (WGPUExtent3D){side, side, 1};
-    d.mipLevelCount = levels;
-    d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    return wgpuDeviceCreateTexture(device, &d);
+static uint64_t sampled(uint64_t device, uint32_t format, uint32_t side, uint32_t levels) {
+    uint64_t texture = sgl_texture_ex(device, side, side, 1, levels, format, 1,
+                                      SGL_TEX_SAMPLED | SGL_TEX_COPY_DST);
+    if (!texture) {
+        fputs("Thalassa texture allocation failed\n", stderr);
+        exit(1);
+    }
+    return texture;
 }
 
-static void upload_level(WGPUQueue queue, WGPUTexture texture, uint32_t level, uint32_t side,
+static void upload_level(uint64_t queue, uint64_t texture, uint32_t level, uint32_t side,
                          uint32_t channels, const void *pixels) {
-    WGPUTexelCopyTextureInfo dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    dest.texture = texture;
-    dest.mipLevel = level;
-    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    layout.bytesPerRow = side * channels;
-    wgpuQueueWriteTexture(queue, &dest, pixels, side * layout.bytesPerRow, &layout,
-                          &(WGPUExtent3D){side, side, 1});
+    uint32_t pitch = side * channels;
+    sgl_write_texture_3d(queue, texture, 0, 0, 0, level, side, side, 1,
+                         pitch, side, (const uint8_t *)pixels, (size_t)side * pitch);
 }
 
 static void invalid_texture(void) {
@@ -41,7 +38,7 @@ static void invalid_texture(void) {
     exit(1);
 }
 
-static uint64_t load_tour(WGPUDevice device, WGPUQueue queue, NSURL *root, uint32_t w, uint32_t h) {
+static uint64_t load_tour(uint64_t device, uint64_t queue, NSURL *root, uint32_t w, uint32_t h) {
     NSData *textures = asset(root, @"textures.bin", 4);
     NSData *vertices = asset(root, @"vertices.bin", sizeof(sgl_velox_Vertex));
     NSData *indices = asset(root, @"indices.bin", sizeof(uint32_t));
@@ -54,34 +51,42 @@ static uint64_t load_tour(WGPUDevice device, WGPUQueue queue, NSURL *root, uint3
         uint32_t side = data[pos++], srgb = data[pos++];
         if (!side || side > 8192 || (side & (side - 1))) invalid_texture();
         uint32_t levels = 32 - __builtin_clz(side);
-        WGPUTextureFormat format = srgb ? WGPUTextureFormat_RGBA8UnormSrgb : WGPUTextureFormat_RGBA8Unorm;
-        WGPUTexture texture = sampled(device, format, side, levels);
+        uint32_t format = srgb ? SGL_FMT_RGBA8_SRGB : SGL_FMT_RGBA8;
+        uint64_t texture = sampled(device, format, side, levels);
         for (uint32_t level = 0; level < levels; ++level, side >>= 1) {
             if (words - pos < side * side) invalid_texture();
             upload_level(queue, texture, level, side, 4, data + pos);
             pos += side * side;
         }
-        uint64_t view = HANDLE(wgpuTextureCreateView(texture, NULL));
+        uint64_t view = sgl_view(texture, 0, 1);
+        if (!view) {
+            fputs("Thalassa texture view allocation failed\n", stderr);
+            exit(1);
+        }
         [views appendBytes:&view length:sizeof(view)];
-        wgpuTextureRelease(texture);
+        sgl_release(SGL_KIND_TEXTURE, texture);
     }
 
     enum { SIDE = 1024 };
-    WGPUTexture coast = sampled(device, WGPUTextureFormat_R8Unorm, SIDE, 1);
-    WGPUTextureView shoreline = wgpuTextureCreateView(coast, NULL);
+    uint64_t coast = sampled(device, SGL_FMT_R8, SIDE, 1);
+    uint64_t shoreline = sgl_view(coast, 0, 1);
+    if (!shoreline) {
+        fputs("Thalassa shoreline view allocation failed\n", stderr);
+        exit(1);
+    }
     NSMutableData *pixels = [NSMutableData dataWithLength:SIDE * SIDE];
     uint32_t counts[3];
-    uint64_t renderer = demo_tour_create(HANDLE(device), HANDLE(queue), HANDLE(shoreline), w, h,
+    uint64_t renderer = demo_tour_create(device, queue, shoreline, w, h,
         vertices.bytes, vertices.length / sizeof(sgl_velox_Vertex), indices.bytes, indices.length / 4,
         meshes.bytes, meshes.length / sizeof(demo_Primitive), views.bytes, views.length / sizeof(uint64_t),
         pixels.mutableBytes, pixels.length, counts, 3);
     check_blood("demo_tour_create", renderer);
     upload_level(queue, coast, 0, SIDE, 1, pixels.bytes);
-    wgpuTextureViewRelease(shoreline);
-    wgpuTextureRelease(coast);
+    sgl_release(SGL_KIND_VIEW, shoreline);
+    sgl_release(SGL_KIND_TEXTURE, coast);
     const uint64_t *handles = views.bytes;
     for (size_t i = 0; i < views.length / sizeof(uint64_t); ++i) {
-        wgpuTextureViewRelease((WGPUTextureView)(uintptr_t)handles[i]);
+        sgl_release(SGL_KIND_VIEW, handles[i]);
     }
     fprintf(stderr, "%u instances, %u point lights, %u GI emitters\n", counts[0], counts[1], counts[2]);
     return renderer;

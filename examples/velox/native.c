@@ -4,38 +4,25 @@
 
 enum { WIDTH = 256, HEIGHT = 192, ROW = WIDTH * 4, SIZE = ROW * HEIGHT };
 
-static void mapped(WGPUMapAsyncStatus status, WGPUStringView message, void *result, void *unused) {
-    (void)unused;
-    if (status != WGPUMapAsyncStatus_Success) fail_gpu("readback", message);
-    *(int *)result = 1;
-}
-
-static void render(WGPUDevice device, WGPUQueue queue, uint64_t renderer,
-                   WGPUTexture texture, WGPUTextureView view, WGPUBuffer readback,
+static void render(uint64_t host, uint64_t queue, uint64_t renderer,
+                   uint64_t texture, uint64_t view, uint64_t readback,
                    uint32_t mode, const char *path) {
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
-    check_blood("demo_frame", demo_frame(renderer, HANDLE(queue), HANDLE(encoder), HANDLE(view), mode));
-    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    src.texture = texture;
-    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    dst.buffer = readback;
-    dst.layout.bytesPerRow = ROW; // 256-pixel width already satisfies WebGPU row alignment.
-    WGPUExtent3D size = {WIDTH, HEIGHT, 1};
-    wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &size);
-    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-    wgpuQueueSubmit(queue, 1, &commands);
-    wgpuCommandBufferRelease(commands);
-    wgpuCommandEncoderRelease(encoder);
+    uint64_t encoder = sgl_host_encoder_new(host);
+    if (!encoder) {
+        fputs("GPU encoder allocation failed\n", stderr);
+        exit(1);
+    }
+    check_blood("demo_frame", demo_frame(renderer, queue, encoder, view, mode));
+    // 256-pixel width already satisfies WebGPU/Metal row alignment.
+    sgl_copy_texture_to_buffer(encoder, texture, 0, 0, 0, 0, WIDTH, HEIGHT,
+                               readback, 0, ROW, HEIGHT);
+    if (!sgl_host_encoder_submit(host, encoder)) {
+        fputs("GPU submit failed\n", stderr);
+        exit(1);
+    }
 
-    int ready = 0;
-    WGPUBufferMapCallbackInfo map = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    map.mode = WGPUCallbackMode_AllowProcessEvents;
-    map.callback = mapped;
-    map.userdata1 = &ready;
-    wgpuBufferMapAsync(readback, WGPUMapMode_Read, 0, SIZE, map);
-    wgpuDevicePoll(device, WGPU_TRUE, NULL);
-    const uint8_t *pixels = ready ? wgpuBufferGetConstMappedRange(readback, 0, SIZE) : NULL;
-    if (!pixels) {
+    static uint8_t pixels[SIZE];
+    if (!sgl_host_read_buffer(host, readback, SIZE, pixels, SIZE)) {
         fputs("GPU readback unavailable\n", stderr);
         exit(1);
     }
@@ -53,7 +40,6 @@ static void render(WGPUDevice device, WGPUQueue queue, uint64_t renderer,
             exit(1);
         }
     }
-    wgpuBufferUnmap(readback);
 }
 
 int main(int argc, char **argv) {
@@ -62,43 +48,48 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (blood_thread_enter() != 0) return 1;
-    WGPUInstance instance = wgpuCreateInstance(NULL);
-    WGPUAdapter adapter = request_adapter(instance, NULL);
-    WGPUDevice device = request_device(instance, adapter, false);
-    WGPUQueue queue = wgpuDeviceGetQueue(device);
+    uint64_t host = sgl_host_gpu_open_headless();
+    if (!host) {
+        fputs("Headless GPU host unavailable\n", stderr);
+        blood_thread_leave();
+        return 1;
+    }
+    uint64_t device = sgl_host_gpu_device(host);
+    uint64_t queue = sgl_host_gpu_queue(host);
 
-    WGPUTextureView base = solid(device, queue, WGPUTextureFormat_RGBA8UnormSrgb, (uint8_t[]){224, 36, 20, 255});
-    WGPUTextureView normal = solid(device, queue, WGPUTextureFormat_RGBA8Unorm, (uint8_t[]){128, 128, 255, 255});
-    WGPUTextureView orm = solid(device, queue, WGPUTextureFormat_RGBA8Unorm, (uint8_t[]){255, 235, 0, 255});
-    uint64_t renderer = demo_create(HANDLE(device), HANDLE(queue), HANDLE(base), HANDLE(normal), HANDLE(orm), WIDTH, HEIGHT);
+    uint64_t base = solid(device, queue, SGL_FMT_RGBA8_SRGB, (uint8_t[]){224, 36, 20, 255});
+    uint64_t normal = solid(device, queue, SGL_FMT_RGBA8, (uint8_t[]){128, 128, 255, 255});
+    uint64_t orm = solid(device, queue, SGL_FMT_RGBA8, (uint8_t[]){255, 235, 0, 255});
+    uint64_t renderer = demo_create(device, queue, base, normal, orm, WIDTH, HEIGHT);
     check_blood("demo_create", renderer);
-    wgpuTextureViewRelease(base);
-    wgpuTextureViewRelease(normal);
-    wgpuTextureViewRelease(orm);
+    sgl_release(SGL_KIND_VIEW, base);
+    sgl_release(SGL_KIND_VIEW, normal);
+    sgl_release(SGL_KIND_VIEW, orm);
 
-    WGPUTextureDescriptor target = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    target.size = (WGPUExtent3D){WIDTH, HEIGHT, 1};
-    target.format = WGPUTextureFormat_RGBA8Unorm;
-    target.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-    WGPUTexture texture = wgpuDeviceCreateTexture(device, &target);
-    WGPUTextureView view = wgpuTextureCreateView(texture, NULL);
-    WGPUBufferDescriptor buffer = WGPU_BUFFER_DESCRIPTOR_INIT;
-    buffer.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    buffer.size = SIZE;
-    WGPUBuffer readback = wgpuDeviceCreateBuffer(device, &buffer);
+    uint64_t texture = sgl_texture(device, WIDTH, HEIGHT, 1, SGL_FMT_RGBA8, 1,
+                                   SGL_TEX_RENDER_ATTACHMENT | SGL_TEX_COPY_SRC);
+    uint64_t view = sgl_view(texture, 0, 1);
+    uint64_t readback = sgl_buffer(device, SIZE, SGL_BUF_MAP_READ | SGL_BUF_COPY_DST);
+    if (!texture || !view || !readback) {
+        fputs("Target or readback allocation failed\n", stderr);
+        exit(1);
+    }
 
-    render(device, queue, renderer, texture, view, readback, 0, argc > 1 ? argv[1] : NULL);
-    render(device, queue, renderer, texture, view, readback, 3, NULL);
-    render(device, queue, renderer, texture, view, readback, 1, argc > 2 ? argv[2] : NULL);
+    render(host, queue, renderer, texture, view, readback, 0, argc > 1 ? argv[1] : NULL);
+    render(host, queue, renderer, texture, view, readback, 3, NULL);
+    render(host, queue, renderer, texture, view, readback, 1, argc > 2 ? argv[2] : NULL);
     demo_drop(renderer);
     check_blood("demo_drop", 1);
-    wgpuBufferRelease(readback);
-    wgpuTextureViewRelease(view);
-    wgpuTextureRelease(texture);
-    wgpuQueueRelease(queue);
-    wgpuDeviceRelease(device);
-    wgpuAdapterRelease(adapter);
-    wgpuInstanceRelease(instance);
+    sgl_release(SGL_KIND_BUFFER, readback);
+    sgl_release(SGL_KIND_VIEW, view);
+    sgl_release(SGL_KIND_TEXTURE, texture);
+    if (sgl_host_gpu_error(host)) {
+        fputs("GPU error recorded during offscreen render\n", stderr);
+        sgl_host_gpu_close(host);
+        blood_thread_leave();
+        return 1;
+    }
+    sgl_host_gpu_close(host);
     blood_thread_leave();
     return 0;
 }

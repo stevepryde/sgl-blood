@@ -13,7 +13,7 @@
 SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, or custom scripting language. Your game imports only the packages it needs and retains full ownership of its window or canvas, main loop, device setup, and GPU submission.
 
 - **Composable packages** — pick anything from deterministic fixed-step simulation and 2D/3D physics to a full PBR retained 3D renderer or standalone format parsers.
-- **Native and browser targets** — built on a thin WebGPU-shaped GPU driver interface ([`sgl.gpu`](pkg/gpu/README.md)) with native (`wgpu-native`) and browser WebGPU adapters.
+- **Native and browser targets** — built on a thin WebGPU-shaped GPU driver interface ([`sgl.gpu`](pkg/gpu/README.md)) backed by Direct Metal 3 on macOS, Rust `wgpu 30` (`tools/wgpu`), and browser WebGPU (`pkg/gpu/web.mjs`).
 - **Explicit contracts** — every major subsystem ships with a concise behavioral specification in [`specs/`](specs/README.md) covering ownership, determinism, wire formats, and resource lifetimes.
 - **Self-contained workspace** — builds independently with Blood `0.0.22`; no Rust SGL checkout is required.
 
@@ -63,9 +63,11 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 
 | Component | Directory | Overview |
 | --- | --- | --- |
-| `sgl.gpu` | [`pkg/gpu`](pkg/gpu/README.md) | Blood GPU driver service with `wgpu-native` C and browser WebGPU adapters |
+| `sgl.gpu` | [`pkg/gpu`](pkg/gpu/README.md) | Blood GPU driver service with Direct Metal 3 (`tools/metal`), Rust `wgpu 30` (`tools/wgpu`), and browser WebGPU (`web.mjs`) backends |
 | `sgl.gpu_mock` | [`pkg/gpu_mock`](pkg/gpu_mock/README.md) | Self-contained, dynamically sized recording GPU driver mock for headless unit tests |
-| `sgl.host` | [`pkg/host`](pkg/host/README.md) | Pull-based macOS Metal/AppKit window + headless `wgpu-native` GPU & 4-slot timing host (lets Blood `main` own the loop directly) |
+| `sgl.host` | [`pkg/host`](pkg/host/README.md) | Pull-based macOS Metal/AppKit window + headless GPU & 4-slot timing host (lets Blood `main` own the loop directly) |
+| `sgl-metal` | [`tools/metal`](tools/metal/) | Direct Objective-C Metal 3 backend (default on macOS) with offline Slang MSL 3.1 shaders, HW RT, bindless ray maps & MetalFX |
+| `sgl-wgpu` | [`tools/wgpu`](tools/wgpu/README.md) | Rust `wgpu 30` native GPU backend (non-macOS or `SGL_BACKEND=wgpu` on macOS) |
 | `sgl-wgsl` | [`tools/wgsl`](tools/wgsl/README.md) | Small Rust/Naga library used to validate custom game WGSL shaders |
 
 ---
@@ -82,7 +84,7 @@ blood test
 
 All build artifacts from example scripts are written into the git-ignored `out/` directory.
 
-For full setup instructions — including native `wgpu-native`, Rust/Cargo for the WGSL validator, and WebAssembly/WebGPU browser builds — see **[Getting Started](docs/getting-started.md)**.
+For full setup instructions — including native Direct Metal / `tools/wgpu` builds, Rust/Cargo for the WGSL validator, and WebAssembly/WebGPU browser builds — see **[Getting Started](docs/getting-started.md)**.
 
 ---
 

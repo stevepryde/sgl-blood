@@ -20,15 +20,8 @@ Install a current Rust toolchain with Cargo to build the [`tools/wgsl`](../tools
 
 ### 3. Native GPU Builds (Optional — for Native Examples & Hosts)
 
-Use a 64-bit host with Clang and a WebGPU-capable GPU adapter. Extract the matching [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `.local/wgpu` or point `WGPU_NATIVE` to the directory containing `include/webgpu` and `lib`.
-
-For example, on Apple Silicon with GitHub CLI and Xcode Command Line Tools:
-
-```sh
-mkdir -p .local/wgpu
-gh release download v29.0.1.1 -R gfx-rs/wgpu-native -p wgpu-macos-aarch64-release.zip -D .local
-unzip .local/wgpu-macos-aarch64-release.zip -d .local/wgpu
-```
+- **macOS (Direct Metal 3, default):** Requires macOS 15+, Xcode Command Line Tools (`clang` / `libtool`), Rust/Cargo (for `tools/wgsl`), and the Slang SDK under `.local/slang` (or `$SGL_SLANG_ROOT`) for building [`tools/metal`](../tools/metal/) (`libsgl_metal.a`).
+- **Rust `wgpu 30` backend (non-macOS or opt-in on macOS):** Set `SGL_BACKEND=wgpu` on macOS (or build on Linux/Windows) to link [`tools/wgpu`](../tools/wgpu/README.md) (`libsgl_wgpu.a`) via Cargo. No external `wgpu-native` download is required.
 
 ### 4. Browser WebAssembly + WebGPU Builds (Optional)
 

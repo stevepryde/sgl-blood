@@ -7,7 +7,7 @@ renderer never waits for the GPU. An overlay may load the same target.
 
 The [Velox package](../pkg/velox/) owns shader specialization, explicit
 layouts, resource lifetimes, culling and pass order. [sgl.gpu](../pkg/gpu/)
-maps GPU operations to wgpu-native and browser WebGPU. Host handles are
+maps GPU operations to native backends (Direct Metal / wgpu) and browser WebGPU. Host handles are
 borrowed, device-specific and valid for their declared lifetimes.
 
 1. Accept empty scenes, indexed textured geometry, instanced tints and

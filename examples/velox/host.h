@@ -1,14 +1,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Shared startup and texture helpers for the native example hosts.
 #pragma once
-#include <webgpu/wgpu.h>
+#include "pkg/gpu/driver.h"
+#include "pkg/host/gpu_host.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "demo.h"
 
-#define HANDLE(ptr) ((uint64_t)(uintptr_t)(ptr))
+enum {
+    SGL_FMT_RGBA8 = 1,
+    SGL_FMT_RGBA8_SRGB = 2,
+    SGL_FMT_BGRA8 = 3,
+    SGL_FMT_R8 = 7,
+
+    SGL_BUF_MAP_READ = 0x0001,
+    SGL_BUF_COPY_DST = 0x0008,
+
+    SGL_TEX_COPY_SRC = 0x0001,
+    SGL_TEX_COPY_DST = 0x0002,
+    SGL_TEX_SAMPLED = 0x0004,
+    SGL_TEX_RENDER_ATTACHMENT = 0x0010,
+
+    SGL_KIND_BUFFER = 1,
+    SGL_KIND_VIEW = 3,
+    SGL_KIND_TEXTURE = 4,
+};
 
 static void check_blood(const char *operation, uint64_t result) {
     int code = blood_last_trap_code();
@@ -22,74 +40,20 @@ static void check_blood(const char *operation, uint64_t result) {
     }
 }
 
-static void fail_gpu(const char *operation, WGPUStringView message) {
-    fprintf(stderr, "%s: %.*s\n", operation, (int)message.length, message.data ? message.data : "");
-    exit(1);
-}
-
-static void adapter_ready(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message,
-                          void *result, void *unused) {
-    (void)unused;
-    if (status != WGPURequestAdapterStatus_Success) fail_gpu("request adapter", message);
-    *(WGPUAdapter *)result = adapter;
-}
-
-static void device_ready(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message,
-                         void *result, void *unused) {
-    (void)unused;
-    if (status != WGPURequestDeviceStatus_Success) fail_gpu("request device", message);
-    *(WGPUDevice *)result = device;
-}
-
-static void device_error(WGPUDevice const *device, WGPUErrorType type, WGPUStringView message,
-                         void *unused1, void *unused2) {
-    (void)device; (void)type; (void)unused1; (void)unused2;
-    fail_gpu("WebGPU", message);
-}
-
-static inline WGPUTextureView solid(WGPUDevice device, WGPUQueue queue,
-                             WGPUTextureFormat format, const uint8_t rgba[4]) {
-    WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    d.format = format;
-    d.size = (WGPUExtent3D){1, 1, 1};
-    d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    WGPUTexture texture = wgpuDeviceCreateTexture(device, &d);
-    WGPUTexelCopyTextureInfo dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    dest.texture = texture;
-    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    wgpuQueueWriteTexture(queue, &dest, rgba, 4, &layout, &d.size);
-    WGPUTextureView view = wgpuTextureCreateView(texture, NULL);
-    wgpuTextureRelease(texture);
+static inline uint64_t solid(uint64_t device, uint64_t queue,
+                             uint32_t format, const uint8_t rgba[4]) {
+    uint64_t texture = sgl_texture(device, 1, 1, 1, format, 1,
+                                   SGL_TEX_SAMPLED | SGL_TEX_COPY_DST);
+    if (!texture) {
+        fputs("solid texture allocation failed\n", stderr);
+        exit(1);
+    }
+    sgl_write_texture(queue, texture, 0, 0, 0, 1, 1, 4, rgba, 4);
+    uint64_t view = sgl_view(texture, 0, 1);
+    sgl_release(SGL_KIND_TEXTURE, texture);
+    if (!view) {
+        fputs("solid view allocation failed\n", stderr);
+        exit(1);
+    }
     return view;
-}
-
-static WGPUAdapter request_adapter(WGPUInstance instance, const WGPURequestAdapterOptions *options) {
-    WGPUAdapter adapter = NULL;
-    WGPURequestAdapterCallbackInfo ra = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    ra.mode = WGPUCallbackMode_AllowProcessEvents;
-    ra.callback = adapter_ready;
-    ra.userdata1 = &adapter;
-    wgpuInstanceRequestAdapter(instance, options, ra);
-    while (!adapter) wgpuInstanceProcessEvents(instance);
-    return adapter;
-}
-
-static WGPUDevice request_device(WGPUInstance instance, WGPUAdapter adapter, bool timestamps) {
-    WGPUDevice device = NULL;
-    WGPUDeviceDescriptor desc = WGPU_DEVICE_DESCRIPTOR_INIT;
-    WGPUFeatureName features[3];
-    if (timestamps) features[desc.requiredFeatureCount++] = WGPUFeatureName_TimestampQuery;
-    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable))
-        features[desc.requiredFeatureCount++] = WGPUFeatureName_RG11B10UfloatRenderable;
-    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_DepthClipControl))
-        features[desc.requiredFeatureCount++] = WGPUFeatureName_DepthClipControl;
-    if (desc.requiredFeatureCount) desc.requiredFeatures = features;
-    desc.uncapturedErrorCallbackInfo.callback = device_error;
-    WGPURequestDeviceCallbackInfo rd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-    rd.mode = WGPUCallbackMode_AllowProcessEvents;
-    rd.callback = device_ready;
-    rd.userdata1 = &device;
-    wgpuAdapterRequestDevice(adapter, &desc, rd);
-    while (!device) wgpuInstanceProcessEvents(instance);
-    return device;
 }

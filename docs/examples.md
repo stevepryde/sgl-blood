@@ -4,9 +4,21 @@ All example builds are driven by [`scripts/build`](../scripts/build) and write t
 
 ---
 
+## Pure-Blood Native Metal Smoke App (`host_smoke`)
+
+Builds a standalone Blood executable using [`sgl.host`](../pkg/host/README.md) and [`sgl.r3d`](../pkg/r3d/README.md) with no per-app Objective-C/C wrapper:
+
+```sh
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
+out/host_smoke            # Headless Metal 3D render + readback + GPU timing check
+out/host_smoke --window   # Interactive pull-loop Metal window
+```
+
+---
+
 ## Velox Interactive Ocean Window (macOS)
 
-Requires macOS 14 or later, Clang, Rust/Cargo, and `wgpu-native` v29.0.1.1 (see [Native GPU Builds](getting-started.md#3-native-gpu-builds-optional--for-native-examples--hosts)).
+Requires macOS 15 or later, Xcode Command Line Tools, and Rust/Cargo (see [Native GPU Builds](getting-started.md#3-native-gpu-builds-optional--for-native-examples--hosts)). Uses Direct Metal (`tools/metal`) by default; set `SGL_BACKEND=wgpu` to link [`tools/wgpu`](../tools/wgpu/README.md) instead.
 
 ```sh
 scripts/build window
@@ -18,7 +30,7 @@ open out/Velox.app
 - **Space** — pause or resume
 - **Esc** — quit
 
-The [AppKit host](../examples/velox/window.m) requests `wgpu-native`'s Metal backend and presents directly to a `CAMetalLayer`. [Blood](../examples/velox/window.blood) drives the camera and renders the open ocean and sky with the Thalassa style.
+The [AppKit host](../examples/velox/window.m) opens a `sgl_host` Metal surface backed by `CAMetalLayer`. [Blood](../examples/velox/window.blood) drives the camera and renders the open ocean and sky with the Thalassa style.
 
 ---
 
@@ -33,7 +45,7 @@ out/velox out/card.rgba out/sky.rgba
 
 The offscreen example checks a red panel, a warmed frame, and the sky after moving the panel. Output file paths are optional; each output is tightly packed 256×192 RGBA8 with no row padding.
 
-The native build targets Unix-like systems and has been exercised on macOS arm64. Keep the `wgpu-native` shared library available at runtime.
+The native build links statically against Direct Metal (`tools/metal`) on macOS or Rust `wgpu 30` (`tools/wgpu`) with `SGL_BACKEND=wgpu` / non-macOS, so no external GPU shared library is needed at runtime.
 
 ---
 

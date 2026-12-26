@@ -5,20 +5,22 @@
 #include <math.h>
 #include <time.h>
 
+typedef struct { uint32_t width, height; } Extent2D;
+
 static const float times[] = {0, 12, 19, 24.5, 28.5, 43};
-static const WGPUExtent3D sizes[] = {{1920, 1080, 1}, {1280, 720, 1}};
-enum { STAMP_BYTES = 2 * sizeof(uint64_t), PIXEL_OFFSET = 256 };
+static const Extent2D sizes[] = {{1920, 1080}, {1280, 720}};
 
 typedef struct {
-    WGPUDevice device;
-    WGPUQueue queue;
+    uint64_t host;
+    uint64_t device;
+    uint64_t queue;
     uint64_t renderer;
-    WGPUQuerySet queries;
-    WGPUBuffer resolve;
-    WGPUTexture texture;
-    WGPUTextureView view;
-    WGPUBuffer readback;
-    WGPUExtent3D size;
+    uint64_t texture;
+    uint64_t view;
+    uint64_t readback;
+    uint8_t *pixels;
+    size_t pixels_cap;
+    Extent2D size;
 } Host;
 
 typedef struct {
@@ -29,99 +31,100 @@ static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
-static WGPUBuffer buffer(WGPUDevice device, WGPUBufferUsage usage, size_t size) {
-    WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-    desc.usage = usage;
-    desc.size = size;
-    return wgpuDeviceCreateBuffer(device, &desc);
-}
-
 static void release_target(Host *host) {
-    wgpuBufferRelease(host->readback);
-    wgpuTextureViewRelease(host->view);
-    wgpuTextureRelease(host->texture);
+    sgl_release(SGL_KIND_BUFFER, host->readback);
+    sgl_release(SGL_KIND_VIEW, host->view);
+    sgl_release(SGL_KIND_TEXTURE, host->texture);
+    host->readback = host->view = host->texture = 0;
 }
 
-static void set_target(Host *host, WGPUExtent3D size) {
+static void set_target(Host *host, Extent2D size) {
     if (host->texture) {
         check_blood("demo_window_resize", demo_window_resize(host->renderer, size.width, size.height));
         release_target(host);
     }
-    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    desc.format = WGPUTextureFormat_BGRA8Unorm;
-    desc.size = size;
-    desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
     host->size = size;
-    host->texture = wgpuDeviceCreateTexture(host->device, &desc);
-    host->view = wgpuTextureCreateView(host->texture, NULL);
-    host->readback = buffer(host->device, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead,
-                            PIXEL_OFFSET + size.width * size.height * 4);
-}
-
-static void submit(WGPUQueue queue, WGPUCommandEncoder encoder) {
-    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-    wgpuQueueSubmit(queue, 1, &commands);
-    wgpuCommandBufferRelease(commands);
-    wgpuCommandEncoderRelease(encoder);
-}
-
-static void mapped(WGPUMapAsyncStatus status, WGPUStringView message, void *result, void *unused) {
-    (void)unused;
-    if (status != WGPUMapAsyncStatus_Success) fail_gpu("readback", message);
-    *(bool *)result = true;
+    host->texture = sgl_texture(host->device, size.width, size.height, 1, SGL_FMT_BGRA8, 1,
+                                SGL_TEX_RENDER_ATTACHMENT | SGL_TEX_COPY_SRC);
+    host->view = sgl_view(host->texture, 0, 1);
+    size_t bytes = (size_t)size.width * size.height * 4;
+    host->readback = sgl_buffer(host->device, bytes, SGL_BUF_MAP_READ | SGL_BUF_COPY_DST);
+    if (!host->texture || !host->view || !host->readback) {
+        fputs("Benchmark target allocation failed\n", stderr);
+        exit(1);
+    }
+    if (bytes > host->pixels_cap) {
+        free(host->pixels);
+        host->pixels = malloc(bytes);
+        if (!host->pixels) {
+            fputs("Benchmark pixel buffer allocation failed\n", stderr);
+            exit(1);
+        }
+        host->pixels_cap = bytes;
+    }
 }
 
 static Timing render_frame(Host *host, float seconds, NSURL *capture) {
+    uint32_t slot = 0;
+    uint64_t queries = sgl_host_timing_acquire(host->host, &slot);
+    if (!queries) {
+        fputs("GPU timestamp slot unavailable\n", stderr);
+        exit(1);
+    }
+
     uint64_t begin = now_ns();
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(host->device, NULL);
-    uint32_t ok = demo_window_frame(host->renderer, HANDLE(host->queue), HANDLE(encoder),
-                                    HANDLE(host->view), seconds, 0, 0, HANDLE(host->queries));
+    uint64_t encoder = sgl_host_encoder_new(host->host);
+    if (!encoder) {
+        fputs("GPU encoder allocation failed\n", stderr);
+        exit(1);
+    }
+    uint32_t ok = demo_window_frame(host->renderer, host->queue, encoder,
+                                    host->view, seconds, 0, 0, queries);
     double encode_ms = (now_ns() - begin) / 1e6;
     check_blood("demo_window_frame", ok);
 
-    // Metal publishes the fragment-end timestamp when the first submission completes.
-    submit(host->queue, encoder);
-    wgpuDevicePoll(host->device, WGPU_TRUE, NULL);
-    encoder = wgpuDeviceCreateCommandEncoder(host->device, NULL);
-    wgpuCommandEncoderResolveQuerySet(encoder, host->queries, 0, 2, host->resolve, 0);
-    wgpuCommandEncoderCopyBufferToBuffer(encoder, host->resolve, 0, host->readback, 0, STAMP_BYTES);
-    size_t bytes = STAMP_BYTES;
+    size_t bytes = (size_t)host->size.width * host->size.height * 4;
     if (capture) {
-        WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        src.texture = host->texture;
-        WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-        dst.buffer = host->readback;
-        dst.layout.offset = PIXEL_OFFSET;
-        dst.layout.bytesPerRow = host->size.width * 4; // Both widths give 256-byte aligned rows.
-        wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &host->size);
-        bytes = PIXEL_OFFSET + dst.layout.bytesPerRow * host->size.height;
+        // Both widths (1920, 1280) give 256-byte aligned rows.
+        sgl_copy_texture_to_buffer(encoder, host->texture, 0, 0, 0, 0,
+                                   host->size.width, host->size.height,
+                                   host->readback, 0, host->size.width * 4, host->size.height);
     }
-    submit(host->queue, encoder);
+    if (!sgl_host_encoder_submit(host->host, encoder)) {
+        fputs("GPU submit failed\n", stderr);
+        exit(1);
+    }
+    sgl_host_timing_mark_submitted(host->host, slot, 2);
 
-    bool ready = false;
-    WGPUBufferMapCallbackInfo map = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    map.mode = WGPUCallbackMode_AllowProcessEvents;
-    map.callback = mapped;
-    map.userdata1 = &ready;
-    wgpuBufferMapAsync(host->readback, WGPUMapMode_Read, 0, bytes, map);
-    wgpuDevicePoll(host->device, WGPU_TRUE, NULL);
-    const uint64_t *ticks = ready ? wgpuBufferGetConstMappedRange(host->readback, 0, bytes) : NULL;
-    if (!ticks || !ticks[0] || ticks[1] <= ticks[0] || ticks[1] == UINT64_MAX) {
+    uint64_t ticks[2] = {0, 0};
+    uint32_t read_count = 0;
+    for (int attempt = 0; attempt < 4 && read_count == 0; ++attempt) {
+        sgl_host_gpu_poll(host->host, 1);
+        if (!sgl_host_timing_poll(host->host)) {
+            fputs("GPU timing poll failed\n", stderr);
+            exit(1);
+        }
+        uint32_t done_slot = 0;
+        read_count = sgl_host_timing_read(host->host, &done_slot, ticks, 2);
+    }
+    if (read_count != 2 || !ticks[0] || ticks[1] <= ticks[0] || ticks[1] == UINT64_MAX) {
         fprintf(stderr, "Invalid GPU timestamps at %g s\n", seconds);
         exit(1);
     }
     uint64_t elapsed = ticks[1] - ticks[0];
     if (capture) {
+        if (!sgl_host_read_buffer(host->host, host->readback, bytes, host->pixels, bytes)) {
+            fputs("Benchmark pixel readback failed\n", stderr);
+            exit(1);
+        }
         const char *path = capture.fileSystemRepresentation;
         FILE *out = fopen(path, "wb");
-        if (!out || fwrite((const uint8_t *)ticks + PIXEL_OFFSET, 1, bytes - PIXEL_OFFSET, out)
-                        != bytes - PIXEL_OFFSET || fclose(out)) {
+        if (!out || fwrite(host->pixels, 1, bytes, out) != bytes || fclose(out)) {
             perror(path);
             exit(1);
         }
     }
-    wgpuBufferUnmap(host->readback);
-    double gpu_ms = elapsed * (double)wgpuQueueGetTimestampPeriod(host->queue) / 1e6;
+    double gpu_ms = elapsed * (double)sgl_host_gpu_timestamp_period(host->host) / 1e6;
     return (Timing){(now_ns() - begin) / 1e6, gpu_ms, encode_ms};
 }
 
@@ -168,47 +171,42 @@ int main(int argc, char **argv) {
         NSURL *out = [NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];
         uint64_t start = now_ns();
         if (blood_thread_enter() != 0) return 1;
-        WGPUInstance instance = wgpuCreateInstance(NULL);
-        WGPURequestAdapterOptions options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-        options.backendType = WGPUBackendType_Metal;
-        WGPUAdapter adapter = request_adapter(instance, &options);
-        if (!wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery)) {
-            fputs("Benchmark requires GPU timestamp queries\n", stderr);
-            return 1;
-        }
         Host host = {0};
-        host.device = request_device(instance, adapter, true);
-        host.queue = wgpuDeviceGetQueue(host.device);
-        double period = wgpuQueueGetTimestampPeriod(host.queue);
-        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-        if (wgpuAdapterGetInfo(adapter, &info) != WGPUStatus_Success || !isfinite(period) || period <= 0) {
-            fputs("Metal adapter or GPU timestamp period unavailable\n", stderr);
+        host.host = sgl_host_gpu_open_headless();
+        if (!host.host) {
+            fputs("Headless GPU host unavailable\n", stderr);
+            blood_thread_leave();
             return 1;
         }
-        fprintf(stderr, "Metal: %.*s, %g ns/tick\n", (int)info.device.length, info.device.data, period);
-        wgpuAdapterInfoFreeMembers(info);
+        if (!sgl_host_gpu_has_timestamps(host.host) || !sgl_host_timing_init(host.host, 2)) {
+            fputs("Benchmark requires GPU timestamp queries\n", stderr);
+            sgl_host_gpu_close(host.host);
+            blood_thread_leave();
+            return 1;
+        }
+        double period = sgl_host_gpu_timestamp_period(host.host);
+        if (!isfinite(period) || period <= 0) {
+            fputs("GPU timestamp period unavailable\n", stderr);
+            sgl_host_gpu_close(host.host);
+            blood_thread_leave();
+            return 1;
+        }
+        host.device = sgl_host_gpu_device(host.host);
+        host.queue = sgl_host_gpu_queue(host.host);
+        fprintf(stderr, "Metal GPU timestamps: %g ns/tick\n", period);
         @autoreleasepool {
             host.renderer = load_tour(host.device, host.queue, root, sizes[0].width, sizes[0].height);
         }
         set_target(&host, sizes[0]);
-        WGPUQuerySetDescriptor queries = WGPU_QUERY_SET_DESCRIPTOR_INIT;
-        queries.type = WGPUQueryType_Timestamp;
-        queries.count = 2;
-        host.queries = wgpuDeviceCreateQuerySet(host.device, &queries);
-        host.resolve = buffer(host.device, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc, STAMP_BYTES);
         fprintf(stderr, "Setup %.3fs\n", (now_ns() - start) / 1e9);
 
         run_bench(&host, out);
 
         demo_window_drop(host.renderer);
         check_blood("demo_window_drop", 1);
-        wgpuBufferRelease(host.resolve);
-        wgpuQuerySetRelease(host.queries);
         release_target(&host);
-        wgpuQueueRelease(host.queue);
-        wgpuDeviceRelease(host.device);
-        wgpuAdapterRelease(adapter);
-        wgpuInstanceRelease(instance);
+        free(host.pixels);
+        sgl_host_gpu_close(host.host);
         blood_thread_leave();
     }
     return 0;
