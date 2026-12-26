@@ -22,7 +22,8 @@ pub fn DrawInstances.upload(mut d: DrawInstances, gpu: UploadContext) needs { sg
 pub fn DrawInstances.release(mut d: DrawInstances) needs { sgl.gpu.Driver } { d.records.release() }
 @derive(Copy, Eq)
 struct IndexedGeometry {
-    positions: u64, offset: u64, bytes: u64, indices: u64, index_offset: u64
+    positions: u64, offset: u64, bytes: u64, indices: u64, index_offset: u64,
+    direct: bool = false, index_bytes: u64 = 0, base_vertex: i32 = 0
 }
 pub struct DrawBatch {
     priv geometry: Option<IndexedGeometry> = .None
@@ -145,7 +146,7 @@ fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, mut draws: Vec
 @derive(Copy)
 struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64 }
 priv fn mix_u32(h: u64, v: u32) -> u64 { (h ^ v.to_u64()).wrapping_mul(1099511628211) }
-fn gather_local_casters(scene: Scene, mask: u32, casters: Casters) -> Vec<LocalCaster> fails { SceneError } {
+fn gather_local_casters(scene: Scene, mask: u32, casters: Casters, skip_clustered_static: bool) -> Vec<LocalCaster> fails { SceneError } {
     let out = Vec.new<LocalCaster>()
     let options = DrawOptions {population:.LocalShadow,mask,casters}
     let slots = scene.instances.slots
@@ -157,6 +158,7 @@ fn gather_local_casters(scene: Scene, mask: u32, casters: Casters) -> Vec<LocalC
         let model = scene.models.get_view(item.model)?
         let p = item.placement
         let deforming = model.deforms()
+        if skip_clustered_static && item.mobility == .Static && !deforming { continue }
         let any = false
         let world = [math.Vec3.ZERO;2]
         for i in 0..model.meshes.len() {
@@ -200,30 +202,83 @@ fn face_moving_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, ra
     h
 }
 fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData,
-    face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster]) fails { SceneError } {
+    face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster], use_clusters: bool) fails { SceneError } {
     let draws = Vec.new<ListedDraw>()
     let slots = scene.instances.slots
+    let pool = scene.models.geometry
+    let pos_buf = pool.positions.mirror.buffer
+    let pos_cap = pool.positions.mirror.capacity
+    let idx_buf = pool.indices.mirror.buffer
+    let idx_cap = pool.indices.mirror.capacity
+    if use_clusters {
+        let t = scene.shadows
+        let s_idx_buf = t.indices.buffer
+        let s_idx_cap = t.indices.capacity
+        for caster in t.casters {
+            if !caster.casts_shadow || (caster.visibility_group & options.mask) != caster.visibility_group { continue }
+            if !within_light(caster.bounds,options.position,options.range) { continue }
+            let c_rel = face_frustum.classify(caster.bounds)
+            if c_rel == .Outside { continue }
+            let c_inside = c_rel == .Inside
+            let key = DrawKey {material:caster.material,class:if caster.masked {.Masked} else {.Opaque},mirrored:caster.mirrored,
+                deforming:false,stationary:true,visibility_group:caster.visibility_group,shadows:true,visible:true,capture:true}
+            let geom = IndexedGeometry {positions:pos_buf,offset:0,bytes:pos_cap,indices:s_idx_buf,index_offset:0,
+                direct:true,index_bytes:s_idx_cap,base_vertex:caster.first_vertex.to_i32()}
+            let start = draws.len()
+            for i in caster.groups.start..caster.groups.end {
+                let g = t.groups[i]
+                if !within_light(g.bounds,options.position,options.range) { continue }
+                let inside = c_inside
+                if !inside {
+                    let rel = face_frustum.classify(g.bounds)
+                    if rel == .Outside { continue }
+                    inside = rel == .Inside
+                }
+                for j in g.indices.start..g.indices.end {
+                    let cell = t.cells[j]
+                    if !within_light(cell.bounds,options.position,options.range) { continue }
+                    if !inside && !face_frustum.reaches(cell.bounds) { continue }
+                    let n = draws.len()
+                    if n > start && draws[n-1].entry.first_index+3*draws[n-1].entry.triangles == cell.indices.start.to_u32() {
+                        draws[n-1].entry.triangles += (cell.indices.len()/3).to_u32()
+                        continue
+                    }
+                    let entry = DrawInstance {object:caster.object,mesh:caster.mesh,first_index:cell.indices.start.to_u32(),
+                        triangles:(cell.indices.len()/3).to_u32(),first_vertex:0}
+                    draws.push(ListedDraw {geometry:.Some(geom),key,mobility:.Static,entry,depth:0.0})
+                }
+            }
+        }
+    }
     for c in casters {
         if !within_light(c.bounds,options.position,options.range) || !face_frustum.reaches(c.bounds) { continue }
         let item = slots.values[c.dense]
         let model = scene.models.get_view(item.model)?
         let p = item.placement
-        let custom_frustum: Option<Frustum> = if item.pose != math.Mat4.IDENTITY { .Some(view.frustum(item.pose)) } else { .None }
         let deforming = model.deforms()
+        let is_static = item.mobility == .Static
+        if use_clusters && is_static && !deforming { continue }
         for i in 0..model.meshes.len() {
             let m = model.meshes[i]
+            if m.ranges.nodes.is_empty() { continue }
             let mat = scene.materials.get_view(m.material)?
             let blended = p.blends(mat.values)
             if !options.accepts(mat,blended) { continue }
             let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
             let key = DrawKey {material:m.material,class,mirrored:c.mirrored,deforming,
-                stationary:item.mobility == .Static,visibility_group:p.visibility_group|mat.values.visibility_group,
+                stationary:is_static,visibility_group:p.visibility_group|mat.values.visibility_group,
                 shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
-            if custom_frustum is .Some(f) {
-                collect_mesh(mut draws,m,item,i,c.object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
+            let span = m.ranges.nodes[0].indices
+            let geom = if deforming {
+                IndexedGeometry {positions:pool.source.mirror.buffer,offset:4*item.deformation.positions.to_u64()+12*m.first.to_u64(),
+                    bytes:12*m.vertex_count.to_u64(),indices:idx_buf,index_offset:4*(m.indices.start+span.start)}
             } else {
-                collect_mesh(mut draws,m,item,i,c.object,key,view,face_frustum,options,mat.values.displacement(),scene.models.geometry)
+                IndexedGeometry {positions:pos_buf,offset:0,bytes:pos_cap,indices:idx_buf,index_offset:0,
+                    direct:true,index_bytes:idx_cap,base_vertex:m.positions.start.to_i32()}
             }
+            let first_idx = if deforming { span.start.to_u32() } else { (m.indices.start+span.start).to_u32() }
+            let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(span.len()/3).to_u32(),first_vertex:0}
+            draws.push(ListedDraw {geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
         }
     }
     finish_draw_list(mut list,mut drawn,mut draws,false,[])?
@@ -276,6 +331,11 @@ pub fn DrawList.draw_batches(list: DrawList, mut binder: Binder, drawn: DrawInst
         if !binder.bind(bindings[i]) { continue }
         if batch.geometry is .Some(g) {
             binder.vertex(CASTER_SLOT,g.positions,g.offset,g.bytes)
+            if g.direct {
+                binder.index(g.indices,0,g.index_bytes)
+                sgl.gpu.Driver.draw_indexed(binder.pass,batch.count,batch.instances,batch.first_index,g.base_vertex,batch.first_instance)
+                continue
+            }
             binder.index(g.indices,g.index_offset,4*batch.count.to_u64())
         }
         sgl.gpu.Driver.draw(binder.pass,flag(batch.geometry.is_some(),1),batch.count,batch.instances,batch.first_instance)

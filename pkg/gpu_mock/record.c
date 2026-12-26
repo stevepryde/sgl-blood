@@ -447,6 +447,10 @@ void sgl_draw(uint64_t pass, uint32_t indexed, uint32_t count, uint32_t instance
     *alloc_draw(i) = d;
 }
 void sgl_draw_vertices(uint64_t pass, uint32_t first, uint32_t count) { sgl_draw(pass, 0, count, 1, first); }
+void sgl_draw_indexed(uint64_t pass, uint32_t count, uint32_t instances, uint32_t first_index, int32_t base_vertex, uint32_t first_instance) {
+    (void)first_index; (void)base_vertex;
+    sgl_draw(pass, 1, count, instances, first_instance);
+}
 void sgl_end(uint64_t pass) { sgl_release(10, pass); }
 
 uint32_t record_dispatches(void) { return logbook.dispatches; }

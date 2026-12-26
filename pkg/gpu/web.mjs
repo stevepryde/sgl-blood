@@ -370,6 +370,9 @@ export function webGPU(memory, validator) {
       if (indexed) get(pass).drawIndexed(count >>> 0, instances >>> 0, 0, 0, first >>> 0);
       else get(pass).draw(count >>> 0, instances >>> 0, 0, first >>> 0);
     },
+    sgl_draw_indexed(pass, count, instances, first_index, base_vertex, first_instance) {
+      get(pass).drawIndexed(count >>> 0, instances >>> 0, first_index >>> 0, base_vertex | 0, first_instance >>> 0);
+    },
     sgl_end(pass) {
       get(pass).end();
       release(pass);

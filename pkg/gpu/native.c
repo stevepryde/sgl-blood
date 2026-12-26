@@ -534,6 +534,9 @@ void sgl_draw(SglHandle pass, uint32_t indexed, uint32_t count, uint32_t instanc
     if (indexed) wgpuRenderPassEncoderDrawIndexed(p, count, instances, 0, 0, first_instance);
     else wgpuRenderPassEncoderDraw(p, count, instances, 0, first_instance);
 }
+void sgl_draw_indexed(uint64_t pass, uint32_t count, uint32_t instances, uint32_t first_index, int32_t base_vertex, uint32_t first_instance) {
+    wgpuRenderPassEncoderDrawIndexed(GPU(RenderPassEncoder, pass), count, instances, first_index, base_vertex, first_instance);
+}
 
 void sgl_end(SglHandle pass) {
     wgpuRenderPassEncoderEnd(GPU(RenderPassEncoder, pass));
