@@ -68,6 +68,7 @@ void sgl_copy_buffer(uint64_t encoder, uint64_t src, uint64_t src_offset, uint64
 void sgl_copy_texture_to_buffer(uint64_t encoder, uint64_t src_tex, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t dst_buf, uint64_t offset, uint32_t bytes_per_row, uint32_t rows_per_image);
 void sgl_draw_indexed_indirect(uint64_t pass, uint64_t buffer, uint64_t offset);
 void sgl_draw_indirect(uint64_t pass, uint64_t buffer, uint64_t offset);
+void sgl_draw_indexed(uint64_t pass, uint32_t count, uint32_t instances, uint32_t first_index, int32_t base_vertex, uint32_t first_instance);
 void sgl_index_ex(uint64_t pass, uint64_t buffer, uint64_t offset, uint64_t size, uint32_t u32_indices);
 void sgl_vertex_ex(uint64_t pass, uint32_t slot, uint64_t buffer, uint64_t offset, uint64_t size);
 void sgl_set_stencil_ref(uint64_t pass, uint32_t ref_val);
