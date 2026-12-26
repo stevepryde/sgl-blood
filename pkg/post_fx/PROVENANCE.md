@@ -15,7 +15,7 @@ comments, indentation or trailing whitespace (`src/wgsl.rs`); the files keep
 the port's text.
 
 `sgl-post-fx` is now an SGL-owned effects library, evolving under
-[RD-2](../../specs/sgl3d.md#rendering-development). Upstream equivalence and
+[RD-2](https://github.com/stevepryde/sgl/blob/a5bdb34e44bba3e50072561d86806a347c5e0277/specs/sgl3d.md#rendering-development). Upstream equivalence and
 feature parity are not requirements. Keep source attribution and licences,
 and maintain notes when they explain an algorithm or implementation decision;
 new changes do not require an exhaustive difference catalogue.
@@ -199,7 +199,7 @@ cannot trigger discontinuous `keep = 0` flashes (as centre-directed ray
 clipping did on iso-Y edges without bespoke quantization heuristics). Clamping
 the converted result to the observed linear RGB range guarantees RGB
 containment and keeps constant RGB channels exact.
-The [history register](../../specs/sgl3d-history/taa.md) specifies motion,
+The [history register](https://github.com/stevepryde/sgl/blob/a5bdb34e44bba3e50072561d86806a347c5e0277/specs/sgl3d-history/taa.md) specifies motion,
 feedback, masks and depth validation.
 
 A full miss forces background. Preserving confidence reduced recurring
@@ -268,7 +268,7 @@ measurements only describe the adaptations.
 | Marked departure over striped wall clears immediately | No | No | Yes |
 | Isolated 0.25 px wire mean / largest step | 0.00375 / 0.01500 | 0.00073 / 0.00292 | 0.00375 / 0.01500 |
 
-The [effect fixtures](../../tests/sgl-post-fx/tests/support/temporal_aa.rs)
+The [effect fixtures](https://github.com/stevepryde/sgl/blob/a5bdb34e44bba3e50072561d86806a347c5e0277/tests/sgl-post-fx/tests/support/temporal_aa.rs)
 supply the moving diagonal, emitter, depth gap and striped wall. For
 the extra resting probes, draw a vertical strip starting at x = 5,
 radiance 4 over 1/64. Measure the last intersected pixel of a 3.5 px

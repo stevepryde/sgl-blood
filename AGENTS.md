@@ -1,0 +1,124 @@
+# AGENTS.md — SGL for Blood
+
+This file is the primary entry point for AI coding agents working **with** or **inside** `sgl-blood`.
+
+> For human-facing overview, see [`README.md`](README.md).
+> For the original Rust SGL website and conceptual documentation, see [sgl.inspiredjourneys.dev](https://sgl.inspiredjourneys.dev).
+
+---
+
+## 1. Repository Layout
+
+`workspace.blood` pins **Blood `0.0.22`** and includes `pkg/*` and `examples/*`.
+
+| Path | Contents |
+| --- | --- |
+| `pkg/*` | 18 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
+| `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
+| `examples/` | `examples/velox` (native C/ObjC + browser Wasm/WebGPU demo) and `examples/thalassa` (macOS tour launcher) |
+| `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for validating custom game WGSL |
+| `scripts/` | `scripts/build` (native/window/thalassa/benchmark/web), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
+
+All build outputs go to `out/` (git-ignored). Local native dependencies (such as `wgpu-native` and Thalassa assets) live under `.local/` (git-ignored). No Rust SGL checkout is required.
+
+---
+
+## 2. Verification Commands
+
+Run from the repository root:
+
+```sh
+blood check                                    # Type-check entire workspace
+blood lint                                     # Lint entire workspace
+blood lint <package-name>                      # Lint one package (e.g. sgl.r3d)
+blood test                                     # Run all Blood tests
+blood test <package-name>                      # Run one package's tests (e.g. sgl.core)
+BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>      # Bypass Blood test verdict cache when needed
+```
+
+For `tools/wgsl` (Rust/Naga shader validator):
+
+```sh
+export CARGO_TARGET_DIR="$PWD/out/cargo"
+cargo test --manifest-path tools/wgsl/Cargo.toml --locked
+cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
+cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
+```
+
+For native/browser example builds (requires `wgpu-native` v29.0.1.1 under `.local/wgpu` or `$WGPU_NATIVE`):
+
+```sh
+scripts/build native        # Offscreen readback binary -> out/velox
+scripts/build window        # macOS Metal window app  -> out/Velox.app
+scripts/build thalassa      # macOS Thalassa tour app -> out/Thalassa.app
+scripts/build benchmark     # Offscreen GPU benchmark -> out/benchmark
+scripts/build web           # Browser Wasm build      -> out/velox.wasm
+```
+
+---
+
+## 3. Package & Spec Matrix
+
+Always read the package's `README.md` and governing spec in `specs/` before editing or integrating a subsystem.
+
+| Package Name | Path | Docs | Spec | Caps / FFI Needed by Consumer | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `sgl.core` | `pkg/core` | [README](pkg/core/README.md) | [core.md](specs/core.md) | None | Pure Blood; deterministic across native & wasm32 |
+| `sgl.net` | `pkg/net` | [README](pkg/net/README.md) | [netcode.md](specs/netcode.md) | `caps: [.Net, .Random, .Clock, .Scheduler]` (varies by transport) | No FFI; memory, simulated, UDP, WebSocket |
+| `sgl.physics` | `pkg/physics` | [README](pkg/physics/README.md) | [physics.md](specs/physics.md) | None | Pure Blood; depends on `sgl.core` & `math` |
+| `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (macOS native) | macOS GameController/CoreHaptics + browser JS bridge |
+| `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (macOS native) | Headless/offline need no FFI; macOS AudioToolbox + Web Audio |
+| `sgl.capture` | `pkg/capture` | [README](pkg/capture/README.md) | [capture.md](specs/capture.md) | `caps: [.Fs, .Process]` | Native FFmpeg (`libx264`) on `PATH`; types are Wasm-portable |
+| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; C (`native.c`) + JS (`web.mjs`) bridges |
+| `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Headless command-recording mock for GPU unit tests |
+| `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
+| `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
+| `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |
+| `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared post context, blue noise, SSR and TAA |
+| `fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 upscaler (note package name is `fidelity`, not `sgl.fidelity`) |
+| `gltf` | `pkg/gltf` | [README](pkg/gltf/README.md) | — | None | Pure Blood glTF 2.0 / GLB v2 reader |
+| `ktx2` | `pkg/ktx2` | [README](pkg/ktx2/README.md) | — | None | Pure Blood KTX2 reader + bounded Zstd |
+| `bcdec` | `pkg/bcdec` | [README](pkg/bcdec/README.md) | — | None | Pure Blood BC1–BC7 block decoder |
+| `font` | `pkg/font` | [README](pkg/font/README.md) | — | None | Pure Blood TrueType outline parser & glyph rasterizer |
+| `mikktspace` | `pkg/mikktspace` | [README](pkg/mikktspace/README.md) | — | None | Pure Blood MikkTSpace tangent generator |
+
+Note the exact package names in `package.blood`: standalone libraries are named `fidelity`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` (without a `sgl.` prefix).
+
+---
+
+## 4. Core Conventions & Blood 0.0.22 Rules
+
+Keep these invariants in mind when reading or modifying code in this workspace:
+
+1. **Host owns the loop and GPU lifecycle.** Packages never open windows, create devices/queues, or submit command encoders behind the caller's back. The host owns `device`, `queue`, `encoder`, presentation, submission, error scopes, and buffer mapping.
+2. **Linear resource ownership.** Renderers, scenes, views, GPU registries, audio outputs, capture writers, and network handles are linear owners. Release them explicitly (`Type.release(move owner)` or `errdefer Type.release(move owner)`), including on error paths, and release dependents before their underlying device/sources.
+3. **Opaque `u64` GPU handles (`sgl.gpu.Driver`).** Handles cross a C FFI boundary natively (`uintptr_t`) or a `BigInt` handle table in Wasm (`pkg/gpu/web.mjs`). Never fabricate handles from data, mix devices, reuse released handles, or pass mismatched object types. `0` means absent/optional.
+4. **Frame settlement protocol.** Temporal and retained renderers (`sgl.r3d`, `sgl.post_fx`) distinguish recording from submission. Call `finish_frame` / `settle(true)` only after GPU submission; call `discard_frame` / `settle(false)` when dropping an encoder or rolling back an attempt.
+5. **Blood 0.0.22 language specifics.**
+   - Traits have pure methods (no effectful trait methods), so native FFI wrappers expose concrete types carrying `needs { ... }`.
+   - Closures must be passed inline at the call site where required by Blood's effect/closure rules.
+   - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
+   - `make_*` is treated as a constructor naming convention by Blood 0.0.22 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
+   - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
+6. **Shader validation.** Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `pkg/gpu/native.c`, `pkg/gpu/web.mjs`, `tools/wgsl/src/`, and Blood callers.
+7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path.
+
+---
+
+## 5. Known Platform Limits & Tracked Issues
+
+- **Linux & Windows native gamepads:** tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4) (currently macOS + browser).
+- **Linux & Windows native audio output:** tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5) (currently macOS + browser + headless/offline).
+- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.22` lacks descriptor-relative `openat` in `std.sys.Fs`; tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
+- **Hardware ray queries / BLAS+TLAS:** tracked in [#7](https://github.com/stevepryde/sgl-blood/issues/7). `sgl.r3d` currently uses the portable WGSL two-level BVH walker on both native and WebGPU.
+
+---
+
+## 6. Where to Read Next
+
+- Behavioral specs: [`specs/README.md`](specs/README.md)
+- Documentation index: [`docs/README.md`](docs/README.md)
+- Architecture & package graph: [`docs/architecture.md`](docs/architecture.md)
+- `sgl.r3d` internal layers (2a–5c): [`docs/r3d-pipeline.md`](docs/r3d-pipeline.md)
+- Building & running examples: [`docs/examples.md`](docs/examples.md)
