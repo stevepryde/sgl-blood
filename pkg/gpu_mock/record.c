@@ -71,7 +71,8 @@ static _Thread_local struct {
     Resource *objects;
     uint32_t objects_cap;
     uint32_t created, released, uploads, writes, total_draws, passes;
-    uint64_t upload_bytes, max_buffer, limits[17];
+    uint32_t accel_builds, blas_builds, tlas_instances, ray_maps_groups, metalfx_encodes;
+    uint64_t upload_bytes, max_buffer, limits[32];
     uint32_t override_limits, fail_at;
     uint32_t offsets[64], offset_count;
     uint8_t validation[4096];
@@ -165,6 +166,11 @@ void record_reset(uint64_t max_buffer) {
     logbook.total_draws = 0;
     logbook.upload_bytes = 0;
     logbook.passes = 0;
+    logbook.accel_builds = 0;
+    logbook.blas_builds = 0;
+    logbook.tlas_instances = 0;
+    logbook.ray_maps_groups = 0;
+    logbook.metalfx_encodes = 0;
     logbook.max_buffer = max_buffer;
     memset(logbook.limits, 0, sizeof logbook.limits);
     logbook.override_limits = 0;
@@ -205,6 +211,11 @@ void record_draw(uint32_t i, uint32_t j, Draw *out) {
 }
 float record_vertex(uint32_t i) { assert(i < 512); return logbook.vertices[i]; }
 float record_uniform(uint32_t i) { assert(i < 532); return logbook.uniforms[i]; }
+uint32_t record_accel_builds(void) { return logbook.accel_builds; }
+uint32_t record_blas_builds(void) { return logbook.blas_builds; }
+uint32_t record_tlas_instances(void) { return logbook.tlas_instances; }
+uint32_t record_ray_maps_groups(void) { return logbook.ray_maps_groups; }
+uint32_t record_metalfx_encodes(void) { return logbook.metalfx_encodes; }
 
 static uint64_t create(uint32_t kind) {
     uint32_t id = ++logbook.created;
@@ -227,9 +238,9 @@ void sgl_retain(uint32_t kind, uint64_t id) {
 void sgl_retain_view(uint64_t id) { ++live(id, 3)->refs; }
 uint64_t sgl_limit(uint64_t device, uint32_t which) {
     (void)device;
-    if (which >= 17) return 0;
+    if (which >= 32) return 0;
     if (logbook.override_limits & (1u << which)) return logbook.limits[which];
-    if (which == 16) return 0;
+    if (which >= 16) return 0;
     if (which >= 6) {
         static const uint32_t defaults[] = {16,4,65535,0,0,0,0,2048,256,64};
         return defaults[which-6];
@@ -331,7 +342,9 @@ static uint64_t group_entries(uint64_t layout, const uint64_t *words, size_t n, 
     grp->entry_count = (uint32_t)(n / stride);
     for (size_t i = 0, idx = 0; i < n; i += stride, ++idx) {
         uint32_t bnum = (uint32_t)words[i];
-        Resource *bound = live(words[i+2], (uint32_t)words[i+1]);
+        uint32_t entry_kind = (uint32_t)words[i+1];
+        uint32_t obj_kind = entry_kind == 4 ? 13u : entry_kind;
+        Resource *bound = live(words[i+2], obj_kind);
         if (desc->size) {
             uint32_t kind = 0, fmt = 0;
             for (uint32_t k = 0; k < desc->entry_count; ++k) {
@@ -346,6 +359,7 @@ static uint64_t group_entries(uint64_t layout, const uint64_t *words, size_t n, 
             if (kind == 11 || kind == 23) assert(bound->format == 6 || bound->format == 23);
             if (kind == 1 || kind == 28) assert(bound->usage & 64);
             if (kind == 2 || kind == 8) assert(bound->usage & 128);
+            if (kind == 30) assert(entry_kind == 4);
         }
         if (stride == 5 && words[i+1] == 1) {
             assert(words[i+3] <= bound->size && words[i+4] <= bound->size - words[i+3]);
@@ -587,7 +601,7 @@ void sgl_copy_texture(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, 
 }
 
 void record_limit(uint32_t which, uint64_t value) {
-    assert(which < 17);
+    assert(which < 32);
     logbook.limits[which] = value;
     logbook.override_limits |= 1u << which;
 }
@@ -809,4 +823,132 @@ uint32_t sgl_r3d_validate(uint32_t kind, uint32_t tier, const uint8_t *prefix, s
     if (logbook.validation_len && logbook.validation_len <= out_len)
         memcpy(out,logbook.validation,logbook.validation_len);
     return (uint32_t)logbook.validation_len;
+}
+
+uint64_t sgl_layout_ray_maps(uint64_t device, uint32_t slots) {
+    (void)device;
+    if (!slots || fail_creation()) return 0;
+    uint64_t id = create(6);
+    logbook.objects[id].layers = slots;
+    return id;
+}
+
+uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const uint64_t *views, size_t views_len, const uint64_t *samplers, size_t samplers_len) {
+    (void)device;
+    Resource *l = live(layout, 6);
+    if (!views || !samplers || !views_len || (views_len & 1) || samplers_len != 18) return 0;
+    if (l->layers && views_len / 2 != l->layers) return 0;
+    for (size_t i = 0; i < views_len; ++i) live(views[i], 3);
+    for (size_t i = 0; i < samplers_len; ++i) live(samplers[i], 2);
+    if (fail_creation()) return 0;
+    ++logbook.ray_maps_groups;
+    uint64_t id = create(7);
+    logbook.objects[id].entry_count = (uint32_t)(views_len / 2);
+    return id;
+}
+
+uint64_t sgl_blas_create(uint64_t device, const uint32_t *geometries, size_t geom_words, uint32_t flags) {
+    (void)device;
+    if (!geometries || !geom_words || (geom_words % 3) != 0 || fail_creation()) return 0;
+    uint64_t id = create(12);
+    logbook.objects[id].usage = flags;
+    logbook.objects[id].entry_count = (uint32_t)(geom_words / 3);
+    logbook.objects[id].base = 0; // compact_state: 0 = idle, 2 = ready
+    return id;
+}
+
+void sgl_blas_prepare_compact(uint64_t blas) {
+    Resource *r = live(blas, 12);
+    if (r->base == 0) r->base = 2; // immediately ready in mock
+}
+
+uint32_t sgl_blas_compact_status(uint64_t blas) {
+    return live(blas, 12)->base;
+}
+
+uint64_t sgl_blas_compact(uint64_t queue, uint64_t blas) {
+    (void)queue;
+    Resource *r = live(blas, 12);
+    if (r->base != 2 || fail_creation()) return 0;
+    uint32_t flags = r->usage;
+    uint32_t entries = r->entry_count;
+    uint64_t id = create(12);
+    logbook.objects[id].usage = flags;
+    logbook.objects[id].entry_count = entries;
+    logbook.objects[id].base = 0;
+    return id;
+}
+
+uint64_t sgl_tlas_create(uint64_t device, uint32_t max_instances, uint32_t flags) {
+    (void)device;
+    if (fail_creation()) return 0;
+    uint64_t id = create(13);
+    logbook.objects[id].layers = max_instances;
+    logbook.objects[id].usage = flags;
+    return id;
+}
+
+void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas_count, const uint32_t *blas_geom_counts, size_t blas_geom_counts_len, const uint64_t *blas_geom_words, size_t blas_geom_words_len, uint64_t tlas, const uint64_t *tlas_blas, size_t tlas_count, const uint32_t *tlas_meta, size_t tlas_meta_len, const float *tlas_transforms, size_t tlas_transforms_len) {
+    (void)encoder;
+    if ((!blas_handles && blas_count) || (!blas_geom_counts && blas_geom_counts_len) ||
+        (!blas_geom_words && blas_geom_words_len)) return;
+    if (blas_count != blas_geom_counts_len || (blas_geom_words_len % 8) != 0) return;
+    size_t total_geoms = blas_geom_words_len / 8;
+    size_t cursor = 0;
+    for (size_t i = 0; i < blas_count; ++i) {
+        live(blas_handles[i], 12);
+        cursor += blas_geom_counts[i];
+    }
+    assert(cursor <= total_geoms);
+    for (size_t i = 0; i < total_geoms; ++i) {
+        const uint64_t *g = blas_geom_words + i * 8;
+        live(g[0], 1);
+        if (g[4] && g[6]) live(g[4], 1);
+    }
+    if (tlas) {
+        Resource *th = live(tlas, 13);
+        if ((!tlas_blas && tlas_count) || (!tlas_meta && tlas_meta_len) ||
+            (!tlas_transforms && tlas_transforms_len)) return;
+        assert(tlas_meta_len == tlas_count * 2 && tlas_transforms_len == tlas_count * 12);
+        assert(tlas_count <= th->layers);
+        for (size_t i = 0; i < tlas_count; ++i) live(tlas_blas[i], 12);
+        logbook.tlas_instances += (uint32_t)tlas_count;
+    }
+    if (blas_count || tlas) {
+        ++logbook.accel_builds;
+        logbook.blas_builds += (uint32_t)blas_count;
+    }
+}
+
+void sgl_multi_draw_indexed_indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t count) {
+    Resource *r = live(buffer, 1);
+    assert((r->usage & 256) && offset <= r->size);
+    for (uint32_t i = 0; i < count; ++i) indirect(pass, buffer, offset + (uint64_t)i * 20, 1);
+}
+
+void sgl_multi_draw_indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t count) {
+    Resource *r = live(buffer, 1);
+    assert((r->usage & 256) && offset <= r->size);
+    for (uint32_t i = 0; i < count; ++i) indirect(pass, buffer, offset + (uint64_t)i * 16, 0);
+}
+
+uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, uint32_t color_fmt, uint32_t depth_fmt, uint32_t motion_fmt, uint32_t out_fmt) {
+    (void)device;
+    if (!in_w || !in_h || !out_w || !out_h || !color_fmt || !depth_fmt || !motion_fmt || !out_fmt || fail_creation()) return 0;
+    uint64_t id = create(14);
+    logbook.objects[id].width = out_w;
+    logbook.objects[id].height = out_h;
+    logbook.objects[id].format = out_fmt;
+    return id;
+}
+
+uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_tex, uint64_t depth_tex, uint64_t motion_tex, uint64_t out_tex, float jitter_x, float jitter_y, float motion_scale_x, float motion_scale_y, uint32_t reset) {
+    (void)encoder; (void)jitter_x; (void)jitter_y; (void)motion_scale_x; (void)motion_scale_y; (void)reset;
+    live(scaler, 14);
+    live(color_tex, 4);
+    live(depth_tex, 4);
+    live(motion_tex, 4);
+    live(out_tex, 4);
+    ++logbook.metalfx_encodes;
+    return 1;
 }

@@ -552,6 +552,18 @@ export function webGPU(memory, validator) {
         return 0;
       } finally { if (base !== undefined) shader_free(base,total); }
     },
+    sgl_layout_ray_maps() { return 0n; },
+    sgl_group_ray_maps() { return 0n; },
+    sgl_blas_create() { return 0n; },
+    sgl_blas_prepare_compact() {},
+    sgl_blas_compact_status() { return 3; },
+    sgl_blas_compact() { return 0n; },
+    sgl_tlas_create() { return 0n; },
+    sgl_build_accel() {},
+    sgl_multi_draw_indexed_indirect() {},
+    sgl_multi_draw_indirect() {},
+    sgl_metalfx_create() { return 0n; },
+    sgl_metalfx_encode() { return 0; },
     sgl_release(_kind, handle) { release(handle); },
     sgl_retain(_kind, handle) { if (handle) slots[u64(handle)].refs++; },
     sgl_retain_view(view) { slots[u64(view)].refs++; },

@@ -27,20 +27,15 @@ typedef struct SglWindowHost SglWindowHost;
 struct SglWindowHost {
     NSWindow *window;
     SglHostView *view;
-    SglGpuHost *gpu;
+    uint64_t gpu;
     uint32_t width;
     uint32_t height;
     float scale;
     uint32_t format_code; // 3 = BGRA8Unorm, 4 = BGRA8UnormSrgb
-    WGPUTextureFormat wgpu_format;
     bool configured;
     bool focused;
     bool occluded;
     bool close_requested;
-    // Active frame owned between begin_frame and end_frame.
-    WGPUTexture frame_texture;
-    WGPUTextureView frame_view;
-    WGPUCommandEncoder frame_encoder;
     // Ring buffer of pull events.
     SglHostEvent events[EVENT_QUEUE_CAP];
     uint32_t ev_head;
@@ -60,23 +55,11 @@ static void push_event(SglWindowHost *w, SglHostEvent ev) {
 }
 
 static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height, float scale) {
-    if (!w || !w->gpu || !w->gpu->device || !w->gpu->surface || !width || !height) return false;
-    if (width > w->gpu->max_texture_2d || height > w->gpu->max_texture_2d) {
-        fputs("sgl.host: requested surface exceeds device maxTextureDimension2D\n", stderr);
-        return false;
-    }
+    if (!w || !w->gpu || !width || !height) return false;
     w->width = width;
     w->height = height;
     w->scale = scale > 0.0f ? scale : 1.0f;
-    WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
-    config.device = w->gpu->device;
-    config.format = w->wgpu_format;
-    config.width = width;
-    config.height = height;
-    config.presentMode = WGPUPresentMode_Fifo;
-    config.alphaMode = WGPUCompositeAlphaMode_Opaque;
-    wgpuSurfaceConfigure(w->gpu->surface, &config);
-    w->configured = !atomic_load(&w->gpu->failed);
+    w->configured = sgl_host_surface_configure(w->gpu, width, height, w->format_code) != 0;
     return w->configured;
 }
 
@@ -291,8 +274,7 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
         w->window = window;
         w->view = view;
         w->format_code = (flags & FLAG_SRGB_SURFACE) ? 4u : 3u;
-        w->wgpu_format = (flags & FLAG_SRGB_SURFACE) ? WGPUTextureFormat_BGRA8UnormSrgb : WGPUTextureFormat_BGRA8Unorm;
-        w->gpu = sgl_host_gpu_open_internal((__bridge void *)view.layer);
+        w->gpu = sgl_host_gpu_open_metal_layer((__bridge void *)view.layer);
         if (!w->gpu) {
             view->owner = NULL;
             window.delegate = nil;
@@ -311,26 +293,22 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
         uint32_t bh = (uint32_t)MAX(1.0, bsize.height);
         float scale = (float)MAX(1.0, window.backingScaleFactor);
         if (!configure_surface(w, bw, bh, scale)) {
-            sgl_host_window_close(SGL_HOST_HANDLE(w));
+            sgl_host_window_close((uint64_t)(uintptr_t)w);
             return 0;
         }
         w->focused = window.isKeyWindow;
         w->occluded = false;
-        return SGL_HOST_HANDLE(w);
+        return (uint64_t)(uintptr_t)w;
     }
 }
 
 void sgl_host_window_close(uint64_t handle) {
-    SglWindowHost *w = (SglWindowHost *)handle;
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     if (!w) return;
     @autoreleasepool {
-        if (w->frame_encoder) { wgpuCommandEncoderRelease(w->frame_encoder); w->frame_encoder = NULL; }
-        if (w->frame_view) { wgpuTextureViewRelease(w->frame_view); w->frame_view = NULL; }
-        if (w->frame_texture) { wgpuTextureRelease(w->frame_texture); w->frame_texture = NULL; }
         if (w->gpu) {
-            if (w->configured && w->gpu->surface) wgpuSurfaceUnconfigure(w->gpu->surface);
-            sgl_host_gpu_close_internal(w->gpu);
-            w->gpu = NULL;
+            sgl_host_gpu_close(w->gpu);
+            w->gpu = 0;
         }
         if (w->view) w->view->owner = NULL;
         if (w->window) {
@@ -344,8 +322,8 @@ void sgl_host_window_close(uint64_t handle) {
 }
 
 uint64_t sgl_host_window_gpu(uint64_t handle) {
-    SglWindowHost *w = (SglWindowHost *)handle;
-    return w ? SGL_HOST_HANDLE(w->gpu) : 0;
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
+    return w ? w->gpu : 0;
 }
 
 uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_events, double wait_secs) {
@@ -371,10 +349,9 @@ uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_eve
 }
 
 int32_t sgl_host_window_begin_frame(uint64_t handle, SglHostFrame *out) {
-    SglWindowHost *w = (SglWindowHost *)handle;
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     if (!w || !w->gpu || !w->view || !out) return -1;
-    if (w->frame_texture || w->frame_encoder || w->frame_view) return -1;
-    if (atomic_load(&w->gpu->failed)) return -1;
+    if (sgl_host_gpu_error(w->gpu)) return -1;
     if (w->occluded) return 0;
 
     @autoreleasepool {
@@ -387,41 +364,22 @@ int32_t sgl_host_window_begin_frame(uint64_t handle, SglHostFrame *out) {
             if (!configure_surface(w, bw, bh, scale)) return -1;
         }
 
-        WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
-        wgpuSurfaceGetCurrentTexture(w->gpu->surface, &st);
-        if ((uint32_t)st.status == WGPUSurfaceGetCurrentTextureStatus_Occluded) return 0;
-        switch (st.status) {
-            case WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal:
-            case WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal:
-                break;
-            case WGPUSurfaceGetCurrentTextureStatus_Timeout:
-                return 0;
-            case WGPUSurfaceGetCurrentTextureStatus_Outdated:
-                w->configured = false;
-                return 0;
-            case WGPUSurfaceGetCurrentTextureStatus_Lost:
-                wgpuSurfaceRelease(w->gpu->surface);
-                w->gpu->surface = sgl_host_create_metal_surface(w->gpu->instance, (__bridge void *)w->view.layer);
-                w->configured = false;
-                return w->gpu->surface ? 0 : -1;
-            default:
-                fprintf(stderr, "sgl.host: unexpected drawable status %d\n", st.status);
-                return -1;
+        uint64_t encoder = 0, view = 0;
+        int32_t st = sgl_host_surface_begin_frame(w->gpu, &encoder, &view);
+        if (st == 0) return 0;
+        if (st == 2) {
+            w->configured = false;
+            return 0;
         }
-        WGPUTextureView view = wgpuTextureCreateView(st.texture, NULL);
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(w->gpu->device, NULL);
-        if (!view || !enc || atomic_load(&w->gpu->failed)) {
-            if (enc) wgpuCommandEncoderRelease(enc);
-            if (view) wgpuTextureViewRelease(view);
-            wgpuTextureRelease(st.texture);
-            return -1;
+        if (st == 3) {
+            w->configured = false;
+            return sgl_host_surface_recreate_metal(w->gpu, (__bridge void *)w->view.layer) ? 0 : -1;
         }
-        w->frame_texture = st.texture;
-        w->frame_view = view;
-        w->frame_encoder = enc;
+        if (st < 0) return -1;
+
         *out = (SglHostFrame){
-            .encoder = SGL_HOST_HANDLE(enc),
-            .target_view = SGL_HOST_HANDLE(view),
+            .encoder = encoder,
+            .target_view = view,
             .width = w->width,
             .height = w->height,
             .scale = w->scale,
@@ -432,29 +390,11 @@ int32_t sgl_host_window_begin_frame(uint64_t handle, SglHostFrame *out) {
 }
 
 void sgl_host_window_end_frame(uint64_t handle, int32_t submit, SglHostFrameResult *out) {
-    SglWindowHost *w = (SglWindowHost *)handle;
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     SglHostFrameResult res = {0};
-    if (!w || !w->gpu) {
-        if (out) *out = res;
-        return;
+    if (w && w->gpu) {
+        sgl_host_surface_end_frame(w->gpu, submit, &res.submitted, &res.presented, &res.ok);
     }
-    bool submitted = false;
-    if (w->frame_encoder) {
-        uint64_t enc = SGL_HOST_HANDLE(w->frame_encoder);
-        w->frame_encoder = NULL;
-        if (submit) submitted = sgl_host_encoder_submit(SGL_HOST_HANDLE(w->gpu), enc) != 0;
-        else sgl_host_encoder_drop(enc);
-    }
-    bool presented = false;
-    bool gpu_ok = !atomic_load(&w->gpu->failed);
-    if (submitted && gpu_ok && w->gpu->surface) {
-        presented = wgpuSurfacePresent(w->gpu->surface) == WGPUStatus_Success;
-    }
-    if (w->frame_view) { wgpuTextureViewRelease(w->frame_view); w->frame_view = NULL; }
-    if (w->frame_texture) { wgpuTextureRelease(w->frame_texture); w->frame_texture = NULL; }
-    res.submitted = submitted ? 1u : 0u;
-    res.presented = presented ? 1u : 0u;
-    res.ok = (gpu_ok && (!submit || (submitted && presented))) ? 1u : 0u;
     if (out) *out = res;
 }
 

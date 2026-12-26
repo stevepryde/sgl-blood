@@ -1,12 +1,19 @@
 # sgl.host
 
-Pull-based native GPU (`wgpu-native`) and window host for Blood games on macOS
-(Metal + AppKit).
+Pull-based native GPU (`tools/wgpu`, `wgpu 30`) and window host for Blood games
+on macOS (Metal + AppKit).
 
 `sgl.host` lets **Blood's `pub fn main()` own the application loop directly**,
 avoiding per-game Objective-C/C host boilerplate, `--emit staticlib`,
 `std.hot.box_*` handles, and Blood 0.0.22's static-archive framework workaround
 for `sgl.audio` and `sgl.input`.
+
+> **Switch-back note (`wgpu-native`):** `sgl.host` links [`tools/wgpu`](../../tools/wgpu/README.md)
+> (`libsgl_wgpu.a`, built on Rust `wgpu 30`) because `wgpu-native` v29.0.1.1 does
+> not expose BLAS/TLAS acceleration-structure C symbols, `ExperimentalFeatures`,
+> or MetalFX HAL interop. The `sgl.gpu.Driver` C ABI (`pkg/gpu/driver.h`) is
+> backend-agnostic so `sgl-blood` can switch back to `wgpu-native` whenever full
+> ray-query / bindless / subgroup support lands upstream.
 
 ## Quickstart (Pure Blood `main`)
 
@@ -66,9 +73,9 @@ and compile directly with `blood build` using [`scripts/sgl-cc`](../../scripts/s
 BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build my_game.main --release -o out/my_game
 ```
 
-`scripts/sgl-cc` compiles and caches `libsgl_gpu_native.a` from your lockfile's
-pinned `sgl.gpu` revision (or the local `sgl-blood` workspace), builds
-`libsgl_wgsl.a`, and passes `wgpu-native` include/library paths to Clang.
+`scripts/sgl-cc` builds and caches `libsgl_wgpu.a` from [`tools/wgpu`](../../tools/wgpu/)
+(which bundles `wgpu 30`, `sgl-wgsl` shader validation, and MetalFX interop
+into one static archive with no external `wgpu-native` download required).
 Because `blood build` produces a normal executable (not `--emit staticlib`),
 `sgl.audio` and `sgl.input` link their macOS frameworks natively with no
 manifest staging hacks.

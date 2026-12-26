@@ -127,7 +127,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 
 - **Linux & Windows native gamepads:** tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4) (currently macOS + browser).
 - **Linux & Windows native audio output:** tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5) (currently macOS + browser + headless/offline).
-- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.22` lacks descriptor-relative `openat` in `std.sys.Fs`; tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
+- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.22` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
 - **Hardware ray queries / BLAS+TLAS:** tracked in [#7](https://github.com/stevepryde/sgl-blood/issues/7). `sgl.r3d` currently uses the portable WGSL two-level BVH walker on both native and WebGPU.
 
 ---

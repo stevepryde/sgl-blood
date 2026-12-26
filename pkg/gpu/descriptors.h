@@ -15,7 +15,7 @@ static inline int valid_layout(const uint32_t *w, size_t n) {
     if ((!w && n) || n % 4 || n > MAX_LAYOUT_ENTRIES * 4) return 0;
     for (size_t i = 0; i < n; i += 4) {
         uint32_t k = w[i+2], f = w[i+3];
-        if (!w[i+1] || w[i+1] > 7 || !k || k > 29) return 0;
+        if (!w[i+1] || w[i+1] > 7 || !k || k > 30) return 0;
         if (storage_kind(k) ? (!f || f > 21 || f == 2 || f == 4 || f == 6) : f != 0) return 0;
         for (size_t j = 0; j < i; j += 4) if (w[i] == w[j]) return 0;
     }
@@ -24,7 +24,7 @@ static inline int valid_layout(const uint32_t *w, size_t n) {
 static inline int valid_group(const uint64_t *w, size_t n) {
     if ((!w && n) || n % 5 || n > MAX_LAYOUT_ENTRIES * 5) return 0;
     for (size_t i = 0; i < n; i += 5) {
-        if (w[i] > UINT32_MAX || !w[i+1] || w[i+1] > 3 || !w[i+2] ||
+        if (w[i] > UINT32_MAX || !w[i+1] || w[i+1] > 4 || !w[i+2] ||
             (w[i+1] != 1 && (w[i+3] || w[i+4])) || w[i+3] > UINT64_MAX - w[i+4]) return 0;
         for (size_t j = 0; j < i; j += 5) if (w[i] == w[j]) return 0;
     }

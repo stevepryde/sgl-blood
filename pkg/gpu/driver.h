@@ -123,3 +123,21 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
 uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len, const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len, const uint8_t *overrides, size_t overrides_len, const uint32_t *attribs, size_t attribs_len);
 uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t views_len, const uint64_t *resolves, size_t resolves_len, const uint32_t *ops, size_t ops_len, const float *clears, size_t clears_len, uint64_t depth_view, const uint32_t *depth_ops, size_t depth_ops_len, float depth_clear, uint32_t stencil_clear, uint64_t query, uint32_t start, uint32_t end);
 uint32_t sgl_r3d_validate(uint32_t kind, uint32_t tier, const uint8_t *prefix, size_t prefix_len, const uint8_t *source, size_t source_len, const uint8_t *programs, size_t programs_len, const uint8_t *inputs, size_t inputs_len, uint8_t *out, size_t out_len);
+// Extended hardware capabilities (limits 17..29): ray_maps slots, hw_rt,
+// max_blas_prims, max_blas_geoms, max_tlas_insts, max_accel_per_stage,
+// candidate_form, subgroups, multi_draw_indirect, max_immediate_size,
+// metalfx_supported, rg11b10ufloat_renderable, pipeline_cache.
+// Layout kind 30 = acceleration_structure; group kind 4 = TLAS.
+// Release kinds: 12 = BLAS, 13 = TLAS, 14 = MetalFX scaler.
+uint64_t sgl_layout_ray_maps(uint64_t device, uint32_t slots);
+uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const uint64_t *views, size_t views_len, const uint64_t *samplers, size_t samplers_len);
+uint64_t sgl_blas_create(uint64_t device, const uint32_t *geometries, size_t geom_words, uint32_t flags);
+void sgl_blas_prepare_compact(uint64_t blas);
+uint32_t sgl_blas_compact_status(uint64_t blas);
+uint64_t sgl_blas_compact(uint64_t queue, uint64_t blas);
+uint64_t sgl_tlas_create(uint64_t device, uint32_t max_instances, uint32_t flags);
+void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas_count, const uint32_t *blas_geom_counts, size_t blas_geom_counts_len, const uint64_t *blas_geom_words, size_t blas_geom_words_len, uint64_t tlas, const uint64_t *tlas_blas, size_t tlas_count, const uint32_t *tlas_meta, size_t tlas_meta_len, const float *tlas_transforms, size_t tlas_transforms_len);
+void sgl_multi_draw_indexed_indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t count);
+void sgl_multi_draw_indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t count);
+uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, uint32_t color_fmt, uint32_t depth_fmt, uint32_t motion_fmt, uint32_t out_fmt);
+uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_tex, uint64_t depth_tex, uint64_t motion_tex, uint64_t out_tex, float jitter_x, float jitter_y, float motion_scale_x, float motion_scale_y, uint32_t reset);

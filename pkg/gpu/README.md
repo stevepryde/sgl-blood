@@ -15,9 +15,13 @@ descriptor encodings are documented in [driver.h](driver.h). For custom
 adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 16-byte rows, each containing four little-endian f32 values.
 
-- Native hosts link [native.c](native.c), wgpu-native and the [validator](../../tools/wgsl/).
-  Cast borrowed object pointers through uintptr_t. The [example](../../examples/velox/native.c)
-  owns adapter setup, command submission, error handling and readback.
+- Native hosts link [`tools/wgpu`](../../tools/wgpu/README.md) (`libsgl_wgpu.a`,
+  wrapping Rust `wgpu 30` and re-exporting `sgl_validate`/`sgl_r3d_validate`
+  from [`tools/wgsl`](../../tools/wgsl/)), or the legacy C bridge [native.c](native.c)
+  + `wgpu-native` for basic examples (`scripts/build`). `tools/wgpu` unlocks
+  hardware ray tracing (BLAS/TLAS), bindless ray-map arrays, compute subgroups,
+  pipeline caching, and MetalFX temporal upscaling while preserving a clean
+  switch-back path to `wgpu-native` once upstream C bindings catch up.
 - Browser hosts create one [webGPU](web.mjs) bridge per Wasm instance.
   Pass its env imports when instantiating Blood. Velox also needs the shader validator.
   Call hold(object) to get a BigInt handle and release(id) after its last use.
