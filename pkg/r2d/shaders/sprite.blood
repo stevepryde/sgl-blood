@@ -1,308 +1,660 @@
+// Generated from slang/sprite.slang by scripts/compile-slang-r2d.sh.
 namespace sgl.r2d
 
-priv const WGSL_SPRITE: str = r#"// Instanced sprite shader (AR-6, R-6).
-//
-// A static unit quad (0,0)..(1,1) is expanded per-instance into a world-space
-// textured quad by a 2x3 affine. The fragment stage samples the bound page
-// (nearest or linear, `SpritePass::set_filter`) and applies the modulate
-// color (straight alpha) to it, for the pipeline's (src = One,
-// dst = OneMinusSrcAlpha) premultiplied blend.
-//
-// Pages hold **premultiplied** texels (`SpritePass` premultiplies the
-// game's straight-alpha pixels on upload), so linear filtering averages
-// coverage-weighted colors and a transparent texel never darkens its
-// neighbour's edge. Under `LightingSpace::Linear` pages are
-// `Rgba8UnormSrgb`: the hardware decodes each texel to linear before
-// filtering, and the stored bytes are the linear premultiplied color
-// re-encoded, so a sample is linear premultiplied.
-//
-// Two fragment entry points share the vertex stage:
-// - fs_main: single-target (the screen/UI channel — bypasses lighting). It
-//   works in gamma (D-11): a linear page's texel is re-encoded first
-//   (`PAGE_LINEAR`), and onto an sRGB target its result is decoded for the
-//   store to encode again (`TARGET_SRGB`).
-// - fs_scene: the world channel's MRT scene pass (R-6/PR-4). Besides the
-//   albedo it writes:
-//   * a screen-space **normal** target: the sprite's normal map decoded
-//     (+R along its image's right, +G up its image) and turned onto the
-//     screen (y-down) along the instance's `normal_axes`, which follow its
-//     rotation, flips and any negative scale, re-encoded to [0,1] and
-//     premultiplied by alpha — so translucent sprites lerp their normal over
-//     what's below. Sprites without a normal map write the flat +Z
-//     encoding.
-//   * a **mask** target: rgb = the sprite's light-mask layers (1/2/4) and
-//     a = the "has normal map" weight, both premultiplied by alpha — giving
-//     the light pass fractional per-pixel layer coverage and normal weight.
-//   The texel arrives in the pipeline's space (gamma, or linear from an
-//   sRGB page) and so does the modulate.
-//
-// Flips are folded on the CPU into the per-instance UV rect (uv_min/uv_max
-// may arrive swapped per axis) and the normal axes, so there is no flip
-// attribute here.
-//
-// Every page sample goes through `page_uv`: the interpolated UV clamped to
-// half a texel inside the instance's UV rect. Interior fragments sample
-// exactly where they would unclamped (a 1:1 sprite stays texel-exact), while
-// an edge fragment under linear sampling can never blend in the
-// neighbouring atlas entry or padding. Under nearest sampling the clamp
-// never changes which texel is read. A rect narrower than a texel on an
-// axis samples its midpoint there, kept on the centers of the texels it
-// touches.
-//
-// Shapes: an instance with shape.x > 0 is a signed-distance rounded rect
-// instead of a textured quad (`shape_rgba`). Its UV rect carries the quad's
-// local pixel extent (-e..e, centered), so `uv` interpolates to the local
-// point; shape = (half width, half height, corner radius, border width) in
-// those pixels. The edge coverage ramp is one target pixel wide (screen
-// derivatives of the distance), the fill is `color`, the inner border band
-// `border_color`, both premultiplied like the textured path. Every entry
-// point samples and takes derivatives unconditionally (uniform control
-// flow) and only then selects, so textured instances are unchanged. On the
-// world channel a shape writes the flat normal and its light mask.
-//
-// Two more modes ride on shape.x for textured instances (sprite.rs
-// `MODE_UNDERLAY`, `MODE_SOLID`):
-// - shape.x = -1: the sprite is composited over an **underlay**, the alpha
-//   of the page `shape.yz` (page UV) away from each sample, tinted
-//   `border_color`. One quad then draws what two stacked sprites would: a
-//   glyph over its baked outline. The underlay writes the flat normal.
-// - shape.x = -2: the page texel is replaced by opaque white, so the
-//   instance is its color alone and may be drawn with any page bound.
-
-struct Camera {
-    view_proj: mat4x4<f32>,
+priv const WGSL_SPRITE: str = r#"struct _MatrixStorage_float4x4_ColMajorstd140_0
+{
+    @align(16) data_0 : array<vec4<f32>, i32(4)>,
 };
 
-@group(0) @binding(0) var<uniform> camera: Camera;
-
-// Whether the page view decodes sRGB (`LightingSpace::Linear` pages), so a
-// texel arrives linear premultiplied instead of gamma premultiplied.
-override PAGE_LINEAR: bool = false;
-// Whether fs_main's target encodes sRGB on store (an `*Srgb` format), so it
-// writes linear premultiplied values for the store to encode.
-override TARGET_SRGB: bool = false;
-
-@group(1) @binding(0) var page_tex: texture_2d<f32>;
-@group(1) @binding(1) var page_samp: sampler;
-// The page's companion normal map (same placement as the diffuse page; a
-// 1×1 dummy when the page has no normals — only sampled with misc.w = 0).
-@group(1) @binding(2) var page_normal_tex: texture_2d<f32>;
-
-struct VertexInput {
-    // Static unit-quad corner, in [0,1]^2.
-    @location(0) corner: vec2<f32>,
+struct Camera_std140_0
+{
+    @align(16) view_proj_0 : _MatrixStorage_float4x4_ColMajorstd140_0,
 };
 
-struct InstanceInput {
-    // Affine columns (rotation * size) + translation, in the channel's camera
-    // coordinates (pixels; or the world camera's units on the world channel).
-    @location(1) model_x: vec2<f32>,
-    @location(2) model_y: vec2<f32>,
-    @location(3) translation: vec2<f32>,
-    // UV sub-rect in normalized page coords (either end may be the smaller
-    // one when the sprite is flipped).
-    @location(4) uv_min: vec2<f32>,
-    @location(5) uv_max: vec2<f32>,
-    // RGBA modulate (straight alpha), in the pipeline's color space.
-    @location(6) color: vec4<f32>,
-    // rgb = light-mask layer bits (1/2/4), w = has-normal-map flag (R-6).
-    @location(7) misc: vec4<f32>,
-    // x > 0: a shape's half size, radius, border. x = 0: a sprite. x = -1:
-    // a sprite over an underlay yz away in page UV. x = -2: a flat quad.
-    @location(8) shape: vec4<f32>,
-    // Shape border or underlay RGBA (straight alpha).
-    @location(9) border_color: vec4<f32>,
-    // Where the normal map's +X (xy) and +Y (zw) point on the screen,
-    // y-down: unit vectors (sprite.rs `normal_axes`).
-    @location(10) normal_axes: vec4<f32>,
+@binding(0) @group(0) var<uniform> camera : Camera_std140_0;
+@binding(0) @group(1) var page_tex : texture_2d<f32>;
+
+@binding(1) @group(1) var page_samp : sampler;
+
+@binding(2) @group(1) var page_normal_tex : texture_2d<f32>;
+
+struct Varyings_0
+{
+    @builtin(position) position_0 : vec4<f32>,
+    @location(0) uv_0 : vec2<f32>,
+    @location(1) color_0 : vec4<f32>,
+    @location(2) misc_0 : vec4<f32>,
+    @interpolate(flat) @location(3) shape_0 : vec4<f32>,
+    @interpolate(flat) @location(4) border_color_0 : vec4<f32>,
+    @interpolate(flat) @location(5) uv_rect_0 : vec4<f32>,
+    @interpolate(flat) @location(6) normal_axes_0 : vec4<f32>,
 };
 
-struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) misc: vec4<f32>,
-    @location(3) @interpolate(flat) shape: vec4<f32>,
-    @location(4) @interpolate(flat) border_color: vec4<f32>,
-    // The instance's UV rect (uv_min, uv_max), for `page_uv`.
-    @location(5) @interpolate(flat) uv_rect: vec4<f32>,
-    @location(6) @interpolate(flat) normal_axes: vec4<f32>,
+struct vertexInput_0
+{
+    @location(0) corner_0 : vec2<f32>,
+    @location(1) model_x_0 : vec2<f32>,
+    @location(2) model_y_0 : vec2<f32>,
+    @location(3) translation_0 : vec2<f32>,
+    @location(4) uv_min_0 : vec2<f32>,
+    @location(5) uv_max_0 : vec2<f32>,
+    @location(6) color_1 : vec4<f32>,
+    @location(7) misc_1 : vec4<f32>,
+    @location(8) shape_1 : vec4<f32>,
+    @location(9) border_color_1 : vec4<f32>,
+    @location(10) normal_axes_1 : vec4<f32>,
 };
 
 @vertex
-fn vs_main(vert: VertexInput, inst: InstanceInput) -> VertexOutput {
-    let local = vert.corner;
-    let world = vec2<f32>(
-        inst.model_x.x * local.x + inst.model_y.x * local.y + inst.translation.x,
-        inst.model_x.y * local.x + inst.model_y.y * local.y + inst.translation.y,
-    );
-
-    var out: VertexOutput;
-    out.clip_pos = camera.view_proj * vec4<f32>(world, 0.0, 1.0);
-    out.uv = mix(inst.uv_min, inst.uv_max, local);
-    out.color = inst.color;
-    out.misc = inst.misc;
-    out.shape = inst.shape;
-    out.border_color = inst.border_color;
-    out.uv_rect = vec4<f32>(inst.uv_min, inst.uv_max);
-    out.normal_axes = inst.normal_axes;
-    return out;
+fn vs_main( _S1 : vertexInput_0) -> Varyings_0
+{
+    var result_0 : Varyings_0;
+    result_0.position_0 = (((vec4<f32>(_S1.model_x_0 * vec2<f32>(_S1.corner_0.x) + _S1.model_y_0 * vec2<f32>(_S1.corner_0.y) + _S1.translation_0, 0.0f, 1.0f)) * (mat4x4<f32>(camera.view_proj_0.data_0[i32(0)][i32(0)], camera.view_proj_0.data_0[i32(1)][i32(0)], camera.view_proj_0.data_0[i32(2)][i32(0)], camera.view_proj_0.data_0[i32(3)][i32(0)], camera.view_proj_0.data_0[i32(0)][i32(1)], camera.view_proj_0.data_0[i32(1)][i32(1)], camera.view_proj_0.data_0[i32(2)][i32(1)], camera.view_proj_0.data_0[i32(3)][i32(1)], camera.view_proj_0.data_0[i32(0)][i32(2)], camera.view_proj_0.data_0[i32(1)][i32(2)], camera.view_proj_0.data_0[i32(2)][i32(2)], camera.view_proj_0.data_0[i32(3)][i32(2)], camera.view_proj_0.data_0[i32(0)][i32(3)], camera.view_proj_0.data_0[i32(1)][i32(3)], camera.view_proj_0.data_0[i32(2)][i32(3)], camera.view_proj_0.data_0[i32(3)][i32(3)]))));
+    result_0.uv_0 = mix(_S1.uv_min_0, _S1.uv_max_0, _S1.corner_0);
+    result_0.color_0 = _S1.color_1;
+    result_0.misc_0 = _S1.misc_1;
+    result_0.shape_0 = _S1.shape_1;
+    result_0.border_color_0 = _S1.border_color_1;
+    result_0.uv_rect_0 = vec4<f32>(_S1.uv_min_0, _S1.uv_max_0);
+    result_0.normal_axes_0 = _S1.normal_axes_1;
+    return result_0;
 }
 
-// The page UV to sample: `in.uv` kept half a texel inside the instance's UV
-// rect (whose ends may be swapped by flips). Where the rect is narrower than
-// a texel that range is empty, so the rect's midpoint is used, kept on the
-// centers of the texels the rect touches: a sample never reaches a texel
-// outside the rect.
-fn page_uv(in: VertexOutput) -> vec2<f32> {
-    let dims = vec2<f32>(textureDimensions(page_tex));
-    let half = 0.5 / dims;
-    let lo = min(in.uv_rect.xy, in.uv_rect.zw);
-    let hi = max(in.uv_rect.xy, in.uv_rect.zw);
-    let mid = clamp(
-        (lo + hi) * 0.5,
-        (floor(lo * dims) + 0.5) / dims,
-        (ceil(hi * dims) - 0.5) / dims,
-    );
-    let narrow = lo + half > hi - half;
-    return clamp(in.uv, select(lo + half, mid, narrow), select(hi - half, mid, narrow));
+fn page_uv_0( v_0 : Varyings_0) -> vec2<f32>
+{
+    var width_0 : u32;
+    var height_0 : u32;
+    {var dim = textureDimensions((page_tex));((width_0)) = dim.x;((height_0)) = dim.y;};
+    var dims_0 : vec2<f32> = vec2<f32>(f32(width_0), f32(height_0));
+    var _S2 : vec2<f32> = vec2<f32>(0.5f);
+    var inset_0 : vec2<f32> = _S2 / dims_0;
+    var _S3 : vec2<f32> = v_0.uv_rect_0.xy;
+    var _S4 : vec2<f32> = v_0.uv_rect_0.zw;
+    var _S5 : vec2<f32> = min(_S3, _S4);
+    var _S6 : vec2<f32> = max(_S3, _S4);
+    var mid_0 : vec2<f32> = clamp((_S5 + _S6) * _S2, (floor(_S5 * dims_0) + _S2) / dims_0, (ceil(_S6 * dims_0) - _S2) / dims_0);
+    var _S7 : vec2<f32> = _S5 + inset_0;
+    var _S8 : vec2<f32> = _S6 - inset_0;
+    var narrow_0 : vec2<bool> = (_S7 > _S8);
+    return clamp(v_0.uv_0, select(_S7, mid_0, narrow_0), select(_S8, mid_0, narrow_0));
 }
 
-// Premultiplied color of a shape instance at its local point `in.uv`.
-// Called in uniform control flow (it takes derivatives) for every instance;
-// the result is only used when `in.shape.x > 0`.
-fn shape_rgba(in: VertexOutput) -> vec4<f32> {
-    let half = in.shape.xy;
-    let r = clamp(in.shape.z, 0.0, min(half.x, half.y));
-    let q = abs(in.uv) - half + vec2<f32>(r);
-    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    // Local pixels per target pixel along the distance gradient.
-    let aa = max(length(vec2<f32>(dpdx(d), dpdy(d))), 1e-6);
-    let outer = clamp(0.5 - d / aa, 0.0, 1.0);
-    let b = in.shape.w;
-    let inner = select(1.0, clamp(0.5 - (d + b) / aa, 0.0, 1.0), b > 0.0);
-    let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
-    let edge = vec4<f32>(in.border_color.rgb * in.border_color.a, in.border_color.a);
-    return mix(edge, fill, inner) * outer;
-}
-
-// The page texel of a textured instance: opaque white for a flat quad
-// (shape.x = -2), which then never depends on the bound page.
-fn sprite_texel(in: VertexOutput, sampled: vec4<f32>) -> vec4<f32> {
-    return select(sampled, vec4<f32>(1.0), in.shape.x == -2.0);
-}
-
-// The premultiplied underlay of an instance with shape.x = -1 at page UV
-// `uv`: its color through the alpha of the texel shape.yz away. Zero for
-// every other instance. The sample names its level, so it may sit in a
-// branch and costs other instances nothing.
-fn underlay_rgba(in: VertexOutput, uv: vec2<f32>) -> vec4<f32> {
-    if in.shape.x != -1.0 {
-        return vec4<f32>(0.0);
+fn sprite_texel_0( v_1 : Varyings_0,  uv_1 : vec2<f32>) -> vec4<f32>
+{
+    var texel_0 : vec4<f32> = (textureSample((page_tex), (page_samp), (uv_1)));
+    var _S9 : vec4<f32>;
+    if((v_1.shape_0.x) == -2.0f)
+    {
+        _S9 = vec4<f32>(1.0f);
     }
-    let a = textureSampleLevel(page_tex, page_samp, uv + in.shape.yz, 0.0).a
-        * in.border_color.a;
-    return vec4<f32>(in.border_color.rgb * a, a);
-}
-
-// IEC 61966-2-1 decode and encode (the functions the letterbox blit and
-// composite use).
-fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
-    let lo = c / 12.92;
-    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-    return select(hi, lo, c <= vec3<f32>(0.04045));
-}
-
-fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
-    return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
-// A premultiplied color's straight rgb, clamped to [0, 1]; zero where it is
-// fully transparent.
-fn unpremultiply(c: vec4<f32>) -> vec3<f32> {
-    let straight = clamp(c.rgb / max(c.a, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(vec3<f32>(0.0), straight, c.a > 0.0);
-}
-
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = page_uv(in);
-    var texel = sprite_texel(in, textureSample(page_tex, page_samp, uv));
-    let shape = shape_rgba(in);
-    if PAGE_LINEAR {
-        texel = vec4<f32>(linear_to_srgb3(unpremultiply(texel)) * texel.a, texel.a);
+    else
+    {
+        _S9 = texel_0;
     }
-    // The straight-alpha modulate over the premultiplied texel, over the
-    // underlay where the instance has one.
-    var sprite = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, texel.a * in.color.a);
-    sprite += (1.0 - sprite.a) * underlay_rgba(in, uv);
-    var out = select(sprite, shape, in.shape.x > 0.0);
-    if TARGET_SRGB {
-        out = vec4<f32>(srgb_to_linear3(unpremultiply(out)) * out.a, out.a);
-    }
-    return out;
+    return _S9;
 }
 
-// --- World-channel MRT scene pass (R-6) --------------------------------------
+fn premultiply_0( c_0 : vec4<f32>) -> vec4<f32>
+{
+    var _S10 : f32 = c_0.w;
+    return vec4<f32>(c_0.xyz * vec3<f32>(_S10), _S10);
+}
 
-struct SceneOutput {
-    @location(0) albedo: vec4<f32>,
-    @location(1) normal: vec4<f32>,
-    @location(2) mask: vec4<f32>,
+fn shape_rgba_0( v_2 : Varyings_0) -> vec4<f32>
+{
+    var extent_0 : vec2<f32> = v_2.shape_0.xy;
+    var radius_0 : f32 = clamp(v_2.shape_0.z, 0.0f, min(extent_0.x, extent_0.y));
+    var q_0 : vec2<f32> = abs(v_2.uv_0) - extent_0 + vec2<f32>(radius_0);
+    var d_0 : f32 = length(max(q_0, vec2<f32>(0.0f))) + min(max(q_0.x, q_0.y), 0.0f) - radius_0;
+    var _S11 : f32 = max(length(vec2<f32>(dpdx(d_0), dpdy(d_0))), 9.99999997475242708e-07f);
+    var outer_0 : f32 = saturate(0.5f - d_0 / _S11);
+    var border_0 : f32 = v_2.shape_0.w;
+    var inner_0 : f32;
+    if((border_0 > 0.0f))
+    {
+        inner_0 = saturate(0.5f - (d_0 + border_0) / _S11);
+    }
+    else
+    {
+        inner_0 = 1.0f;
+    }
+    return mix(premultiply_0(v_2.border_color_0), premultiply_0(v_2.color_0), vec4<f32>(inner_0)) * vec4<f32>(outer_0);
+}
+
+override PAGE_LINEAR : bool = false;
+
+fn straight_rgb_0( c_1 : vec4<f32>) -> vec3<f32>
+{
+    var _S12 : f32 = c_1.w;
+    var _S13 : vec3<f32>;
+    if((_S12 > 0.0f))
+    {
+        _S13 = saturate(c_1.xyz / vec3<f32>(max(_S12, 9.99999997475242708e-07f)));
+    }
+    else
+    {
+        _S13 = vec3<f32>(0.0f);
+    }
+    return _S13;
+}
+
+fn linear_to_srgb_0( c_2 : vec3<f32>) -> vec3<f32>
+{
+    return select(vec3<f32>(1.0549999475479126f) * pow(c_2, vec3<f32>(0.4166666567325592f)) - vec3<f32>(0.054999999701976776f), c_2 * vec3<f32>(12.920000076293945f), (c_2 <= vec3<f32>(0.0031308000907301903f)));
+}
+
+fn modulate_0( texel_1 : vec4<f32>,  color_2 : vec4<f32>) -> vec4<f32>
+{
+    var _S14 : f32 = color_2.w;
+    return vec4<f32>(texel_1.xyz * color_2.xyz * vec3<f32>(_S14), texel_1.w * _S14);
+}
+
+fn underlay_0( v_3 : Varyings_0,  uv_2 : vec2<f32>) -> vec4<f32>
+{
+    if((v_3.shape_0.x) != -1.0f)
+    {
+        return vec4<f32>(0.0f);
+    }
+    var a_0 : f32 = (textureSampleLevel((page_tex), (page_samp), (uv_2 + v_3.shape_0.yz), (0.0f))).w * v_3.border_color_0.w;
+    return vec4<f32>(v_3.border_color_0.xyz * vec3<f32>(a_0), a_0);
+}
+
+override TARGET_SRGB : bool = false;
+
+fn srgb_to_linear_0( c_3 : vec3<f32>) -> vec3<f32>
+{
+    return select(pow((c_3 + vec3<f32>(0.054999999701976776f)) / vec3<f32>(1.0549999475479126f), vec3<f32>(2.4000000953674316f)), c_3 / vec3<f32>(12.920000076293945f), (c_3 <= vec3<f32>(0.040449999272823334f)));
+}
+
+struct pixelOutput_0
+{
+    @location(0) output_0 : vec4<f32>,
 };
 
-// The MRT outputs for a premultiplied page `texel` sampled at `uv` (already
-// in the pipeline's color space): premultiplied albedo, screen-space normal,
-// light mask.
-fn scene_output(in: VertexOutput, uv: vec2<f32>, texel: vec4<f32>) -> SceneOutput {
-    let a = texel.a * in.color.a;
-
-    var out: SceneOutput;
-    out.albedo = vec4<f32>(texel.rgb * in.color.rgb * in.color.a, a);
-
-    // Screen-space normal: decode the map, turn its X and Y onto the
-    // screen along the sprite's axes, re-encode; flat +Z where the instance
-    // has no normal map. Sampled unconditionally (uniform control flow),
-    // selected by the flag.
-    let nm = textureSample(page_normal_tex, page_samp, uv).rgb * 2.0 - vec3<f32>(1.0);
-    let turned = in.normal_axes.xy * nm.x + in.normal_axes.zw * nm.y;
-    let mapped = vec3<f32>(turned, nm.z) * 0.5 + vec3<f32>(0.5);
-    let enc = mix(vec3<f32>(0.5, 0.5, 1.0), mapped, in.misc.w);
-    out.normal = vec4<f32>(enc * a, a);
-
-    // Light-layer coverage + normal weight, premultiplied.
-    out.mask = vec4<f32>(in.misc.rgb, in.misc.w) * a;
-    return out;
-}
-
-// The MRT outputs for a shape: its premultiplied color as albedo, the flat
-// normal and its light-mask layers, both weighted by coverage.
-fn shape_scene_output(in: VertexOutput, rgba: vec4<f32>) -> SceneOutput {
-    let a = rgba.a;
-    var out: SceneOutput;
-    out.albedo = rgba;
-    out.normal = vec4<f32>(vec3<f32>(0.5, 0.5, 1.0) * a, a);
-    out.mask = vec4<f32>(in.misc.rgb * a, 0.0);
-    return out;
-}
+struct pixelInput_0
+{
+    @location(0) uv_3 : vec2<f32>,
+    @location(1) color_3 : vec4<f32>,
+    @location(2) misc_2 : vec4<f32>,
+    @interpolate(flat) @location(3) shape_2 : vec4<f32>,
+    @interpolate(flat) @location(4) border_color_2 : vec4<f32>,
+    @interpolate(flat) @location(5) uv_rect_1 : vec4<f32>,
+    @interpolate(flat) @location(6) normal_axes_2 : vec4<f32>,
+};
 
 @fragment
-fn fs_scene(in: VertexOutput) -> SceneOutput {
-    let uv = page_uv(in);
-    let texel = sprite_texel(in, textureSample(page_tex, page_samp, uv));
-    var out = scene_output(in, uv, texel);
-    let shape = shape_rgba(in);
-    if in.shape.x > 0.0 {
-        return shape_scene_output(in, shape);
+fn fs_main( _S15 : pixelInput_0, @builtin(position) position_1 : vec4<f32>) -> pixelOutput_0
+{
+    var _S16 : Varyings_0 = Varyings_0( position_1, _S15.uv_3, _S15.color_3, _S15.misc_2, _S15.shape_2, _S15.border_color_2, _S15.uv_rect_1, _S15.normal_axes_2 );
+    var uv_4 : vec2<f32> = page_uv_0(_S16);
+    var texel_2 : vec4<f32> = sprite_texel_0(_S16, uv_4);
+    var shape_3 : vec4<f32> = shape_rgba_0(_S16);
+    if(PAGE_LINEAR)
+    {
+        var _S17 : vec3<f32> = linear_to_srgb_0(straight_rgb_0(texel_2)) * vec3<f32>(texel_2.w);
+        texel_2.x = _S17.x;
+        texel_2.y = _S17.y;
+        texel_2.z = _S17.z;
     }
-    // The underlay shows through what the sprite leaves uncovered, with
-    // the flat normal and the instance's light layers.
-    let under = (1.0 - out.albedo.a) * underlay_rgba(in, uv);
-    out.albedo += under;
-    out.normal += vec4<f32>(vec3<f32>(0.5, 0.5, 1.0) * under.a, under.a);
-    out.mask += vec4<f32>(in.misc.rgb * under.a, 0.0);
-    return out;
+    var sprite_0 : vec4<f32> = modulate_0(texel_2, _S15.color_3);
+    var sprite_1 : vec4<f32> = sprite_0 + vec4<f32>((1.0f - sprite_0.w)) * underlay_0(_S16, uv_4);
+    var result_1 : vec4<f32>;
+    var _S18 : vec4<f32>;
+    if(((_S15.shape_2.x) > 0.0f))
+    {
+        _S18 = shape_3;
+    }
+    else
+    {
+        _S18 = sprite_1;
+    }
+    result_1 = _S18;
+    if(TARGET_SRGB)
+    {
+        var _S19 : vec3<f32> = srgb_to_linear_0(straight_rgb_0(result_1)) * vec3<f32>(result_1.w);
+        result_1.x = _S19.x;
+        result_1.y = _S19.y;
+        result_1.z = _S19.z;
+    }
+    var _S20 : pixelOutput_0 = pixelOutput_0( result_1 );
+    return _S20;
 }
+
+struct Scene_0
+{
+    @location(0) albedo_0 : vec4<f32>,
+    @location(1) normal_0 : vec4<f32>,
+    @location(2) mask_0 : vec4<f32>,
+};
+
+fn Scene_x24init_0( albedo_1 : vec4<f32>,  normal_1 : vec4<f32>,  mask_1 : vec4<f32>) -> Scene_0
+{
+    var _S21 : Scene_0;
+    _S21.albedo_0 = albedo_1;
+    _S21.normal_0 = normal_1;
+    _S21.mask_0 = mask_1;
+    return _S21;
+}
+
+fn flat_scene_0( rgba_0 : vec4<f32>,  layers_0 : vec3<f32>) -> Scene_0
+{
+    var _S22 : f32 = rgba_0.w;
+    return Scene_x24init_0(rgba_0, vec4<f32>(0.5f, 0.5f, 1.0f, 1.0f) * vec4<f32>(_S22), vec4<f32>(layers_0 * vec3<f32>(_S22), 0.0f));
+}
+
+struct pixelInput_1
+{
+    @location(0) uv_5 : vec2<f32>,
+    @location(1) color_4 : vec4<f32>,
+    @location(2) misc_3 : vec4<f32>,
+    @interpolate(flat) @location(3) shape_4 : vec4<f32>,
+    @interpolate(flat) @location(4) border_color_3 : vec4<f32>,
+    @interpolate(flat) @location(5) uv_rect_2 : vec4<f32>,
+    @interpolate(flat) @location(6) normal_axes_3 : vec4<f32>,
+};
+
+@fragment
+fn fs_scene( _S23 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) -> Scene_0
+{
+    var _S24 : Varyings_0 = Varyings_0( position_2, _S23.uv_5, _S23.color_4, _S23.misc_3, _S23.shape_4, _S23.border_color_3, _S23.uv_rect_2, _S23.normal_axes_3 );
+    var uv_6 : vec2<f32> = page_uv_0(_S24);
+    var albedo_2 : vec4<f32> = modulate_0(sprite_texel_0(_S24, uv_6), _S23.color_4);
+    var n_0 : vec3<f32> = (textureSample((page_normal_tex), (page_samp), (uv_6))).xyz * vec3<f32>(2.0f) - vec3<f32>(1.0f);
+    var shape_5 : vec4<f32> = shape_rgba_0(_S24);
+    if(((_S23.shape_4.x) > 0.0f))
+    {
+        return flat_scene_0(shape_5, _S23.misc_3.xyz);
+    }
+    var _S25 : vec3<f32> = vec3<f32>(0.5f);
+    var _S26 : f32 = albedo_2.w;
+    var below_0 : Scene_0 = flat_scene_0(vec4<f32>((1.0f - _S26)) * underlay_0(_S24, uv_6), _S23.misc_3.xyz);
+    return Scene_x24init_0(albedo_2 + below_0.albedo_0, vec4<f32>(mix(vec3<f32>(0.5f, 0.5f, 1.0f), vec3<f32>(_S23.normal_axes_3.xy * vec2<f32>(n_0.x) + _S23.normal_axes_3.zw * vec2<f32>(n_0.y), n_0.z) * _S25 + _S25, vec3<f32>(_S23.misc_3.w)) * vec3<f32>(_S26), _S26) + below_0.normal_0, _S23.misc_3 * vec4<f32>(_S26) + below_0.mask_0);
+}
+
+"#
+
+priv const MSL_SPRITE: str = r#"//sgl:msl
+#include <metal_stdlib>
+#include <metal_math>
+#include <metal_texture>
+using namespace metal;
+struct Varyings_0
+{
+    float4 position_0;
+    float2 uv_0;
+    float4 color_0;
+    float4 misc_0;
+    [[flat]] float4 shape_0;
+    [[flat]] float4 border_color_0;
+    [[flat]] float4 uv_rect_0;
+    [[flat]] float4 normal_axes_0;
+};
+
+struct _MatrixStorage_float4x4_ColMajornatural_0
+{
+    array<float4, int(4)> data_0;
+};
+
+struct Camera_natural_0
+{
+    _MatrixStorage_float4x4_ColMajornatural_0 view_proj_0;
+};
+
+struct KernelContext_0
+{
+    Camera_natural_0 constant* camera;
+    texture2d<float, access::sample> page_tex;
+    sampler page_samp;
+    texture2d<float, access::sample> page_normal_tex;
+};
+
+float2 page_uv_0(const Varyings_0 thread* v_0, KernelContext_0 thread* kernelContext_0)
+{
+    texture2d<float, access::sample> _S1 = kernelContext_0->page_tex;
+    thread uint width_0;
+    thread uint height_0;
+    (*((&width_0)) = (_S1).get_width(0)),(*((&height_0)) = (_S1).get_height(0));
+    float2 dims_0 = float2(float(width_0), float(height_0));
+    float2 _S2 = float2(0.5f) ;
+    float2 inset_0 = _S2 / dims_0;
+    float2 _S3 = v_0->uv_rect_0.xy;
+    float2 _S4 = v_0->uv_rect_0.zw;
+    float2 _S5 = min(_S3, _S4);
+    float2 _S6 = max(_S3, _S4);
+    float2 mid_0 = clamp((_S5 + _S6) * _S2, (floor(_S5 * dims_0) + _S2) / dims_0, (ceil(_S6 * dims_0) - _S2) / dims_0);
+    float2 _S7 = _S5 + inset_0;
+    float2 _S8 = _S6 - inset_0;
+    bool2 narrow_0 = _S7 > _S8;
+    return clamp(v_0->uv_0, select(_S7, mid_0, narrow_0), select(_S8, mid_0, narrow_0));
+}
+
+float4 sprite_texel_0(const Varyings_0 thread* v_1, float2 uv_1, KernelContext_0 thread* kernelContext_1)
+{
+    float4 texel_0 = ((kernelContext_1->page_tex).sample((kernelContext_1->page_samp), (uv_1)));
+    float4 _S9;
+    if((v_1->shape_0.x) == -2.0f)
+    {
+        _S9 = float4(1.0f) ;
+    }
+    else
+    {
+        _S9 = texel_0;
+    }
+    return _S9;
+}
+
+float4 premultiply_0(float4 c_0)
+{
+    float _S10 = c_0.w;
+    return float4(c_0.xyz * float3(_S10) , _S10);
+}
+
+float4 shape_rgba_0(const Varyings_0 thread* v_2)
+{
+    float2 extent_0 = v_2->shape_0.xy;
+    float radius_0 = clamp(v_2->shape_0.z, 0.0f, min(extent_0.x, extent_0.y));
+    float2 q_0 = abs(v_2->uv_0) - extent_0 + float2(radius_0) ;
+    float d_0 = length(max(q_0, float2(0.0f) )) + min(max(q_0.x, q_0.y), 0.0f) - radius_0;
+    float _S11 = max(length(float2(dfdx(d_0), dfdy(d_0))), 9.99999997475242708e-07f);
+    float outer_0 = saturate(0.5f - d_0 / _S11);
+    float border_0 = v_2->shape_0.w;
+    float inner_0;
+    if(border_0 > 0.0f)
+    {
+        inner_0 = saturate(0.5f - (d_0 + border_0) / _S11);
+    }
+    else
+    {
+        inner_0 = 1.0f;
+    }
+    return mix(premultiply_0(v_2->border_color_0), premultiply_0(v_2->color_0), float4(inner_0) ) * float4(outer_0) ;
+}
+
+#ifndef PAGE_LINEAR
+#define PAGE_LINEAR false
+#endif
+float3 straight_rgb_0(float4 c_1)
+{
+    float _S12 = c_1.w;
+    float3 _S13;
+    if(_S12 > 0.0f)
+    {
+        _S13 = saturate(c_1.xyz / float3(max(_S12, 9.99999997475242708e-07f)) );
+    }
+    else
+    {
+        _S13 = float3(0.0f) ;
+    }
+    return _S13;
+}
+
+float3 linear_to_srgb_0(float3 c_2)
+{
+    return select(float3(1.0549999475479126f)  * pow(c_2, float3(0.4166666567325592f) ) - float3(0.054999999701976776f) , c_2 * float3(12.920000076293945f) , c_2 <= (float3(0.0031308000907301903f) ));
+}
+
+float4 modulate_0(float4 texel_1, float4 color_1)
+{
+    float _S14 = color_1.w;
+    return float4(texel_1.xyz * color_1.xyz * float3(_S14) , texel_1.w * _S14);
+}
+
+float4 underlay_0(const Varyings_0 thread* v_3, float2 uv_2, KernelContext_0 thread* kernelContext_2)
+{
+    float4 _S15 = v_3->shape_0;
+    if((v_3->shape_0.x) != -1.0f)
+    {
+        return float4(0.0f) ;
+    }
+    float a_0 = ((kernelContext_2->page_tex).sample((kernelContext_2->page_samp), (uv_2 + _S15.yz), level((0.0f)))).w * v_3->border_color_0.w;
+    return float4(v_3->border_color_0.xyz * float3(a_0) , a_0);
+}
+
+#ifndef TARGET_SRGB
+#define TARGET_SRGB false
+#endif
+float3 srgb_to_linear_0(float3 c_3)
+{
+    return select(pow((c_3 + float3(0.054999999701976776f) ) / float3(1.0549999475479126f) , float3(2.4000000953674316f) ), c_3 / float3(12.920000076293945f) , c_3 <= (float3(0.040449999272823334f) ));
+}
+
+struct pixelOutput_0
+{
+    float4 output_0 [[color(0)]];
+};
+
+struct pixelInput_0
+{
+    float2 uv_3 [[user(TEXCOORD)]];
+    float4 color_2 [[user(TEXCOORD_1)]];
+    float4 misc_1 [[user(TEXCOORD_2)]];
+    [[flat]] float4 shape_1 [[user(TEXCOORD_3)]];
+    [[flat]] float4 border_color_1 [[user(TEXCOORD_4)]];
+    [[flat]] float4 uv_rect_1 [[user(TEXCOORD_5)]];
+    [[flat]] float4 normal_axes_1 [[user(TEXCOORD_6)]];
+};
+
+[[fragment]] pixelOutput_0 fs_main(pixelInput_0 _S16 [[stage_in]], float4 position_1 [[position]], Camera_natural_0 constant* camera [[buffer(0)]], texture2d<float, access::sample> page_tex [[texture(0)]], sampler page_samp [[sampler(0)]], texture2d<float, access::sample> page_normal_tex [[texture(1)]])
+{
+    thread KernelContext_0 kernelContext_3;
+    (&kernelContext_3)->camera = camera;
+    (&kernelContext_3)->page_tex = page_tex;
+    (&kernelContext_3)->page_samp = page_samp;
+    (&kernelContext_3)->page_normal_tex = page_normal_tex;
+    thread Varyings_0 _S17;
+    (&_S17)->position_0 = position_1;
+    (&_S17)->uv_0 = _S16.uv_3;
+    (&_S17)->color_0 = _S16.color_2;
+    (&_S17)->misc_0 = _S16.misc_1;
+    (&_S17)->shape_0 = _S16.shape_1;
+    (&_S17)->border_color_0 = _S16.border_color_1;
+    (&_S17)->uv_rect_0 = _S16.uv_rect_1;
+    (&_S17)->normal_axes_0 = _S16.normal_axes_1;
+    float2 _S18 = page_uv_0(&_S17, &kernelContext_3);
+    thread Varyings_0 _S19;
+    (&_S19)->position_0 = position_1;
+    (&_S19)->uv_0 = _S16.uv_3;
+    (&_S19)->color_0 = _S16.color_2;
+    (&_S19)->misc_0 = _S16.misc_1;
+    (&_S19)->shape_0 = _S16.shape_1;
+    (&_S19)->border_color_0 = _S16.border_color_1;
+    (&_S19)->uv_rect_0 = _S16.uv_rect_1;
+    (&_S19)->normal_axes_0 = _S16.normal_axes_1;
+    float4 _S20 = sprite_texel_0(&_S19, _S18, &kernelContext_3);
+    thread float4 texel_2 = _S20;
+    thread Varyings_0 _S21;
+    (&_S21)->position_0 = position_1;
+    (&_S21)->uv_0 = _S16.uv_3;
+    (&_S21)->color_0 = _S16.color_2;
+    (&_S21)->misc_0 = _S16.misc_1;
+    (&_S21)->shape_0 = _S16.shape_1;
+    (&_S21)->border_color_0 = _S16.border_color_1;
+    (&_S21)->uv_rect_0 = _S16.uv_rect_1;
+    (&_S21)->normal_axes_0 = _S16.normal_axes_1;
+    float4 _S22 = shape_rgba_0(&_S21);
+    if(PAGE_LINEAR)
+    {
+        texel_2.xyz = linear_to_srgb_0(straight_rgb_0(texel_2)) * float3(texel_2.w) ;
+    }
+    float4 sprite_0 = modulate_0(texel_2, _S16.color_2);
+    float _S23 = 1.0f - sprite_0.w;
+    thread Varyings_0 _S24;
+    (&_S24)->position_0 = position_1;
+    (&_S24)->uv_0 = _S16.uv_3;
+    (&_S24)->color_0 = _S16.color_2;
+    (&_S24)->misc_0 = _S16.misc_1;
+    (&_S24)->shape_0 = _S16.shape_1;
+    (&_S24)->border_color_0 = _S16.border_color_1;
+    (&_S24)->uv_rect_0 = _S16.uv_rect_1;
+    (&_S24)->normal_axes_0 = _S16.normal_axes_1;
+    float4 _S25 = underlay_0(&_S24, _S18, &kernelContext_3);
+    float4 sprite_1 = sprite_0 + float4(_S23)  * _S25;
+    thread float4 result_0;
+    float4 _S26;
+    if((_S16.shape_1.x) > 0.0f)
+    {
+        _S26 = _S22;
+    }
+    else
+    {
+        _S26 = sprite_1;
+    }
+    result_0 = _S26;
+    if(TARGET_SRGB)
+    {
+        result_0.xyz = srgb_to_linear_0(straight_rgb_0(result_0)) * float3(result_0.w) ;
+    }
+    pixelOutput_0 _S27 = { result_0 };
+    return _S27;
+}
+
+struct Scene_0
+{
+    float4 albedo_0 [[color(0)]];
+    float4 normal_0 [[color(1)]];
+    float4 mask_0 [[color(2)]];
+};
+
+Scene_0 Scene_x24init_0(float4 albedo_1, float4 normal_1, float4 mask_1)
+{
+    thread Scene_0 _S28;
+    (&_S28)->albedo_0 = albedo_1;
+    (&_S28)->normal_0 = normal_1;
+    (&_S28)->mask_0 = mask_1;
+    return _S28;
+}
+
+Scene_0 flat_scene_0(float4 rgba_0, float3 layers_0)
+{
+    float _S29 = rgba_0.w;
+    return Scene_x24init_0(rgba_0, float4(0.5f, 0.5f, 1.0f, 1.0f) * float4(_S29) , float4(layers_0 * float3(_S29) , 0.0f));
+}
+
+struct pixelInput_1
+{
+    float2 uv_4 [[user(TEXCOORD)]];
+    float4 color_3 [[user(TEXCOORD_1)]];
+    float4 misc_2 [[user(TEXCOORD_2)]];
+    [[flat]] float4 shape_2 [[user(TEXCOORD_3)]];
+    [[flat]] float4 border_color_2 [[user(TEXCOORD_4)]];
+    [[flat]] float4 uv_rect_2 [[user(TEXCOORD_5)]];
+    [[flat]] float4 normal_axes_2 [[user(TEXCOORD_6)]];
+};
+
+[[fragment]] Scene_0 fs_scene(pixelInput_1 _S30 [[stage_in]], float4 position_2 [[position]], Camera_natural_0 constant* camera [[buffer(0)]], texture2d<float, access::sample> page_tex [[texture(0)]], sampler page_samp [[sampler(0)]], texture2d<float, access::sample> page_normal_tex [[texture(1)]])
+{
+    thread KernelContext_0 kernelContext_4;
+    (&kernelContext_4)->camera = camera;
+    (&kernelContext_4)->page_tex = page_tex;
+    (&kernelContext_4)->page_samp = page_samp;
+    (&kernelContext_4)->page_normal_tex = page_normal_tex;
+    thread Varyings_0 _S31;
+    (&_S31)->position_0 = position_2;
+    (&_S31)->uv_0 = _S30.uv_4;
+    (&_S31)->color_0 = _S30.color_3;
+    (&_S31)->misc_0 = _S30.misc_2;
+    (&_S31)->shape_0 = _S30.shape_2;
+    (&_S31)->border_color_0 = _S30.border_color_2;
+    (&_S31)->uv_rect_0 = _S30.uv_rect_2;
+    (&_S31)->normal_axes_0 = _S30.normal_axes_2;
+    float2 _S32 = page_uv_0(&_S31, &kernelContext_4);
+    thread Varyings_0 _S33;
+    (&_S33)->position_0 = position_2;
+    (&_S33)->uv_0 = _S30.uv_4;
+    (&_S33)->color_0 = _S30.color_3;
+    (&_S33)->misc_0 = _S30.misc_2;
+    (&_S33)->shape_0 = _S30.shape_2;
+    (&_S33)->border_color_0 = _S30.border_color_2;
+    (&_S33)->uv_rect_0 = _S30.uv_rect_2;
+    (&_S33)->normal_axes_0 = _S30.normal_axes_2;
+    float4 _S34 = sprite_texel_0(&_S33, _S32, &kernelContext_4);
+    float4 albedo_2 = modulate_0(_S34, _S30.color_3);
+    float3 n_0 = (((&kernelContext_4)->page_normal_tex).sample(((&kernelContext_4)->page_samp), (_S32))).xyz * float3(2.0f)  - float3(1.0f) ;
+    thread Varyings_0 _S35;
+    (&_S35)->position_0 = position_2;
+    (&_S35)->uv_0 = _S30.uv_4;
+    (&_S35)->color_0 = _S30.color_3;
+    (&_S35)->misc_0 = _S30.misc_2;
+    (&_S35)->shape_0 = _S30.shape_2;
+    (&_S35)->border_color_0 = _S30.border_color_2;
+    (&_S35)->uv_rect_0 = _S30.uv_rect_2;
+    (&_S35)->normal_axes_0 = _S30.normal_axes_2;
+    float4 _S36 = shape_rgba_0(&_S35);
+    if((_S30.shape_2.x) > 0.0f)
+    {
+        return flat_scene_0(_S36, _S30.misc_2.xyz);
+    }
+    float3 _S37 = float3(0.5f) ;
+    float3 enc_0 = mix(float3(0.5f, 0.5f, 1.0f), float3(_S30.normal_axes_2.xy * float2(n_0.x)  + _S30.normal_axes_2.zw * float2(n_0.y) , n_0.z) * _S37 + _S37, float3(_S30.misc_2.w) );
+    float _S38 = albedo_2.w;
+    float _S39 = 1.0f - _S38;
+    thread Varyings_0 _S40;
+    (&_S40)->position_0 = position_2;
+    (&_S40)->uv_0 = _S30.uv_4;
+    (&_S40)->color_0 = _S30.color_3;
+    (&_S40)->misc_0 = _S30.misc_2;
+    (&_S40)->shape_0 = _S30.shape_2;
+    (&_S40)->border_color_0 = _S30.border_color_2;
+    (&_S40)->uv_rect_0 = _S30.uv_rect_2;
+    (&_S40)->normal_axes_0 = _S30.normal_axes_2;
+    float4 _S41 = underlay_0(&_S40, _S32, &kernelContext_4);
+    Scene_0 below_0 = flat_scene_0(float4(_S39)  * _S41, _S30.misc_2.xyz);
+    return Scene_x24init_0(albedo_2 + below_0.albedo_0, float4(enc_0 * float3(_S38) , _S38) + below_0.normal_0, _S30.misc_2 * float4(_S38)  + below_0.mask_0);
+}
+
+struct vs_main_Result_0
+{
+    float4 position_3 [[position]];
+    float2 uv_5 [[user(TEXCOORD)]];
+    float4 color_4 [[user(TEXCOORD_1)]];
+    float4 misc_3 [[user(TEXCOORD_2)]];
+    float4 shape_3 [[user(TEXCOORD_3)]];
+    float4 border_color_3 [[user(TEXCOORD_4)]];
+    float4 uv_rect_3 [[user(TEXCOORD_5)]];
+    float4 normal_axes_3 [[user(TEXCOORD_6)]];
+};
+
+struct vertexInput_0
+{
+    float2 corner_0 [[attribute(0)]];
+    float2 model_x_0 [[attribute(1)]];
+    float2 model_y_0 [[attribute(2)]];
+    float2 translation_0 [[attribute(3)]];
+    float2 uv_min_0 [[attribute(4)]];
+    float2 uv_max_0 [[attribute(5)]];
+    float4 color_5 [[attribute(6)]];
+    float4 misc_4 [[attribute(7)]];
+    float4 shape_4 [[attribute(8)]];
+    float4 border_color_4 [[attribute(9)]];
+    float4 normal_axes_4 [[attribute(10)]];
+};
+
+[[vertex]] vs_main_Result_0 vs_main(vertexInput_0 _S42 [[stage_in]], Camera_natural_0 constant* camera [[buffer(0)]], texture2d<float, access::sample> page_tex [[texture(0)]], sampler page_samp [[sampler(0)]], texture2d<float, access::sample> page_normal_tex [[texture(1)]])
+{
+    thread KernelContext_0 kernelContext_5;
+    (&kernelContext_5)->camera = camera;
+    (&kernelContext_5)->page_tex = page_tex;
+    (&kernelContext_5)->page_samp = page_samp;
+    (&kernelContext_5)->page_normal_tex = page_normal_tex;
+    thread Varyings_0 result_1;
+    (&result_1)->position_0 = (((float4(_S42.model_x_0 * float2(_S42.corner_0.x)  + _S42.model_y_0 * float2(_S42.corner_0.y)  + _S42.translation_0, 0.0f, 1.0f)) * (matrix<float,int(4),int(4)> (camera->view_proj_0.data_0[int(0)][int(0)], camera->view_proj_0.data_0[int(1)][int(0)], camera->view_proj_0.data_0[int(2)][int(0)], camera->view_proj_0.data_0[int(3)][int(0)], camera->view_proj_0.data_0[int(0)][int(1)], camera->view_proj_0.data_0[int(1)][int(1)], camera->view_proj_0.data_0[int(2)][int(1)], camera->view_proj_0.data_0[int(3)][int(1)], camera->view_proj_0.data_0[int(0)][int(2)], camera->view_proj_0.data_0[int(1)][int(2)], camera->view_proj_0.data_0[int(2)][int(2)], camera->view_proj_0.data_0[int(3)][int(2)], camera->view_proj_0.data_0[int(0)][int(3)], camera->view_proj_0.data_0[int(1)][int(3)], camera->view_proj_0.data_0[int(2)][int(3)], camera->view_proj_0.data_0[int(3)][int(3)]))));
+    (&result_1)->uv_0 = mix(_S42.uv_min_0, _S42.uv_max_0, _S42.corner_0);
+    (&result_1)->color_0 = _S42.color_5;
+    (&result_1)->misc_0 = _S42.misc_4;
+    (&result_1)->shape_0 = _S42.shape_4;
+    (&result_1)->border_color_0 = _S42.border_color_4;
+    (&result_1)->uv_rect_0 = float4(_S42.uv_min_0, _S42.uv_max_0);
+    (&result_1)->normal_axes_0 = _S42.normal_axes_4;
+    thread vs_main_Result_0 _S43;
+    (&_S43)->position_3 = result_1.position_0;
+    (&_S43)->uv_5 = result_1.uv_0;
+    (&_S43)->color_4 = result_1.color_0;
+    (&_S43)->misc_3 = result_1.misc_0;
+    (&_S43)->shape_3 = result_1.shape_0;
+    (&_S43)->border_color_3 = result_1.border_color_0;
+    (&_S43)->uv_rect_3 = result_1.uv_rect_0;
+    (&_S43)->normal_axes_3 = result_1.normal_axes_0;
+    return _S43;
+}
+
 "#

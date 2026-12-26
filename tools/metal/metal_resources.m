@@ -28,6 +28,7 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
         case 24:
         case 25:
         case 28:
+        case 30: // Native MSL shader source
             return 1;
         case 4:
         case 6:

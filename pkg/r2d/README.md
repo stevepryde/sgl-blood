@@ -67,6 +67,14 @@ For shadows, pass a far distance at least twice the larger light half-extent.
 between lights. It counts existing vertices against the frame budget and returns
 true when the next complete edge cannot fit.
 
+## Shader development
+
+Edit the [Slang sources](shaders/slang/) and run
+[`scripts/compile-slang-r2d.sh`](../../scripts/compile-slang-r2d.sh) with Slang
+2026.24.2 installed at `.local/slang`. Include the regenerated Blood files
+with the source changes. Games use the embedded MSL 3.1 on Direct Metal
+and WGSL on other drivers without installing Slang.
+
 ## Immediate-mode UI
 
 Keep one `sgl.r2d.ui.Ui` per interface. Create it with `Ui.new(mut assets)` using
