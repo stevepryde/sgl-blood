@@ -147,6 +147,31 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
     return fn;
 }
 
+static void markImmutable(MTLPipelineBufferDescriptorArray *buffers, const uint64_t *layouts, size_t count,
+                          const SglPlan *plan, const uint32_t *attrs, size_t an) {
+    for (unsigned g = 0; g < count; g++) {
+        SglLayout *l = SGL_OBJECT(SglLayout *, layouts[g]);
+        if (!l)
+            continue;
+        for (unsigned i = 0; i < plan->count[g]; i++) {
+            SglSlot slot = plan->slots[g][i];
+            if (slot.kind == 2 || slot.kind == 3 || slot.index >= 31)
+                continue;
+            SglEntry e = l->entries[slot.entry];
+            bool immutable = slot.kind != 1 || e.kind == 1 || e.kind == 2 || e.kind == 28;
+            if (immutable)
+                buffers[slot.index].mutability = MTLMutabilityImmutable;
+        }
+    }
+    if (plan->sizesMask && plan->sizesSlot < 31)
+        buffers[plan->sizesSlot].mutability = MTLMutabilityImmutable;
+    for (size_t i = 0; i < an; i += 6) {
+        uint32_t slot = attrs[i];
+        if (slot < 8)
+            buffers[30 - slot].mutability = MTLMutabilityImmutable;
+    }
+}
+
 uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
                                  const uint8_t *entry, size_t len, const uint8_t *overrides, size_t bytes) {
     SglDevice *d = SGL_OBJECT(SglDevice *, device);
@@ -159,6 +184,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
                                         overrides, bytes, &p->plan, &p->threads);
         if (!desc.computeFunction)
             return fail(d, @"compute function creation failed");
+        markImmutable(desc.buffers, layouts, count, &p->plan, NULL, 0);
         NSError *err = nil;
         if (d->archive) {
             if (![d->archive addComputePipelineFunctionsWithDescriptor:desc error:&err])
@@ -315,6 +341,9 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
                 function(d, module, layouts, count, 2, fs, fn, overrides, bytes, &p->fragment, NULL);
         if (!desc.vertexFunction || (fn && !desc.fragmentFunction))
             return fail(d, @"render function creation failed");
+        markImmutable(desc.vertexBuffers, layouts, count, &p->vertex, attrs, an);
+        if (fn)
+            markImmutable(desc.fragmentBuffers, layouts, count, &p->fragment, NULL, 0);
         NSError *err = nil;
         if (d->archive) {
             if (![d->archive addRenderPipelineFunctionsWithDescriptor:desc error:&err])

@@ -227,9 +227,9 @@ fn translate(
         per_entry_point_map: msl::EntryPointResourceMap::from([(entry.to_owned(), resources)]),
         fake_missing_bindings: false,
         bounds_check_policies: BoundsCheckPolicies {
-            index: BoundsCheckPolicy::ReadZeroSkipWrite,
-            buffer: BoundsCheckPolicy::ReadZeroSkipWrite,
-            image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+            index: BoundsCheckPolicy::Restrict,
+            buffer: BoundsCheckPolicy::Restrict,
+            image_load: BoundsCheckPolicy::Restrict,
             // Like wgpu-hal, avoid Naga's storage-array checks for opaque handles.
             binding_array: BoundsCheckPolicy::Unchecked,
         },
