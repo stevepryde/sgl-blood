@@ -58,7 +58,7 @@ static inline int valid_pipeline(size_t vs, size_t fs, const uint32_t *t, size_t
                                  const uint32_t *s, size_t ns, const uint32_t *a, size_t na) {
     if ((!t && nt) || !s || (!a && na) || !vs || vs > 256 || fs > 256 || nt > 24 || nt % 3 || (nt && !fs) ||
         ns != 10 || na % 6 || na > MAX_ATTRIBUTES * 6) return 0;
-    if ((s[0] != 1 && s[0] != 4) || s[1] > 1 || s[2] > 2 || s[3] > 1 ||
+    if ((s[0] != 1 && s[0] != 4) || s[1] > 1 || s[2] > 2 || s[3] > 3 ||
         (s[4] && s[4] != 6 && s[4] != 22 && s[4] != 23) || s[5] > 1 || s[6] > 6 ||
         (s[8] & 0x7f800000) == 0x7f800000 || s[9] > 3 || (s[9] && s[4] < 22) ||
         (!nt && !s[4]) || ((!s[4] || s[4] == 22) && (s[5] || s[6] || s[7] || s[8]))) return 0;

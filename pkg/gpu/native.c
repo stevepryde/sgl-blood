@@ -51,6 +51,7 @@ uint64_t sgl_limit(SglHandle device, uint32_t which) {
     if (which == 10) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_TextureCompressionBC);
     if (which == 11) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_TextureCompressionETC2);
     if (which == 12) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_TextureCompressionASTC);
+    if (which == 16) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_DepthClipControl);
     WGPULimits limits = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(GPU(Device, device), &limits) != WGPUStatus_Success) return 0;
     switch (which) {
@@ -387,7 +388,8 @@ static SglHandle pipeline(SglHandle device, SglHandle shader, const uint64_t *la
     if (state) {
         d.primitive.topology = state[1] ? WGPUPrimitiveTopology_TriangleStrip : WGPUPrimitiveTopology_TriangleList;
         d.primitive.cullMode = state[2] == 2 ? WGPUCullMode_Back : state[2] ? WGPUCullMode_Front : WGPUCullMode_None;
-        d.primitive.frontFace = state[3] ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
+        d.primitive.frontFace = (state[3] & 1) ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
+        d.primitive.unclippedDepth = (state[3] & 2) != 0;
         z.format = texture_format(depth);
         z.depthWriteEnabled = state[5] ? WGPUOptionalBool_True : WGPUOptionalBool_False;
         z.depthCompare = comparisons[state[6]];

@@ -14,7 +14,7 @@ const limits = ["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindi
   "maxComputeWorkgroupsPerDimension", null, null, null, null, "maxTextureDimension3D", "maxTextureArrayLayers",
   "maxColorAttachmentBytesPerSample"];
 const features = {3:"rg11b10ufloat-renderable", 5:"float32-filterable", 9:"shader-f16", 10:"texture-compression-bc",
-  11:"texture-compression-etc2", 12:"texture-compression-astc"};
+  11:"texture-compression-etc2", 12:"texture-compression-astc", 16:"depth-clip-control"};
 const u64 = n => Number(BigInt.asUintN(64, n));
 const compare = [undefined,"less-equal","greater-equal","greater","less","always","equal"];
 const modes = ["clamp-to-edge","repeat","mirror-repeat"];
@@ -149,7 +149,7 @@ export function webGPU(memory, validator) {
     if (state) {
       const [, strip, cull, cw, format, write, cmp, bias, , stencil] = state;
       primitive = { topology: strip ? "triangle-strip" : "triangle-list",
-        cullMode: ["none","front","back"][cull], frontFace: cw ? "cw" : "ccw" };
+        cullMode: ["none","front","back"][cull], frontFace: (cw & 1) ? "cw" : "ccw", unclippedDepth: !!(cw & 2) };
       const face = stencil ? {compare: ["","always","equal","not-equal"][stencil],
         passOp: stencil === 1 ? "replace" : "keep"} : undefined;
       if (format) depthStencil = {
@@ -489,7 +489,7 @@ export function webGPU(memory, validator) {
       const groups = layouts(lp,n), constants = parseOverrides(op,ol,true);
       if (!groups || !constants) return 0n;
       const s = words(sp,ns), t = words(tp,nt), targets = [];
-      if (![1,4].includes(s[0]) || s[1]>1 || s[2]>2 || s[3]>1 || ![0,6,22,23].includes(s[4]) ||
+      if (![1,4].includes(s[0]) || s[1]>1 || s[2]>2 || s[3]>3 || ![0,6,22,23].includes(s[4]) ||
           s[5]>1 || s[6]>6 || (s[8]&0x7f800000)===0x7f800000 || s[9]>3 || (s[9] && s[4]<22) ||
           (!nt && !s[4]) || ((!s[4] || s[4]===22) && (s[5] || s[6] || s[7] || s[8]))) return 0n;
       for (let i=0;i<nt;i+=3) {

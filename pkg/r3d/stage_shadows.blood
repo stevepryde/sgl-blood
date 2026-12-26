@@ -17,12 +17,13 @@ struct LightStamp { valid: bool = false, px: u32 = 0, py: u32 = 0, pz: u32 = 0, 
 pub struct ShadowsStage {
     priv static_key: Vec<u8> = [], priv next_static: Vec<u8> = [], static_atlas: u64,
     priv cached_grid: u32 = 0, priv next_grid: u32 = 0,
+    priv slot_owners: Vec<u64> = [], priv next_slot_owners: Vec<u64> = [],
     priv cached_static: Vec<FaceCacheKey> = [], priv next_static_faces: Vec<FaceCacheKey> = [],
     priv cached_frame: Vec<FaceCacheKey> = [], priv next_frame_faces: Vec<FaceCacheKey> = [],
-    priv cached_frame_moving: Vec<bool> = [], priv next_frame_moving: Vec<bool> = [],
+    priv cached_frame_mov: Vec<u64> = [], priv next_frame_mov: Vec<u64> = [],
     priv light_stamps: Vec<LightStamp> = [], priv next_light_stamps: Vec<LightStamp> = [],
     priv dirty_static: bool = false, priv dirty_frame: bool = false,
-    priv face_cameras: Vec<u64> = [], priv face_groups: Vec<CachedGroup> = [],
+    priv face_camera_buf: u64 = 0, priv face_camera_cap: u64 = 0, priv face_groups: Vec<CachedGroup> = [],
     priv cascade_groups: [CachedGroup;4] = [CachedGroup {},CachedGroup {},CachedGroup {},CachedGroup {}],
     priv local_static_drawn: DrawInstances = DrawInstances {}, priv local_frame_drawn: DrawInstances = DrawInstances {},
     priv previous: ShadowOwners = ShadowOwners {}, priv pending: ShadowOwners = ShadowOwners {},
@@ -30,6 +31,7 @@ pub struct ShadowsStage {
     directional: u64, priv layers: [u64;4], atlas: u64, priv attachment: u64, priv static_view: u64, priv edge: u32,
     priv copy_pipeline: u64, priv copy_group: u64, priv clear_pipeline: u64, records: Mirror = Mirror {},
     priv previous_contact: Option<ViewTarget> = .None, priv params: u64, contact_mask: ViewTarget = ViewTarget {},
+    contact_timestamp: TimestampPair = TimestampPair {},
     slots: u64, priv trace_params: u64, priv trace: TracedTargets = TracedTargets {},
     history: StageHistory = StageHistory {}
 }
@@ -75,7 +77,7 @@ fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, vi
         let pass = shadow_pass_timed(encoder,s.layers[i],false,timing.reserve("Directional shadows"))?
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
-        let draws = RasterDraws {pass:.DirectionalShadow,frame,positions}
+        let draws = RasterDraws {pass:.DirectionalShadow,frame,positions,unclipped:sgl.gpu.Driver.limit(d,16) != 0}
         draws.draw(scene,mut pipelines,mut binder,slot.list,.Early)?
         draws.pass = .PairedShadow
         draws.draw(scene,mut pipelines,mut binder,slot.list,.Paired)?
@@ -88,8 +90,47 @@ fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, vi
     }
 }
 struct ShadowFace {
-    slot: u32, origin: [u32;2], position: math.Vec3, range: f32, view: ViewData, camera: u64,
-    key: FaceCacheKey, light_moved: bool, static_miss: bool, frame_action: u32
+    slot: u32, origin: [u32;2], position: math.Vec3, range: f32, view: ViewData, frustum: Frustum,
+    key: FaceCacheKey, light_moved: bool, static_miss: bool, frame_action: u32, uniform_slot: u64
+}
+struct LocalBindingCache { keys: Vec<DrawKey> = [], values: Vec<DrawBinding> = [] }
+priv fn LocalBindingCache.get(mut c: LocalBindingCache, draws: RasterDraws, scene: Scene, mut pipelines: GeometryPipelines, key: DrawKey) -> DrawBinding needs { sgl.gpu.Driver } fails { SceneError } {
+    for i in 0..c.keys.len() {
+        if c.keys[i] == key {
+            let b = c.values[i]
+            b.groups[0] = draws.frame
+            return b
+        }
+    }
+    let b = draws.binding(scene,mut pipelines,key,0)?
+    c.keys.push(key)
+    c.values.push(b)
+    b
+}
+priv fn light_owner_key(index: u64, generation: u64) -> u64 { ((index+1) << 32) | (generation & 0xffffffff) }
+priv fn find_owner_run(owners: [u64], key: u64, n: u64) -> Option<u64> {
+    if n == 0 || owners.len() < n { return .None }
+    let i = 0u64
+    while i+n <= owners.len() {
+        if owners[i] == key {
+            let ok = for j in 1..n { if owners[i+j] != key { break false } } else { true }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+priv fn find_free_run(owners: [u64], kept: [bool], n: u64, prefer_empty: bool) -> Option<u64> {
+    if n == 0 || owners.len() < n { return .None }
+    let i = 0u64
+    while i+n <= owners.len() {
+        let ok = true
+        for j in 0..n {
+            if kept[i+j] || (prefer_empty && owners[i+j] != 0) { ok = false; i += j+1; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
 }
 // In face coordinates, fold the two transverse components into y >= z >= 0.
 // The nearest ray lies inside the pyramid, on a side, or on its corner.
@@ -156,12 +197,62 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         if faces == 0 { continue }
         count += if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u32} else {6u32}
     }
-    let across = 1u32
-    while across*across < count { across += 1 }
-    let side = s.edge/across
-    if side == 0 { fail .DeviceLimit }
+    let min_across = 1u32
+    while min_across*min_across < count { min_across += 1 }
+    let record_count = lights.record_count()
+    let base_slots = Vec.filled(record_count,std.u32.MAX)
+    let across = if camera.is_some() && min_across > 1 && s.cached_grid >= min_across && s.cached_grid <= min_across+2 { s.cached_grid } else { min_across }
     let grid_changed = s.cached_grid != across
     let total_tiles = (across*across).to_u64()
+    let next_owners = if grid_changed { Vec.filled(total_tiles,0u64) } else { s.slot_owners.clone() }
+    if next_owners.len() < total_tiles { next_owners.reserve(total_tiles-next_owners.len()); while next_owners.len() < total_tiles { next_owners.push(0u64) } }
+    let kept = Vec.filled(total_tiles,false)
+    let needs_alloc = Vec.new<(u64,u64,u64)>()
+    for i in 0..record_count {
+        if i >= lights.locations.len() || lights.locations[i].generation == 0 { continue }
+        let dense = lights.locations[i].dense
+        if masks[dense] == 0 { continue }
+        let light = lights.values[dense]
+        let n = if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u64} else {6u64}
+        let owner = light_owner_key(i,lights.locations[i].generation)
+        if !grid_changed && find_owner_run(next_owners,owner,n) is .Some(first) {
+            base_slots[i] = first.to_u32()
+            for j in 0..n { kept[first+j] = true }
+        } else {
+            needs_alloc.push((i,owner,n))
+        }
+    }
+    let overflow = for item in needs_alloc {
+        let (li,owner,n) = item
+        let chosen = find_free_run(next_owners,kept,n,true)
+        if chosen.is_none() { chosen = find_free_run(next_owners,kept,n,false) }
+        if chosen is .Some(first) {
+            base_slots[li] = first.to_u32()
+            for j in 0..n { next_owners[first+j] = owner; kept[first+j] = true }
+        } else { break true }
+    } else { false }
+    if overflow {
+        across = min_across
+        if across == s.cached_grid { across += 1 }
+        grid_changed = true
+        total_tiles = (across*across).to_u64()
+        next_owners = Vec.filled(total_tiles,0u64)
+        let cursor = 0u32
+        for i in 0..record_count {
+            base_slots[i] = std.u32.MAX
+            if i >= lights.locations.len() || lights.locations[i].generation == 0 { continue }
+            let dense = lights.locations[i].dense
+            if masks[dense] == 0 { continue }
+            let light = lights.values[dense]
+            let n = if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u64} else {6u64}
+            let owner = light_owner_key(i,lights.locations[i].generation)
+            base_slots[i] = cursor
+            for j in 0..n { next_owners[cursor.to_u64()+j] = owner }
+            cursor += n.to_u32()
+        }
+    }
+    let side = s.edge/across
+    if side == 0 { fail .DeviceLimit }
     let rev0 = scene.instances.static_edits.revision
     let rev1 = scene.instances.origin.revision
     let rev2 = scene.materials.revision
@@ -173,15 +264,15 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     let ez = if scatter_enabled { eye.z.to_bits() } else { 0u32 }
     let next_static = if grid_changed { Vec.filled(total_tiles,FaceCacheKey {}) } else { s.cached_static.clone() }
     let next_frame = if grid_changed { Vec.filled(total_tiles,FaceCacheKey {}) } else { s.cached_frame.clone() }
-    let next_moving = if grid_changed { Vec.filled(total_tiles,false) } else { s.cached_frame_moving.clone() }
+    let next_mov = if grid_changed { Vec.filled(total_tiles,0u64) } else { s.cached_frame_mov.clone() }
     if next_static.len() < total_tiles { next_static.reserve(total_tiles-next_static.len()); while next_static.len() < total_tiles { next_static.push(FaceCacheKey {}) } }
     if next_frame.len() < total_tiles { next_frame.reserve(total_tiles-next_frame.len()); while next_frame.len() < total_tiles { next_frame.push(FaceCacheKey {}) } }
-    if next_moving.len() < total_tiles { next_moving.reserve(total_tiles-next_moving.len()); while next_moving.len() < total_tiles { next_moving.push(false) } }
-    let record_count = lights.record_count()
+    if next_mov.len() < total_tiles { next_mov.reserve(total_tiles-next_mov.len()); while next_mov.len() < total_tiles { next_mov.push(0u64) } }
     let next_stamps = Vec.filled(record_count,LightStamp {})
     let faces = Vec.new<ShadowFace>()
     let records = Vec.new<u8>()
-    let slot = 0u32
+    let any_static_miss = false
+    let any_light_moved = false
     for i in 0..record_count {
         let rec = LocalShadowRecord {}
         if i < lights.locations.len() && lights.locations[i].generation != 0 {
@@ -207,9 +298,9 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     spot_dir = direction.normalize_or_zero()
                     spot_angle = outer_angle
                 }
+                let base = base_slots[i]
                 for j in 0..n {
-                    let index = slot
-                    slot += 1
+                    let index = base+j.to_u32()
                     let origin = [index%across*side,index/across*side]
                     for k in 0..2 { rec.corners[j/2][j%2*2+k] = origin[k].to_f32()/s.edge.to_f32() }
                     if (rec.faces & (1u32 << j.to_u32())) == 0 { continue }
@@ -218,6 +309,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                         view = ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range)
                         rec.clip_from_world = view.uniform.view_projection
                     }
+                    let frustum = view.frustum(math.Mat4.IDENTITY)
                     let fkey = FaceCacheKey {
                         valid:true,side,mask,rev0,rev1,rev2,rev3,light_index:i.to_u32(),face_index:j.to_u32(),
                         px:stamp.px,py:stamp.py,pz:stamp.pz,range_bits:stamp.range_bits,
@@ -228,16 +320,10 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     let static_hit = can_cache && !grid_changed && !light_moved && tile < s.cached_static.len() && s.cached_static[tile] == fkey
                     let direct_all = moving && light_moved
                     let static_miss = !direct_all && !static_hit
-                    let face_idx = faces.len()
-                    while s.face_cameras.len() <= face_idx {
-                        let buf = sgl.gpu.Driver.buffer(gpu.device,ViewUniform.BYTE_SIZE,72)
-                        if buf == 0 { fail .GpuAllocation }
-                        s.face_cameras.push(buf)
-                        s.face_groups.push(CachedGroup {})
-                    }
-                    let camera_buf = s.face_cameras[face_idx]
-                    faces.push(ShadowFace {slot:index,origin,position:light.position,range:light.range,view:move view,camera:camera_buf,
-                        key:move fkey,light_moved:direct_all,static_miss,frame_action:0})
+                    if static_miss { any_static_miss = true }
+                    if direct_all { any_light_moved = true }
+                    faces.push(ShadowFace {slot:index,origin,position:light.position,range:light.range,view:move view,frustum:move frustum,
+                        key:move fkey,light_moved:direct_all,static_miss,frame_action:0,uniform_slot:0})
                 }
             }
         }
@@ -245,14 +331,23 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     }
     s.records.replace_bytes(gpu,records,128,LocalShadowRecord.BYTE_SIZE)?
     s.next_grid = across
+    s.next_slot_owners = move next_owners
     s.next_light_stamps = move next_stamps
     s.dirty_static = false
     s.dirty_frame = false
     if faces.is_empty() {
         s.next_static_faces = move next_static
         s.next_frame_faces = move next_frame
-        s.next_frame_moving = move next_moving
+        s.next_frame_mov = move next_mov
         return
+    }
+    let moving_casters = if moving { gather_local_casters(scene,mask,.Moving)? } else { Vec.new<LocalCaster>() }
+    let static_casters = if any_static_miss || any_light_moved { gather_local_casters(scene,mask,.Static)? } else { Vec.new<LocalCaster>() }
+    let all_casters = Vec.new<LocalCaster>()
+    if any_light_moved {
+        all_casters.reserve(static_casters.len()+moving_casters.len())
+        for c in static_casters { all_casters.push(c) }
+        for c in moving_casters { all_casters.push(c) }
     }
     let static_lists = Vec.new<DrawList>()
     let any_static = false
@@ -261,8 +356,8 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         let list = DrawList {}
         if faces[fi].static_miss {
             any_static = true
-            list.build(mut s.local_static_drawn,scene,faces[fi].view,DrawOptions {population:.LocalShadow,mask,
-                position:faces[fi].position,range:faces[fi].range,casters:.Static})?
+            list.build_local(mut s.local_static_drawn,scene,faces[fi].view,faces[fi].frustum,
+                DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Static},static_casters)?
             let tile = faces[fi].slot.to_u64()
             next_static[tile] = if can_cache { faces[fi].key.clone() } else { FaceCacheKey {} }
         }
@@ -277,35 +372,60 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         if faces[fi].light_moved {
             any_frame = true
             faces[fi].frame_action = 2
-            list.build(mut s.local_frame_drawn,scene,faces[fi].view,DrawOptions {population:.LocalShadow,mask,
-                position:faces[fi].position,range:faces[fi].range,casters:.All})?
+            list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
+                DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.All},all_casters)?
             next_static[tile] = FaceCacheKey {}
             next_frame[tile] = FaceCacheKey {}
-            next_moving[tile] = true
+            next_mov[tile] = std.u64.MAX
         } else {
-            if moving {
-                list.build(mut s.local_frame_drawn,scene,faces[fi].view,DrawOptions {population:.LocalShadow,mask,
-                    position:faces[fi].position,range:faces[fi].range,casters:.Moving})?
-            }
-            let has_mov = !list.batches.is_empty()
+            let mov_hash = if moving && !moving_casters.is_empty() {
+                face_moving_hash(moving_casters,faces[fi].frustum,faces[fi].position,faces[fi].range)
+            } else { 0u64 }
             let frame_hit = can_cache && !grid_changed && !faces[fi].static_miss && tile < s.cached_frame.len() &&
-                s.cached_frame[tile] == faces[fi].key && !s.cached_frame_moving[tile] && !has_mov
+                s.cached_frame[tile] == faces[fi].key && s.cached_frame_mov[tile] == mov_hash
             if !frame_hit {
                 any_frame = true
                 faces[fi].frame_action = 1
+                if mov_hash != 0 {
+                    list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
+                        DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Moving},moving_casters)?
+                }
                 next_frame[tile] = if can_cache { faces[fi].key.clone() } else { FaceCacheKey {} }
-                next_moving[tile] = has_mov
+                next_mov[tile] = mov_hash
             }
         }
         frame_lists.push(move list)
     }
+    let stride = 512u64
+    let active_uniforms = 0u64
+    let cam_bytes = Vec.new<u8>()
     for fi in 0..faces.len() {
         let draws_static = faces[fi].static_miss && (!static_lists[fi].batches.is_empty() || scatter_enabled)
         let draws_frame = faces[fi].frame_action != 0 && (!frame_lists[fi].batches.is_empty() || (faces[fi].frame_action == 2 && scatter_enabled))
         if draws_static || draws_frame {
-            sgl.gpu.Driver.write(gpu.queue,faces[fi].camera,faces[fi].view.uniform.pack_bytes())
+            faces[fi].uniform_slot = active_uniforms
+            active_uniforms += 1
+            faces[fi].view.uniform.write_bytes(mut cam_bytes)
+            cam_bytes.resize_u8(active_uniforms*stride,0)
         }
     }
+    if active_uniforms > 0 {
+        let need_bytes = active_uniforms*stride
+        if s.face_camera_cap < need_bytes {
+            let next_cap = std.num.max(need_bytes,2*s.face_camera_cap)
+            let buf = sgl.gpu.Driver.buffer(gpu.device,next_cap,72)
+            if buf == 0 { fail .GpuAllocation }
+            if s.face_camera_buf != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.face_camera_buf) }
+            s.face_camera_buf = buf
+            s.face_camera_cap = next_cap
+        }
+        if s.face_groups.len() < active_uniforms {
+            s.face_groups.reserve(active_uniforms-s.face_groups.len())
+            while s.face_groups.len() < active_uniforms { s.face_groups.push(CachedGroup {}) }
+        }
+        sgl.gpu.Driver.write(gpu.queue,s.face_camera_buf,cam_bytes)
+    }
+    let binding_cache = LocalBindingCache {}
     if any_static {
         s.dirty_static = true
         if !s.local_static_drawn.entries.is_empty() { s.local_static_drawn.upload(gpu)? }
@@ -324,10 +444,11 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             if static_lists[fi].batches.is_empty() && !scatter_enabled { continue }
             sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
             sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
-            let frame = s.face_groups[fi].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,faces[fi].camera,0,0,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
+            let us = faces[fi].uniform_slot
+            let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,ViewUniform.BYTE_SIZE,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}
             let bindings = Vec.new<DrawBinding>()
-            for batch in static_lists[fi].batches { bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
+            for batch in static_lists[fi].batches { bindings.push(binding_cache.get(draws,scene,mut pipelines,batch.key)?) }
             static_lists[fi].draw(mut binder,s.local_static_drawn,bindings)?
             if scatter_enabled { local_scatter(scene,faces[fi],draws,mut pipelines,mut binder,mask,eye)? }
         }
@@ -358,17 +479,18 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             if frame_lists[fi].batches.is_empty() && !scatter { continue }
             sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
             sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
-            let frame = s.face_groups[fi].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,faces[fi].camera,0,0,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
+            let us = faces[fi].uniform_slot
+            let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,ViewUniform.BYTE_SIZE,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}
             let bindings = Vec.new<DrawBinding>()
-            for batch in frame_lists[fi].batches { bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
+            for batch in frame_lists[fi].batches { bindings.push(binding_cache.get(draws,scene,mut pipelines,batch.key)?) }
             frame_lists[fi].draw(mut binder,s.local_frame_drawn,bindings)?
             if scatter { local_scatter(scene,faces[fi],draws,mut pipelines,mut binder,mask,eye)? }
         }
     }
     s.next_static_faces = move next_static
     s.next_frame_faces = move next_frame
-    s.next_frame_moving = move next_moving
+    s.next_frame_mov = move next_mov
 }
 // Local scatter vertices read the placement directly by instance index.
 // Each handedness spans a contiguous range in the population buffer.
@@ -440,9 +562,11 @@ pub fn ShadowsStage.contact(mut s: ShadowsStage, gpu: UploadContext, encoder: u6
     let clear = sgl.gpu.Driver.begin_render_3d(encoder,[mask.view_id],[],[0,1],[1.0f32;4],0,[],0.0,0,0,std.u32.MAX,std.u32.MAX)
     if clear == 0 { fail .GpuAllocation }
     sgl.gpu.Driver.end(clear)
-    let passes = ComputeGroups.new(encoder,0)
+    let time = s.contact_timestamp
+    s.contact_timestamp = TimestampPair {}
+    let passes = ComputeGroups.new(encoder,time.query)
     defer passes.finish()
-    let pass = passes.group(0,0)?
+    let pass = passes.group(time.start,time.end)?
     s.programs.bind(gpu.device,pass,root,"contact_shadows",[input_binding(0,11,depth.view_id),output_binding(1,13,1,mask.view_id),input_binding(2,1,s.params)],KernelOptions {})?
     sgl.gpu.Driver.dispatch(pass,256,waves[0],waves[1])
     mask.view_id
@@ -508,19 +632,21 @@ pub fn ShadowsStage.settle(mut s: ShadowsStage, finished: bool) needs { sgl.gpu.
     let key = std.mem.replace(mut s.next_static,[])
     let next_sf = std.mem.replace(mut s.next_static_faces,[])
     let next_ff = std.mem.replace(mut s.next_frame_faces,[])
-    let next_fm = std.mem.replace(mut s.next_frame_moving,[])
+    let next_fm = std.mem.replace(mut s.next_frame_mov,[])
+    let next_so = std.mem.replace(mut s.next_slot_owners,[])
     let next_ls = std.mem.replace(mut s.next_light_stamps,[])
     if finished {
         s.previous = move next
         s.static_key = move key
         s.cached_grid = s.next_grid
+        s.slot_owners = move next_so
         s.cached_static = move next_sf
         s.cached_frame = move next_ff
-        s.cached_frame_moving = move next_fm
+        s.cached_frame_mov = move next_fm
         s.light_stamps = move next_ls
     } else {
-        if s.dirty_static { s.cached_static.clear(); s.cached_grid = 0 }
-        if s.dirty_frame { s.cached_frame.clear(); s.cached_frame_moving.clear(); s.cached_grid = 0 }
+        if s.dirty_static { s.cached_static.clear(); s.slot_owners.clear(); s.cached_grid = 0 }
+        if s.dirty_frame { s.cached_frame.clear(); s.cached_frame_mov.clear(); s.slot_owners.clear(); s.cached_grid = 0 }
     }
     s.dirty_static = false
     s.dirty_frame = false
@@ -529,8 +655,7 @@ pub fn ShadowsStage.release(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
     for g in mut s.cascade_groups { g.release() }
     for g in mut s.face_groups { g.release() }
     s.face_groups.clear()
-    for buf in s.face_cameras { sgl.gpu.Driver.release(sgl.gpu.BUFFER,buf) }
-    s.face_cameras.clear()
+    if s.face_camera_buf != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.face_camera_buf); s.face_camera_buf = 0; s.face_camera_cap = 0 }
     s.local_static_drawn.release()
     s.local_frame_drawn.release()
     s.bindings.release()
@@ -655,9 +780,11 @@ pub fn ShadowsStage.traced(mut s: ShadowsStage, scene: Scene, encoder: u64, fram
     sgl.gpu.Driver.write(gpu.queue,s.trace_params,trace_uniform(frame,t.sizes.render,size,run,active,words))
     sgl.gpu.Driver.write(gpu.queue,a.groups,arguments)
     sgl.gpu.Driver.clear_buffer(encoder,a.filter_tiles,0,16)
-    let passes = ComputeGroups.new(encoder,0)
+    let time = s.contact_timestamp
+    s.contact_timestamp = TimestampPair {}
+    let passes = ComputeGroups.new(encoder,time.query)
     defer passes.finish()
-    let pass = passes.group(0,0)?
+    let pass = passes.group(time.start,time.end)?
     let paths = match s.paths.take() {
         .Some(existing) => move existing
         .None => TracePaths.composed(d,scene.layouts,compose_trace([.SceneRaysPortable,.TracedShadowsTrace],false),

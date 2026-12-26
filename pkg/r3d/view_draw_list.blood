@@ -106,6 +106,9 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
         }
     }
     let blended = options.population == .Blended
+    finish_draw_list(mut list,mut drawn,mut draws,blended,options.barriers)?
+}
+fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, mut draws: Vec<ListedDraw>, blended: bool, barriers: [f32]) fails { SceneError } {
     draws.sort_by { a,b =>
         if blended && a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } }
         else if !blended && a.key.material.index != b.key.material.index { a.key.material.index.cmp(b.key.material.index) }
@@ -125,7 +128,7 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
         let e = draw.entry
         drawn.entries.push(e)
         let split = false
-        if blended { for barrier in options.barriers { if previous < barrier && barrier <= draw.depth { split = true; break } } }
+        if blended { for barrier in barriers { if previous < barrier && barrier <= draw.depth { split = true; break } } }
         previous = draw.depth
         if n > 0 && !split {
             let last = list.batches[n-1]
@@ -138,6 +141,92 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
             count:3*e.triangles,first_instance:first,depth:draw.depth})
     }
     for batch in list.batches { list.stats.add(batch.mobility,1,(batch.count/3).to_u64()*batch.instances.to_u64()) }
+}
+@derive(Copy)
+struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64 }
+priv fn mix_u32(h: u64, v: u32) -> u64 { (h ^ v.to_u64()).wrapping_mul(1099511628211) }
+fn gather_local_casters(scene: Scene, mask: u32, casters: Casters) -> Vec<LocalCaster> fails { SceneError } {
+    let out = Vec.new<LocalCaster>()
+    let options = DrawOptions {population:.LocalShadow,mask,casters}
+    let slots = scene.instances.slots
+    for slot in slots.locations {
+        if slot.generation == 0 { continue }
+        let object = slots.keys[slot.dense].index
+        let item = slots.values[slot.dense]
+        if !options.shows(item,InstanceId {index:object,generation:slot.generation}) { continue }
+        let model = scene.models.get_view(item.model)?
+        let p = item.placement
+        let deforming = model.deforms()
+        let any = false
+        let world = [math.Vec3.ZERO;2]
+        for i in 0..model.meshes.len() {
+            let m = model.meshes[i]
+            if m.ranges.nodes.is_empty() { continue }
+            let mat = scene.materials.get_view(m.material)?
+            let blended = p.blends(mat.values)
+            if !options.accepts(mat,blended) { continue }
+            let b = if deforming { item.deformation.bounds[i] } else { m.ranges.nodes[0].bounds }
+            let wb = posed_bounds(grown(b,mat.values.displacement()),item.pose)
+            world = if any { union_bounds(world,wb) } else { wb }
+            any = true
+        }
+        if !any { continue }
+        let h = 14695981039346656037u64
+        if item.mobility != .Static {
+            h = mix_u32(h,object)
+            h = mix_u32(h,item.model.index)
+            let cols = matrix_columns(item.pose)
+            for col in cols { for v in col { h = mix_u32(h,v.to_bits()) } }
+            if deforming {
+                for b in world {
+                    h = mix_u32(h,b.x.to_bits())
+                    h = mix_u32(h,b.y.to_bits())
+                    h = mix_u32(h,b.z.to_bits())
+                }
+            }
+            if h == 0 { h = 1 }
+        }
+        out.push(LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds:world,pose_hash:h})
+    }
+    move out
+}
+fn face_moving_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
+    let h = 0u64
+    for c in casters {
+        if !within_light(c.bounds,pos,range) || !frustum.reaches(c.bounds) { continue }
+        h = (h ^ c.pose_hash).wrapping_mul(1099511628211)
+        if h == 0 { h = 1 }
+    }
+    h
+}
+fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData,
+    face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster]) fails { SceneError } {
+    let draws = Vec.new<ListedDraw>()
+    let slots = scene.instances.slots
+    for c in casters {
+        if !within_light(c.bounds,options.position,options.range) || !face_frustum.reaches(c.bounds) { continue }
+        let item = slots.values[c.dense]
+        let model = scene.models.get_view(item.model)?
+        let p = item.placement
+        let custom_frustum: Option<Frustum> = if item.pose != math.Mat4.IDENTITY { .Some(view.frustum(item.pose)) } else { .None }
+        let deforming = model.deforms()
+        for i in 0..model.meshes.len() {
+            let m = model.meshes[i]
+            let mat = scene.materials.get_view(m.material)?
+            let blended = p.blends(mat.values)
+            if !options.accepts(mat,blended) { continue }
+            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+            let key = DrawKey {material:m.material,class,mirrored:c.mirrored,deforming,
+                stationary:item.mobility == .Static,visibility_group:p.visibility_group|mat.values.visibility_group,
+                shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
+            if custom_frustum is .Some(f) {
+                collect_mesh(mut draws,m,item,i,c.object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
+            } else {
+                collect_mesh(mut draws,m,item,i,c.object,key,view,face_frustum,options,mat.values.displacement(),scene.models.geometry)
+            }
+        }
+    }
+    finish_draw_list(mut list,mut drawn,mut draws,false,[])?
 }
 // Pipeline and group handles are borrowed from the pass compiler.
 @derive(Copy)
