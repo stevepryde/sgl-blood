@@ -114,7 +114,7 @@ Dep { name: "sgl.gpu", allow_ffi: true }
 Dep { name: "sgl.r3d", allow_ffi: true }
 ```
 
-For GPU packages, your host application provides `sgl.gpu.Driver` by linking [`pkg/gpu/native.c`](../pkg/gpu/native.c) with `wgpu-native` (native) or instantiating [`pkg/gpu/web.mjs`](../pkg/gpu/web.mjs) (browser). See [`pkg/gpu/README.md`](../pkg/gpu/README.md) and [`examples/velox/`](../examples/velox/) for complete native and WebGPU host wiring.
+For GPU packages, your host application provides `sgl.gpu.Driver`. On macOS, the simplest path is [`sgl.host`](../pkg/host/README.md), which lets a pure-Blood `pub fn main()` open a headless GPU or pull-based Metal window and build directly with `BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build` (no Objective-C, `--emit staticlib`, or `sgl.audio`/`sgl.input` framework workarounds). See [`examples/host_smoke/`](../examples/host_smoke/) for a complete pure-Blood example, or [`pkg/gpu/README.md`](../pkg/gpu/README.md) and [`examples/velox/`](../examples/velox/) for custom C/ObjC and browser WebGPU host wiring.
 
 ---
 

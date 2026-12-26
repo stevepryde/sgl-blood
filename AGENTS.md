@@ -13,12 +13,12 @@ This file is the primary entry point for AI coding agents working **with** or **
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 18 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 19 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
-| `examples/` | `examples/velox` (native C/ObjC + browser Wasm/WebGPU demo) and `examples/thalassa` (macOS tour launcher) |
+| `examples/` | `examples/host_smoke` (pure-Blood `sgl.host` + `sgl.r3d` app), `examples/velox` (native + Wasm/WebGPU demo), and `examples/thalassa` |
 | `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for validating custom game WGSL |
-| `scripts/` | `scripts/build` (native/window/thalassa/benchmark/web), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
+| `scripts/` | `scripts/sgl-cc` (`BLOOD_CC` wrapper for `sgl.host` executables), `scripts/build` (Velox/Thalassa), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as `wgpu-native` and Thalassa assets) live under `.local/` (git-ignored). No Rust SGL checkout is required.
 
@@ -46,7 +46,23 @@ cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
 ```
 
-For native/browser example builds (requires `wgpu-native` v29.0.1.1 under `.local/wgpu` or `$WGPU_NATIVE`):
+For pure-Blood native GPU executables using [`sgl.host`](pkg/host/README.md) (no Objective-C or `--emit staticlib` needed):
+
+```sh
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
+out/host_smoke                  # Headless Metal 3D render + GPU timing check
+out/host_smoke --window         # Interactive pull-loop Metal window
+```
+
+For Blood 0.0.22 API & idiom introspection (prefer these over guessing syntax):
+
+```sh
+blood guide list                # Language, ownership, effects, ffi, traps, std guides
+blood map 'sgl.r3d.*' --sig     # Exact signatures across std & packages
+blood show sgl.r3d.Scene        # Definition inspection
+```
+
+For native/browser Velox/Thalassa builds (requires `wgpu-native` v29.0.1.1 under `.local/wgpu` or `$WGPU_NATIVE`):
 
 ```sh
 scripts/build native        # Offscreen readback binary -> out/velox
@@ -71,7 +87,8 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (macOS native) | Headless/offline need no FFI; macOS AudioToolbox + Web Audio |
 | `sgl.capture` | `pkg/capture` | [README](pkg/capture/README.md) | [capture.md](specs/capture.md) | `caps: [.Fs, .Process]` | Native FFmpeg (`libx264`) on `PATH`; types are Wasm-portable |
 | `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; C (`native.c`) + JS (`web.mjs`) bridges |
-| `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Headless command-recording mock for GPU unit tests |
+| `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Self-contained, dynamically sized headless recording mock for GPU tests |
+| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS Metal/AppKit window + headless `wgpu-native` GPU & 4-slot timing host |
 | `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
 | `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |

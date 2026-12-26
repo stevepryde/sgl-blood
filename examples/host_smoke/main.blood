@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Pure-Blood native Metal smoke app using sgl.host — zero C/ObjC in the app,
+// zero --emit staticlib, zero std.hot.box_*, and native sgl.audio/sgl.input linking.
+namespace host_smoke
+
+priv fn look_at_rh(eye: math.Vec3, target: math.Vec3, up: math.Vec3) -> math.Mat4 {
+    let f = target.sub(eye).normalize_or_zero()
+    let s = f.cross(up).normalize_or_zero()
+    let u = s.cross(f)
+    math.Mat4.from_cols(
+        math.Vec4.new(s.x, u.x, -f.x, 0.0),
+        math.Vec4.new(s.y, u.y, -f.y, 0.0),
+        math.Vec4.new(s.z, u.z, -f.z, 0.0),
+        math.Vec4.new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+priv fn add_box(mut scene: sgl.r3d.Scene, center: math.Vec3, half: math.Vec3, color: [f32; 4])
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let surface = sgl.r3d.SurfaceMaterial.default()
+    surface.base = color
+    surface.roughness = 0.55
+    let material = scene.add_material(sgl.r3d.AssetMaterial.default(), surface, [])?
+    let vertices = Vec.new<sgl.r3d.Vertex>()
+    let indices = Vec.new<u32>()
+    for normal in [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z] {
+        let u = if normal.x == 0.0 { math.Vec3.X } else { math.Vec3.Z }
+        let v = normal.cross(u)
+        let base = vertices.len().to_u32()
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            let p = normal.add(u.scale(2.0 * uv[0] - 1.0)).add(v.scale(2.0 * uv[1] - 1.0))
+            vertices.push(sgl.r3d.Vertex {
+                position: [center.x + half.x * p.x, center.y + half.y * p.y, center.z + half.z * p.z]
+                normal: [normal.x, normal.y, normal.z], tangent: [u.x, u.y, u.z, 1.0]
+                uv, uv1: [0.0; 2], color: [1.0; 4]
+            })
+        }
+        for i in [0u32, 1, 2, 0, 2, 3] { indices.push(base + i) }
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(sgl.r3d.ModelMesh {
+        vertices: move vertices, indices: move indices, material
+        deformation: sgl.r3d.MeshDeformation.default()
+    })
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model), .Static)?
+}
+
+priv fn make_cube_scene(gpu: sgl.r3d.UploadContext) -> sgl.r3d.Scene needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let scene = sgl.r3d.Scene.new(gpu, sgl.r3d.SceneOptions {})?
+    errdefer sgl.r3d.Scene.release(move scene)
+    add_box(mut scene, math.Vec3.new(0.0, -0.1, 0.0), math.Vec3.new(12.0, 0.1, 12.0), [0.35, 0.42, 0.48, 1.0])?
+    add_box(mut scene, math.Vec3.new(0.0, 0.8, 0.0), math.Vec3.new(0.8, 0.8, 0.8), [0.88, 0.32, 0.16, 1.0])?
+    move scene
+}
+
+priv fn make_frame_input(width: u32, height: u32, seconds: f64) -> sgl.r3d.FrameInput {
+    let eye = math.Vec3.new(3.2, 2.2, 4.4)
+    let cam = sgl.r3d.Camera {
+        eye
+        view: look_at_rh(eye, math.Vec3.new(0.0, 0.7, 0.0), math.Vec3.Y)
+        projection: sgl.r3d.perspective(0.7853982, width.to_f32() / height.to_f32(), 0.1)
+    }
+    let input = sgl.r3d.FrameInput.new(cam)
+    input.elapsed_seconds = seconds
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.new(0.6, -0.8, -0.5).normalize_or_zero()
+    sun.illuminance = 6.0
+    sun.shadow = .Some(sgl.r3d.DirectionalShadow { distance: 24.0, cascades: 2 })
+    input.directional_lights[0] = .Some(sun)
+    input.environment = .Sky(sgl.r3d.Sky.default())
+    input.atmosphere = true
+    move input
+}
+
+priv fn run_headless() -> u8 needs { sgl.host.Native, sgl.gpu.Driver, sgl.audio.Driver, std.sys.Stdio } {
+    // Exercise sgl.audio linking natively without any staticlib manifest hack.
+    let audio = sgl.audio.AudioEngine.offline(48000)
+    let pcm: [f32; 64] = [0.0; 64]
+    audio.render_frames(mut pcm)
+
+    let host = sgl.host.Gpu.open_headless() ?? {
+        std.sys.Stdio.eprintln("host_smoke: failed to open headless Metal GPU")
+        return 1
+    }
+    defer { sgl.host.Gpu.release(move host) }
+
+    let w = 320u32
+    let h = 180u32
+    let gpu = sgl.r3d.UploadContext { device: host.device(), queue: host.queue() }
+    let scene = make_cube_scene(gpu) ?? {
+        std.sys.Stdio.eprintln("host_smoke: scene setup failed")
+        return 1
+    }
+    defer { sgl.r3d.Scene.release(move scene) }
+
+    let renderer = sgl.r3d.Renderer.new(gpu) ?? return 1
+    defer { sgl.r3d.Renderer.release(move renderer) }
+
+    let tex = sgl.gpu.Driver.texture(host.device(), w, h, 1, sgl.gpu.TextureFormat.Rgba8UnormSrgb.code(),
+        1, sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if tex == 0 { return 1 }
+    defer { sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex) }
+    let view_h = sgl.gpu.Driver.view(tex, 0, 1)
+    if view_h == 0 { return 1 }
+    defer { sgl.gpu.Driver.release(sgl.gpu.VIEW, view_h) }
+
+    let settings = sgl.r3d.Settings.default()
+    let target = sgl.r3d.ViewTarget { texture: tex, view_id: view_h, size: [w, h], format: .Rgba8UnormSrgb }
+    let view = sgl.r3d.View.new(renderer, gpu, .Rgba8UnormSrgb, [w, h], 1.0, settings) ?? return 1
+    let views: Vec<sgl.r3d.ViewFrame> = []
+    defer { sgl.r3d.release_views(move views) }
+    views.push(sgl.r3d.ViewFrame.new(move view, make_frame_input(w, h, 0.0), settings,
+        .External(sgl.r3d.PostOutput.texture(target))))
+
+    let timing_cap = sgl.r3d.MAX_TIMED_PASSES * 2
+    let timing_ready = host.has_timestamps() && (try host.init_timings(timing_cap)).is_ok()
+    let slot_timings: [sgl.r3d.GpuTiming; 4] = [
+        sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+        sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+    ]
+    let decoded_ms = 0.0
+    let last_tick = 0u64
+
+    for frame_i in 0..3u32 {
+        let _ = host.poll_timings()
+        views[0].input = make_frame_input(w, h, frame_i.to_f64() / 60.0)
+        let enc = host.encoder_new()
+        if enc == 0 { return 1 }
+        let slot_opt = if timing_ready { host.acquire_timing() } else { Option<sgl.host.TimingSlot>.None }
+        if slot_opt is .Some(ts) {
+            let t = sgl.r3d.GpuTiming.new(ts.query_set, timing_cap)
+            t.begin_frame(frame_i.to_u64() + 1)
+            views[0].timing = move t
+        } else {
+            views[0].timing = sgl.r3d.GpuTiming.new(0, 0)
+        }
+        let rec_ok = (try renderer.render(mut scene, enc, mut views)).is_ok()
+        let submitted = if rec_ok { host.encoder_submit(enc) } else { sgl.host.Gpu.encoder_drop(enc); false }
+        if submitted {
+            let _ = renderer.finish_frame(mut scene, mut views)
+            if slot_opt is .Some(ts) {
+                let q = views[0].timing.query_count()
+                if q > 0 {
+                    slot_timings[ts.slot.to_u64()] = views[0].timing.clone()
+                    host.submit_timing(ts.slot, q)
+                }
+            }
+        } else {
+            renderer.discard_frame(mut scene, mut views)
+            return 1
+        }
+    }
+
+    let enc = host.encoder_new()
+    if enc == 0 { return 1 }
+    let rb = sgl.r3d.Readback.encode(host.device(), enc, target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        return 1
+    }
+    defer { sgl.r3d.Readback.release(move rb) }
+    if !host.encoder_submit(enc) { return 1 }
+
+    let raw: Vec<u8> = []
+    for _ in 0..rb.bytes { raw.push(0) }
+    if !host.read_buffer(rb.buffer, rb.bytes, mut raw) { return 1 }
+    let img = rb.decode(sgl.r3d.PostOutput.texture(target), raw) ?? return 1
+
+    if timing_ready {
+        let _ = host.poll_timings()
+        host.poll(true)
+        let _ = host.poll_timings()
+        while host.read_timing(timing_cap) is .Some(sample) {
+            if slot_timings[sample.slot.to_u64()].decode(sample.ticks, sample.period_ns.to_f64(), last_tick) is .Some(ft) {
+                decoded_ms = ft.total_ms
+                last_tick = ft.last
+            }
+        }
+    }
+
+    let sum = 0u64
+    for i in 0..(w.to_u64() * h.to_u64()) {
+        let base = i * 4
+        sum += img.rgba8[base].to_u64() + img.rgba8[base + 1].to_u64() + img.rgba8[base + 2].to_u64()
+    }
+    let mean = sum.to_f64() / (w.to_f64() * h.to_f64() * 3.0)
+    if host.has_error() || mean < 1.0 {
+        std.sys.Stdio.eprintln("host_smoke: GPU error or blank frame")
+        return 1
+    }
+    try { std.sys.Stdio.write_out("host_smoke: OK mean_rgb=${mean} gpu_ms=${decoded_ms}\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn run_window(max_frames: u32) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    let win = sgl.host.Window.open(sgl.host.WindowConfig {
+        title: "SGL Host Smoke (Pure Blood)", width: 960, height: 600
+    }) ?? {
+        std.sys.Stdio.eprintln("host_smoke: window open failed")
+        return 1
+    }
+    defer { sgl.host.Window.release(move win) }
+
+    let size = win.size()
+    let fmt = win.surface_format()
+    let gpu = sgl.r3d.UploadContext { device: win.device(), queue: win.queue() }
+    let scene = make_cube_scene(gpu) ?? return 1
+    defer { sgl.r3d.Scene.release(move scene) }
+    let renderer = sgl.r3d.Renderer.new(gpu) ?? return 1
+    defer { sgl.r3d.Renderer.release(move renderer) }
+
+    let settings = sgl.r3d.Settings.default()
+    let view = sgl.r3d.View.new(renderer, gpu, fmt, size, win.backing_scale(), settings) ?? return 1
+    let views: Vec<sgl.r3d.ViewFrame> = []
+    defer { sgl.r3d.release_views(move views) }
+    views.push(sgl.r3d.ViewFrame.new(move view, make_frame_input(size[0], size[1], 0.0), settings,
+        .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget { view_id: 0, size, format: fmt }))))
+
+    let events: Vec<sgl.host.Event> = []
+    let start_ns = sgl.host.now_ns()
+    let rendered = 0u32
+    let running = true
+    let wait_secs = 0.0
+    while running {
+        events.clear()
+        win.poll_events(mut events, wait_secs)
+        wait_secs = 0.0
+        for ev in events {
+            match ev {
+                .CloseRequested => running = false
+                .Key { code, down, repeat, .. } => {
+                    if down && !repeat && code == sgl.host.KEY_ESC { running = false }
+                    if down && !repeat && code == sgl.host.KEY_F { win.toggle_fullscreen() }
+                }
+                _ => {}
+            }
+        }
+        if !running { break }
+        match win.begin_frame() ?? return 1 {
+            .None => { wait_secs = 0.016 }
+            .Some(frame) => {
+                let sz = [frame.width, frame.height]
+                if sz[0] != size[0] || sz[1] != size[1] {
+                    size = sz
+                    if (try views[0].view.resize(size, frame.scale, settings)).is_err() {
+                        let _ = win.end_frame(move frame, false)
+                        return 1
+                    }
+                }
+                let secs = (sgl.host.now_ns() - start_ns).to_f64() / 1e9
+                views[0].input = make_frame_input(size[0], size[1], secs)
+                views[0].output = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
+                    view_id: frame.target_view, size, format: frame.format
+                }))
+                let rec_ok = (try renderer.render(mut scene, frame.encoder, mut views)).is_ok()
+                let res = win.end_frame(move frame, rec_ok)
+                if res.was_submitted() {
+                    let _ = renderer.finish_frame(mut scene, mut views)
+                    if res.was_presented() { rendered += 1 }
+                } else {
+                    renderer.discard_frame(mut scene, mut views)
+                }
+                if !res.is_ok() { running = false }
+                if max_frames > 0 && rendered >= max_frames { running = false }
+            }
+        }
+    }
+    if max_frames > 0 {
+        if win.has_error() || rendered < max_frames { return 1 }
+        try { std.sys.Stdio.write_out("host_smoke: OK window presented ${rendered} frames (${size[0]}x${size[1]})\n")? } catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { sgl.host.Native, sgl.gpu.Driver, sgl.audio.Driver, sgl.input.Driver } {
+        let windowed = false
+        let max_frames = 0u32
+        let args = std.os.args()
+        for i in 0..args.len() {
+            if args[i] == "--window" { windowed = true }
+            if args[i] == "--window-frames" && i + 1 < args.len() {
+                windowed = true
+                max_frames = (args[i + 1].parse_u64() ?? 5u64).to_u32()
+            }
+        }
+        if windowed { run_window(max_frames) } else { run_headless() }
+    }
+}

@@ -64,7 +64,8 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 | Component | Directory | Overview |
 | --- | --- | --- |
 | `sgl.gpu` | [`pkg/gpu`](pkg/gpu/README.md) | Blood GPU driver service with `wgpu-native` C and browser WebGPU adapters |
-| `sgl.gpu_mock` | [`pkg/gpu_mock`](pkg/gpu_mock/README.md) | Recording GPU driver mock used by headless unit tests |
+| `sgl.gpu_mock` | [`pkg/gpu_mock`](pkg/gpu_mock/README.md) | Self-contained, dynamically sized recording GPU driver mock for headless unit tests |
+| `sgl.host` | [`pkg/host`](pkg/host/README.md) | Pull-based macOS Metal/AppKit window + headless `wgpu-native` GPU & 4-slot timing host (lets Blood `main` own the loop directly) |
 | `sgl-wgsl` | [`tools/wgsl`](tools/wgsl/README.md) | Small Rust/Naga library used to validate custom game WGSL shaders |
 
 ---

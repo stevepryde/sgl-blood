@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# BLOOD_CC wrapper for native SGL Blood executables using `sgl.host`.
+# Usage: BLOOD_CC=/path/to/sgl-blood/scripts/sgl-cc blood build my_app.main --release -o out/my_app
+set -eu
+
+cc=${SGL_REAL_CC:-clang}
+
+needs_sgl_link=0
+for arg in "$@"; do
+    case "$arg" in
+        -c|-E|-S|-fsyntax-only|--version|-v)
+            exec "$cc" "$@"
+            ;;
+        -lsgl_gpu_native|-lwgpu_native)
+            needs_sgl_link=1
+            ;;
+    esac
+done
+
+if [ "$needs_sgl_link" -eq 0 ]; then
+    exec "$cc" "$@"
+fi
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+sgl_root=$(cd "$script_dir/.." && pwd)
+
+resolve_wgpu() {
+    if [ -n "${WGPU_NATIVE:-}" ] && [ -d "$WGPU_NATIVE/include" ]; then
+        printf '%s\n' "$WGPU_NATIVE"
+        return 0
+    fi
+    for cand in "$PWD/.local/wgpu" "$sgl_root/.local/wgpu" "$HOME/projects/sgl-blood/.local/wgpu"; do
+        if [ -d "$cand/include" ] && [ -d "$cand/lib" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    echo "sgl-cc: wgpu-native not found; set WGPU_NATIVE or install under .local/wgpu" >&2
+    exit 1
+}
+
+wgpu=$(resolve_wgpu)
+
+# Locate locked sgl.gpu native.c if this workspace depends on sgl.gpu via package.lock,
+# otherwise use this sgl-blood checkout's pkg/gpu/native.c.
+locked_gpu_hash=""
+if [ -f "$PWD/package.lock" ]; then
+    locked_gpu_hash=$(awk -F'"' '
+        /name:/ { sel = ($2 == "sgl.gpu") }
+        sel && /^[[:space:]]*hash:/ { print $2; exit }
+    ' "$PWD/package.lock")
+fi
+
+if [ -n "$locked_gpu_hash" ] && [ -f "$PWD/.blood/pkgs/${locked_gpu_hash#blake3:}/native.c" ]; then
+    gpu_native_c="$PWD/.blood/pkgs/${locked_gpu_hash#blake3:}/native.c"
+    gpu_key="${locked_gpu_hash#blake3:}"
+else
+    gpu_native_c="$sgl_root/pkg/gpu/native.c"
+    gpu_key=$(shasum -a 256 "$gpu_native_c" | awk '{print substr($1,1,16)}')
+fi
+
+cache_root=${SGL_NATIVE_CACHE:-"$PWD/out/sgl-native"}
+cache_dir="$cache_root/$gpu_key"
+mkdir -p "$cache_dir"
+
+if [ ! -f "$cache_dir/libsgl_gpu_native.a" ]; then
+    tmp_obj=$(mktemp "$cache_dir/native.XXXXXX.o")
+    tmp_arc=$(mktemp "$cache_dir/lib.XXXXXX.a")
+    trap 'rm -f "$tmp_obj" "$tmp_arc"' EXIT
+    min_flag=""
+    if [ "$(uname -s)" = "Darwin" ]; then min_flag="-mmacosx-version-min=15.0"; fi
+    "$cc" -std=c11 -O2 -Wall -Wextra -Werror $min_flag -I"$wgpu/include" -c "$gpu_native_c" -o "$tmp_obj"
+    rm -f "$tmp_arc"
+    ar rcs "$tmp_arc" "$tmp_obj"
+    mv "$tmp_arc" "$cache_dir/libsgl_gpu_native.a"
+    rm -f "$tmp_obj"
+    trap - EXIT
+fi
+
+wgsl_target=${SGL_WGSL_TARGET:-"$cache_root/cargo"}
+wgsl_lib="$wgsl_target/release/libsgl_wgsl.a"
+if [ ! -f "$wgsl_lib" ]; then
+    CARGO_TARGET_DIR="$wgsl_target" cargo build --manifest-path "$sgl_root/tools/wgsl/Cargo.toml" --release --locked >&2
+fi
+
+exec "$cc" -L"$cache_dir" -L"$wgsl_target/release" -L"$wgpu/lib" -Wl,-rpath,"$wgpu/lib" "$@"
