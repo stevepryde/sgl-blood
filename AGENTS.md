@@ -18,6 +18,7 @@ This file is the primary entry point for AI coding agents working **with** or **
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | `examples/` | `examples/host_smoke` (pure-Blood `sgl.host` + `sgl.r3d` app), `examples/velox` (native + Wasm/WebGPU demo), and `examples/thalassa` |
 | `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for validating custom game WGSL |
+| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) unlocking HW RT (BLAS/TLAS), bindless ray maps, subgroups, pipeline cache & MetalFX; see [`tools/wgpu/README.md`](tools/wgpu/README.md) for the `wgpu-native` switch-back note |
 | `scripts/` | `scripts/sgl-cc` (`BLOOD_CC` wrapper for `sgl.host` executables), `scripts/build` (Velox/Thalassa), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as `wgpu-native` and Thalassa assets) live under `.local/` (git-ignored). No Rust SGL checkout is required.
@@ -37,11 +38,12 @@ blood test <package-name>                      # Run one package's tests (e.g. s
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>      # Bypass Blood test verdict cache when needed
 ```
 
-For `tools/wgsl` (Rust/Naga shader validator):
+For `tools/wgsl` and `tools/wgpu` (Rust/Naga shader validator and `wgpu 30` native GPU backend):
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/out/cargo"
 cargo test --manifest-path tools/wgsl/Cargo.toml --locked
+cargo test --manifest-path tools/wgpu/Cargo.toml -- --nocapture
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
 ```
@@ -86,9 +88,9 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (macOS native) | macOS GameController/CoreHaptics + browser JS bridge |
 | `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (macOS native) | Headless/offline need no FFI; macOS AudioToolbox + Web Audio |
 | `sgl.capture` | `pkg/capture` | [README](pkg/capture/README.md) | [capture.md](specs/capture.md) | `caps: [.Fs, .Process]` | Native FFmpeg (`libx264`) on `PATH`; types are Wasm-portable |
-| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; C (`native.c`) + JS (`web.mjs`) bridges |
+| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; `tools/wgpu` (`wgpu 30`), C (`native.c`) + JS (`web.mjs`) bridges |
 | `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Self-contained, dynamically sized headless recording mock for GPU tests |
-| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS Metal/AppKit window + headless `wgpu-native` GPU & 4-slot timing host |
+| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS Metal/AppKit window + headless `tools/wgpu` (`wgpu 30`) GPU, MetalFX, capture & 4-slot timing host |
 | `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
 | `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |
@@ -128,7 +130,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 - **Linux & Windows native gamepads:** tracked in [#4](https://github.com/stevepryde/sgl-blood/issues/4) (currently macOS + browser).
 - **Linux & Windows native audio output:** tracked in [#5](https://github.com/stevepryde/sgl-blood/issues/5) (currently macOS + browser + headless/offline).
 - **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.22` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
-- **Hardware ray queries / BLAS+TLAS:** tracked in [#7](https://github.com/stevepryde/sgl-blood/issues/7). `sgl.r3d` currently uses the portable WGSL two-level BVH walker on both native and WebGPU.
+- **Hardware ray queries / BLAS+TLAS (#7):** Implemented natively via [`tools/wgpu`](tools/wgpu/README.md) (`wgpu 30` BLAS/TLAS + `wgpu_ray_query` in `sgl.r3d`), with automatic fallback to the portable WGSL two-level BVH walker on WebGPU and non-RT devices. Switch back to `wgpu-native` once upstream C bindings expose BLAS/TLAS, bindless arrays, and subgroups.
 
 ---
 
