@@ -365,3 +365,17 @@ float aerial_slice_distance(float slice) {
  let end=(slice+1.)/float(AERIAL_SLICES);
  return AERIAL_REACH*end*end;
 }
+
+float aerial_coordinate(float distance) {
+ return sqrt(max(distance,0.)/AERIAL_REACH)-.5/float(AERIAL_SLICES);
+}
+// What lies between the camera and `distance` metres along the ray through
+// `uv` on the frame: the in-scattered radiance (rgb) and mean transmittance
+// (a) the aerial volume `volume` holds, faded linearly to nothing over the
+// first slice, as Bevy and Wicked Engine fade theirs (their first slice holds
+// its whole length).
+float4 sample_aerial_volume(Texture3D<float4> volume,SamplerState volume_sampler,float2 uv,float distance) {
+ let air=volume.SampleLevel(volume_sampler, float3(uv,aerial_coordinate(distance)), 0.);
+ let fade=saturate(distance/aerial_slice_distance(0.));
+ return float4(air.rgb*fade,lerp(1.,air.a,fade));
+}

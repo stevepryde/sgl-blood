@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Offline regeneration on a Metal host with Slang 2026.24.2.
+# Regenerate all built-in Wave 5a/5b variants on a Metal host with Slang 2026.24.2.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dir=pkg/r3d/shaders

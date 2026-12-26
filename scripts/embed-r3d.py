@@ -68,6 +68,97 @@ passes = {
 }
 
 
+# Sorted by binding within each group, as in metal_resources.m. The v/f
+# qualifiers below mark resources visible only to one graphics stage.
+lit = "b0 b1 s2 t5 s7 b10 b11 t12 b13 t15 b16 t17 s20 t22 t23 s24 b25 t29 t30"
+inject = lit + "/b0 t1 s2 t3 b6 b9 t12 t13"
+temporal = "b0 t1 t2 t3 t4 t5 t6 t7 t8 s9 t10"
+pyramid = "t0 t1 t2 t3 t4 t5 t6 s7 b8"
+waterline = "b0f b1f b2f b3f t4f t5f t6f t7f t8f t9f s10f t11f"
+wave5a = set(passes)
+passes.update({
+    "DepthPyramid": {"downsample_depth_first": pyramid, "downsample_depth_second": "b8 t9 t10 t11 t12 t13 t14 t15",
+                     "downsample_depth_first_four": "t0 t1 t2 t3 t4 s7 b8",
+                     "downsample_depth_next_four": "b8 t9 t10 t11 t12 t13"},
+    "Cull": {"cull_" + name + suffix: slots for suffix in ("", "_late") for name, slots in [
+        ("instances", "b0 b1 b2 b3 b4 b5 b6 t10 b11"), ("finalize", "b0 b5 b9"),
+        ("sections", "b0 b1 b3 b4 b5 b6 b7 b8 t10 b11")]},
+    "ScatterCull": {"scatter_cull": "b0 b1 b2 b3 b5 b7 t10 b11"},
+    "Deform": {"deform": "b0 b1"},
+    "LightCulling": {"cull": "b0 t1 b2 b3 b4 b5"},
+    "ParticleSimulation": {entry + suffix: "b0 b1 b2 b3 b4" + (" t5" if suffix else "")
+                           for entry in ("emit", "simulate") for suffix in ("", "_field")},
+    "ParticleCull": {"particle_cull": "b0/b0 b1 b2 b3"},
+    "MipChain": {"fullscreen_vs " + fs: "t0f t1f t2f t3f" for fs in ("mip_chain_fs", "mip_chain_batch_fs")},
+    "RayEmission": {"refresh": "t0 b1 b2"},
+    "ProbePrefilter": {"prefilter": "t0 s1 t2 b5", "mip_reduce": "t3 t4"},
+    "ProbeCulling": {"main": "t0 b1 b2 b3"},
+    "SkyMap": {"map_axes": lit + "/b0"},
+    "AmbientOcclusion": {"prefilter_depths": "b0 t1 t3 t7 t8 t9", "prefilter_depth4": "b0 t2 t10",
+                         "main_pass": "b0 t2 t4 t5 t11 s12 t13", "denoise": "b0 t5 t6"},
+    "AoTemporal": {entry: temporal for entry in ("resolve", "resolve_from_half", "resolve_from_working")},
+    "WaterCaustics": {"authored_field": "b0 b1 t4", "simulate": "b0 b1 b3", "resolve": "b0 b1 t2"},
+    "VolumetricFog": {"bound_columns": "/b0 t14 t15", "spread_bounds": "/b0 t16 t17",
+                      "inject": inject, "filter_froxels": "/b0 t7 t8 t12", "integrate": "/b0 t4 t5 t10 s11 t12"},
+    "FogFields": {"inject_fields": inject + "/b0 t1 t2 t3 t4 t5"},
+    "TransmissionCopy": {"fullscreen_vs transmission_copy_fs": "t0f", "transmission_downsample_cs": "t0 s1 t2 t3 t4 t5"},
+    "Waterline": {"fullscreen_vs water_fs": waterline + " b14f t15f",
+                  "fullscreen_vs water_temporal_fs": waterline + " t12f t13f b14f t15f"},
+    "Footprints": {entry: "b0 b1 t3f t5f s7f t27f s28f/b0 b1 b2f b3v"
+                   for entry in ("footprint_vs footprint_fs", "departed_vs departed_fs")},
+    "Heat": {"vs " + fs: "b0 t1 t2" for fs in ("fs", "fs_masked")},
+    "HeatWet": {"vs " + fs: "b0 t1 t2 t3" for fs in ("fs", "fs_masked")},
+})
+passes["AmbientOcclusionR16"] = {entry: slots for entry, slots in passes["AmbientOcclusion"].items()
+                                  if entry.startswith("prefilter")}
+passes["AoTemporalHalf"] = passes["AoTemporal"]
+# TransparentStage draws masked sprites before installing the water layout.
+# Reflected depth always uses the dry frame and an empty soft-effects set
+# (group 1 for glow and particles). Mist keeps its noise set instead.
+dry_frame = "b0 b1 t3f t5f s7f t27f s28f"
+soft_effects = "t1f t2f"
+for wet in ("", "Wet"):
+    frame = dry_frame + (" b31 t32f" if wet else "")
+    mist = passes["Mist" + wet] = {"mist_vs " + fs: frame + "/t0f s1f"
+                                   for fs in ("mist_fs", "mist_masked_fs")}
+    glow = passes["Glow" + wet] = {"glow_vs " + fs: frame + "/" + soft_effects
+                                   for fs in ("glow_soft_fs", "glow_soft_masked_fs")}
+    if not wet:
+        mist["mist_vs mist_depth_fs"] = dry_frame + "/t0f s1f"
+        glow["glow_vs glow_depth_fs"] = dry_frame + "/"
+    particles = passes["ParticleDraw" + wet] = {}
+    sprites = passes["SpriteDraw" + wet] = {}
+    for appearance in ("", "image_", "orb_"):
+        for kind in ("image", "orb"):
+            if appearance and appearance != kind + "_":
+                continue
+            batch = "b0 b1 b2" + (" t3 s4" if kind == "image" else "") + (" b5" if appearance else "")
+            for suffix in ("", "_masked"):
+                particles[f"particle_{appearance}vs {kind}{suffix}_fs"] = frame + "/" + soft_effects + "/" + batch
+            if not wet:
+                particles[f"particle_{appearance}vs {kind}_depth_fs"] = dry_frame + "//" + batch
+    for velocity in ("", "velocity_"):
+        batch = "/b0 b1 t2 s3" + (" b4" if velocity else "")
+        for kind in ("masked", "masked_masked") + (() if wet else ("depth", "present", "footprint")):
+            sprites[f"sprite_{velocity}vs sprite_{kind}_fs"] = dry_frame + (batch.replace(" t2 s3", "") if kind == "footprint" else batch)
+        for soft in ("", "soft_"):
+            for blend in ("blended", "additive"):
+                for mask in ("", "_masked"):
+                    sprites[f"sprite_ordered_{velocity}vs sprite_{soft}{blend}{mask}_fs"] = frame + batch + "/b0v" + ("/t0f" if soft else "")
+
+wave5b = passes.keys() - wave5a
+specializations = {"AoTemporalHalf": ("AoTemporal", "HALF_PRECISION"),
+                   "AmbientOcclusionR16": ("AmbientOcclusion", "DEPTH_R16")}
+specializations.update({root + "Wet": (root, "SGL_WET") for root in ("Mist", "Glow", "ParticleDraw", "SpriteDraw")})
+
+# In the order used by the target switches in the Slang count helpers.
+lengths = {
+    "deform": "0:1 0:0", "cull": "0:4 0:2 0:3", "emit": "0:1", "emit_field": "0:1",
+    "inject": "0:11 0:16 1:9", "inject_fields": "0:11 0:16",
+    "water_fs": "0:14", "water_temporal_fs": "0:14",
+}
+
+
 def replace(text, pattern, replacement, expected=1):
     result, count = re.subn(pattern, replacement, text)
     if count != expected:
@@ -77,18 +168,25 @@ def replace(text, pattern, replacement, expected=1):
 
 def compact(msl, wgsl, layout, entries):
     indices = {}
+    visibility = {}
     counts = dict(b=0, t=0, s=0)
     for group, slots in enumerate(layout.split("/")):
         for slot in slots.split():
             kind = slot[0]
-            indices[group, int(slot[1:])] = (kind, counts[kind])
+            key = group, int(slot[1:].rstrip("vf"))
+            visibility[key] = slot[-1] if slot[-1] in "vf" else ""
+            indices[key] = (kind, counts[kind])
             counts[kind] += 1
     # Slang keeps unused resources out of WGSL, but assigns Metal slots
     # across the entire source. Match emitted globals per stage signature so
     # an unmatched binding in one stage cannot be masked by another stage.
-    resources = {name: indices[int(g), int(b)] for b, g, name in re.findall(
+    bindings = {name: (int(g), int(b)) for b, g, name in re.findall(
         r"@binding\((\d+)\) @group\((\d+)\) var(?:<[^>]+>)? (\w+) :", wgsl)}
-    if not resources:
+    resources = {name: indices[key] for name, key in bindings.items()}
+    refs = lengths.get(entries[-1])
+    if refs:
+        resources["sgl_sizes"] = "b", counts["b"]
+    if not resources and entries != ["departed_vs", "departed_fs"]:
         raise ValueError("no WGSL resources found")
     total_attrs = len(re.findall(r"\[\[(?:texture|buffer|sampler)\(\d+\)\]\]", msl))
     matched_attrs = 0
@@ -128,7 +226,27 @@ def compact(msl, wgsl, layout, entries):
         raise ValueError(f"expected Metal stages {expected_stages}, got {stages}")
     if matched_attrs != total_attrs:
         raise ValueError(f"stray Metal resource attributes outside stage signatures: {total_attrs - matched_attrs}")
-    return result
+    if len(entries) == 2 and any(visibility.values()):
+        # Both signatures have now passed strict resource matching. Slang
+        # shares one context, but the driver skips invisible layout entries.
+        def restrict(match):
+            stage = match[1][0]
+            body = match[0]
+            for name, (tag, index) in resources.items():
+                only = visibility[bindings[name]] if name in bindings else "f"
+                if only and only != stage:
+                    body = replace(body, rf", (?:const )?\w+(?:<[^>]+>| (?:device|constant)\*)? {name} \[\[\w+\(\d+\)\]\]", "")
+                    if "thread KernelContext_" in body:
+                        body = replace(body, rf"    \(&kernelContext_\d+\)->{name} = {name};\n", "")
+                else:
+                    skip = sum(k == tag and i < index and visibility[key] not in ("", stage)
+                               for key, (k, i) in indices.items())
+                    if skip:
+                        body = replace(body, rf"({name} \[\[\w+\(){index}\)", rf"\g<1>{index-skip})")
+            return body
+
+        result = re.sub(r"(?s)\[\[(vertex|fragment)\]\].*?\n\}", restrict, result)
+    return result, counts["b"]
 
 
 def vertex_visibility(msl):
@@ -152,7 +270,7 @@ def small_uniforms(wgsl):
     # Slang's std140 member annotations round these top-level buffers up
     # to 16-byte multiples. Their native WGSL alignment gives the caller's
     # 4 / 8 / 24 bytes without shifting a field. Leave nested structs alone.
-    for name, fields in (("BloomSettings", 1), ("LocalExposureBloom", 1),
+    for name, fields in (("PyramidConstants", 1), ("BloomSettings", 1), ("LocalExposureBloom", 1),
                          ("MotionBlur", 2), ("DepthOfField", 5)):
         if re.search(rf"\b{name}_\w+", wgsl):
             wgsl = replace(wgsl, rf"struct {name}_std140_\d+\s*\{{[^}}]+\}}",
@@ -160,24 +278,74 @@ def small_uniforms(wgsl):
     return wgsl
 
 
+def metal_layout(msl):
+    # Follow the fields of uniform and storage arguments, including nested
+    # records and array wrappers. Temporary vectors must stay native for
+    # Metal's matrix constructor overloads.
+    pattern = r"struct (\w+)\s*\{([^}]*)\};"
+    structs = dict(re.findall(pattern, msl))
+    pending = re.findall(r"\b(\w+) (?:constant|device)\*", msl)
+    records = set()
+    while pending:
+        name = pending.pop()
+        if name in structs and name not in records:
+            records.add(name)
+            pending.extend(re.findall(r"\b\w+\b", structs[name]))
+
+    def align(match):
+        body = match[0]
+        if match[1] not in records:
+            return body
+        body = re.sub(r"(?m)^    (?:packed_)?(float|uint|int)3 (\w+);",
+                      r"    alignas(16) packed_\g<1>3 \2;", body)
+        body = re.sub(r"(?m)^    packed_((?:float|uint|int)([24])) (\w+);",
+                      lambda m: f"    alignas({4*int(m[2])}) packed_{m[1]} {m[3]};", body)
+        return body
+    return re.sub(pattern, align, msl)
+
+
 def compile_pass(root, pair, layout, overrides):
     entries = pair.split()
-    stem = tmp / (root + "_" + entries[-1])
-    args = [".local/slang/bin/slangc", source / (root + ".slang"), "-matrix-layout-row-major",
+    stem = tmp / (root + "_" + "_".join(entries))
+    module, define = specializations.get(root, (root, None))
+    args = [".local/slang/bin/slangc", source / (module + ".slang"), "-matrix-layout-row-major",
             "-no-mangle", "-line-directive-mode", "none"]
+    if define and define != "DEPTH_R16":
+        args.append("-D" + define)
     for entry in entries:
         args.extend(["-entry", entry])
     w, m = stem.with_suffix(".wgsl"), stem.with_suffix(".metal")
     subprocess.run([*args, "-target", "wgsl", "-o", w], check=True)
     subprocess.run([*args, "-target", "metal", "-capability", "metallib_3_1", "-o", m], check=True)
     wgsl, msl = small_uniforms(w.read_text()), m.read_text()
-    msl = compact(msl, wgsl, layout, entries)
+    if module == "SpriteDraw":
+        # Slang drops precise on SV_Position. Mark just the vertex output,
+        # leaving the fragment's position input alone.
+        wgsl = replace(wgsl, r"@builtin\(position\) clip_\d+ : vec4<f32>,", r"@invariant \g<0>")
+        msl = replace(msl, r"(float4 clip_\d+) \[\[position\]\];", r"\1 [[position, invariant]];")
+    # Slang 2026.24.2 silently widens r16f to rgba32float on WGSL.
+    # Both Metal formats bind texture2d<float, access::write>.
+    if define == "DEPTH_R16":
+        wgsl = replace(wgsl, "texture_storage_2d<r32float, write>", "texture_storage_2d<r16float, write>",
+                       4 if pair == "prefilter_depths" else 1)
+    msl, size_slot = compact(msl, wgsl, layout, entries)
+    if root in wave5b:
+        # Slang emits natural Metal layouts, with 16-byte float3 uniforms
+        # and scalar-aligned packed storage. WGSL vec3 has size 12, align 16.
+        msl = metal_layout(msl)
+        if root == "DepthPyramid" and "first" in pair:
+            # Metal depth gather has no component argument.
+            msl = replace(msl, r", metal::component[(][(]int[(]0[)][)][)]", "")
+        wgsl = wgsl.replace("rg32float, read_write", "rg32float, read")
+        msl = msl.replace("texture2d<float, access::read_write> water_span", "texture2d<float, access::read> water_span")
     header = "//sgl:msl\n"
     if len(entries) == 1:
         size = re.search(r"@workgroup_size\((\d+), (\d+), (\d+)\)", wgsl).groups()
         header += f"//sgl:workgroup {pair} {' '.join(size)}\n"
-    else:
+    elif root not in wave5b:
         msl = vertex_visibility(msl)
+    if entries[-1] in lengths:
+        header += f"//sgl:sizes {entries[-1]} {size_slot} {lengths[entries[-1]]}\n"
     if pair == "main":
         # Metal reserves main. Export the caller's name via the host ABI.
         msl = replace(msl, r"\[\[kernel\]\] void main_0\(", '[[kernel, host_name("main")]] void main_0(')
@@ -238,7 +406,7 @@ def dependencies(root):
 
 checks = []
 for root, variants in passes.items():
-    modules = dependencies(root)
+    modules = dependencies(specializations.get(root, (root, None))[0])
     overrides = {key: (kind, default) for text in modules.values() for kind, key, default in re.findall(
         r"\[\[vk::constant_id\(\d+\)\]\] const (\w+) (\w+) = ([^;]+);", text)}
     with (tmp / (root + ".blood")).open("w") as out:
@@ -264,7 +432,7 @@ for root, variants in passes.items():
                         block.append(lines[idx].lstrip())
                         idx += 1
                     joined = "\n".join(block)
-                    if any(tok in joined for tok in ("LICENSE", "Apache-2.0", "MIT", "Copyright", "Khronos", "Three.js")):
+                    if any(tok in joined for tok in ("LICENSE", "Apache-2.0", "MIT", "Copyright", "Khronos", "Three.js", "Intel", "XeGTAO", "Hillaire", "Bruneton", "Wicked", "Bevy", "Godot", "SPDX", "GPU Gems", "Filament", "Falcor", "FidelityFX", "NVIDIA", "et al.")):
                         for b in block:
                             print(b, file=out)
                 else:
@@ -276,8 +444,8 @@ for root, variants in passes.items():
             except Exception as error:
                 raise SystemExit(f"{root} {pair}: {error}") from error
             checks.extend(check_list)
-            suffix = root + "_" + pair.split()[-1]
+            suffix = root + "_" + ("_".join(pair.split()) if root in ("ParticleDraw", "ParticleDrawWet", "SpriteDraw", "SpriteDrawWet") else pair.split()[-1])
             print(f'\npriv const WG_{suffix}: str = r#"{w}"#\n', file=out)
             print(f'priv const MS_{suffix}: str = r#"{m}"#', file=out)
 subprocess.run([tmp / "compile", *checks], check=True)
-print(f"Validated {len(checks)} r3d Metal compilations (defaults + macro overrides) and all WGSL modules.")
+print(f"Validated {len(checks)} r3d Metal compilations (defaults + macro overrides) and {sum(map(len, passes.values()))} WGSL modules.")

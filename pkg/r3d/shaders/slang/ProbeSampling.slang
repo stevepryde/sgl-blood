@@ -2,7 +2,51 @@
 #pragma once
 #include "Dimensions.slang"
 // Baked specular probe layout (scene/probes.rs), shared by every
-// shader that binds a collection.
+// shader that binds a collection[0].
+struct BakedProbe {
+ float4x4 world_to_local;
+ // xyz capture position in the probe's frame, within its proxy; w 1 when
+ // the proxy box corrects parallax.
+ float4 center;
+ float4 influence_min; float4 influence_max; float4 blend;
+ float4 proxy_min; float4 proxy_max;
+ // The influence's world-space bounding sphere (xyz centre, w radius), for
+ // tiled culling (probe_culling.wgsl).
+ float4 sphere;
+};
+// Probes in one collection (baked_specular_probe.rs).
+static const uint MAX_PROBES=256u;
+// Live probes among them (live_specular_probe.rs).
+
+struct ProbeCollection {
+ // x every probe, y the baked ones, which come first: the live probes
+ // follow from index y (scene/probes.rs).
+ uint4 counts;
+ // The world grid over the probes (probe_grid.wgsl): the minimum corner of
+ // cell (0,0,0), cells per metre and cells on each axis (none without probes).
+ float3 grid_origin;
+ float grid_scale;
+ uint3 grid_size;
+ uint padding;
+ BakedProbe probes[MAX_PROBES];
+ // The world grid's cells and their probe lists (probe_grid.wgsl,
+ // scene/probe_grid.rs), in the collection's buffer.
+
+};
+// Tiled culling (probe_culling.wgsl) records each tile's probes as buckets of
+// PROBE_BUCKET_PROBES, one u32 mask with a bit per probe, in tiles of
+// PROBE_TILE_SIZE by PROBE_TILE_SIZE pixels.
+static const uint PROBE_BUCKET_PROBES=32u;
+static const uint PROBE_BUCKETS=MAX_PROBES/PROBE_BUCKET_PROBES;
+static const uint PROBE_TILE_SIZE=32u;
+// Box projection (Lagarde and Zanuttini, "Local Image-based Lighting With
+// Parallax-corrected Cubemaps", SIGGRAPH 2012): the reflected ray from the
+// receiver meets the proxy box, and the probe is sampled toward that point.
+// As Godot's reflection_process (scene_forward_lights_inc.glsl), the hit is
+// found in the probe's frame and taken relative to the capture centre there;
+// a cube lookup divides by the major axis, so no length is formed. The
+// result is a world direction whose major component is one.
+
 // Three.js 0.185.1 PMREMUtils / PMREMNode. PMREMGenerator output is retained
 // verbatim in layer zero.
 float3 pmrem_direction(float3 direction,float rotation) {

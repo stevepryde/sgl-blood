@@ -39,10 +39,8 @@ static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint
     return true;
 }
 
-static bool parsePosDec(const char **p, NSUInteger *out) {
+static bool parseDecimal(const char **p, NSUInteger *out) {
     const char *s = *p;
-    while (*s == ' ' || *s == '\t')
-        s++;
     if (*s < '0' || *s > '9')
         return false;
     uint64_t v = 0;
@@ -53,17 +51,70 @@ static bool parsePosDec(const char **p, NSUInteger *out) {
         v = v * 10 + d;
         s++;
     }
-    if (!v || v > NSUIntegerMax || (*s != '\0' && *s != ' ' && *s != '\t'))
+    if (v > NSUIntegerMax)
         return false;
     *out = (NSUInteger)v;
     *p = s;
     return true;
 }
 
+static void skipHorizontal(const char **s) {
+    while (**s == ' ' || **s == '\t')
+        (*s)++;
+}
+
+static bool parsePosDec(const char **s, NSUInteger *value) {
+    skipHorizontal(s);
+    return parseDecimal(s, value) && *value && (!**s || **s == ' ' || **s == '\t');
+}
+
+// Offline size records list group:binding pairs in the shader's table order.
+// The driver numbers visible buffers contiguously from zero for each stage.
+static bool parseSizes(const char *s, SglPlan *plan, const uint64_t *layouts, size_t count,
+                       uint8_t stage, unsigned buffers) {
+    NSUInteger slot;
+    if (!parsePosDec(&s, &slot) || slot >= 31 ||
+        (plan && (plan->sizesCount || slot < buffers || (stage == 1 && slot >= 23))))
+        return false;
+    unsigned n = 0;
+    skipHorizontal(&s);
+    while (*s) {
+        NSUInteger g, b;
+        if (n == MaxSizes || !parseDecimal(&s, &g) || *s++ != ':' || !parseDecimal(&s, &b) ||
+            (*s && *s != ' ' && *s != '\t'))
+            return false;
+        if (plan) {
+            if (g >= count)
+                return false;
+            SglLayout *layout = SGL_OBJECT(SglLayout *, layouts[g]);
+            unsigned i = 0;
+            while (i < layout->count && layout->entries[i].binding != b)
+                i++;
+            if (i == layout->count || !(layout->entries[i].visibility & stage) ||
+                (layout->entries[i].kind != 2 && layout->entries[i].kind != 8))
+                return false;
+            plan->sizes[n] = (SglSizeRef){g, i};
+        }
+        n++;
+        skipHorizontal(&s);
+    }
+    if (!n)
+        return false;
+    if (plan) {
+        plan->sizesSlot = slot;
+        plan->sizesCount = n;
+        plan->sizesMask = UINT32_MAX >> (32 - n);
+    }
+    return true;
+}
+
 // MSL has no required local size. Offline compilers preserve numthreads
 // in the leading comment block, one record per compute entry.
-static bool workgroupSize(NSString *source, NSString *entry, MTLSize *threads) {
-    bool declared = false;
+static bool offlineMetadata(NSString *source, NSString *entry, MTLSize *threads, SglPlan *plan,
+                            const uint64_t *layouts, size_t count, uint8_t stage, unsigned buffers) {
+    bool declared = false, found = false;
+    if (threads)
+        *threads = MTLSizeMake(1, 1, 1);
     const char *want = entry.UTF8String;
     if (!want)
         return false;
@@ -73,40 +124,45 @@ static bool workgroupSize(NSString *source, NSString *entry, MTLSize *threads) {
         [source getLineStart:NULL end:&at contentsEnd:&end forRange:NSMakeRange(at, 0)];
         NSString *line = [source substringWithRange:NSMakeRange(start, end - start)];
         const char *s = line.UTF8String;
-        if (!s)
+        if (!s || strlen(s) != [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
             return false;
-        while (*s == ' ' || *s == '\t')
-            s++;
+        skipHorizontal(&s);
         if (*s == '\0')
             continue;
         if (s[0] != '/' || s[1] != '/')
             break;
-        if (strncmp(s, "//sgl:workgroup", 15) != 0)
+        bool sizes = strncmp(s, "//sgl:sizes", 11) == 0;
+        if (!sizes && (!threads || strncmp(s, "//sgl:workgroup", 15) != 0))
             continue;
-        s += 15;
+        s += sizes ? 11 : 15;
         if (*s != ' ' && *s != '\t')
             return false;
-        declared = true;
-        while (*s == ' ' || *s == '\t')
-            s++;
+        skipHorizontal(&s);
         const char *nameStart = s;
         while (*s && *s != ' ' && *s != '\t')
             s++;
         size_t nameLen = (size_t)(s - nameStart);
-        NSUInteger x = 0, y = 0, z = 0;
-        if (!nameLen || !parsePosDec(&s, &x) || !parsePosDec(&s, &y) || !parsePosDec(&s, &z))
+        if (!nameLen)
             return false;
-        while (*s == ' ' || *s == '\t')
-            s++;
+        bool match = nameLen == wantLen && !memcmp(nameStart, want, wantLen);
+        if (sizes) {
+            if (!parseSizes(s, match ? plan : NULL, layouts, count, stage, buffers))
+                return false;
+            continue;
+        }
+        declared = true;
+        NSUInteger x = 0, y = 0, z = 0;
+        if (!parsePosDec(&s, &x) || !parsePosDec(&s, &y) || !parsePosDec(&s, &z))
+            return false;
+        skipHorizontal(&s);
         if (*s != '\0')
             return false;
-        if (nameLen == wantLen && memcmp(nameStart, want, wantLen) == 0) {
+        if (match && !found) {
             *threads = MTLSizeMake(x, y, z);
-            return true;
+            found = true;
         }
     }
-    *threads = MTLSizeMake(1, 1, 1);
-    return !declared;
+    return !declared || found;
 }
 
 // Compile one independent argument table per stage. Slots 23..30 are
@@ -162,7 +218,7 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
             }
             options.preprocessorMacros = macros;
         }
-        if (stage == 4 && threads && !workgroupSize(source, name, threads))
+        if (!offlineMetadata(source, name, threads, plan, layouts, count, stage, buffers))
             return nil;
     } else {
         SglMslResult result = {0};

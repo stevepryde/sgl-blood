@@ -120,3 +120,51 @@ struct Frame {
 };
 static const uint FRAME_BACKDROP_COLOR=8u;
 static const uint FRAME_BACKDROP_SKY=256u;
+
+static const uint FRAME_FOG=1u;
+
+// The camera's shadows take one hardware 2x2 tap (the Low shadow quality).
+static const uint FRAME_HARDWARE_SHADOW_FILTER=32u;
+
+// The camera's shadows take the frame-independent soft (PCSS) filter
+// (Settings::soft_shadows).
+static const uint FRAME_SOFT_SHADOW_FILTER=512u;
+
+// The view's frame applies an HDR effect, so geometry and masked sprites
+// encode their surface mask payload into MOTION.a.
+static const uint FRAME_HDR_EFFECT_MASK=4096u;
+
+// One instance's record, at its index in the scene's object buffer. That
+// index plus one is the source identity the G-buffer stores.
+struct Object {
+ float4x4 model;
+ float4x4 previous_model;
+ uint flags;
+ // A deforming instance's vertices in the scene source (deformation.wgsl):
+ // its positions this frame and in the last submitted frame, and its
+ // normals and tangents. Zero for an instance that does not deform.
+ uint deformed_positions;
+ uint previous_positions;
+ uint deformed_normals;
+ // Its material override (object_override.wgsl), read only where
+ // OBJECT_HAS_OVERRIDE is set: the factor of its meshes' base colour and
+ // alpha, and the light added to what they emit.
+ float4 override_tint;
+ float3 override_emission;
+ // Per-instance 8-bit surface mask (Scene::set_instance_effect_mask) in the
+ // low 8 bits; high 24 bits zero.
+ uint effect_mask;
+};
+// Object.flags: a static instance (a moving one has the bit clear); the
+// main camera draws it (InstanceState::visible); the other views show it
+// (InstanceState::capture_visible); it deforms; it has a material override
+// (Scene::set_instance_material_override), whose fields its record holds;
+// that override fades it, so its opaque meshes draw blended; its pose
+// mirrors (its determinant is negative, as the CPU finds it where it
+// chooses the instance's pipeline variant's cull).
+static const uint OBJECT_STATIC=1u;
+static const uint OBJECT_VISIBLE=2u;
+static const uint OBJECT_CAPTURE_VISIBLE=4u;
+static const uint OBJECT_DEFORMING=8u;
+
+static const uint DIRECTIONAL_LIGHT_SHADOW=1u;

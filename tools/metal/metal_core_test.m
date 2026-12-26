@@ -233,6 +233,65 @@ static void offlineWorkgroup(void) {
     puts("PASS offline MSL per-entry 3D dispatch");
 }
 
+static void offlineSizes(void) {
+    static const char source[] =
+        "//sgl:msl\n//sgl:workgroup lengths 1 1 1\n//sgl:sizes lengths_extra 4 0:7\n"
+        "//sgl:sizes\tlengths 3 1:0\t0:7\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void lengths(device uint2 *out [[buffer(0)]], constant uint *sizes [[buffer(3)]])"
+        "{ *out = uint2(sizes[0], sizes[1]); }";
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t a = sgl_layout_ex(device, (uint32_t[]){3, 4, 8, 0, 7, 4, 2, 0}, 8);
+    uint64_t b = sgl_layout_ex(device, (uint32_t[]){0, 4, 2, 0}, 4);
+    uint64_t pipe = sgl_compute_pipeline(device, shader, a, b, TEXT("lengths"), TEXT(""));
+    uint64_t output = sgl_buffer(device, 8, Storage | CopySrc);
+    assert(pipe && output);
+    for (unsigned i = 1; i <= 2; i++) {
+        uint64_t x = sgl_buffer(device, 28 * i, Storage), y = sgl_buffer(device, 100 / i, Storage);
+        uint64_t g0 = sgl_group(device, a, (uint64_t[]){3, 1, output, 7, 1, x}, 6);
+        uint64_t g1 = sgl_group(device, b, (uint64_t[]){0, 1, y}, 3);
+        assert(g0 && g1);
+        uint64_t enc = sgl_host_encoder_new(host);
+        uint64_t pass = sgl_begin_compute(enc, 0, 0, 0);
+        sgl_set_compute_pipeline(pass, pipe);
+        sgl_set_compute_group(pass, 0, g0);
+        sgl_set_compute_group(pass, 1, g1);
+        sgl_dispatch(pass, 1, 1, 1);
+        sgl_end_compute(pass);
+        assert(sgl_host_encoder_submit(host, enc));
+        uint32_t result[2];
+        assert(sgl_host_read_buffer(host, output, sizeof(result), (uint8_t *)result, sizeof(result)));
+        assert(result[0] == 100 / i && result[1] == 28 * i);
+        printf("PASS offline MSL sizes %u %u bytes\n", result[0], result[1]);
+        sgl_release(7, g0);
+        sgl_release(7, g1);
+        sgl_release(1, x);
+        sgl_release(1, y);
+    }
+    uint64_t mixed = sgl_layout_ex(device, (uint32_t[]){0, 4, 2, 0, 1, 2, 2, 0}, 8);
+    assert(mixed);
+    const char *bad[] = {"3", "3 0:", "3 0: 7", "3 +0:7", "3 0:7x", "3 0:7\v1:0", "31 0:7",
+                         "3 2:0", "3 0:1", "3 1:1", "2 0:7",
+                         ("3 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7"
+                         " 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7 0:7"),
+                         "18446744073709551616 0:7", "3 0:7\n//sgl:sizes f 4 1:0"};
+    for (unsigned i = 0; i < COUNT(bad); i++) {
+        char code[256];
+        int len = snprintf(code, sizeof(code), "//sgl:msl\n//sgl:sizes f %s\n#include <metal_stdlib>\nkernel void f() {}", bad[i]);
+        uint64_t invalid = sgl_shader(device, (const uint8_t *)code, len);
+        assert(invalid && !sgl_compute_pipeline(device, invalid, a, mixed, TEXT("f"), TEXT("")));
+        sgl_host_gpu_clear_error(host);
+        sgl_release(5, invalid);
+    }
+    sgl_release(6, mixed);
+    printf("PASS rejected %zu invalid offline MSL sizes headers\n", COUNT(bad));
+    sgl_release(1, output);
+    sgl_release(9, pipe);
+    sgl_release(6, a);
+    sgl_release(6, b);
+    sgl_release(5, shader);
+}
+
 static void computeAndTiming(void) {
     static const char source[] =
         "enable subgroups;\nenable f16;\n"
@@ -386,6 +445,7 @@ int main(void) {
         transfers();
         render();
         offlineWorkgroup();
+        offlineSizes();
         computeAndTiming();
         slang();
         assert(!sgl_host_gpu_error(host));

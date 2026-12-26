@@ -38,6 +38,9 @@ pub unsafe extern "C" fn sgl_validate(wgsl: *const u8, len: usize, style_start: 
     // offsets intact and leave the custom style capability set unchanged.
     let mut capabilities = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES
         | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    if start == len && source.starts_with("enable f16;") {
+        capabilities |= naga::valid::Capabilities::SHADER_FLOAT16;
+    }
     let normalized;
     let source = if start == len && source.starts_with("enable subgroups;\n") {
         capabilities |= naga::valid::Capabilities::SUBGROUP;

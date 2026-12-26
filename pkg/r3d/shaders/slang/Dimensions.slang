@@ -35,3 +35,24 @@ uint3 textureDimensions(Texture3D<float4> tex) {
     tex.GetDimensions(w, h, z);
     return uint3(w, h, z);
 }
+
+uint2 textureDimensions(TextureCube<float4> tex) {
+    uint w,h;
+    tex.GetDimensions(w,h);
+    return uint2(w,h);
+}
+uint2 textureDimensions(WTexture2DArray<float4> tex) {
+    uint w,h,layers;
+    tex.GetDimensions(w,h,layers);
+    return uint2(w,h);
+}
+uint textureNumLayers(WTexture2DArray<float4> tex) {
+    uint w,h,layers;
+    tex.GetDimensions(w,h,layers);
+    return layers;
+}
+uint2 textureDimensions(DepthTexture2DArray tex) {
+    uint w,h,layers;
+    tex.GetDimensions(w,h,layers);
+    return uint2(w,h);
+}

@@ -9,3 +9,6 @@
 [[vk::binding(3, 0)]] Texture2D<float4> backdrop_map;
 [[vk::binding(5, 0)]] Texture2DArray<float4> environment_map;
 [[vk::binding(7, 0)]] SamplerState environment_sampler;
+
+[[vk::binding(27, 0)]] Texture3D<float4> fog_volume;
+[[vk::binding(28, 0)]] SamplerState fog_sampler;
