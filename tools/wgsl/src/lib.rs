@@ -13,6 +13,10 @@ const LOOP_ERROR: u32 = 2;
 /// byte offset `style_start`. Returns 0 on success, 1 for invalid WGSL or
 /// declarations, and 2 for an unbounded or over-budget loop.
 ///
+/// Passing `style_start == len` selects trusted whole-module offline validation
+/// (no appended game style), which additionally permits `enable subgroups;`
+/// while keeping the custom-style capability set unchanged.
+///
 /// # Safety
 /// `wgsl` must be readable for `len` bytes in one allocation for this call.
 #[unsafe(no_mangle)]
@@ -29,16 +33,25 @@ pub unsafe extern "C" fn sgl_validate(wgsl: *const u8, len: usize, style_start: 
     if !source.is_char_boundary(start) {
         return INVALID;
     }
+    // Offline built-ins have no game style. Naga 30 supports subgroup
+    // operations but not their enable directive (wgpu#5555). Keep all byte
+    // offsets intact and leave the custom style capability set unchanged.
+    let mut capabilities = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES
+        | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    let normalized;
+    let source = if start == len && source.starts_with("enable subgroups;\n") {
+        capabilities |= naga::valid::Capabilities::SUBGROUP;
+        normalized = source.replacen("enable subgroups;", "                 ", 1);
+        &normalized
+    } else {
+        source
+    };
     let Ok(module) = naga::front::wgsl::parse_str(source) else {
         return INVALID;
     };
-    if naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES
-            | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-    )
-    .validate(&module)
-    .is_err()
+    if naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+        .validate(&module)
+        .is_err()
     {
         return INVALID;
     }

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Exercise real driver-level pipeline creation, backend selection (limit 30),
+// specialization caching, and custom/unported fallbacks without source scanning.
+test "Wave 5a compute and fullscreen stages create and cache pipelines on both Metal and WebGPU backends" {
+    for metal_limit in [0u64, 1u64] {
+        provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+            sgl.gpu_mock.Record.reset(1048576)
+            sgl.gpu_mock.Record.limit(30, metal_limit)
+            sgl.gpu_mock.Record.limit(24, 1)
+            let gpu = UploadContext {device:1,queue:2}
+            let h = Handles {}
+            let src = h.frame_target(gpu,[64,64],.Rgba16Float,20)?
+            let dst = h.frame_target(gpu,[64,64],.Bgra8Unorm,20)?
+
+            // Fullscreen post stages (Bloom, FSR1, LocalExposure, ToneMap, SMAA)
+            let e = ExposureStage.new(gpu)?
+            let post = PostStage.new()
+            let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+            input.local_exposure.shadow_contrast = 0.6
+            let p = Presentation {smaa:.Some(.Ultra),bloom:true,spatial:true,sharpness:.Some(0.7),capture:true}
+            let _ = post.encode(gpu,3,src,e.output().view_id,input,p,PostOutput.texture(dst))?
+            post.settle(true)
+            let warm_res = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            let _ = post.encode(gpu,3,src,e.output().view_id,input,p,PostOutput.texture(dst))?
+            post.settle(true)
+            // Warmed steady-state frame reuses all cached pipelines, groups, and heap storage.
+            assert sgl.gpu_mock.Record.resources() == warm_res
+            assert std.perf.heap_allocs() == heap
+
+            // StagePrograms selection & caching for Wave 5a compute roots + unported fallback
+            let programs = StagePrograms {}
+            let buf = h.stage_buffer(gpu.device,256,128)?
+            let i0 = programs.select(gpu.device,.ExposureSubgroups,"compute_histogram",[input_binding(0,8,buf)],KernelOptions {})?
+            let i1 = programs.select(gpu.device,.ExposureSubgroups,"compute_histogram",[input_binding(0,8,buf)],KernelOptions {})?
+            assert i0 == i1
+            let i2 = programs.select(gpu.device,.MotionBlur,"motionblur",[input_binding(0,8,buf)],KernelOptions {constants:"MOTIONBLUR_TILESIZE=16\n"})?
+            let i3 = programs.select(gpu.device,.MotionBlur,"motionblur",[input_binding(0,8,buf)],KernelOptions {constants:"MOTIONBLUR_TILESIZE=8\n"})?
+            assert i2 != i3
+            // Ported roots route to precompiled Slang sources; unported roots fall back to exact compose_precision output.
+            let metal = metal_limit != 0
+            assert builtin_source(gpu.device,.ExposureSubgroups,"","compute_histogram",false) == slang_source(metal,.ExposureSubgroups,"","compute_histogram")
+            assert builtin_source(gpu.device,.Bloom,"vs","downsample",false) == slang_source(metal,.Bloom,"vs","downsample")
+            assert builtin_source(gpu.device,.SkyMap,"","map_axes",false) == compose_precision([.SkyMap],false)
+            assert builtin_source(gpu.device,.SkyMap,"","map_axes",true) == compose_precision([.SkyMap],true)
+            let i4 = programs.select(gpu.device,.SkyMap,"map_axes",[input_binding(0,8,buf)],KernelOptions {})?
+            assert i4 != i0
+
+            // MotionTiles pipeline builds cleanly on both backends.
+            let tiles = MotionTiles.new()
+            tiles.compile(gpu.device)?
+            tiles.release()
+            programs.release()
+            post.release()
+            e.release()
+            h.release()
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "slang_source resolves distinct non-empty backend pairs and leaves unported or mismatched entries empty" {
+    let compute_pairs: [(ShaderModule,str);35] = [
+        (.Exposure,"compute_histogram"),(.Exposure,"compute_average"),
+        (.ExposureSubgroups,"compute_histogram"),(.ExposureSubgroups,"compute_average"),
+        (.DepthOfField,"dof_tiles"),(.DepthOfField,"dof_neighborhood"),(.DepthOfField,"dof_prepass"),
+        (.DepthOfField,"dof_main"),(.DepthOfField,"dof_postfilter"),(.DepthOfField,"dof_upsample"),
+        (.DepthOfFieldSubgroups,"dof_tiles"),(.DepthOfFieldSubgroups,"dof_neighborhood"),(.DepthOfFieldSubgroups,"dof_prepass"),
+        (.DepthOfFieldSubgroups,"dof_main"),(.DepthOfFieldSubgroups,"dof_postfilter"),(.DepthOfFieldSubgroups,"dof_upsample"),
+        (.MotionTiles,MOTION_TILE_ENTRIES[0]),(.MotionTiles,MOTION_TILE_ENTRIES[1]),
+        (.MotionBlur,"motionblur"),
+        (.FrameProbe,"main"),(.FrameProbeCoverage,"main"),
+        (.LocalExposurePasses,"local_exposure_build"),(.LocalExposurePasses,"local_exposure_blur_grid"),
+        (.LocalExposurePasses,"local_exposure_gaussian"),(.LocalExposurePasses,"local_exposure_upsample"),
+        (.SkyTransmittance,"transmittance_lut_main"),(.SkyMultiscattering,"multiscattering_lut_main"),
+        (.SkyView,"sky_view_lut_main"),(.SkyAerialView,"aerial_view_lut_main"),
+        (.WaterSimulation,"advance"),(.WaterSimulation,"publish"),
+        (.WaterShore,"shore_rows"),(.WaterShore,"shore_columns"),
+        (.OceanSynthesis,"horizontal"),(.OceanSynthesis,"vertical"),
+    ]
+    for item in compute_pairs {
+        let msl = slang_source(true,item.0,"",item.1)
+        let wgsl = slang_source(false,item.0,"",item.1)
+        assert msl.len() > 0 && wgsl.len() > 0 && msl != wgsl
+    }
+    let render_pairs: [(ShaderModule,str,str);29] = [
+        (.Bloom,"vs","downsample_first"),(.Bloom,"vs","downsample"),(.Bloom,"vs","upsample"),
+        (.Fsr1,"vs","fsr1_easu"),
+        (.ToneMap,"vs","present"),(.ToneMap,"vs","present_direct"),(.ToneMap,"vs","present_encoded"),
+        (.ToneMap,"vs","copy_pixel"),(.ToneMap,"vs","resample"),(.ToneMap,"vs","resample_direct"),
+        (.ToneMap,"vs","upscale"),(.ToneMap,"vs","upscale_direct"),(.ToneMap,"vs","sharpen"),
+        (.ToneMap,"vs","sharpen_direct"),(.ToneMap,"vs","sharpen_encoded"),(.ToneMap,"vs","sharpen_encoded_direct"),
+        (.ToneMap,"vs","sharpen_resampled_linear"),(.ToneMap,"vs","sharpen_resampled_direct"),
+        (.Smaa,"detect_vertex","detect"),(.Smaa,"calculate_vertex","calculate"),
+        (.Smaa,"blend_vertex","blend"),(.Smaa,"blend_vertex","blend_direct"),
+        (.Accumulate,"sample_vertex","accumulate"),(.Accumulate,"sample_vertex","resolve"),
+        (.ScreenOutline,FULLSCREEN_VS_ENTRY,"outline_rows"),(.ScreenOutline,FULLSCREEN_VS_ENTRY,"outline_composite"),
+        (.Backdrop,"backdrop_vs","backdrop_fs"),(.Backdrop,"backdrop_vs","backdrop_lighting_fs"),(.Backdrop,"backdrop_vs","backdrop_fused_fs"),
+    ]
+    for item in render_pairs {
+        let msl = slang_source(true,item.0,item.1,item.2)
+        let wgsl = slang_source(false,item.0,item.1,item.2)
+        assert msl.len() > 0 && wgsl.len() > 0 && msl != wgsl
+    }
+    for metal in [true,false] {
+        assert slang_source(metal,.SkyMap,"","map_axes").len() == 0
+        assert slang_source(metal,.Smaa,"detect_vertex","blend").len() == 0
+        assert slang_source(metal,.FrameProbe,"vs","main").len() == 0
+        assert slang_source(metal,.MotionTiles,"","motionblur").len() == 0
+    }
+}

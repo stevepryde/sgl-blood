@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#pragma once
+// View and frame data (group 0 bindings 0 and 1) and the per-instance object
+// record (group 1 binding 0). Rust mirrors: shading/uniforms.rs; the layout test
+// compares the two. Colours are linear RGB, lengths metres and angles radians
+// about +Y.
+// One rendered view: the camera, a probe-capture face or a shadow face.
+// Group adjacent vec3/scalar pairs into 16-byte lanes. Metal float3
+// occupies all 16 bytes whereas WGSL packs the scalar at byte 12.
+struct View {
+ float4x4 view;
+ // Unjittered.
+ float4x4 projection;
+ // What raster uses: the jittered projection times the view.
+ float4x4 view_projection;
+ float4x4 inverse_view_projection;
+ // Unjittered, for motion.
+ float4x4 stable_view_projection;
+ float4x4 previous_view_projection;
+ float4 eye_mip_bias;
+ // Half the NDC jitter: raster offsets clip xy by 2 jitter w.
+ float2 jitter;
+ float2 viewport;
+ uint flags;
+ float2 output_size;
+};
+static const uint VIEW_PROBE_CAPTURE=1u;
+// A light at infinity (FrameInput::directional_lights).
+struct DirectionalLight {
+ // From a receiver toward the light; any nonzero length.
+ float4 direction_flags;
+ float4 color_illuminance;
+ // Godot's volumetric_fog_energy: the scale of its light in the fog.
+ float fog_energy;
+ // Godot's shadow_opacity: how dark its shadow is, 0 to 1
+ // (shadow_sampling.wgsl's shadow_opacity_visibility).
+ float shadow_opacity;
+ // The tangent of half its angular diameter (DirectionalLight's
+ // angular_diameter): the radius of its disc at unit distance, which sizes
+ // its highlights (pbr_sized_light) and its rays.
+ float disc_radius;
+};
+struct ShadowCascade {
+ // Reversed-Z orthographic view-projection.
+ float4x4 clip_from_world;
+ // World metres per shadow-map texel.
+ float texel_size;
+ // The camera's view depth where the cascade ends; a probe capture's cascade
+ // ends this far from its centre along each axis.
+ float far_bound;
+};
+// The most shadow cascades a frame holds (shading::uniforms::MAX_SHADOW_CASCADES).
+static const uint FRAME_SHADOW_CASCADES=4u;
+// The directional lights a frame holds (FrameInput::directional_lights).
+static const uint FRAME_DIRECTIONAL_LIGHTS=2u;
+// What every view of one frame shares.
+struct Frame {
+ DirectionalLight directional_lights[FRAME_DIRECTIONAL_LIGHTS];
+ // The shadowed light's cascades, nearest first: the first
+ // shadow_cascade_count are in use.
+ ShadowCascade shadow_cascades[FRAME_SHADOW_CASCADES];
+ // Three.js's HemisphereLight: irradiance facing up and facing down.
+ float4 hemisphere_sky_intensity;
+ float4 hemisphere_ground_yaw;
+ float4 backdrop_color_intensity;
+ float4 mist_thin_opacity;
+ float4 mist_dense_yaw;
+ // Each mist billboard's width and height, and how far its noise moves
+ // across it each second (Mist::drift).
+ float2 mist_size;
+ float2 mist_drift;
+ float backdrop_brightness;
+ float reflection_yaw;
+ float reflection_intensity;
+ float elapsed_seconds;
+ uint visibility_mask;
+ uint flags;
+ uint shadow_cascade_count;
+ // Frames since history restarted: the temporal shadow filter's noise
+ // turns with it.
+ uint frame_count;
+ // The frame's time within the period over which material animation
+ // repeats, as a fraction of it (shading::material::animation_phase): a
+ // normal layer moves its whole repeats per period times it (material.wgsl).
+ float animation_phase;
+ // Multiplies shadow filter blur radius and PCSS penumbra width (FrameInput::shadow_softness).
+ float shadow_softness;
+ float4 grid_origin_step;
+ float4 grid_cell_size_padding;
+ VoxelGiUniform dynamic_gi;
+ float4 diffuse_sky[6];
+ uint gi_padding;
+ // With FRAME_AMBIENT_FLOOR, residual share (0..=1) retained at and beyond
+ // ambient_floor_far.
+ float ambient_floor_far_scale;
+ // The last submitted frame's elapsed_seconds and animation_phase, which a
+ // material's vertex function evaluates the motion it writes at
+ // (material_shader.wgsl); this frame's after history restarts.
+ float previous_elapsed_seconds;
+ float previous_animation_phase;
+ // The last submitted frame's backdrop yaw, which the sky's motion turns
+ // from (backdrop.wgsl); backdrop_yaw after history restarts or where either
+ // frame's backdrop is a colour.
+ float previous_backdrop_yaw;
+ // With FRAME_BACKDROP_SKY, the procedural sky's backdrop (backdrop.wgsl):
+ // the camera's distance from the planet's centre, and each directional
+ // light's disc, its radiance through the air (rgb, black for a light that
+ // is off) and its angular radius (a).
+ float sky_camera_radius;
+ // With FRAME_AMBIENT_FLOOR, viewer-distance-attenuated ambient fill for
+ // sky-occluded interiors (FrameInput::ambient_floor): sky and ground
+ // irradiance / PI (pre-multiplied by intensity / PI) and near/far metres.
+ float4 ambient_floor_sky_near;
+ float4 ambient_floor_ground_far;
+ float4 sky_discs[FRAME_DIRECTIONAL_LIGHTS];
+ // The view's first active directional light (primary_sun.wgsl).
+ PrimarySun primary_sun;
+ // With FRAME_FOG, the frame's one fog volume's slices (fog.wgsl), last.
+ FogLayout fog;
+};
+static const uint FRAME_BACKDROP_COLOR=8u;
+static const uint FRAME_BACKDROP_SKY=256u;
