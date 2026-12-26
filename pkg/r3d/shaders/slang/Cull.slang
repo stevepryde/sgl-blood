@@ -51,7 +51,7 @@
 [[vk::binding(4, 0)]] StructuredBuffer<DrawSet> cull_sets;
 [[vk::binding(5, 0)]] RWStructuredBuffer<Atomic<uint>> cull_lists;
 [[vk::binding(6, 0)]] StructuredBuffer<uint> cull_source;
-[[vk::binding(7, 0)]] RWStructuredBuffer<DrawInstance> cull_regions;
+[[vk::binding(7, 0)]] RWStructuredBuffer<DrawInstanceRecord> cull_regions;
 [[vk::binding(8, 0)]] RWStructuredBuffer<Atomic<uint>> cull_draws;
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> cull_dispatch;
 [[vk::binding(10, 0)]] Texture2D<float4> cull_pyramid;
@@ -269,7 +269,7 @@ void cull_append(uint index,DrawCandidate candidate,uint mesh,uint at,uint flags
   return;
  }
  let first_vertex=select(mesh==candidate.mesh, candidate.positions, NO_POSITIONS);
- cull_regions[region+slot]=DrawInstance(candidate.object,mesh,cull_source[at+SCENE_SECTION_FIRST_INDEX],triangles,first_vertex);
+ cull_regions[region+slot]=DrawInstanceRecord(candidate.object,mesh,cull_source[at+SCENE_SECTION_FIRST_INDEX],triangles,first_vertex);
  if ((cull_view.flags&CULL_CAMERA)!=0u) {
   let moving=(flags&OBJECT_STATIC)==0u;
   cull_draws[select(moving, CULL_MOVING_SECTIONS, CULL_STATIC_SECTIONS)].add(1u);

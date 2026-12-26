@@ -21,7 +21,7 @@ struct ScatterParams {
 [[vk::binding(2, 0)]] StructuredBuffer<LodChain> cull_chains;
 [[vk::binding(3, 0)]] StructuredBuffer<float4> scatter;
 [[vk::binding(5, 0)]] RWStructuredBuffer<Atomic<uint>> commands;
-[[vk::binding(7, 0)]] RWStructuredBuffer<DrawInstance> visible;
+[[vk::binding(7, 0)]] RWStructuredBuffer<DrawInstanceRecord> visible;
 [[vk::binding(10, 0)]] Texture2D<float4> cull_pyramid;
 [[vk::binding(11, 0)]] ConstantBuffer<CullOcclusion> cull_occlusion;
 [[vk::constant_id(0)]] const bool late = false;
@@ -93,5 +93,5 @@ void scatter_cull(uint3 wg : SV_GroupID,uint lane : SV_GroupIndex) {
  // increment in one region. Each region holds params[0].count records.
  let slot=commands[at+1u].add(1u);
  let first_vertex=select(chosen.mesh==params[0].candidate.mesh, params[0].candidate.positions, NO_POSITIONS);
- visible[command*params[0].count+slot]=DrawInstance(i,chosen.mesh,0u,triangles,first_vertex);
+ visible[command*params[0].count+slot]=DrawInstanceRecord(i,chosen.mesh,0u,triangles,first_vertex);
 }

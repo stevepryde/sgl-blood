@@ -17,6 +17,15 @@ struct DrawInstance {
  [[vk::location(4)]] uint triangles : TEXCOORD4;
  [[vk::location(5)]] uint first_vertex : TEXCOORD5;
 };
+// Storage-buffer layout for compute culling (no vertex-input location semantics
+// so WGSL does not emit duplicate @location(0) attributes on storage structs).
+struct DrawInstanceRecord {
+ uint object;
+ uint mesh;
+ uint first_index;
+ uint triangles;
+ uint first_vertex;
+};
 // DrawInstance.first_vertex of a GPU-built draw whose mesh has no positions
 // in a slab, whose casters pull them from the scene source.
 static const uint NO_POSITIONS=4294967295u;
