@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Reusable native WebGPU (wgpu 30 via tools/wgpu) + pull-based window host for Blood apps.
+// Reusable native GPU + pull-based window host for Blood apps.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -45,7 +45,7 @@ typedef struct {
     uint32_t _pad;
 } SglHostFrameResult;
 
-// GPU + surface FFI exported by tools/wgpu (libsgl_wgpu.a).
+// GPU + surface FFI shared by tools/metal and tools/wgpu.
 uint64_t sgl_host_gpu_open_headless(void);
 uint64_t sgl_host_gpu_open_metal_layer(void *metal_layer);
 void sgl_host_gpu_close(uint64_t host);
@@ -61,6 +61,8 @@ void sgl_host_capture_start(uint64_t host);
 void sgl_host_capture_stop(uint64_t host);
 uint64_t sgl_host_encoder_new(uint64_t host);
 int32_t sgl_host_encoder_submit(uint64_t host, uint64_t encoder);
+// Like submit, also counts the submission in queue_in_flight until GPU completion.
+int32_t sgl_host_encoder_submit_tracked(uint64_t host, uint64_t encoder);
 void sgl_host_encoder_drop(uint64_t encoder);
 uint32_t sgl_host_queue_track(uint64_t host);
 uint32_t sgl_host_queue_in_flight(uint64_t host);

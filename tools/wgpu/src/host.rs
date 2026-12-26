@@ -491,6 +491,15 @@ pub extern "C" fn sgl_host_encoder_submit(h: SglHandle, encoder: SglHandle) -> i
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_encoder_submit_tracked(h: SglHandle, encoder: SglHandle) -> i32 {
+    let submitted = sgl_host_encoder_submit(h, encoder);
+    if submitted != 0 {
+        sgl_host_queue_track(h);
+    }
+    submitted
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sgl_host_queue_track(h: SglHandle) -> u32 {
     let Some(host) = (unsafe { box_borrow_mut::<SglGpuHost>(h) }) else {
         return 0;

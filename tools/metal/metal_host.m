@@ -179,7 +179,16 @@ void sgl_host_encoder_drop(uint64_t encoder) {
     }
 }
 
-static int32_t submit(uint64_t h, uint64_t encoder, id<CAMetalDrawable> drawable) {
+static uint32_t track(SglQueue *q, id<MTLCommandBuffer> command) {
+    unsigned count = atomic_fetch_add(&q->inFlight, 1) + 1;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        atomic_fetch_sub(&q->inFlight, 1);
+    }];
+    return count;
+}
+
+static int32_t submit(uint64_t h, uint64_t encoder, id<CAMetalDrawable> drawable, bool tracked) {
     @autoreleasepool {
         SglEncoder *enc = CFBridgingRelease((void *)encoder);
         if (!enc)
@@ -192,9 +201,13 @@ static int32_t submit(uint64_t h, uint64_t encoder, id<CAMetalDrawable> drawable
             return 0;
         }
         SglQueue *q = HOST(h)->queue;
+        // Queue writes survive dropped encoders. Neither buffer is enqueued
+        // early, so committing uploads first also covers writes during recording.
         sgl_metal_flush_uploads(q);
         if (drawable)
             [enc->command presentDrawable:drawable];
+        if (tracked)
+            track(q, enc->command);
         sgl_metal_commit(q, enc->command);
         sgl_metal_settle_builds(enc, true);
         return 1;
@@ -202,7 +215,11 @@ static int32_t submit(uint64_t h, uint64_t encoder, id<CAMetalDrawable> drawable
 }
 
 int32_t sgl_host_encoder_submit(uint64_t h, uint64_t encoder) {
-    return submit(h, encoder, nil);
+    return submit(h, encoder, nil, false);
+}
+
+int32_t sgl_host_encoder_submit_tracked(uint64_t h, uint64_t encoder) {
+    return submit(h, encoder, nil, true);
 }
 
 uint32_t sgl_host_queue_track(uint64_t h) {
@@ -214,11 +231,7 @@ uint32_t sgl_host_queue_track(uint64_t h) {
         id<MTLCommandBuffer> marker = [q->metal commandBuffer];
         if (!marker)
             return fail(q->device, @"queue marker allocation failed");
-        unsigned count = atomic_fetch_add(&q->inFlight, 1) + 1;
-        [marker addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)done;
-            atomic_fetch_sub(&q->inFlight, 1);
-        }];
+        unsigned count = track(q, marker);
         sgl_metal_commit(q, marker);
         return count;
     }
@@ -382,7 +395,7 @@ void sgl_host_surface_end_frame(uint64_t h, int32_t present, uint32_t *submitted
     bool sent = false;
     if (host && host->frame) {
         if (present)
-            sent = submit(h, host->frame, host->drawable);
+            sent = submit(h, host->frame, host->drawable, false);
         else
             sgl_host_encoder_drop(host->frame);
         host->frame = 0;

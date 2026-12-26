@@ -57,17 +57,39 @@ static void transfers(void) {
     puts("PASS 1x1 BC7 tail mip and combined depth/stencil transfer rejection");
 }
 
+static void trackedSubmission(void) {
+    // Hold the GPU until the in-flight count is observed, even on a fast queue.
+    id<MTLSharedEvent> gate = [SGL_OBJECT(SglDevice *, device)->metal newSharedEvent];
+    assert(gate);
+    uint64_t enc = sgl_host_encoder_new(host);
+    id<MTLCommandBuffer> command = SGL_OBJECT(SglEncoder *, enc)->command;
+    [command encodeWaitForEvent:gate value:1];
+    assert(sgl_host_encoder_submit_tracked(host, enc));
+    assert(sgl_host_queue_in_flight(host) == 1);
+    assert(SGL_OBJECT(SglQueue *, queue)->last == command); // No trailing marker.
+    gate.signaledValue = 1;
+    sgl_host_gpu_poll(host, 1);
+    assert(!sgl_host_queue_in_flight(host) && !sgl_host_gpu_error(host));
+    puts("PASS tracked submission without a queue marker");
+}
+
 static void ordering(void) {
     uint64_t input = sgl_buffer(device, 16, CopySrc | CopyDst);
     uint64_t result = sgl_buffer(device, 32, Readback);
     const float data[][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
-    for (unsigned i = 0; i < 2; i++) {
-        sgl_rows(queue, input, &data[i], 1);
-        uint64_t enc = sgl_host_encoder_new(host);
-        sgl_copy_buffer(enc, input, 0, result, 16 * i, 16);
-        assert(sgl_host_encoder_submit(host, enc));
-        assert(sgl_host_queue_track(host));
-    }
+    // The first upload must survive a discarded encoder.
+    sgl_rows(queue, input, &data[0], 1);
+    sgl_host_encoder_drop(sgl_host_encoder_new(host));
+    uint64_t enc = sgl_host_encoder_new(host);
+    sgl_copy_buffer(enc, input, 0, result, 0, 16);
+    assert(sgl_host_encoder_submit(host, enc));
+    assert(sgl_host_queue_track(host));
+
+    // A write issued after recording the copy must still run before it.
+    enc = sgl_host_encoder_new(host);
+    sgl_copy_buffer(enc, input, 0, result, 16, 16);
+    sgl_rows(queue, input, &data[1], 1);
+    assert(sgl_host_encoder_submit_tracked(host, enc));
     sgl_release(1, input);
     float out[8];
     assert(sgl_host_read_buffer(host, result, sizeof(out), (uint8_t *)out, sizeof(out)));
@@ -135,7 +157,8 @@ static void render(void) {
     uint32_t offset = 512;
     sgl_set_group_dynamic(pass, 0, group, &offset, 1);
     sgl_end(pass);
-    assert(!sgl_host_encoder_submit(host, enc) && sgl_host_gpu_error(host));
+    assert(!sgl_host_encoder_submit_tracked(host, enc) && sgl_host_gpu_error(host));
+    assert(!sgl_host_queue_in_flight(host));
     sgl_host_gpu_clear_error(host);
     enc = sgl_host_encoder_new(host);
     pass = sgl_begin_render_3d(enc, views, 3, NULL, 0, ops, 6, clear, 12, z, zops, 3, 1, 0, 0, 0, 0);
@@ -313,6 +336,7 @@ int main(void) {
         assert(sgl_limit(device, 1) == gpu.maxBufferLength && sgl_limit(device, 0) >= 16384);
         assert(sgl_host_gpu_has_timestamps(host) && sgl_host_gpu_timestamp_period(host) > 0);
         printf("PASS headless host on %s\n", gpu.name.UTF8String);
+        trackedSubmission();
         ordering();
         transfers();
         render();

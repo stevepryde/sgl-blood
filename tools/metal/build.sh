@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-out="$PWD/out/sgl-metal"
+out="${SGL_METAL_OUT:-$PWD/out/sgl-metal}"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/out/cargo}"
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
