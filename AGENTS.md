@@ -122,6 +122,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
 6. **Shader validation.** Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `pkg/gpu/native.c`, `pkg/gpu/web.mjs`, `tools/wgsl/src/`, and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path.
+8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. In `sgl.r3d`, use `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 
 ---
 

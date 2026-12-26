@@ -8,15 +8,17 @@ pub struct ExposureStage {
     priv owned: Handles = Handles {}, priv programs: StagePrograms = StagePrograms {},
     priv values: [ViewTarget;2] = [ViewTarget {};2], priv current: u64 = 0,
     priv uniform: u64 = 0, priv correction: u64 = 0, priv histogram: u64 = 0, priv mask: ViewTarget = ViewTarget {},
-    priv mask_weights: Vec<u8> = [],
+    priv mask_weights: Vec<u8> = [], priv packer: BytePacker = BytePacker {},
     priv automatic: bool = false, priv pending: Option<bool> = .None
 }
 pub fn ExposureStage.new(gpu: UploadContext) -> ExposureStage needs { sgl.gpu.Driver } fails { SceneError } {
     let s = ExposureStage {}
     errdefer s.owned.release()
+    let initial = [0u8;4]
+    store_floats(mut initial,0,[1.0])
     for i in 0..2 {
         s.values[i] = s.owned.frame_target(gpu,[1;2],.R32Float,15)?
-        sgl.gpu.Driver.write_texture(gpu.queue,s.values[i].texture,0,0,0,1,1,4,float_words([1.0]))
+        sgl.gpu.Driver.write_texture(gpu.queue,s.values[i].texture,0,0,0,1,1,4,initial)
     }
     move s
 }
@@ -26,23 +28,25 @@ pub fn ExposureStage.output(s: ExposureStage) -> ViewTarget {
 pub fn ExposureStage.prepare_fixed(mut s: ExposureStage, gpu: UploadContext, e: Exposure) -> ViewTarget needs { sgl.gpu.Driver } {
     if e.automatic.is_none() {
         let target = s.values[1-s.current]
-        sgl.gpu.Driver.write_texture(gpu.queue,target.texture,0,0,0,1,1,4,float_words([std.f32.pow(2.0,e.stops)]))
+        let bytes = [0u8;4]
+        store_floats(mut bytes,0,[std.f32.pow(2.0,e.stops)])
+        sgl.gpu.Driver.write_texture(gpu.queue,target.texture,0,0,0,1,1,4,bytes)
         s.pending = .Some(false)
     }
     s.output()
 }
 fn exposure_speed(v: f32, fallback: f32) -> f32 { if v.is_finite() && v >= 0.0 {v} else {fallback} }
-fn exposure_bytes(a: AutoExposure, stops: f32, ms: f32, reset: bool) -> Vec<u8> {
+fn exposure_bytes(mut bytes: BytePacker, a: AutoExposure, stops: f32, ms: f32, reset: bool) {
     let valid = a.correction_min.is_finite() && a.correction_max.is_finite() && a.correction_min <= a.correction_max
-    let bytes = float_words([-8.0,0.0625,16.0,0.1,0.9,exposure_speed(a.speed_brighten,3.0),exposure_speed(a.speed_darken,1.0),1.5,
+    bytes.reset()
+    bytes.floats([-8.0,0.0625,16.0,0.1,0.9,exposure_speed(a.speed_brighten,3.0),exposure_speed(a.speed_darken,1.0),1.5,
         if valid {a.correction_min} else {std.f32.MIN},if valid {a.correction_max} else {std.f32.MAX},
         std.num.min(std.f32.MAX,std.num.max(0.0f32,ms/1000.0)),stops])
-    bytes.push_u32_le(flag(reset,1))
-    bytes.push_u32_le(a.compensation.points().len().to_u32())
-    write_floats(mut bytes,[std.f32.pow(2.0,stops),0.00390625])
-    for p in a.compensation.points() { write_floats(mut bytes,p) }
-    bytes.resize_u8(128,0)
-    move bytes
+    bytes.push_u32(flag(reset,1))
+    bytes.push_u32(a.compensation.points().len().to_u32())
+    bytes.floats([std.f32.pow(2.0,stops),0.00390625])
+    for p in a.compensation.points() { bytes.floats(p) }
+    bytes.pad_to(128)
 }
 pub fn ExposureStage.encode(mut s: ExposureStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, e: Exposure, ms: f32, valid: bool) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
     let time = s.timestamp
@@ -63,13 +67,14 @@ pub fn ExposureStage.encode(mut s: ExposureStage, gpu: UploadContext, encoder: u
         s.mask = mask; s.histogram = histogram; s.correction = correction
         for item in h.entries { s.owned.entries.push(item) }
     }
-    let weights = Vec.new<u8>()
-    for row in a.metering_mask.weights { for w in row { weights.push(w) } }
-    if weights != s.mask_weights {
-        sgl.gpu.Driver.write_texture(gpu.queue,s.mask.texture,0,0,0,16,16,16,weights)
-        s.mask_weights = move weights
+    s.packer.reset()
+    for row in a.metering_mask.weights { s.packer.slice(row) }
+    if s.packer.bytes() != s.mask_weights.view_of() {
+        sgl.gpu.Driver.write_texture(gpu.queue,s.mask.texture,0,0,0,16,16,16,s.packer.bytes())
+        std.mem.swap(mut s.mask_weights,mut s.packer.buf)
     }
-    sgl.gpu.Driver.write(gpu.queue,s.uniform,exposure_bytes(a,e.stops,ms,!valid || !s.automatic))
+    exposure_bytes(mut s.packer,a,e.stops,ms,!valid || !s.automatic)
+    s.packer.upload(gpu.queue,s.uniform)
     let bindings = [input_binding(0,1,s.uniform),input_binding(1,10,frame.view_id),input_binding(2,10,s.mask.view_id),
         input_binding(3,8,s.histogram),input_binding(4,8,s.correction),output_binding(5,13,10,target.view_id)]
     let groups = ComputeGroups.new(encoder,time.query)

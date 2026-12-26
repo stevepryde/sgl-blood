@@ -264,6 +264,7 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
 uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
     (void)device;
     assert(size <= logbook.max_buffer);
+    if (fail_creation()) return 0;
     uint64_t id = create(1);
     logbook.objects[id].size = size;
     logbook.objects[id].usage = usage;

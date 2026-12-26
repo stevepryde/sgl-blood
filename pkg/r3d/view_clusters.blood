@@ -60,7 +60,12 @@ fn slice_frustum(c: Camera, s: ClusterSlices, x: u32, y: u32, z: u32) -> Frustum
     f.planes[5] = row.scale(-1.0).sub(math.Vec4.new(0.0,0.0,0.0,s.depth(z)))
     move f
 }
+struct WorldCell { lights: Vec<u32> = [], decals: Vec<u32> = [], fog: Vec<u32> = [] }
+@derive(Copy)
+struct ClusterBuild { grid: ClusterGrid, dropped: u64 = 0, has_decals: bool = false, candidates: u32 = 0 }
 pub struct Clusters {
+    priv next_words: Vec<u32> = [], priv next_fog: Vec<u32> = [],
+    priv cells: Vec<WorldCell> = [], priv packer: BytePacker = BytePacker {},
     grid: ClusterGrid = ClusterGrid.LIST, words: Vec<u32> = [], fog: Vec<u32> = [],
     dropped: u64 = 0, has_decals: bool = false, candidates: u32 = 0, priv buffers: Vec<ViewBuffer> = []
 }
@@ -70,69 +75,73 @@ pub fn Clusters.release(mut c: Clusters) needs { sgl.gpu.Driver } {
     for b in mut c.buffers { b.release() }
     c.buffers.clear()
 }
-fn Clusters.start(mut c: Clusters, grid: ClusterGrid, cells: u64, limit: u64) fails { SceneError } {
+fn Clusters.start(mut c: Clusters, grid: ClusterGrid, cells: u64, limit: u64) -> ClusterBuild fails { SceneError } {
     if limit < ClusterGrid.BYTE_SIZE || cells > (limit-ClusterGrid.BYTE_SIZE)/12 || cells > std.u32.MAX.to_u64()/3 { fail .DeviceLimit }
-    c.grid = grid
-    c.words = Vec.filled(3*cells,0u32)
-    c.fog = Vec.filled(2*cells,0u32)
-    c.dropped = 0
-    c.has_decals = false
-    c.candidates = 0
+    fill_zero_u32(mut c.next_words,3*cells)
+    fill_zero_u32(mut c.next_fog,2*cells)
+    ClusterBuild {grid}
 }
-fn Clusters.cell(mut c: Clusters, scene: Scene, index: u64, f: Frustum, lights: bool, limit: u64) fails { SceneError } {
-    let start = c.words.len()
+fn Clusters.cell(mut c: Clusters, mut next: ClusterBuild, scene: Scene, index: u64, f: Frustum, lights: bool, limit: u64) fails { SceneError } {
+    let start = c.next_words.len()
     let at = 3*index
-    c.words[at] = start.to_u32()
+    c.next_words[at] = start.to_u32()
     if lights {
         for slot in scene.lights.slots.locations {
             if slot.generation == 0 { continue }
             let light = scene.lights.slots.values[slot.dense]
             if light.intensity <= 0.0 || light.color == [0.0;3] || !f.reaches_light(light) { continue }
-            if c.words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { c.dropped += 1; continue }
-            c.words.push(scene.lights.slots.keys[slot.dense].index)
-            c.words[at+1] += 1
+            if c.next_words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { next.dropped += 1; continue }
+            c.next_words.push(scene.lights.slots.keys[slot.dense].index)
+            c.next_words[at+1] += 1
         }
     }
     for slot in scene.decals.slots.locations {
         if slot.generation == 0 { continue }
         let d = scene.decals.slots.values[slot.dense]
         if !f.reaches_box(d.position,d.size,d.rotation) { continue }
-        if c.words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { c.dropped += 1; continue }
-        c.words.push(scene.decals.slots.keys[slot.dense].index)
-        c.words[at+2] += 1
-        c.has_decals = true
+        if c.next_words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { next.dropped += 1; continue }
+        c.next_words.push(scene.decals.slots.keys[slot.dense].index)
+        c.next_words[at+2] += 1
+        next.has_decals = true
     }
     // Fog records are uploaded densely, unlike the stable light/decal slots.
-    c.fog[2*index] = c.fog.len().to_u32()
+    c.next_fog[2*index] = c.next_fog.len().to_u32()
     for i in 0..scene.resources.fog.len() {
         let v = scene.resources.fog.values[i].volume
         if !f.reaches_box(v.center,v.size,v.rotation) { continue }
-        if c.fog[2*index+1] >= CLUSTER_MOST_ITEMS { c.dropped += 1; continue }
-        c.fog.push(i.to_u32())
-        c.fog[2*index+1] += 1
+        if c.next_fog[2*index+1] >= CLUSTER_MOST_ITEMS { next.dropped += 1; continue }
+        c.next_fog.push(i.to_u32())
+        c.next_fog[2*index+1] += 1
     }
     // Transient volumes follow the retained field array in cluster indices.
     for i in 0..scene.transient.fog.len() {
         let v = scene.transient.fog[i]
         if !f.reaches_box(v.center,v.size,v.rotation) { continue }
-        if c.fog[2*index+1] >= CLUSTER_MOST_ITEMS { c.dropped += 1; continue }
-        c.fog.push((scene.resources.fog.len()+i).to_u32())
-        c.fog[2*index+1] += 1
+        if c.next_fog[2*index+1] >= CLUSTER_MOST_ITEMS { next.dropped += 1; continue }
+        c.next_fog.push((scene.resources.fog.len()+i).to_u32())
+        c.next_fog[2*index+1] += 1
     }
-    if std.num.max(c.words.len(),c.fog.len()) > std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64()) { fail .DeviceLimit }
+    if std.num.max(c.next_words.len(),c.next_fog.len()) > std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64()) { fail .DeviceLimit }
 }
-fn Clusters.upload(mut c: Clusters, gpu: UploadContext, extra: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+fn Clusters.upload(mut c: Clusters, next: ClusterBuild, gpu: UploadContext, extra: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     // Clusters has 16-byte alignment. Its runtime array requires a full
     // aligned tail even for an empty list with a three-word header.
-    let requests = [BufferRequest {bytes:ClusterGrid.BYTE_SIZE+4*std.num.max(4u64,c.words.len()+extra),usage:128},
-        BufferRequest {bytes:ClusterGrid.BYTE_SIZE+4*c.fog.len(),usage:128}]
-    c.buffers = view_buffers(gpu.device,c.buffers,requests)?
-    let data = c.grid.pack_bytes()
-    for word in c.words { data.push_u32_le(word) }
-    sgl.gpu.Driver.write(gpu.queue,c.buffers[0].handle,data)
-    data.truncate(ClusterGrid.BYTE_SIZE)
-    for word in c.fog { data.push_u32_le(word) }
-    sgl.gpu.Driver.write(gpu.queue,c.buffers[1].handle,data)
+    let requests = [BufferRequest {bytes:ClusterGrid.BYTE_SIZE+4*std.num.max(4u64,c.next_words.len()+extra),usage:128},
+        BufferRequest {bytes:ClusterGrid.BYTE_SIZE+4*c.next_fog.len(),usage:128}]
+    view_buffers_into(gpu.device,mut c.buffers,requests)?
+    std.mem.swap(mut c.words,mut c.next_words)
+    std.mem.swap(mut c.fog,mut c.next_fog)
+    c.grid = next.grid
+    c.dropped = next.dropped
+    c.has_decals = next.has_decals
+    c.candidates = next.candidates
+    c.packer.reset()
+    c.grid.write_bytes(mut c.packer.buf)
+    for word in c.words { c.packer.push_u32(word) }
+    c.packer.upload(gpu.queue,c.buffers[0].handle)
+    c.packer.buf.truncate(ClusterGrid.BYTE_SIZE)
+    for word in c.fog { c.packer.push_u32(word) }
+    c.packer.upload(gpu.queue,c.buffers[1].handle)
 }
 pub fn Clusters.frustum(mut c: Clusters, scene: Scene, camera: Camera, slices: ClusterSlices, lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let s = slices
@@ -141,19 +150,19 @@ pub fn Clusters.frustum(mut c: Clusters, scene: Scene, camera: Camera, slices: C
     let tiles = n[0].to_u64()*n[1].to_u64()
     if tiles > std.u32.MAX.to_u64()/s.count.to_u64() { fail .DeviceLimit }
     let limit = storage_limit(scene.gpu.device)
-    c.start(ClusterGrid {dimensions:[n[0],n[1],s.count],kind:CLUSTER_FRUSTUM,
+    let next = c.start(ClusterGrid {dimensions:[n[0],n[1],s.count],kind:CLUSTER_FRUSTUM,
         factors:[s.near,s.far,s.count.to_f32()/std.f32.log2(s.far/s.near),0.0]},tiles*s.count.to_u64(),limit)?
     for i in 0..tiles*s.count.to_u64() {
         let f = slice_frustum(camera,s,i.to_u32()%n[0],i.to_u32()/n[0]%n[1],(i/tiles).to_u32())
-        c.cell(scene,i,f,lights,limit)?
+        c.cell(mut next,scene,i,f,lights,limit)?
     }
-    c.upload(scene.gpu,0)?
+    c.upload(next,scene.gpu,0)?
 }
 pub fn Clusters.list(mut c: Clusters, scene: Scene, f: Frustum, lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let limit = storage_limit(scene.gpu.device)
-    c.start(ClusterGrid.LIST,1,limit)?
-    c.cell(scene,0,f,lights,limit)?
-    c.upload(scene.gpu,0)?
+    let next = c.start(ClusterGrid.LIST,1,limit)?
+    c.cell(mut next,scene,0,f,lights,limit)?
+    c.upload(next,scene.gpu,0)?
 }
 fn tile_span(low: f32, high: f32, count: u32) -> u64 {
     let side = CLUSTER_TILE_SIZE.to_f32()
@@ -190,23 +199,23 @@ fn light_coverage(l: Light, view: math.Mat4, projection: math.Mat4, screen: [u32
 }
 pub fn Clusters.tiles(mut c: Clusters, scene: Scene, view: ViewData, screen: [u32;2], lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let limit = storage_limit(scene.gpu.device)
-    c.start(ClusterGrid.LIST,1,limit)?
+    let next = c.start(ClusterGrid.LIST,1,limit)?
     let v = view_matrix(view.uniform.view)
     let p = view_matrix(view.uniform.projection)
     let w = std.num.max(1,screen[0]).to_f32()
     let h = std.num.max(1,screen[1]).to_f32()
     let guard = math.Mat4.from_scale(math.Vec3.new(w/(w+2.0),h/(h+2.0),1.0))
-    c.cell(scene,0,Frustum.from_clip(guard.mul(p).mul(v)),lights,limit)?
-    c.candidates = c.words[1]+c.words[2]
+    c.cell(mut next,scene,0,Frustum.from_clip(guard.mul(p).mul(v)),lights,limit)?
+    next.candidates = c.next_words[1]+c.next_words[2]
     let n = tile_count(screen)
     let headers = n[0].to_u64()*n[1].to_u64()*CLUSTER_TILE_WORDS.to_u64()
-    let available = std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64())-c.words.len()
+    let available = std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64())-c.next_words.len()
     // Without space for all tile headers, use the camera list directly.
-    if c.candidates == 0 || headers > available { c.upload(scene.gpu,0)?; return }
+    if next.candidates == 0 || headers > available { c.upload(next,scene.gpu,0)?; return }
     let room = headers
-    for i in 0..c.candidates.to_u64() {
-        let index = c.words[3+i].to_u64()
-        if i < c.words[1].to_u64() {
+    for i in 0..next.candidates.to_u64() {
+        let index = c.next_words[3+i].to_u64()
+        if i < c.next_words[1].to_u64() {
             let slots = scene.lights.slots
             room += 2*light_coverage(slots.values[slots.locations[index].dense],v,p,screen,n)
         } else {
@@ -217,20 +226,20 @@ pub fn Clusters.tiles(mut c: Clusters, scene: Scene, view: ViewData, screen: [u3
         }
         if room > available { break }
     }
-    c.grid = ClusterGrid.tiles(n)
+    next.grid = ClusterGrid.tiles(n)
     if room > available {
         // Seed both ranges of every tile with the full camera list. The
         // cull can replace them where it fits without leaving stale ranges
         // in tiles whose index reservation overflows.
-        let candidates = [c.words[0],c.words[1],c.words[2]]
+        let candidates = [c.next_words[0],c.next_words[1],c.next_words[2]]
         for _ in 0..headers/CLUSTER_TILE_WORDS.to_u64() {
-            for word in candidates { c.words.push(word) }
-            for word in candidates { c.words.push(word) }
-            for _ in 0..3 { c.words.push(0) }
+            for word in candidates { c.next_words.push(word) }
+            for word in candidates { c.next_words.push(word) }
+            for _ in 0..3 { c.next_words.push(0) }
         }
         room = available-headers
     }
-    c.upload(scene.gpu,room)?
+    c.upload(next,scene.gpu,room)?
 }
 
 // Opt in with compose_with for a depth-sliced camera. Standard tile, list
@@ -320,11 +329,14 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
     let limit = storage_limit(scene.gpu.device)
     let extent = math.Vec3.new(n[0].to_f32(),n[1].to_f32(),n[2].to_f32()).scale(hi)
     let grid_hi = origin.add(extent)
-    c.start(ClusterGrid {dimensions:n,kind:CLUSTER_WORLD,factors:[origin.x,origin.y,origin.z,inv_side]},total,limit)?
-    let cell_lights = Vec.with_capacity<Vec<u32>>(total)
-    let cell_decals = Vec.with_capacity<Vec<u32>>(total)
-    let cell_fog = Vec.with_capacity<Vec<u32>>(total)
-    for _ in 0..total { cell_lights.push([]); cell_decals.push([]); cell_fog.push([]) }
+    let next = c.start(ClusterGrid {dimensions:n,kind:CLUSTER_WORLD,factors:[origin.x,origin.y,origin.z,inv_side]},total,limit)?
+    // Keep inactive cells and their lists for the next larger grid.
+    for _ in c.cells.len()..total { c.cells.push(WorldCell {}) }
+    for i in 0..total {
+        c.cells[i].lights.clear()
+        c.cells[i].decals.clear()
+        c.cells[i].fog.clear()
+    }
     let stride_y = n[0].to_u64()
     let stride_z = n[0].to_u64()*n[1].to_u64()
     if lights {
@@ -334,7 +346,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
             if light.intensity <= 0.0 || light.color == [0.0;3] { continue }
             if !light_reaches_aabb(light,origin,grid_hi) { continue }
             let idx = scene.lights.slots.keys[slot.dense].index
-            cell_lights[count].push(idx)
+            c.cells[count].lights.push(idx)
             let p = light.position
             let r = light.range
             let (x0,x1) = cell_range(p.x-r,p.x+r,origin.x,inv_side,n[0])
@@ -351,7 +363,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
                         let cx = origin.x+x.to_f32()*hi
                         let clo = math.Vec3.new(cx,cy,cz)
                         if light_reaches_aabb(light,clo,clo.add(math.Vec3.splat(hi))) {
-                            cell_lights[base_yz+x.to_u64()].push(idx)
+                            c.cells[base_yz+x.to_u64()].lights.push(idx)
                         }
                     }
                 }
@@ -368,7 +380,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
            dhi.y < origin.y-0.00001 || dlo.y > grid_hi.y+0.00001 ||
            dhi.z < origin.z-0.00001 || dlo.z > grid_hi.z+0.00001 { continue }
         let idx = scene.decals.slots.keys[slot.dense].index
-        cell_decals[count].push(idx)
+        c.cells[count].decals.push(idx)
         let (x0,x1) = cell_range(dlo.x,dhi.x,origin.x,inv_side,n[0])
         let (y0,y1) = cell_range(dlo.y,dhi.y,origin.y,inv_side,n[1])
         let (z0,z1) = cell_range(dlo.z,dhi.z,origin.z,inv_side,n[2])
@@ -377,7 +389,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
             let base_z = z.to_u64()*stride_z
             for y in y0..=y1 {
                 let base_yz = base_z+y.to_u64()*stride_y
-                for x in x0..=x1 { cell_decals[base_yz+x.to_u64()].push(idx) }
+                for x in x0..=x1 { c.cells[base_yz+x.to_u64()].decals.push(idx) }
             }
         }
     }
@@ -391,7 +403,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
            vhi.y < origin.y-0.00001 || vlo.y > grid_hi.y+0.00001 ||
            vhi.z < origin.z-0.00001 || vlo.z > grid_hi.z+0.00001 { continue }
         let idx = fi.to_u32()
-        cell_fog[count].push(idx)
+        c.cells[count].fog.push(idx)
         let (x0,x1) = cell_range(vlo.x,vhi.x,origin.x,inv_side,n[0])
         let (y0,y1) = cell_range(vlo.y,vhi.y,origin.y,inv_side,n[1])
         let (z0,z1) = cell_range(vlo.z,vhi.z,origin.z,inv_side,n[2])
@@ -400,34 +412,34 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
             let base_z = z.to_u64()*stride_z
             for y in y0..=y1 {
                 let base_yz = base_z+y.to_u64()*stride_y
-                for x in x0..=x1 { cell_fog[base_yz+x.to_u64()].push(idx) }
+                for x in x0..=x1 { c.cells[base_yz+x.to_u64()].fog.push(idx) }
             }
         }
     }
     let word_cap = std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64())
     for i in 0..total {
-        let start = c.words.len()
+        let start = c.next_words.len()
         let at = 3*i
-        c.words[at] = start.to_u32()
-        let ls = cell_lights[i]
+        c.next_words[at] = start.to_u32()
+        let ls = c.cells[i].lights
         let kept_l = std.num.min(ls.len(),CLUSTER_MOST_ITEMS.to_u64())
-        c.dropped += ls.len()-kept_l
-        for j in 0..kept_l { c.words.push(ls[j]) }
-        c.words[at+1] = kept_l.to_u32()
-        let ds = cell_decals[i]
+        next.dropped += ls.len()-kept_l
+        for j in 0..kept_l { c.next_words.push(ls[j]) }
+        c.next_words[at+1] = kept_l.to_u32()
+        let ds = c.cells[i].decals
         let room_d = CLUSTER_MOST_ITEMS.to_u64()-kept_l
         let kept_d = std.num.min(ds.len(),room_d)
-        c.dropped += ds.len()-kept_d
-        for j in 0..kept_d { c.words.push(ds[j]) }
-        c.words[at+2] = kept_d.to_u32()
-        if kept_d > 0 { c.has_decals = true }
-        let fs = cell_fog[i]
-        c.fog[2*i] = c.fog.len().to_u32()
+        next.dropped += ds.len()-kept_d
+        for j in 0..kept_d { c.next_words.push(ds[j]) }
+        c.next_words[at+2] = kept_d.to_u32()
+        if kept_d > 0 { next.has_decals = true }
+        let fs = c.cells[i].fog
+        c.next_fog[2*i] = c.next_fog.len().to_u32()
         let kept_f = std.num.min(fs.len(),CLUSTER_MOST_ITEMS.to_u64())
-        c.dropped += fs.len()-kept_f
-        for j in 0..kept_f { c.fog.push(fs[j]) }
-        c.fog[2*i+1] = kept_f.to_u32()
+        next.dropped += fs.len()-kept_f
+        for j in 0..kept_f { c.next_fog.push(fs[j]) }
+        c.next_fog[2*i+1] = kept_f.to_u32()
     }
-    if std.num.max(c.words.len(),c.fog.len()) > word_cap { fail .DeviceLimit }
-    c.upload(scene.gpu,0)?
+    if std.num.max(c.next_words.len(),c.next_fog.len()) > word_cap { fail .DeviceLimit }
+    c.upload(next,scene.gpu,0)?
 }

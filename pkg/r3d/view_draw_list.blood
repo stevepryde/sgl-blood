@@ -11,13 +11,15 @@ pub fn GeometryStats.add(mut s: GeometryStats, mobility: Mobility, count: u64, t
     if mobility == .Static { s.static_instances = (s.static_instances.0+count,s.static_instances.1+triangles) }
     else { s.moving_instances = (s.moving_instances.0+count,s.moving_instances.1+triangles) }
 }
-pub struct DrawInstances { entries: Vec<DrawInstance> = [], records: Mirror = Mirror {} }
+pub struct DrawInstances {
+    entries: Vec<DrawInstance> = [], records: Mirror = Mirror {}, priv packer: BytePacker = BytePacker {}
+}
 pub fn DrawInstances.clear(mut d: DrawInstances) { d.entries.clear() }
 pub fn DrawInstances.upload(mut d: DrawInstances, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
     let _ = checked_count(d.entries.len(),DrawInstance.BYTE_SIZE,sgl.gpu.Driver.limit(gpu.device,1))?
-    let bytes = Vec.new<u8>()
-    for entry in d.entries { entry.write_bytes(mut bytes) }
-    d.records.replace_bytes(gpu,bytes,32,DrawInstance.BYTE_SIZE)?
+    d.packer.reset()
+    for entry in d.entries { entry.write_bytes(mut d.packer.buf) }
+    d.records.replace_slice(gpu,d.packer.bytes(),32,DrawInstance.BYTE_SIZE)?
 }
 pub fn DrawInstances.release(mut d: DrawInstances) needs { sgl.gpu.Driver } { d.records.release() }
 @derive(Copy, Eq)
@@ -29,9 +31,12 @@ pub struct DrawBatch {
     priv geometry: Option<IndexedGeometry> = .None
     key: DrawKey, mobility: Mobility, mesh: u32, first_index: u32, count: u32, depth: f32, first_instance: u32, instances: u32 = 1
 }
-struct ListedDraw { geometry: Option<IndexedGeometry>, key: DrawKey, mobility: Mobility, entry: DrawInstance, depth: f32 }
-pub struct DrawList { batches: Vec<DrawBatch> = [], stats: GeometryStats = GeometryStats {} }
-fn collect_mesh(mut out: Vec<ListedDraw>, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
+struct ListedDraw { order: u64, geometry: Option<IndexedGeometry>, key: DrawKey, mobility: Mobility, entry: DrawInstance, depth: f32 }
+pub struct DrawList {
+    batches: Vec<DrawBatch> = [], stats: GeometryStats = GeometryStats {},
+    priv draws: Vec<ListedDraw> = [], priv ranges: Vec<UploadSpan> = []
+}
+fn collect_mesh(mut list: DrawList, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
     view: ViewData, frustum: Frustum, options: DrawOptions, grow: f32, pool: GeometryPool) {
     if mesh.ranges.nodes.is_empty() { return }
     let bounds = if key.deforming { item.deformation.bounds[index] } else { mesh.ranges.nodes[0].bounds }
@@ -39,12 +44,11 @@ fn collect_mesh(mut out: Vec<ListedDraw>, mesh: LiveMesh, item: Instance, index:
     if options.population == .LocalShadow && !within_light(posed_bounds(expanded,item.pose),options.position,options.range) { return }
     if options.cull && !frustum.reaches(expanded) { return }
     let depth = view_matrix(view.uniform.view).mul(item.pose).transform_point3(bounds[0].add(bounds[1]).scale(0.5)).z
-    let ranges = Vec.new<UploadSpan>()
     if options.cull && !key.deforming && options.population != .Blended {
-        mesh.ranges.visible_in(frustum,grow,mut ranges)
-    } else { ranges.push(mesh.ranges.nodes[0].indices) }
+        mesh.ranges.visible_in(frustum,grow,mut list.ranges)
+    } else { list.ranges.clear(); list.ranges.push(mesh.ranges.nodes[0].indices) }
     let indexed = options.population is .CaptureShadow | .LocalShadow | .Selection
-    for span in ranges {
+    for span in list.ranges {
         let geometry: Option<IndexedGeometry> = .None
         // Direct draws have base vertex zero. Slice both slabs at the
         // mesh (or deformed instance) and the visible index range.
@@ -56,11 +60,11 @@ fn collect_mesh(mut out: Vec<ListedDraw>, mesh: LiveMesh, item: Instance, index:
         }
         let entry = DrawInstance {object,mesh:mesh.address,first_index:span.start.to_u32(),triangles:(span.len()/3).to_u32(),
             first_vertex:if indexed || key.deforming { 0 } else { mesh.positions.start.to_u32() }}
-        out.push(ListedDraw {geometry,key,mobility:item.mobility,entry,depth})
+        list.draws.push(ListedDraw {order:list.draws.len(),geometry,key,mobility:item.mobility,entry,depth})
     }
 }
 pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData, options: DrawOptions) fails { SceneError } {
-    let draws = Vec.new<ListedDraw>()
+    list.draws.clear()
     let slots = scene.instances.slots
     let identity_frustum = view.frustum(math.Mat4.IDENTITY)
     for slot in slots.locations {
@@ -92,38 +96,40 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
                 if lod.select(m,scene.models,item.pose) is .Some(alt) {
                     let other = scene.models.get_view(alt.model)?
                     if custom_frustum is .Some(f) {
-                        collect_mesh(mut draws,other.meshes[alt.mesh],item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
                     } else {
-                        collect_mesh(mut draws,other.meshes[alt.mesh],item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry)
                     }
                     continue
                 }
             }
             if custom_frustum is .Some(f) {
-                collect_mesh(mut draws,m,item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
+                collect_mesh(mut list,m,item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry)
             } else {
-                collect_mesh(mut draws,m,item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry)
+                collect_mesh(mut list,m,item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry)
             }
         }
     }
     let blended = options.population == .Blended
-    finish_draw_list(mut list,mut drawn,mut draws,blended,options.barriers)?
+    finish_draw_list(mut list,mut drawn,blended,options.barriers)?
 }
-fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, mut draws: Vec<ListedDraw>, blended: bool, barriers: [f32]) fails { SceneError } {
-    draws.sort_by { a,b =>
+fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool, barriers: [f32]) fails { SceneError } {
+    // The stable sort allocates for large lists. Preserve its ties explicitly.
+    list.draws.sort_unstable_by { a,b =>
         if blended && a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } }
         else if !blended && a.key.material.index != b.key.material.index { a.key.material.index.cmp(b.key.material.index) }
         else if !blended && a.entry.mesh != b.entry.mesh { a.entry.mesh.cmp(b.entry.mesh) }
         else if !blended && a.entry.first_index != b.entry.first_index { a.entry.first_index.cmp(b.entry.first_index) }
         else if !blended && a.key.stationary != b.key.stationary { if a.key.stationary { .Less } else { .Greater } }
         else if !blended && a.key.mirrored != b.key.mirrored { if a.key.mirrored { .Less } else { .Greater } }
-        else { a.entry.object.cmp(b.entry.object) }
+        else if a.entry.object != b.entry.object { a.entry.object.cmp(b.entry.object) }
+        else { a.order.cmp(b.order) }
     }
-    if drawn.entries.len()+draws.len() > std.u32.MAX.to_u64() { fail .DeviceLimit }
+    if drawn.entries.len()+list.draws.len() > std.u32.MAX.to_u64() { fail .DeviceLimit }
     list.batches.clear()
     list.stats = GeometryStats {}
     let previous = -std.f32.MAX
-    for draw in draws {
+    for draw in list.draws {
         let n = list.batches.len()
         let first = drawn.entries.len().to_u32()
         let e = draw.entry
@@ -146,8 +152,8 @@ fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, mut draws: Vec
 @derive(Copy)
 struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64 }
 priv fn mix_u32(h: u64, v: u32) -> u64 { (h ^ v.to_u64()).wrapping_mul(1099511628211) }
-fn gather_local_casters(scene: Scene, mask: u32, casters: Casters, skip_clustered_static: bool) -> Vec<LocalCaster> fails { SceneError } {
-    let out = Vec.new<LocalCaster>()
+fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, casters: Casters, skip_clustered_static: bool) fails { SceneError } {
+    out.clear()
     let options = DrawOptions {population:.LocalShadow,mask,casters}
     let slots = scene.instances.slots
     for slot in slots.locations {
@@ -190,7 +196,6 @@ fn gather_local_casters(scene: Scene, mask: u32, casters: Casters, skip_clustere
         }
         out.push(LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds:world,pose_hash:h})
     }
-    move out
 }
 fn face_moving_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
     let h = 0u64
@@ -203,7 +208,7 @@ fn face_moving_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, ra
 }
 fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData,
     face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster], cluster_indices: [u64]) fails { SceneError } {
-    let draws = Vec.new<ListedDraw>()
+    list.draws.clear()
     let slots = scene.instances.slots
     let pool = scene.models.geometry
     let pos_buf = pool.positions.mirror.buffer
@@ -224,7 +229,7 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
                 deforming:false,stationary:true,visibility_group:caster.visibility_group,shadows:true,visible:true,capture:true}
             let geom = IndexedGeometry {positions:pos_buf,offset:0,bytes:pos_cap,indices:s_idx_buf,index_offset:0,
                 direct:true,index_bytes:s_idx_cap,base_vertex:caster.first_vertex.to_i32()}
-            let start = draws.len()
+            let start = list.draws.len()
             for i in caster.groups.start..caster.groups.end {
                 let g = t.groups[i]
                 if !within_light(g.bounds,options.position,options.range) { continue }
@@ -238,14 +243,14 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
                     let cell = t.cells[j]
                     if !within_light(cell.bounds,options.position,options.range) { continue }
                     if !inside && !face_frustum.reaches(cell.bounds) { continue }
-                    let n = draws.len()
-                    if n > start && draws[n-1].entry.first_index+3*draws[n-1].entry.triangles == cell.indices.start.to_u32() {
-                        draws[n-1].entry.triangles += (cell.indices.len()/3).to_u32()
+                    let n = list.draws.len()
+                    if n > start && list.draws[n-1].entry.first_index+3*list.draws[n-1].entry.triangles == cell.indices.start.to_u32() {
+                        list.draws[n-1].entry.triangles += (cell.indices.len()/3).to_u32()
                         continue
                     }
                     let entry = DrawInstance {object:caster.object,mesh:caster.mesh,first_index:cell.indices.start.to_u32(),
                         triangles:(cell.indices.len()/3).to_u32(),first_vertex:0}
-                    draws.push(ListedDraw {geometry:.Some(geom),key,mobility:.Static,entry,depth:0.0})
+                    list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:.Static,entry,depth:0.0})
                 }
             }
         }
@@ -278,10 +283,10 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
             }
             let first_idx = if deforming { span.start.to_u32() } else { (m.indices.start+span.start).to_u32() }
             let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(span.len()/3).to_u32(),first_vertex:0}
-            draws.push(ListedDraw {geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
+            list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
         }
     }
-    finish_draw_list(mut list,mut drawn,mut draws,false,[])?
+    finish_draw_list(mut list,mut drawn,false,[])?
 }
 // Pipeline and group handles are borrowed from the pass compiler.
 @derive(Copy)

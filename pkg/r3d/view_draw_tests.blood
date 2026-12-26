@@ -356,6 +356,7 @@ test "view GPU growth preserves old buffers on failed resize and rejects invalid
         sgl.gpu_mock.Record.limit(1,1024)
         assert (try g.prepare(s,v.cascade_cull(0),true,.None)) is .Err(.DeviceLimit)
         assert g.bindings().regions == old.regions && g.bindings().lists == old.lists
+        assert g.sets.is_empty()
         assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
         sgl.gpu_mock.Record.limit(1,1048576)
         g.prepare(s,v.camera_cull(0,true),true,.None)?
@@ -631,6 +632,281 @@ test "discarded masked sprite edits release abandoned marks on next preparation"
         s.prepare_view(camera,[128;2])?
         assert s.sprites.footprints.is_empty()
         assert s.finish_frame(final_attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "byte packer overwrites long frames with short little endian records" {
+    let p = BytePacker {}
+    for _ in 0..2 {
+        p.reset()
+        p.push_u8(0xab)
+        p.push_u16(0x1234)
+        p.push_u32(0x89abcdef)
+        p.push_u64(0x1122334455667788)
+        p.push_f32(-2.5)
+        p.slice([0x7f,0xff])
+        p.pad_to(24)
+        assert p.bytes() == [0xabu8,0x34,0x12,0xef,0xcd,0xab,0x89,0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+            0,0,0x20,0xc0,0x7f,0xff,0,0,0]
+        p.reset()
+        p.floats([1.0])
+        p.pad_to(6)
+        assert p.bytes() == [0u8,0,0x80,0x3f,0,0]
+    }
+}
+
+test "view buffer growth rolls back staged replacements on limit and driver failures" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(256)
+        let buffers = Vec.new<ViewBuffer>()
+        let small = BufferRequest {bytes:16,usage:128}
+        let big = BufferRequest {bytes:64,usage:128}
+        view_buffers_into(1,mut buffers,[small;3])?
+        let old = [buffers[0].handle,buffers[1].handle,buffers[2].handle]
+        for i in 0..3 { sgl.gpu.Driver.write(1,old[i],[i.to_u8()+1,0,0,0]) }
+        for i in 0..2 {
+            if i == 0 {
+                assert (try view_buffers_into(1,mut buffers,[big,small,BufferRequest {bytes:260,usage:128}])) is .Err(.DeviceLimit)
+            } else {
+                sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+                assert (try view_buffers_into(1,mut buffers,[big,small,big])) is .Err(.GpuAllocation)
+            }
+            assert buffers.len() == 3 && sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == 3
+            for j in 0..3 {
+                assert buffers[j].handle == old[j]
+                assert sgl.gpu_mock.Record.word(buffers[j].handle,0) == j.to_u32()+1
+            }
+        }
+        view_buffers_into(1,mut buffers,[big,small,big,big])?
+        assert buffers[0].handle != old[0] && buffers[1].handle == old[1] && buffers[2].handle != old[2]
+        let created = sgl.gpu_mock.Record.created()
+        view_buffers_into(1,mut buffers,[small;2])?
+        assert sgl.gpu_mock.Record.created() == created && created-sgl.gpu_mock.Record.released() == 2
+        for b in mut buffers { b.release() }
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "cluster grids discard prior lights and fog when shrinking and regrowing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let light = Light.default()
+        light.position = math.Vec3.new(0.0,0.0,-2.0)
+        light.range = 100.0
+        let _ = s.add_light(light)?
+        let fog = FogVolume.default()
+        fog.center = light.position
+        fog.size = math.Vec3.splat(100.0)
+        let camera = test_camera(math.Vec3.ZERO)
+        let c = Clusters {}
+        let created = 0u32
+        for size in [1u32,2,1,2] {
+            let active = size == 2
+            if active { s.update_fog_volumes([fog])? } else { s.update_fog_volumes([])? }
+            let screen = [32*size,32u32]
+            c.frustum(s,camera,ClusterSlices {screen,near:1.0,far:4.0,count:1},active)?
+            if active {
+                assert c.words.view_of() == [6u32,1,0,7,1,0,0,0]
+                assert c.fog.view_of() == [4u32,1,5,1,0,0]
+            } else {
+                assert c.words.view_of() == [3u32,0,0] && c.fog.view_of() == [2u32,0]
+            }
+            c.tiles(s,test_view(),screen,active)?
+            assert c.candidates == size-1 && sgl.gpu_mock.Record.word(c.buffer(),9) == size-1
+            assert sgl.gpu_mock.Record.word(c.fog_buffer(),9) == size-1
+            let extent = if active { math.Vec3.new(1.0,0.0,0.0) } else { math.Vec3.ONE }
+            c.world(s,[light.position.sub(extent),light.position.add(extent)],active)?
+            let cells = cell_count(c.grid.dimensions)+1
+            assert c.words.len() == cells*(2+size.to_u64()) && c.fog.len() == cells*(1+size.to_u64())
+            for j in 0..cells {
+                assert c.words[3*j+1] == size-1 && c.fog[2*j+1] == size-1
+            }
+            if created != 0 { assert sgl.gpu_mock.Record.created() == created }
+            if active { created = sgl.gpu_mock.Record.created() }
+        }
+        c.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "ordinary and local shadow lists keep only in-range instances after regrowth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let near = view_place(mut s,model,-2.0)?
+        let far = view_place(mut s,model,-6.0)?
+        let v = test_view()
+        let f = v.frustum(math.Mat4.IDENTITY)
+        let casters = Vec.new<LocalCaster>()
+        for id in [near,far] {
+            let dense = s.instances.slots.locations[id.index.to_u64()].dense
+            casters.push(LocalCaster {dense,object:id.index,mirrored:false,bounds:s.instance(id)?.bounds,pose_hash:0})
+        }
+        let list = DrawList {}
+        let d = DrawInstances {}
+        for radius in [3.0f32,7.0,3.0,7.0] {
+            let o = DrawOptions {population:.LocalShadow,range:radius}
+            let count = if radius > 6.0 { 2u64 } else { 1u64 }
+            for local in [false,true] {
+                d.clear()
+                if local {
+                    list.build_local(mut d,s,v,f,o,casters,[])?
+                } else { list.build(mut d,s,v,o)? }
+                assert list.batches.len() == 1 && list.stats.total() == (1,count)
+                assert d.entries.len() == count && d.entries[0].object == near.index
+                d.upload(s.gpu)?
+                assert d.records.bytes.len() == 20*count
+                if count == 2 { assert sgl.gpu_mock.Record.word(d.records.buffer,5) == far.index }
+            }
+        }
+        d.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scatter visibility changes reuse both handedness buffers without drawing hidden runs" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let material = SurfaceMaterial.default()
+        material.visibility_group = 1
+        let id = s.add_material(AssetMaterial.default(),material,[])?
+        let model = s.add_model(prepare_triangle(id,false)?)?
+        let pose = math.Mat4.from_translation(math.Vec3.new(0.0,0.0,-5.0))
+        let mirrored = pose.mul(math.Mat4.from_scale(math.Vec3.new(-1.0,1.0,1.0)))
+        let _ = s.add_scatter(model,[ScatterInstance.new(pose),ScatterInstance.new(mirrored)])?
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[128;2])?
+        let v = test_view()
+        let g = GpuDrawList {}
+        g.prepare_scatter(s,v.camera_cull(1,true),[math.Vec3.ZERO;2])?
+        assert g.scatter.len() == 2
+        let created = sgl.gpu_mock.Record.created()
+        g.prepare_scatter(s,v.camera_cull(0,true),[math.Vec3.ZERO;2])?
+        assert g.scatter.is_empty()
+        g.prepare_scatter(s,v.camera_cull(1,true),[math.Vec3.X;2])?
+        assert g.scatter.len() == 2 && !g.scatter[0].mirrored && g.scatter[1].mirrored
+        assert sgl.gpu_mock.Record.created() == created
+        for run in g.scatter { assert sgl.gpu_mock.Record.word(run.parameters(),0) == 0x3f800000 }
+        g.prepare_scatter(s,v.camera_cull(0,true),[math.Vec3.ZERO;2])?
+        g.release()
+        assert s.finish_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "cached groups reuse alternating bindings and evict the least recently used" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        errdefer h.release()
+        let layout = h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(1,[0,4,1,0]))?
+        let buffers = [0u64;17]
+        for i in 0..17 { buffers[i] = h.keep(sgl.gpu.BUFFER,sgl.gpu.Driver.buffer(1,16,64))? }
+        let c = CachedGroup.new()
+        errdefer c.release()
+        let groups = [0u64;16]
+        for i in 0..16 {
+            groups[i] = c.get(1,layout,[0,1,buffers[i],0,16])?
+            assert sgl.gpu_mock.Record.bound(groups[i],0) == buffers[i]
+        }
+        let warm = sgl.gpu_mock.Record.created()
+        let heap = std.perf.heap_allocs()
+        for _ in 0..3 {
+            for i in 0..16 { assert c.get(1,layout,[0,1,buffers[i],0,16])? == groups[i] }
+            assert sgl.gpu_mock.Record.created() == warm && std.perf.heap_allocs() == heap
+        }
+        // Refresh the oldest key, making the second key the eviction victim.
+        assert c.get(1,layout,[0,1,buffers[0],0,16])? == groups[0]
+        let _ = c.get(1,layout,[0,1,buffers[16],0,16])?
+        assert c.get(1,layout,[0,1,buffers[0],0,16])? == groups[0]
+        assert sgl.gpu_mock.Record.created() == warm+1
+        let _ = c.get(1,layout,[0,1,buffers[1],0,16])?
+        assert sgl.gpu_mock.Record.created() == warm+2
+        h.release()
+        c.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scatter rollback preserves both runs when the second growth fails" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let mirror = math.Mat4.from_scale(math.Vec3.new(-1.0,1.0,1.0))
+        let _ = s.add_scatter(model,[ScatterInstance.new(math.Mat4.IDENTITY),ScatterInstance.new(mirror)])?
+        let g = GpuDrawList {}
+        errdefer g.release()
+        let view = test_view().camera_cull(0,true)
+        g.prepare_scatter(s,view,[math.Vec3.X;2])?
+        assert g.scatter.len() == 2
+        let old = g.scatter.clone()
+        let writes = sgl.gpu_mock.Record.writes()
+        // Late culling grows arguments, instances and reset commands per run.
+        g.late = true
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try g.prepare_scatter(s,view,[math.Vec3.ZERO;2])) is .Err(.GpuAllocation)
+        assert g.scatter.len() == 2 && sgl.gpu_mock.Record.writes() == writes
+        for i in 0..2 {
+            let run = g.scatter[i]
+            assert run.material == old[i].material && run.placements == old[i].placements
+            assert run.mirrored == old[i].mirrored && !run.late && run.levels == old[i].levels
+            assert run.count == old[i].count && run.groups == old[i].groups
+            for j in 0..5 { assert run.buffers[j].handle == old[i].buffers[j].handle }
+            assert sgl.gpu_mock.Record.word(run.parameters(),0) == 0x3f800000
+        }
+        g.prepare_scatter(s,view,[math.Vec3.ZERO;2])?
+        for run in g.scatter { assert run.late && sgl.gpu_mock.Record.word(run.parameters(),0) == 0 }
+        let warm = sgl.gpu_mock.Record.created()
+        let heap = std.perf.heap_allocs()
+        g.prepare_scatter(s,view,[math.Vec3.X;2])?
+        assert sgl.gpu_mock.Record.created() == warm && std.perf.heap_allocs() == heap
+        g.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "cluster rollback keeps the published grid and both lists after failed growth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let light = Light.default()
+        light.position = math.Vec3.new(0.0,0.0,-2.0)
+        let _ = s.add_light(light)?
+        let fog = FogVolume.default()
+        fog.center = light.position
+        s.update_fog_volumes([fog])?
+        let c = Clusters {}
+        errdefer c.release()
+        let camera = test_camera(math.Vec3.ZERO)
+        c.frustum(s,camera,ClusterSlices {screen:[32;2],near:1.0,far:4.0,count:1},true)?
+        let grid = c.grid
+        let old = [c.buffer(),c.fog_buffer()]
+        let larger = ClusterSlices {screen:[128;2],near:0.5,far:8.0,count:2}
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        assert (try c.frustum(s,camera,larger,false)) is .Err(.GpuAllocation)
+        assert c.grid.dimensions == grid.dimensions && c.grid.kind == grid.kind && c.grid.factors == grid.factors
+        assert c.words.view_of() == [3u32,1,0,0] && c.fog.view_of() == [2u32,1,0]
+        assert c.buffer() == old[0] && c.fog_buffer() == old[1]
+        for i in 0..c.words.len() { assert sgl.gpu_mock.Record.word(c.buffer(),8+i.to_u32()) == c.words[i] }
+        for i in 0..c.fog.len() { assert sgl.gpu_mock.Record.word(c.fog_buffer(),8+i.to_u32()) == c.fog[i] }
+        c.frustum(s,camera,larger,false)?
+        assert c.grid.dimensions == [4u32,4,2] && c.words.len() == 96
+        c.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }

@@ -11,28 +11,40 @@ fn ViewBuffer.release(mut b: ViewBuffer) needs { sgl.gpu.Driver } {
 }
 @derive(Copy)
 struct BufferRequest { bytes: u64, usage: u32 }
-fn view_buffers(device: u64, old: [ViewBuffer], requests: [BufferRequest]) -> Vec<ViewBuffer> needs { sgl.gpu.Driver } fails { SceneError } {
-    let pending = Vec.new<ViewBuffer>()
-    errdefer {
-        for i in 0..pending.len() {
-            if i >= old.len() || pending[i].handle != old[i].handle { pending[i].release() }
-        }
-    }
+fn view_buffers_into(device: u64, mut buffers: Vec<ViewBuffer>, requests: [BufferRequest]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let old = buffers.len()
+    stage_view_buffers(device,mut buffers,requests)?
+    commit_view_buffers(mut buffers,old,requests)
+}
+fn discard_view_buffers(mut buffers: Vec<ViewBuffer>, old: u64) needs { sgl.gpu.Driver } {
+    for i in old..buffers.len() { buffers[i].release() }
+    buffers.truncate(old)
+}
+fn stage_view_buffers(device: u64, mut buffers: Vec<ViewBuffer>, requests: [BufferRequest]) needs { sgl.gpu.Driver } fails { SceneError } {
+    // Append only new handles behind the live prefix, in request order.
+    let old = buffers.len()
+    errdefer discard_view_buffers(mut buffers,old)
     for i in 0..requests.len() {
         let r = requests[i]
         let limit = if (r.usage & 128) != 0 { storage_limit(device) } else { sgl.gpu.Driver.limit(device,1) }
         if r.bytes > limit { fail .DeviceLimit }
-        if i < old.len() && old[i].capacity >= r.bytes { pending.push(old[i]); continue }
-        let previous = if i < old.len() { old[i].capacity } else { 0u64 }
+        if i < old && buffers[i].capacity >= r.bytes { continue }
+        let previous = if i < old { buffers[i].capacity } else { 0u64 }
         let capacity = std.num.max(r.bytes,2*std.num.min(previous,limit/2))
         let handle = sgl.gpu.Driver.buffer(device,capacity,r.usage|8)
         if handle == 0 { fail .GpuAllocation }
-        pending.push(ViewBuffer {handle,capacity})
+        buffers.push(ViewBuffer {handle,capacity})
     }
-    for i in 0..old.len() {
-        if i >= pending.len() || old[i].handle != pending[i].handle { let b = old[i]; b.release() }
+}
+fn commit_view_buffers(mut buffers: Vec<ViewBuffer>, old: u64, requests: [BufferRequest]) needs { sgl.gpu.Driver } {
+    if buffers.len() == old && old == requests.len() { return }
+    let next = old
+    for i in 0..requests.len() {
+        if i < old && buffers[i].capacity >= requests[i].bytes { continue }
+        buffers.swap(i,next)
+        next += 1
     }
-    move pending
+    discard_view_buffers(mut buffers,requests.len())
 }
 
 @derive(Copy, Eq)
@@ -40,18 +52,17 @@ pub enum DrawPhase { Early, Late, Paired }
 @derive(Copy)
 pub struct IndirectSet { index: u32, key: DrawKey, start: u32, capacity: u32 }
 pub struct GpuDrawList {
-    scatter: Vec<ScatterRun> = []
+    scatter: Vec<ScatterRun> = [], priv pending_scatter: Vec<ScatterRun> = [], priv spare_scatter: Vec<Vec<ViewBuffer>> = [],
+    priv packer: BytePacker = BytePacker {}, priv previous_sets: Vec<IndirectSet> = [],
     priv buffers: Vec<ViewBuffer> = [], sets: Vec<IndirectSet> = [], commands: u32 = 0,
     paired_region: u32 = 0, late: bool = false, reset_bytes: u64 = 0, candidates: u32 = 0,
     priv reset_handle: u64 = 0, priv reset_commands: u32 = 0, priv reset_written_bytes: u64 = 0,
     priv paired_handle: u64 = 0
 }
-fn GpuDrawList.clear_scatter(mut g: GpuDrawList) needs { sgl.gpu.Driver } {
-    for run in mut g.scatter { run.release() }
-    g.scatter.clear()
-}
 pub fn GpuDrawList.release(mut g: GpuDrawList) needs { sgl.gpu.Driver } {
-    g.clear_scatter()
+    for run in mut g.scatter { run.release() }
+    for run in mut g.pending_scatter { run.release() }
+    for buffers in mut g.spare_scatter { for b in mut buffers { b.release() } }
     for b in mut g.buffers { b.release() }
     g = GpuDrawList {}
 }
@@ -82,7 +93,10 @@ pub fn GpuDrawList.prepare(mut g: GpuDrawList, scene: Scene, move view: CullView
     let c = scene.instances.candidates
     let camera = (view.flags & CULL_CAMERA) != 0
     let paired = (view.flags & CULL_PAIRED) != 0
-    let sets = Vec.new<IndirectSet>()
+    // Keep the last successful selection paired with its buffers on failure.
+    std.mem.swap(mut g.sets,mut g.previous_sets)
+    errdefer std.mem.swap(mut g.sets,mut g.previous_sets)
+    g.sets.clear()
     let end = 0u64
     for i in 0..c.groups.len() {
         let set = c.groups[i]
@@ -92,7 +106,7 @@ pub fn GpuDrawList.prepare(mut g: GpuDrawList, scene: Scene, move view: CullView
         if camera {
             if !key.visible || (exclude is .Some(_) && scene.materials.get_view(key.material)?.values.planar_reflector == exclude) { continue }
         } else if !key.capture || !key.shadows { continue }
-        sets.push(IndirectSet {index:i.to_u32(),key,start:set.r#region,capacity:set.capacity})
+        g.sets.push(IndirectSet {index:i.to_u32(),key,start:set.r#region,capacity:set.capacity})
     }
     let limit = storage_limit(gpu.device)
     let candidates = if (view.flags & CULL_INDEXED_CASTERS) != 0 { c.gpu_casters } else { c.draws.len() }
@@ -112,9 +126,8 @@ pub fn GpuDrawList.prepare(mut g: GpuDrawList, scene: Scene, move view: CullView
         BufferRequest {bytes:if late { region_bytes } else { DrawInstance.BYTE_SIZE },usage:128|32|4},
         BufferRequest {bytes,usage:128|256|4},BufferRequest {bytes,usage:4},
         BufferRequest {bytes:if paired { 1536 } else { 4 },usage:16}]
-    g.buffers = view_buffers(gpu.device,g.buffers,requests)?
+    view_buffers_into(gpu.device,mut g.buffers,requests)?
     g.commands = commands.to_u32()
-    g.sets = move sets
     g.candidates = count
     g.paired_region = if paired { regions } else { 0 }
     g.late = late
@@ -126,20 +139,23 @@ pub fn GpuDrawList.prepare(mut g: GpuDrawList, scene: Scene, move view: CullView
     view.queue_capacity = if late { end.to_u32() } else { 0 }
     view.paired_command = 2*g.commands
     view.paired_region = g.paired_region
-    sgl.gpu.Driver.write(gpu.queue,g.buffers[0].handle,view.pack_bytes())
+    g.packer.reset()
+    view.write_bytes(mut g.packer.buf)
+    g.packer.upload(gpu.queue,g.buffers[0].handle)
     if g.reset_handle != g.buffers[6].handle || g.reset_commands != g.commands || g.reset_written_bytes != bytes {
-        let reset = CullStatistics {}.pack_bytes()
-        for _ in 0..3*commands { DrawCommand.RESET.write_bytes(mut reset) }
-        reset.resize_u8(bytes,0)
-        sgl.gpu.Driver.write(gpu.queue,g.buffers[6].handle,reset)
+        g.packer.reset()
+        CullStatistics {}.write_bytes(mut g.packer.buf)
+        for _ in 0..3*commands { DrawCommand.RESET.write_bytes(mut g.packer.buf) }
+        g.packer.pad_to(bytes)
+        g.packer.upload(gpu.queue,g.buffers[6].handle)
         g.reset_handle = g.buffers[6].handle
         g.reset_commands = g.commands
         g.reset_written_bytes = bytes
     }
     if paired && g.paired_handle != g.buffers[7].handle {
-        let indices = Vec.new<u8>()
-        for i in paired_indices() { indices.push_u32_le(i) }
-        sgl.gpu.Driver.write(gpu.queue,g.buffers[7].handle,indices)
+        g.packer.reset()
+        for i in paired_indices() { g.packer.push_u32(i) }
+        g.packer.upload(gpu.queue,g.buffers[7].handle)
         g.paired_handle = g.buffers[7].handle
     }
 }
@@ -227,6 +243,8 @@ pub struct IndirectRun {
     vertices: u32, index_start: u32 = 0, base: u32 = 0, mesh: u32
 }
 pub struct IndirectRuns {
+    priv pending: Vec<IndirectRun> = [], priv entries: Vec<DrawInstance> = [], priv bins: Vec<Vec<DrawInstance>> = [],
+    priv packer: BytePacker = BytePacker {}, priv params: BytePacker = BytePacker {},
     runs: Vec<IndirectRun> = [], priv buffers: Vec<ViewBuffer> = [], indexed: bool = false
 }
 pub fn IndirectRuns.release(mut r: IndirectRuns) needs { sgl.gpu.Driver } {
@@ -237,35 +255,38 @@ pub fn IndirectRuns.release(mut r: IndirectRuns) needs { sgl.gpu.Driver } {
 pub fn IndirectRuns.arguments(r: IndirectRuns) -> u64 { r.buffers[0].handle }
 pub fn IndirectRuns.instances(r: IndirectRuns) -> u64 { r.buffers[1].handle }
 pub fn IndirectRuns.parameters(r: IndirectRuns) -> u64 { r.buffers[2].handle }
-fn IndirectRuns.install(mut r: IndirectRuns, gpu: UploadContext, move runs: Vec<IndirectRun>, entries: [DrawInstance],
-    indexed: bool, params: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+fn IndirectRuns.begin(mut r: IndirectRuns) {
+    r.pending.clear()
+    r.entries.clear()
+    r.params.reset()
+}
+fn IndirectRuns.install(mut r: IndirectRuns, gpu: UploadContext, indexed: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let limit = storage_limit(gpu.device)
     let stride = if indexed { DrawCommand.BYTE_SIZE } else { 16u64 }
-    let _ = checked_count(runs.len(),stride,limit)?
-    let _ = checked_count(entries.len(),DrawInstance.BYTE_SIZE,limit)?
-    let requests = [BufferRequest {bytes:std.num.max(1u64,runs.len())*stride,usage:128|256|4},
-        BufferRequest {bytes:std.num.max(1u64,entries.len())*DrawInstance.BYTE_SIZE,usage:128|32|4},
-        BufferRequest {bytes:std.num.max(64u64,params.len()),usage:128}]
-    r.buffers = view_buffers(gpu.device,r.buffers,requests)?
-    let bytes = Vec.new<u8>()
-    for run in runs {
-        bytes.push_u32_le(run.vertices)
-        bytes.push_u32_le(run.count)
-        bytes.push_u32_le(run.index_start)
-        if indexed { bytes.push_u32_le(run.base) }
-        bytes.push_u32_le(0)
+    let _ = checked_count(r.pending.len(),stride,limit)?
+    let _ = checked_count(r.entries.len(),DrawInstance.BYTE_SIZE,limit)?
+    let requests = [BufferRequest {bytes:std.num.max(1u64,r.pending.len())*stride,usage:128|256|4},
+        BufferRequest {bytes:std.num.max(1u64,r.entries.len())*DrawInstance.BYTE_SIZE,usage:128|32|4},
+        BufferRequest {bytes:std.num.max(64u64,r.params.bytes().len()),usage:128}]
+    view_buffers_into(gpu.device,mut r.buffers,requests)?
+    r.packer.reset()
+    for run in r.pending {
+        r.packer.push_u32(run.vertices)
+        r.packer.push_u32(run.count)
+        r.packer.push_u32(run.index_start)
+        if indexed { r.packer.push_u32(run.base) }
+        r.packer.push_u32(0)
     }
-    if !bytes.is_empty() { sgl.gpu.Driver.write(gpu.queue,r.arguments(),bytes) }
-    bytes.clear()
-    for entry in entries { entry.write_bytes(mut bytes) }
-    if !bytes.is_empty() { sgl.gpu.Driver.write(gpu.queue,r.instances(),bytes) }
-    if !params.is_empty() { sgl.gpu.Driver.write(gpu.queue,r.parameters(),params) }
-    r.runs = move runs
+    r.packer.upload(gpu.queue,r.arguments())
+    r.packer.reset()
+    for entry in r.entries { entry.write_bytes(mut r.packer.buf) }
+    r.packer.upload(gpu.queue,r.instances())
+    r.params.upload(gpu.queue,r.parameters())
+    std.mem.swap(mut r.runs,mut r.pending)
     r.indexed = indexed
 }
 pub fn IndirectRuns.indexed_casters(mut r: IndirectRuns, scene: Scene, view: ViewData, mask: u32) needs { sgl.gpu.Driver } fails { SceneError } {
-    let runs = Vec.new<IndirectRun>()
-    let entries = Vec.new<DrawInstance>()
+    r.begin()
     let f = view.frustum(math.Mat4.IDENTITY)
     // Casters closer to the light than the projection still cast into it.
     f.planes[5] = math.Vec4.ZERO
@@ -276,7 +297,7 @@ pub fn IndirectRuns.indexed_casters(mut r: IndirectRuns, scene: Scene, view: Vie
         let c_rel = f.classify(caster.bounds)
         if c_rel == .Outside { continue }
         let c_inside = c_rel == .Inside
-        let start = runs.len()
+        let start = r.pending.len()
         for i in caster.groups.start..caster.groups.end {
             let cell_group = t.groups[i]
             let inside = c_inside
@@ -288,25 +309,23 @@ pub fn IndirectRuns.indexed_casters(mut r: IndirectRuns, scene: Scene, view: Vie
             for j in cell_group.indices.start..cell_group.indices.end {
                 let cell = t.cells[j]
                 if !inside && !f.reaches(cell.bounds) { continue }
-                let n = runs.len()
-                if n > start && runs[n-1].index_start+runs[n-1].vertices == cell.indices.start.to_u32() {
-                    runs[n-1].vertices += cell.indices.len().to_u32()
+                let n = r.pending.len()
+                if n > start && r.pending[n-1].index_start+r.pending[n-1].vertices == cell.indices.start.to_u32() {
+                    r.pending[n-1].vertices += cell.indices.len().to_u32()
                     continue
                 }
                 if caster.first_vertex.to_u64() > 2147483647 { fail .DeviceLimit }
-                runs.push(IndirectRun {material:caster.material,mirrored:caster.mirrored,mesh:caster.mesh,
-                    first:entries.len().to_u32(),count:1,vertices:cell.indices.len().to_u32(),index_start:cell.indices.start.to_u32(),base:caster.first_vertex})
-                entries.push(DrawInstance {object:caster.object,mesh:caster.mesh,triangles:caster.triangles,first_vertex:caster.first_vertex})
+                r.pending.push(IndirectRun {material:caster.material,mirrored:caster.mirrored,mesh:caster.mesh,
+                    first:r.entries.len().to_u32(),count:1,vertices:cell.indices.len().to_u32(),index_start:cell.indices.start.to_u32(),base:caster.first_vertex})
+                r.entries.push(DrawInstance {object:caster.object,mesh:caster.mesh,triangles:caster.triangles,first_vertex:caster.first_vertex})
             }
         }
     }
-    if runs.is_empty() { r.runs.clear(); return }
-    r.install(scene.gpu,move runs,entries,true,[])?
+    if r.pending.is_empty() { r.runs.clear(); return }
+    r.install(scene.gpu,true)?
 }
 pub fn IndirectRuns.scatter(mut r: IndirectRuns, scene: Scene, view: ViewData, options: DrawOptions, previous_eye: math.Vec3) needs { sgl.gpu.Driver } fails { SceneError } {
-    let runs = Vec.new<IndirectRun>()
-    let entries = Vec.new<DrawInstance>()
-    let params = Vec.new<u8>()
+    r.begin()
     let slots = scene.scatter.slots
     for i in 0..slots.len() {
         let k = slots.keys[i]
@@ -317,8 +336,9 @@ pub fn IndirectRuns.scatter(mut r: IndirectRuns, scene: Scene, view: ViewData, o
             let mat = scene.materials.get_view(mesh.material)?
             if !options.accepts(mat,false) || mesh.ranges.nodes.is_empty() { continue }
             for span in [UploadSpan {end:pop.split.to_u64()},UploadSpan {start:pop.split.to_u64(),end:pop.placements.len()}] {
-                let bins = Vec.new<Vec<DrawInstance>>()
-                for _ in 0..mesh.lods.len()+1 { bins.push([]) }
+                let levels = mesh.lods.len()+1
+                for _ in r.bins.len()..levels { r.bins.push([]) }
+                for i in 0..levels { r.bins[i].clear() }
                 for j in span.start..span.end {
                     let pose = pop.placements[j].pose
                     let level = 0u64
@@ -332,28 +352,28 @@ pub fn IndirectRuns.scatter(mut r: IndirectRuns, scene: Scene, view: ViewData, o
                     let bounds = grown(m.ranges.nodes[0].bounds,mat.values.displacement())
                     if options.cull && !view.frustum(pose).reaches(bounds) { continue }
                     if options.population == .LocalShadow && !within_light(posed_bounds(bounds,pose),options.position,options.range) { continue }
-                    bins[level].push(DrawInstance {object:j.to_u32(),mesh:m.address,triangles:(m.indices.len()/3).to_u32(),first_vertex:m.positions.start.to_u32()})
+                    r.bins[level].push(DrawInstance {object:j.to_u32(),mesh:m.address,triangles:(m.indices.len()/3).to_u32(),first_vertex:m.positions.start.to_u32()})
                 }
-                for bin in bins {
+                for bin in r.bins[0..levels] {
                     if bin.is_empty() { continue }
-                    runs.push(IndirectRun {material:mesh.material,mirrored:span.start >= pop.split.to_u64(),scatter:.Some(id),
-                        first:entries.len().to_u32(),count:bin.len().to_u32(),vertices:bin[0].triangles*3,mesh:bin[0].mesh})
-                    for entry in bin { entries.push(entry) }
+                    r.pending.push(IndirectRun {material:mesh.material,mirrored:span.start >= pop.split.to_u64(),scatter:.Some(id),
+                        first:r.entries.len().to_u32(),count:bin.len().to_u32(),vertices:bin[0].triangles*3,mesh:bin[0].mesh})
+                    for entry in bin { r.entries.push(entry) }
                     // Storage binding offsets are 256-byte aligned.
-                    params.resize_u8((runs.len()-1)*256,0)
-                    write_floats(mut params,view.uniform.eye)
-                    params.push_u32_le(0)
-                    write_floats(mut params,array3(previous_eye))
-                    params.push_u32_le(0)
-                    write_floats(mut params,array3(mesh.ranges.nodes[0].bounds[0]))
-                    params.push_u32_le(span.start.to_u32())
-                    write_floats(mut params,array3(mesh.ranges.nodes[0].bounds[1]))
-                    params.push_u32_le(bin[0].mesh)
+                    r.params.pad_to((r.pending.len()-1)*256)
+                    r.params.floats(view.uniform.eye)
+                    r.params.push_u32(0)
+                    r.params.vec3(previous_eye)
+                    r.params.push_u32(0)
+                    r.params.vec3(mesh.ranges.nodes[0].bounds[0])
+                    r.params.push_u32(span.start.to_u32())
+                    r.params.vec3(mesh.ranges.nodes[0].bounds[1])
+                    r.params.push_u32(bin[0].mesh)
                 }
             }
         }
     }
-    r.install(scene.gpu,move runs,entries,false,params)?
+    r.install(scene.gpu,false)?
 }
 pub fn IndirectRuns.draw(r: IndirectRuns, mut binder: Binder, scene: Scene, bindings: [DrawBinding]) needs { sgl.gpu.Driver } fails { SceneError } {
     if r.runs.len() != bindings.len() { fail .InvalidFrame }
@@ -392,7 +412,9 @@ pub fn ViewData.cascade_cull(v: ViewData, mask: u32) -> CullView {
 }
 pub struct ViewSlot { indexed: IndirectRuns = IndirectRuns {}, uniform: Mirror = Mirror {}, list: GpuDrawList = GpuDrawList {} }
 pub fn ViewSlot.set(mut slot: ViewSlot, gpu: UploadContext, view: ViewData) needs { sgl.gpu.Driver } fails { SceneError } {
-    slot.uniform.replace_bytes(gpu,view.uniform.pack_bytes(),64,ViewUniform.BYTE_SIZE)?
+    slot.list.packer.reset()
+    view.uniform.write_bytes(mut slot.list.packer.buf)
+    slot.uniform.replace_slice(gpu,slot.list.packer.bytes(),64,ViewUniform.BYTE_SIZE)?
 }
 pub fn ViewSlot.release(mut slot: ViewSlot) needs { sgl.gpu.Driver } {
     slot.list.release()
@@ -429,12 +451,21 @@ pub fn ScatterRun.draw(run: ScatterRun, mut binder: Binder, phase: DrawPhase, bi
         sgl.gpu.Driver.draw_indirect(binder.pass,run.arguments(),i*16)
     }
 }
-fn ScatterRun.prepare(mut run: ScatterRun, scene: Scene, mesh: LiveMesh, eyes: [math.Vec3;2], first: u32, chunks: u32) needs { sgl.gpu.Driver } fails { SceneError } {
-    let gpu = scene.gpu
+const SCATTER_PARAMS_BYTES: u64 = 32+DrawCandidate.BYTE_SIZE+16
+fn ScatterRun.requests(run: ScatterRun) -> [BufferRequest;5] {
+    let commands = run.command_bytes()
+    let chunks = (run.count.to_u64()+63)/64
+    let entries = run.count.to_u64()*(commands/16)
+    [BufferRequest {bytes:SCATTER_PARAMS_BYTES,usage:128},BufferRequest {bytes:LodChain.BYTE_SIZE,usage:128},
+        BufferRequest {bytes:commands+4*chunks,usage:128|256|4},
+        BufferRequest {bytes:entries*DrawInstance.BYTE_SIZE,usage:128|32|4},BufferRequest {bytes:commands,usage:4}]
+}
+fn ScatterRun.pack(run: ScatterRun, mut packer: BytePacker, scene: Scene, mesh: LiveMesh, eyes: [math.Vec3;2], first: u32, chunks: u32) needs { sgl.gpu.Driver } fails { SceneError } {
+    let _ = checked_count(run.count.to_u64()*(run.command_bytes()/16),DrawInstance.BYTE_SIZE,storage_limit(scene.gpu.device))?
     let bounds = mesh.ranges.nodes[0].bounds
     let combined = bounds
     let chain = LodChain {count:run.levels-1}
-    let reset = Vec.new<u8>()
+    let counts = [0u32;9]
     for i in 0..run.levels.to_u64() {
         let count = mesh.indices.len()
         if i > 0 {
@@ -445,35 +476,53 @@ fn ScatterRun.prepare(mut run: ScatterRun, scene: Scene, mesh: LiveMesh, eyes: [
             chain.levels[i-1] = ChainLevel {bounds_min:array3(b[0]),bounds_max:array3(b[1]),error:lod.max_error,mesh:alt.address}
             count = alt.indices.len()
         }
-        reset.push_u32_le(count.to_u32())
-        reset.push_bytes([0u8;12])
+        counts[i] = count.to_u32()
     }
-    if run.late { let second = reset.clone(); reset.push_bytes(second) }
     chain.bounds_min = array3(combined[0])
     chain.bounds_max = array3(combined[1])
     let extent = combined[0].abs().max(combined[1].abs())
     let displacement = scene.materials.get_view(mesh.material)?.values.displacement()
     let radius = std.num.max(extent.x,std.num.max(extent.y,extent.z))+displacement
-    let params = Vec.new<u8>()
-    for eye in eyes { write_floats(mut params,array3(eye)); params.push_u32_le(0) }
+    for eye in eyes { packer.vec3(eye); packer.push_u32(0) }
     let candidate = DrawCandidate {bounds_min:array3(bounds[0]),bounds_max:array3(bounds[1]),object:first,mesh:mesh.address,
         chain:if run.levels > 1 { 0 } else { NO_CHAIN },positions:mesh.positions.start.to_u32(),flags:chunks}
-    candidate.write_bytes(mut params)
-    params.push_u32_le(run.count)
-    params.push_u32_le(run.levels)
-    write_floats(mut params,[radius,displacement])
-    let entries = run.count.to_u64()*(reset.len()/16)
-    let _ = checked_count(entries,DrawInstance.BYTE_SIZE,storage_limit(gpu.device))?
-    run.buffers = view_buffers(gpu.device,run.buffers,[
-        BufferRequest {bytes:params.len(),usage:128},BufferRequest {bytes:LodChain.BYTE_SIZE,usage:128},
-        BufferRequest {bytes:reset.len()+4*chunks.to_u64(),usage:128|256|4},
-        BufferRequest {bytes:entries*DrawInstance.BYTE_SIZE,usage:128|32|4},BufferRequest {bytes:reset.len(),usage:4}])?
-    sgl.gpu.Driver.write(gpu.queue,run.parameters(),params)
-    sgl.gpu.Driver.write(gpu.queue,run.chain(),chain.pack_bytes())
-    sgl.gpu.Driver.write(gpu.queue,run.buffers[4].handle,reset)
+    candidate.write_bytes(mut packer.buf)
+    packer.push_u32(run.count)
+    packer.push_u32(run.levels)
+    packer.floats([radius,displacement])
+    chain.write_bytes(mut packer.buf)
+    for _ in 0..if run.late { 2u64 } else { 1u64 } {
+        for count in counts[0..run.levels.to_u64()] {
+            packer.push_u32(count)
+            packer.slice([0u8;12])
+        }
+    }
+}
+fn ScatterRun.upload(run: ScatterRun, queue: u64, data: [u8], mut at: u64) needs { sgl.gpu.Driver } {
+    let params = at
+    let chain = params+SCATTER_PARAMS_BYTES
+    let commands = chain+LodChain.BYTE_SIZE
+    at = commands+run.command_bytes()
+    sgl.gpu.Driver.write(queue,run.parameters(),data[params..chain])
+    sgl.gpu.Driver.write(queue,run.chain(),data[chain..commands])
+    sgl.gpu.Driver.write(queue,run.buffers[4].handle,data[commands..at])
+}
+fn GpuDrawList.rollback_scatter(mut g: GpuDrawList) needs { sgl.gpu.Driver } {
+    for i in 0..g.pending_scatter.len() {
+        if i < g.scatter.len() {
+            // The original five bindings precede any staged growth.
+            discard_view_buffers(mut g.pending_scatter[i].buffers,5)
+            g.scatter[i].buffers = std.mem.replace(mut g.pending_scatter[i].buffers,[])
+        } else {
+            g.pending_scatter[i].release()
+        }
+    }
+    g.pending_scatter.clear()
 }
 pub fn GpuDrawList.prepare_scatter(mut g: GpuDrawList, scene: Scene, view: CullView, eyes: [math.Vec3;2]) needs { sgl.gpu.Driver } fails { SceneError } {
-    errdefer g.clear_scatter()
+    g.packer.reset()
+    g.pending_scatter.clear()
+    errdefer g.rollback_scatter()
     let camera = (view.flags & CULL_CAMERA) != 0
     let index = 0u64
     for p in scene.scatter.slots.values {
@@ -491,17 +540,37 @@ pub fn GpuDrawList.prepare_scatter(mut g: GpuDrawList, scene: Scene, view: CullV
                 let chunks = ((n+63)/64).to_u32()
                 let run = ScatterRun {material:mesh.material,mirrored,placements:p.records.buffer,count:n.to_u32(),
                     levels,groups:dispatch_side(chunks),late:g.late}
-                if index == g.scatter.len() { g.scatter.push(move run) }
-                else {
+                run.pack(mut g.packer,scene,mesh,eyes,first,chunks)?
+                let requests = run.requests()
+                if index < g.scatter.len() {
                     run.buffers = std.mem.replace(mut g.scatter[index].buffers,[])
-                    g.scatter[index] = move run
+                    g.pending_scatter.push(move run)
+                    stage_view_buffers(scene.gpu.device,mut g.pending_scatter[index].buffers,requests)?
+                } else {
+                    if (try g.spare_scatter.pop()) is .Ok(buffers) { run.buffers = move buffers }
+                    g.pending_scatter.push(move run)
+                    view_buffers_into(scene.gpu.device,mut g.pending_scatter[index].buffers,requests)?
                 }
-                g.scatter[index].prepare(scene,mesh,eyes,first,chunks)?
                 first += chunks
                 index += 1
             }
         }
     }
-    for i in index..g.scatter.len() { g.scatter[i].release() }
-    g.scatter.truncate(index)
+    // Queue writes cannot be undone. Publish only after every run fits.
+    let at = 0u64
+    for i in 0..index {
+        if i < g.scatter.len() {
+            let requests = g.pending_scatter[i].requests()
+            commit_view_buffers(mut g.pending_scatter[i].buffers,requests.len(),requests)
+        }
+        g.pending_scatter[i].upload(scene.gpu.queue,g.packer.bytes(),mut at)
+    }
+    // A visibility change may bring these runs back on the next frame.
+    let unused = g.scatter.len()-std.num.min(index,g.scatter.len())
+    for i in 0..unused {
+        let last = g.scatter.len()-1-i
+        g.spare_scatter.push(std.mem.replace(mut g.scatter[last].buffers,[]))
+    }
+    g.scatter.clear()
+    std.mem.swap(mut g.scatter,mut g.pending_scatter)
 }
