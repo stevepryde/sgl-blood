@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
+// The HDR effect owns the only variable-size block in FrameInput.
+// Leave it on the caller for effect preparation and borrow the rest by value.
+fn FrameInput.scene_input(mut input: FrameInput) -> FrameInput {
+    let hdr = input.hdr_effect.take()
+    defer input.hdr_effect = move hdr
+    input.clone()
+}
 fn ViewFrame.resolve(mut f: ViewFrame, r: Renderer, s: Scene, settings: Settings) -> EffectiveConfig needs { sgl.gpu.Driver } {
     f.view.settle_stale()
     let caps = ViewCapabilities {fsr:r.capabilities.fsr && f.view.aa.fsr_available(),metalfx:f.view.aa.metalfx_available(),capture:f.sample.is_some()}
@@ -8,30 +15,34 @@ fn ViewFrame.resolve(mut f: ViewFrame, r: Renderer, s: Scene, settings: Settings
     f.view.requested = ViewSizes.resolve(f.view.sizes.output,settings,f.view.scale,effective.fsr || effective.metalfx)
     if !r.planning {
         // Latch cuts before simulation or GI can fail, including skipped views.
-        f.view.retry_cut = f.view.retry_cut || f.input.camera_cut || f.view.last.is_none() ||
-            f.view.last != s.last_finished() || f.view.requested != f.view.sizes
+        f.view.retry_cut = f.view.retry_cut || f.input.camera_cut || (f.view.scene_key == s.identity &&
+            (f.view.last.is_none() || f.view.last != s.last_finished() || f.view.requested != f.view.sizes))
     }
     move effective
 }
 fn ViewFrame.encode(mut f: ViewFrame, mut r: Renderer, s: Scene, encoder: u64, settings: Settings,
     output: PostOutput, gi: SceneLight) needs { sgl.gpu.Driver } fails { SceneError } {
-    let input = f.input.clone()
+    let input = f.input.scene_input()
     let sizes = f.view.requested
     let in_water = camera_water(s,input.camera,sizes.render)?.is_some()
-    let departure = f.view.committed_wet && !in_water
+    let switching = f.view.scene_key != s.identity
+    let departure = !switching && f.view.committed_wet && !in_water
     f.view.pending_wet = in_water
     if !r.planning && departure { f.view.retry_cut = true }
-    input.camera_cut = input.camera_cut || f.view.retry_cut || departure || (r.planning && sizes != f.view.sizes)
+    input.camera_cut = input.camera_cut || f.view.retry_cut || switching || departure || (r.planning && sizes != f.view.sizes)
     let caps = ViewCapabilities {fsr:r.capabilities.fsr && f.view.aa.fsr_available(),metalfx:f.view.aa.metalfx_available(),capture:f.sample.is_some()}
-    let e = EffectiveConfig.for_scene(settings,input,s,caps)
+    let e = EffectiveConfig.for_scene(settings,f.input,s,caps)
     let preview = f.view.history.begin(input,Jitter {},s.render_origin(),0.0)
     let jitter = f.view.aa.prepare(s.gpu,sizes,e.temporal_mode(),preview)?
     sizes.render = f.view.aa.render_size()
     if e.fsr && !f.view.aa.fsr_available() { e.fsr = false; e.taa = true; e.antialiasing = .Taa }
     f.view.requested = sizes
-    let frame = FrameContext.prepare(mut f.view.history,input,move e,sizes.render,sizes.output,s.render_origin(),jitter,0.0,s.light_grid(),gi.uniform.clone())
-    f.view.effect.prepare(s,input.hdr_effect)?
-    let pictures = f.view.pictures(mut r,s,encoder,input,settings,gi)?
+    let frame = FrameContext.prepare_into(mut f.view.history,input,move e,sizes.render,sizes.output,s.render_origin(),jitter,0.0,s.light_grid(),gi.uniform.clone(),std.mem.replace(mut f.view.raster.cascades,Cascades {}))
+    defer f.view.raster.cascades = move frame.shadow.cascades
+    f.view.effect.prepare(s,f.input.hdr_effect)?
+    let pictures = std.mem.replace(mut f.view.pictures_buf,[])
+    defer f.view.pictures_buf = move pictures
+    f.view.pictures(mut r,s,encoder,input,settings,gi,mut pictures)?
     f.timing.names.clear()
     let diagnostics = settings.diagnostics
     diagnostics.frame_probe = diagnostics.frame_probe && f.probe_buffer != 0
@@ -63,7 +74,9 @@ fn View.present(mut v: View, mut r: Renderer, s: Scene, encoder: u64, mut timing
     }
     let fixed = v.exposure.prepare_fixed(gpu,input.exposure)
     v.reflections.complete_timed(s,encoder,frame,input,t,drawn.bindings,options,mut timing)?
-    let transparent = TransparentOptions {receivers,volumes:drawn.volumes,exposure:fixed.view_id,features:drawn.features}
+    let transparent = TransparentOptions {reflectors:std.mem.replace(mut v.reflectors,[]),receivers,volumes:drawn.volumes,exposure:fixed.view_id,features:drawn.features}
+    defer v.reflectors = move transparent.reflectors
+    transparent.reflectors.clear()
     for picture in pictures { transparent.reflectors.push(picture.reflector) }
     if v.reflections.incident() is .Some(incident) {
         transparent.incident = incident

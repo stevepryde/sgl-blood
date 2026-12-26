@@ -39,10 +39,9 @@ fn SurfacePass.binding_with(r: SurfacePass, scene: Scene, mut pipelines: Geometr
     let pipeline = pipelines.get(scene.gpu.device,scene.layouts,scene.sources.shaders,k)?
     DrawBinding {pipeline,groups:[r.lit,objects,m.group,r.extra]}
 }
-fn SurfacePass.bindings(r: SurfacePass, scene: Scene, mut pipelines: GeometryPipelines, views: FrameViews) -> Vec<DrawBinding> needs { sgl.gpu.Driver } fails { SceneError } {
-    let list = Vec.new<DrawBinding>()
+fn SurfacePass.bindings(r: SurfacePass, scene: Scene, mut pipelines: GeometryPipelines, views: FrameViews, mut list: Vec<DrawBinding>) needs { sgl.gpu.Driver } fails { SceneError } {
+    list.clear()
     for b in views.blended.batches { list.push(r.binding(scene,mut pipelines,b.key)?) }
-    move list
 }
 pub fn TransparentStage.encode_receivers(scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
     frame: FrameContext, views: FrameViews, t: ViewTargets, lit: u64) -> bool needs { sgl.gpu.Driver } fails { SceneError } {
@@ -52,7 +51,9 @@ pub fn TransparentStage.encode_receivers(scene: Scene, encoder: u64, mut pipelin
     } else { false }
     if !any { return false }
     let r = SurfacePass {kind:.Receivers,lit,exclude:visible_water(scene,frame)?}
-    let bindings = r.bindings(scene,mut pipelines,views)?
+    let bindings = std.mem.replace(mut pipelines.surface,[])
+    defer pipelines.surface = move bindings
+    r.bindings(scene,mut pipelines,views,mut bindings)?
     sgl.gpu.Driver.copy_texture(encoder,t.depth.texture,0,0,t.surface_depth.texture,0,0,t.sizes.render[0],t.sizes.render[1],1)
     let pass = effect_pass(encoder,[t.receivers.view_id,t.motion.view_id],2,t.surface_depth.view_id,true,false)?
     defer sgl.gpu.Driver.end(pass)
@@ -72,10 +73,11 @@ pub fn TransparentStage.encode_volumes(mut s: TransparentStage, scene: Scene, en
     } else { false }
     if !any { return false }
     if !t.options.volume { fail .InvalidFrame }
-    let h = Handles {}
-    defer h.release()
+    let bindings = std.mem.replace(mut pipelines.surface,[])
+    defer pipelines.surface = move bindings
     let blank = s.blank_view(scene.gpu)?
-    let trace = h.buffer(scene.gpu,[0u8;16],64)?
+    if s.volume_trace == 0 { s.volume_trace = s.owned.buffer(scene.gpu,[0u8;16],64)? }
+    let trace = s.volume_trace
     let z = t.depth.view_id
     let extra = s.bindings.blended_group(scene.gpu.device,scene.layouts,blank,z,trace,blank,z,[z,t.volume_exit.view_id,z])?
     let layers = [t.volume_entry.view_id,t.volume_exit.view_id,t.volume_second_exit.view_id]
@@ -85,7 +87,8 @@ pub fn TransparentStage.encode_volumes(mut s: TransparentStage, scene: Scene, en
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
         let r = SurfacePass {kind:kinds[i],lit,extra:if i == 2 {extra} else {0}}
-        views.blended.draw(mut binder,views.instances,r.bindings(scene,mut pipelines,views)?)?
+        r.bindings(scene,mut pipelines,views,mut bindings)?
+        views.blended.draw(mut binder,views.instances,bindings)?
     }
     true
 }
@@ -109,7 +112,7 @@ fn EffectPrograms.composition(mut p: EffectPrograms, scene: Scene, encoder: u64,
     defer sgl.gpu.Driver.end(pass)
     let sets = [unlit,StageSet {layout:scene.layouts.scene,group:scene.instances.objects.group}]
     if !views.footprints.vacated.is_empty() {
-        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"departed_vs",fs:"departed_fs",targets:[7u32,6,1,7,7,1].to_vec()},sets)?
+        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"departed_vs",fs:"departed_fs",targets:effect_signature([7u32,6,1,7,7,1])},sets)?
         for mark in views.footprints.vacated {
             let a = mark.pixels[0]
             let b = mark.pixels[1]
@@ -119,11 +122,13 @@ fn EffectPrograms.composition(mut p: EffectPrograms, scene: Scene, encoder: u64,
         sgl.gpu.Driver.set_viewport(pass,0.0,0.0,t.sizes.render[0].to_f32(),t.sizes.render[1].to_f32(),0.0,1.0)
     }
     if !views.footprints.stands.is_empty() {
-        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"footprint_vs",fs:"footprint_fs",depth:5,targets:[7u32,0,0,7,0,1].to_vec()},sets)?
+        p.bind(scene,pass,EffectKey {root:.Footprints,vs:"footprint_vs",fs:"footprint_fs",depth:5,targets:effect_signature([7u32,0,0,7,0,1])},sets)?
         sgl.gpu.Driver.vertex(pass,DRAW_INSTANCE_SLOT,views.instances.records.buffer)
         for mark in views.footprints.stands { sgl.gpu.Driver.draw(pass,0,mark.vertices,1,mark.instance) }
     }
-    let bindings = Vec.new<DrawBinding>()
+    let bindings = std.mem.replace(mut p.raster.bindings,[])
+    defer p.raster.bindings = move bindings
+    bindings.clear()
     let list = views.camera.list
     for set in list.sets {
         let (edited,mark) = composition_flags(scene,frame,active,set.key.material)?
@@ -134,19 +139,18 @@ fn EffectPrograms.composition(mut p: EffectPrograms, scene: Scene, encoder: u64,
     let binder = Binder.new(pass)
     for phase in [DrawPhase.Early,.Late] { list.draw(mut binder,phase,bindings)? }
     if !list.scatter.is_empty() {
-        let temp = Handles {}
-        defer temp.release()
-        let scatter = Vec.new<DrawBinding>()
-        for run in list.scatter {
+        bindings.clear()
+        for i in 0..list.scatter.len() {
+            let run = list.scatter[i]
             let (edited,mark) = composition_flags(scene,frame,active,run.material)?
-            if !edited && !mark { scatter.push(DrawBinding {pipeline:0}); continue }
-            let objects = temp.scatter_group(scene,run.material,run.placements,run.parameters())?
+            if !edited && !mark { bindings.push(DrawBinding {pipeline:0}); continue }
+            let objects = p.raster.scatter(i,scene,run.material,run.placements,run.parameters())?
             let key = raster_key(scene,run.material,run.mirrored)?
             let mode = SurfacePass {kind:.TemporalComposition,lit,footprint:edited && key.class == .Masked}
-            scatter.push(mode.binding_with(scene,mut pipelines,key,objects)?)
+            bindings.push(mode.binding_with(scene,mut pipelines,key,objects)?)
         }
         for phase in [DrawPhase.Early,.Late] {
-            for i in 0..list.scatter.len() { list.scatter[i].draw(mut binder,phase,scatter[i]) }
+            for i in 0..list.scatter.len() { list.scatter[i].draw(mut binder,phase,bindings[i]) }
         }
     }
 }

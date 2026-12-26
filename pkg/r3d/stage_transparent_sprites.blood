@@ -4,29 +4,32 @@ namespace sgl.r3d
 @derive(Copy,Eq)
 enum SpritePass { Motion, Masked, Mark, Departed, Color, Depth }
 fn EffectPrograms.sprite(mut p: EffectPrograms, scene: Scene, pass: u64, list: SpriteList, ctx: EffectContext,
-    kind: SpritePass, camera: Camera) needs { sgl.gpu.Driver } fails { SceneError } {
-    let h = Handles {}
-    defer h.release()
+    kind: SpritePass, camera: Camera, slot: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     let batch = list.batch
     let d = scene.gpu.device
-    let entries = [input_binding(0,1,list.uniform.buffer),input_binding(1,2,list.records.buffer)].to_vec()
+    let entries = std.mem.replace(mut p.entries,[])
+    defer p.entries = move entries
+    entries.clear()
+    entries.push(input_binding(0,1,list.uniform.buffer))
+    entries.push(input_binding(1,2,list.records.buffer))
     // Departed sprites mark the whole quad, even after image removal.
     if kind != .Departed {
         let image = scene.sprites.images.values[scene.sprites.image_index(batch.image)?].sampled
-        let sampler = h.keep(sgl.gpu.SAMPLER,batch.sampler.key(1).create(d))?
+        let sampler = p.sampler(d,batch.sampler.key(1))?
         entries.push(input_binding(2,5,image))
         entries.push(input_binding(3,3,sampler))
     }
     let velocity = batch.facing is .Velocity {..}
     if velocity { entries.push(input_binding(4,2,list.velocities.buffer)) }
-    let sets = [ctx.frame,h.effect_set(d,3,entries)?].to_vec()
+    let sets = [ctx.frame,p.effect_set(d,3,entries,slot)?,StageSet {},StageSet {}]
+    let count = 2u64
     let key = EffectKey {root:.SpriteDraw,vs:if velocity {"sprite_velocity_vs"} else {"sprite_vs"},fs:"sprite_masked_fs",targets:ctx.colors(0)}
     match kind {
         .Motion => { key.write = true; key.fs = "sprite_depth_fs" }
         .Depth => { key.write = true; key.fs = "sprite_present_fs" }
         .Departed => {
             key.fs = "sprite_footprint_fs"
-            key.targets = [5u32,0,0,7,0,0,7,0,1].to_vec()
+            key.targets = effect_signature([5,0,0,7,0,0,7,0,1])
         }
         .Masked | .Mark => {
             key.wet = ctx.wet
@@ -36,31 +39,37 @@ fn EffectPrograms.sprite(mut p: EffectPrograms, scene: Scene, pass: u64, list: S
         .Color => {
             // Scene upload sorts the primary view. Build indices against
             // that order for this camera, including reflected views.
-            let order = Vec.new<(f32,u64)>()
+            p.order.clear()
             let normal = facing_normal(camera.view,batch.facing)
             for i in 0..list.uploaded.len() {
                 let pos = list.sprites[list.uploaded[i]].position
-                order.push((order_key(pos,normal,camera.eye,batch.facing is .Axis(_)),i))
+                p.order.push((order_key(pos,normal,camera.eye,batch.facing is .Axis(_)),i))
             }
             let additive = batch.blend == .Additive
-            order.sort_by { a,b => if a.0 == b.0 {list.uploaded[a.1].cmp(list.uploaded[b.1])} else if a.0 < b.0 {.Less} else {.Greater} }
-            let sorted = Vec.new<u8>()
-            for pair in order { sorted.push_u32_le(pair.1.to_u32()) }
-            let _ = checked_count(order.len(),4,storage_limit(d))?
-            let indices = h.buffer(scene.gpu,sorted,128)?
-            sets.push(h.effect_set(d,1,[input_binding(0,2,indices)])?)
+            p.order.sort_unstable_by { a,b => if a.0 == b.0 {list.uploaded[a.1].cmp(list.uploaded[b.1])} else if a.0 < b.0 {.Less} else {.Greater} }
+            p.sorted.clear()
+            for pair in p.order { p.sorted.push_u32_le(pair.1.to_u32()) }
+            let _ = checked_count(p.order.len(),4,storage_limit(d))?
+            if p.indices.len() <= slot {
+                p.indices.reserve(slot+1-p.indices.len())
+                while p.indices.len() <= slot { p.indices.push(Mirror {}) }
+            }
+            p.indices[slot].replace_slice(scene.gpu,p.sorted,128,4)?
+            let indices = p.indices[slot].buffer
+            sets[2] = p.effect_set(d,1,[input_binding(0,2,indices)],slot)?
+            count = 3
             key.vs = if velocity {"sprite_ordered_velocity_vs"} else {"sprite_ordered_vs"}
             let soft = batch.soft_distance > 0.0
-            if soft { sets.push(h.effect_set(d,2,[input_binding(0,11,ctx.depth)])?) }
-            let prefix = if soft {"sprite_soft"} else {"sprite"}
-            let name = if additive {"additive"} else {"blended"}
-            let suffix = ctx.suffix()
-            key.fs = "${prefix}_${name}${suffix}_fs"
+            if soft { sets[3] = p.effect_set(d,2,[input_binding(0,11,ctx.depth)])?; count = 4 }
+            key.fs = if soft && additive { if ctx.masks {"sprite_soft_additive_masked_fs"} else {"sprite_soft_additive_fs"} }
+                else if soft { if ctx.masks {"sprite_soft_blended_masked_fs"} else {"sprite_soft_blended_fs"} }
+                else if additive { if ctx.masks {"sprite_additive_masked_fs"} else {"sprite_additive_fs"} }
+                else if ctx.masks {"sprite_blended_masked_fs"} else {"sprite_blended_fs"}
             key.wet = ctx.wet
             key.targets = ctx.colors(if additive {5} else {3})
         }
     }
-    p.bind(scene,pass,move key,sets)?
+    p.bind(scene,pass,move key,sets[..count])?
     sgl.gpu.Driver.draw(pass,0,6,list.sprites.len().to_u32(),0)
 }
 pub fn TransparentStage.encode_sprite_depth(mut s: TransparentStage, scene: Scene, encoder: u64, input: FrameInput,
@@ -71,7 +80,7 @@ pub fn TransparentStage.encode_sprite_depth(mut s: TransparentStage, scene: Scen
     let ctx = EffectContext {frame:StageSet {layout:scene.layouts.unlit,group:unlit}}
     for i in 0..views.sprites.masked_count {
         let list = scene.sprite_batch(views.sprites.batches[i].id)?
-        s.effects.sprite(scene,pass,list,ctx,.Motion,input.camera)?
+        s.effects.sprite(scene,pass,list,ctx,.Motion,input.camera,i)?
     }
     true
 }

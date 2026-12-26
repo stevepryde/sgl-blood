@@ -3,8 +3,39 @@ namespace sgl.r3d
 
 @derive(Copy)
 struct MipPipeline { format: u32, count: u32, pipeline: u64 }
+struct MipLevel { views: [u64;4] = [0;4], source: CachedGroup = CachedGroup {} }
+struct MipBatch {
+    textures: Vec<u64> = [], levels: Vec<MipLevel> = [], owned: Handles = Handles {}
+}
+fn MipBatch.release(mut b: MipBatch) needs { sgl.gpu.Driver } {
+    for level in mut b.levels { level.source.release() }
+    b.levels.clear()
+    b.owned.release()
+    b.textures.clear()
+}
+fn MipBatch.prepare(mut b: MipBatch, device: u64, layout: u64, textures: [u64], levels: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if b.textures.view_of() == textures && b.levels.len() == levels { return }
+    b.release()
+    // Pin the numeric keys until every view and group using them has retired.
+    for texture in textures {
+        let _ = b.owned.keep(sgl.gpu.TEXTURE,texture)?
+        sgl.gpu.Driver.retain(sgl.gpu.TEXTURE,texture)
+        b.textures.push(texture)
+    }
+    let words = Vec.new<u64>()
+    for level in 0..levels {
+        b.levels.push(MipLevel {})
+        for i in 0..textures.len() {
+            b.levels[level].views[i] = b.owned.stage_view(textures[i],1,1,level.to_u32(),1)?
+        }
+        if level == 0 { continue }
+        words.clear()
+        for i in 0..4 { group_entry(mut words,i.to_u32(),3,b.levels[level-1].views[i%textures.len()]) }
+        let _ = b.levels[level].source.get(device,layout,words)?
+    }
+}
 pub struct MipChainsStage {
-    priv layout: u64, priv owned: Handles = Handles {}, priv pipelines: Vec<MipPipeline> = [], priv group: CachedGroup = CachedGroup {}
+    priv layout: u64, priv owned: Handles = Handles {}, priv pipelines: Vec<MipPipeline> = [], priv batches: Vec<MipBatch> = []
 }
 pub fn MipChainsStage.new(device: u64) -> MipChainsStage needs { sgl.gpu.Driver } fails { SceneError } {
     let owned = Handles {}
@@ -25,39 +56,42 @@ fn MipChainsStage.pipeline(mut m: MipChainsStage, device: u64, format: u32, coun
 }
 // Textures in a batch have the same extent, level count and format.
 pub fn MipChainsStage.encode(mut m: MipChainsStage, device: u64, encoder: u64, textures: [u64], format: sgl.gpu.TextureFormat, levels: u32) needs { sgl.gpu.Driver } fails { SceneError } {
+    errdefer m.trim(0)
     let start = 0u64
+    let slot = 0u64
     while start < textures.len() && levels > 1 {
         let count = if textures.len()-start >= 4 { 4u64 } else { 1u64 }
         let pipeline = m.pipeline(device,format.code(),count.to_u32())?
-        let temp = Handles {}
-        defer temp.release()
-        let above = Vec.new<u64>()
-        for i in 0..count { above.push(temp.stage_view(textures[start+i],1,1,0,1)?) }
+        if slot == m.batches.len() { m.batches.push(MipBatch {}) }
+        m.batches[slot].prepare(device,m.layout,textures[start..start+count],levels.to_u64())?
         for level in 1..levels.to_u64() {
-            let words = Vec.new<u64>()
-            for i in 0..4 { group_entry(mut words,i.to_u32(),3,above[i%count]) }
-            let group = m.group.get(device,m.layout,words)?
-            for i in 0..count { above[i] = temp.stage_view(textures[start+i],1,1,level.to_u32(),1)? }
+            let target = m.batches[slot].levels[level]
             let ops = [0u32,1,0,1,0,1,0,1]
             let clears = [0.0f32;16]
-            let pass = sgl.gpu.Driver.begin_render_3d(encoder,above,[],ops[0..count*2],clears[0..count*4],0,[],0.0,0,0,std.u32.MAX,std.u32.MAX)
+            let pass = sgl.gpu.Driver.begin_render_3d(encoder,target.views[0..count],[],ops[0..count*2],clears[0..count*4],0,[],0.0,0,0,std.u32.MAX,std.u32.MAX)
             if pass == 0 { fail .GpuAllocation }
             sgl.gpu.Driver.set_pipeline(pass,pipeline)
-            sgl.gpu.Driver.set_group(pass,0,group)
+            sgl.gpu.Driver.set_group(pass,0,target.source.group)
             sgl.gpu.Driver.draw_vertices(pass,0,3)
             sgl.gpu.Driver.end(pass)
         }
         start += count
+        slot += 1
     }
+    m.trim(slot)
+}
+fn MipChainsStage.trim(mut m: MipChainsStage, count: u64) needs { sgl.gpu.Driver } {
+    for i in count..m.batches.len() { m.batches[i].release() }
+    m.batches.truncate(count)
 }
 pub fn MipChainsStage.refresh(mut scene: Scene, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     if !scene.frame.prepared { fail .InvalidFrame }
-    scene.ray_emission.encode(scene.gpu,encoder,scene.models.geometry.source.mirror,scene.resources,[])?
+    scene.ray_emission.encode(scene.gpu,encoder,scene.models.geometry.source.mirror,scene.resources,false)?
 }
 pub fn MipChainsStage.refresh_from(mut scene: Scene, encoder: u64, produced: RayBakeViews) needs { sgl.gpu.Driver } fails { SceneError } {
     if scene.ray_data() == .Disabled { return }
-    if !scene.frame.prepared || produced.attempt != scene.frame.open || produced.outputs.len() != scene.ray_emission.images.len() { fail .InvalidFrame }
-    scene.ray_emission.encode(scene.gpu,encoder,scene.models.geometry.source.mirror,scene.resources,produced.outputs)?
+    if !scene.frame.prepared || produced.attempt != scene.frame.open || produced.scene != scene.identity || produced.count != scene.ray_emission.images.len() { fail .InvalidFrame }
+    scene.ray_emission.encode(scene.gpu,encoder,scene.models.geometry.source.mirror,scene.resources,true)?
 }
-pub fn MipChainsStage.settle(mut m: MipChainsStage, finished: bool) needs { sgl.gpu.Driver } { if !finished { m.group.release() } }
-pub fn MipChainsStage.release(mut m: MipChainsStage) needs { sgl.gpu.Driver } { m.group.release(); m.owned.release(); m.pipelines.clear() }
+pub fn MipChainsStage.settle(mut m: MipChainsStage, finished: bool) needs { sgl.gpu.Driver } { if !finished { m.trim(0) } }
+pub fn MipChainsStage.release(mut m: MipChainsStage) needs { sgl.gpu.Driver } { m.trim(0); m.owned.release(); m.pipelines.clear() }

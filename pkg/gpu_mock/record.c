@@ -78,7 +78,7 @@ static _Thread_local struct {
     uint64_t *groups;
     Resource *objects;
     uint32_t objects_cap;
-    uint32_t created, released, uploads, writes, total_draws, passes;
+    uint32_t created, resources, released, uploads, writes, total_draws, passes;
     uint32_t accel_builds, blas_builds, tlas_instances, ray_maps_groups, metalfx_encodes;
     uint64_t upload_bytes, max_buffer, limits[32];
     uint32_t override_limits, fail_at;
@@ -168,6 +168,7 @@ void record_reset(uint64_t max_buffer) {
     logbook.copies = 0;
     logbook.compact = 0;
     logbook.created = 0;
+    logbook.resources = 0;
     logbook.released = 0;
     logbook.uploads = 0;
     logbook.writes = 0;
@@ -205,6 +206,7 @@ static int fail_creation(void) {
     return 1;
 }
 void record_compact(uint32_t enabled) { logbook.compact = enabled; }
+uint32_t record_resources(void) { return logbook.resources; }
 uint32_t record_created(void) { return logbook.created; }
 uint32_t record_released(void) { return logbook.released; }
 uint32_t record_uploads(void) { return logbook.uploads; }
@@ -230,6 +232,8 @@ void record_fail_metalfx_encode(void) { logbook.fail_metalfx = 1; }
 uint32_t record_metalfx_encodes(void) { return logbook.metalfx_encodes; }
 
 static uint64_t create(uint32_t kind) {
+    // Command pass handles exist only between begin and end.
+    if (kind != 10 && kind != 11) ++logbook.resources;
     uint32_t id = ++logbook.created;
     ensure_object(id);
     logbook.objects[id] = (Resource){.kind = kind, .refs = 1};

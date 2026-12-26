@@ -2,6 +2,7 @@
 namespace sgl.r3d
 
 struct VelvetTargets {
+    upload: Vec<u8> = [],
     owned: Handles = Handles {}, full: [u32;2] = [0;2], size: [u32;2] = [0;2], half: bool = false,
     normal: u64 = 0, reduced: u64 = 0, motion: u64 = 0, depth: u64 = 0,
     hiz: u64 = 0, levels: Vec<u64> = [], traced: u64 = 0, mip: u64 = 0, reprojection: u64 = 0,
@@ -9,6 +10,7 @@ struct VelvetTargets {
     output: u64 = 0, view_buffer: u64 = 0, scene_data: u64 = 0, trace: u64 = 0, temporal: u64 = 0
 }
 struct Velvet {
+    hiz: Vec<CachedGroup> = [], filters: Vec<CachedGroup> = [],
     targets: VelvetTargets = VelvetTargets {}, programs: StagePrograms = StagePrograms {}, history: StageHistory = StageHistory {}
 }
 // Bound the filter pyramid by the longest visible rough ray after fade.
@@ -69,34 +71,40 @@ fn VelvetTargets.new(gpu: UploadContext, full: [u32;2], half: bool) -> VelvetTar
     t.temporal = t.owned.stage_buffer(gpu.device,112,72)?
     move t
 }
-fn VelvetTargets.prepare(t: VelvetTargets, queue: u64, frame: HistoryFrame, continues: bool) needs { sgl.gpu.Driver } fails { SceneError } {
+fn VelvetTargets.prepare(mut t: VelvetTargets, queue: u64, frame: HistoryFrame, continues: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let camera = frame.camera
-    let v = Vec.new<u8>()
-    write_floats(mut v,fx_matrix(camera.view))
-    sgl.gpu.Driver.write(queue,t.view_buffer,v)
+    t.upload.clear()
+    write_floats(mut t.upload,fx_matrix(camera.view))
+    sgl.gpu.Driver.write(queue,t.view_buffer,t.upload)
     let flip = math.Mat4.from_scale(math.Vec3.new(1.0,-1.0,1.0))
     let projection = flip.mul(camera.jittered_projection())
     let .Some(inverse) = projection.try_inverse() else { fail .InvalidFrame }
-    let scene = Vec.new<u8>()
-    for m in [projection,inverse,math.Mat4.IDENTITY] { write_floats(mut scene,fx_matrix(m)) }
-    write_floats(mut scene,[0.0f32;4])
-    sgl.gpu.Driver.write(queue,t.scene_data,scene)
-    let trace = Vec.new<u8>()
-    for x in [t.size[0],t.size[1],t.chains[0].len().to_u32(),64] { trace.push_u32_le(x) }
-    write_floats(mut trace,[2.0f32,0.15,0.5,0.0])
-    sgl.gpu.Driver.write(queue,t.trace,trace)
+    t.upload.clear()
+    for m in [projection,inverse,math.Mat4.IDENTITY] { write_floats(mut t.upload,fx_matrix(m)) }
+    write_floats(mut t.upload,[0.0f32;4])
+    sgl.gpu.Driver.write(queue,t.scene_data,t.upload)
+    t.upload.clear()
+    for x in [t.size[0],t.size[1],t.chains[0].len().to_u32(),64] { t.upload.push_u32_le(x) }
+    write_floats(mut t.upload,[2.0f32,0.15,0.5,0.0])
+    sgl.gpu.Driver.write(queue,t.trace,t.upload)
     let r = frame.reprojection(continues)
-    let data = Vec.new<u8>()
-    write_floats(mut data,fx_matrix(r.clip))
-    reflection_extent(mut data,t.size)
-    write_floats(mut data,[r.previous_near,r.near])
-    data.push_u32_le(flag(continues,1))
-    data.push_u32_le(0)
-    write_floats(mut data,if continues { history_jitter(frame) } else { [0.0f32;2] })
-    write_floats(mut data,[0.0f32;2])
-    sgl.gpu.Driver.write(queue,t.temporal,data)
+    t.upload.clear()
+    write_floats(mut t.upload,fx_matrix(r.clip))
+    reflection_extent(mut t.upload,t.size)
+    write_floats(mut t.upload,[r.previous_near,r.near])
+    t.upload.push_u32_le(flag(continues,1))
+    t.upload.push_u32_le(0)
+    write_floats(mut t.upload,if continues { history_jitter(frame) } else { [0.0f32;2] })
+    write_floats(mut t.upload,[0.0f32;2])
+    sgl.gpu.Driver.write(queue,t.temporal,t.upload)
+}
+fn Velvet.forget(mut v: Velvet) needs { sgl.gpu.Driver } {
+    for g in mut v.hiz { g.release() }
+    for g in mut v.filters { g.release() }
+    v.programs.forget()
 }
 fn Velvet.release(mut v: Velvet) needs { sgl.gpu.Driver } {
+    v.forget()
     v.programs.release()
     v.targets.owned.release()
     v = Velvet {}
@@ -108,8 +116,8 @@ fn Velvet.encode(mut v: Velvet, scene: Scene, encoder: u64, frame: FrameContext,
     let full = targets.sizes.render
     let run = v.history.begin(frame.history,frame.history.origin_delta != [0.0;3])
     let cur = run.current.to_u64()
+    v.targets.prepare(scene.gpu.queue,frame.history,run.count > 0)?
     let t = v.targets
-    t.prepare(scene.gpu.queue,frame.history,run.count > 0)?
     let (depth,_,layer) = targets.surface(receivers)
     let sampler = scene.samplers.trilinear
     let passes = ComputeGroups.new(encoder,0)
@@ -118,17 +126,16 @@ fn Velvet.encode(mut v: Velvet, scene: Scene, encoder: u64, frame: FrameContext,
     let grid = view_grid(t.size,8)
     let inputs = [input_binding(0,10,targets.normal.view_id),input_binding(1,10,targets.material.view_id),input_binding(2,10,targets.f0.view_id),
         input_binding(3,11,depth),input_binding(4,1,t.view_buffer),output_binding(5,13,5,t.normal),input_binding(7,11,targets.depth.view_id),
-        input_binding(8,10,layer),input_binding(9,10,covered)].to_vec()
-    if !half { inputs.push(output_binding(6,13,10,t.depth)) }
-    v.programs.run(d,pass,.VelvetInputs,if half {"inputs_half"} else {"inputs_full"},inputs,view_grid(full,8))?
+        input_binding(8,10,layer),input_binding(9,10,covered),output_binding(6,13,10,t.depth)]
+    v.programs.run(d,pass,.VelvetInputs,if half {"inputs_half"} else {"inputs_full"},inputs[..if half {9u64} else {10u64}],view_grid(full,8))?
     if half {
         v.programs.run(d,pass,.VelvetDownsample,"main",[input_binding(0,11,depth),input_binding(1,10,t.normal),
             output_binding(2,13,10,t.levels[0]),output_binding(3,13,5,t.reduced),input_binding(4,10,targets.motion.view_id),
             output_binding(5,13,5,t.motion),output_binding(6,13,10,t.depth)],grid)?
     }
     for i in 1..t.levels.len() {
-        v.programs.run(d,pass,.VelvetHiz,"main",[input_binding(0,10,t.levels[i-1]),output_binding(1,13,10,t.levels[i])],
-            view_grid(velvet_level(t.size,i.to_u32()),8))?
+        v.programs.run_slot(d,pass,.VelvetHiz,"main",[input_binding(0,10,t.levels[i-1]),output_binding(1,13,10,t.levels[i])],
+            view_grid(velvet_level(t.size,i.to_u32()),8),"",mut v.hiz,i-1)?
     }
     let normal = if half { t.reduced } else { t.normal }
     let motion = if half { t.motion } else { targets.motion.view_id }
@@ -141,8 +148,8 @@ fn Velvet.encode(mut v: Velvet, scene: Scene, encoder: u64, frame: FrameContext,
         input_binding(6,10,normal),input_binding(7,3,sampler),input_binding(8,1,t.temporal),output_binding(9,13,5,mips[0]),
         output_binding(10,13,10,t.depths[cur])],grid)?
     for i in 1..mips.len() {
-        v.programs.run(d,pass,.VelvetFilter,"main",[input_binding(0,5,mips[i-1]),output_binding(1,13,5,mips[i]),
-            input_binding(2,1,t.filters[i-1]),input_binding(3,3,sampler)],view_grid(velvet_level(t.size,i.to_u32()),8))?
+        v.programs.run_slot(d,pass,.VelvetFilter,"main",[input_binding(0,5,mips[i-1]),output_binding(1,13,5,mips[i]),
+            input_binding(2,1,t.filters[i-1]),input_binding(3,3,sampler)],view_grid(velvet_level(t.size,i.to_u32()),8),"",mut v.filters,i-1)?
     }
     let resolve = [input_binding(0,11,depth),input_binding(1,10,t.normal),input_binding(2,10,t.depth),input_binding(3,10,normal),
         input_binding(4,5,t.history[cur]),input_binding(5,10,t.mip),output_binding(6,13,5,t.output),input_binding(7,3,sampler)]

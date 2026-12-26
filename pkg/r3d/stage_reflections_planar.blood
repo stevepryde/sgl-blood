@@ -11,10 +11,12 @@ struct PlanarTargets {
     light: u64 = 0, exclusion: u64 = 0, parameters: Vec<u64> = []
 }
 struct PlanarPictures {
+    raster: RasterScratch = RasterScratch {}, upload: Vec<u8> = [],
     targets: PlanarTargets = PlanarTargets {}, passes: ReflectionPasses = ReflectionPasses {},
     opaque: bool = false, first: Option<u64> = .None, bounds: ReflectionRect = ReflectionRect {}, all: ReflectionRect = ReflectionRect {}
 }
 fn PlanarPictures.idle(mut p: PlanarPictures, keep: bool) needs { sgl.gpu.Driver } {
+    p.raster.release()
     if keep { p.passes.forget() } else { p.passes.release() }
     p.targets.owned.release()
     p.targets = PlanarTargets {}
@@ -70,56 +72,55 @@ fn PlanarPictures.fit(mut p: PlanarPictures, gpu: UploadContext, size: [u32;2], 
     let trace = reflection_cutoff(frame.effective,screen || p.opaque)
     for i in 0..pictures.len() {
         let pic = pictures[i]
-        let bytes = Vec.new<u8>()
-        for col in frame.view.uniform.inverse_view_projection { write_floats(mut bytes,col) }
-        write_floats(mut bytes,fx_matrix(pic.picture_from_world))
-        write_floats(mut bytes,fx_matrix(pic.world_from_picture))
-        write_floats(mut bytes,[pic.plane.x,pic.plane.y,pic.plane.z,pic.plane.w])
-        write_floats(mut bytes,frame.view.uniform.eye)
-        bytes.push_u32_le(flag(pic.transmitting && pic.opaque,1))
-        write_floats(mut bytes,[pic.fade.x,pic.fade.y])
-        bytes.push_u32_le(i.to_u32()+1)
-        bytes.push_u32_le(flag(first == .Some(i),1))
-        write_floats(mut bytes,trace)
-        bytes.push_u64_le(0)
-        sgl.gpu.Driver.write(gpu.queue,p.targets.parameters[i],bytes)
+        p.upload.clear()
+        for col in frame.view.uniform.inverse_view_projection { write_floats(mut p.upload,col) }
+        write_floats(mut p.upload,fx_matrix(pic.picture_from_world))
+        write_floats(mut p.upload,fx_matrix(pic.world_from_picture))
+        write_floats(mut p.upload,[pic.plane.x,pic.plane.y,pic.plane.z,pic.plane.w])
+        write_floats(mut p.upload,frame.view.uniform.eye)
+        p.upload.push_u32_le(flag(pic.transmitting && pic.opaque,1))
+        write_floats(mut p.upload,[pic.fade.x,pic.fade.y])
+        p.upload.push_u32_le(i.to_u32()+1)
+        p.upload.push_u32_le(flag(first == .Some(i),1))
+        write_floats(mut p.upload,trace)
+        p.upload.push_u64_le(0)
+        sgl.gpu.Driver.write(gpu.queue,p.targets.parameters[i],p.upload)
     }
 }
-fn planar_coverage(scene: Scene, pass: u64, views: FrameViews, mut pipelines: GeometryPipelines, lit: u64,
+fn planar_coverage(mut scratch: RasterScratch, scene: Scene, pass: u64, views: FrameViews, mut pipelines: GeometryPipelines, lit: u64,
     pictures: [PlanarPicture], transmitting: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let binder = Binder.new(pass)
     let raster = RasterDraws {pass:.PlanarCoverage,frame:lit}
     let list = views.camera.list
-    let temp = Handles {}
-    defer temp.release()
     for i in 0..pictures.len() {
         let pic = pictures[i]
         if (transmitting && !pic.transmitting) || (!transmitting && !pic.opaque) { continue }
         let place = (i+1).to_f32()/255.0
         sgl.gpu.Driver.set_blend_constant(pass,place,place,place,place)
-        let bindings = Vec.new<DrawBinding>()
+        scratch.bindings.clear()
         if transmitting {
             for batch in views.blended.batches {
                 let m = scene.materials.get_view(batch.key.material)?.values
                 if m.transmissive() && m.planar_reflector == .Some(pic.reflector) {
-                    bindings.push(raster.binding(scene,mut pipelines,batch.key,0)?)
-                } else { bindings.push(DrawBinding {pipeline:0}) }
+                    scratch.bindings.push(raster.binding(scene,mut pipelines,batch.key,0)?)
+                } else { scratch.bindings.push(DrawBinding {pipeline:0}) }
             }
-            views.blended.draw(mut binder,views.instances,bindings)?
+            views.blended.draw(mut binder,views.instances,scratch.bindings)?
             continue
         }
         for set in list.sets {
             if scene.materials.get_view(set.key.material)?.values.planar_reflector == .Some(pic.reflector) {
-                bindings.push(raster.binding(scene,mut pipelines,set.key,0)?)
-            } else { bindings.push(DrawBinding {pipeline:0}) }
+                scratch.bindings.push(raster.binding(scene,mut pipelines,set.key,0)?)
+            } else { scratch.bindings.push(DrawBinding {pipeline:0}) }
         }
-        if !bindings.is_empty() {
-            list.draw(mut binder,.Early,bindings)?
-            list.draw(mut binder,.Late,bindings)?
+        if !scratch.bindings.is_empty() {
+            list.draw(mut binder,.Early,scratch.bindings)?
+            list.draw(mut binder,.Late,scratch.bindings)?
         }
-        for run in list.scatter {
+        for j in 0..list.scatter.len() {
+            let run = list.scatter[j]
             if scene.materials.get_view(run.material)?.values.planar_reflector != .Some(pic.reflector) { continue }
-            let group = temp.scatter_group(scene,run.material,run.placements,run.parameters())?
+            let group = scratch.scatter(j,scene,run.material,run.placements,run.parameters())?
             let binding = raster.binding(scene,mut pipelines,raster_key(scene,run.material,run.mirrored)?,group)?
             run.draw(mut binder,.Early,binding)
             run.draw(mut binder,.Late,binding)
@@ -140,7 +141,7 @@ fn PlanarPictures.draw(mut p: PlanarPictures, scene: Scene, pass: u64, v: ViewTa
             input_binding(3,10,v.normal.view_id),input_binding(4,10,v.material.view_id),input_binding(5,5,pic.color),input_binding(6,11,pic.depth),
             input_binding(7,3,scene.samplers.linear),input_binding(8,11,surface),input_binding(9,10,layer)]
         let n = if transmitting {10u64} else {8u64}
-        p.passes.bind(scene.gpu.device,pass,root,entry,targets[0..count],"",a[0..n],[])?
+        p.passes.bind(scene.gpu.device,pass,root,entry,targets[0..count],"",a[0..n],[],i)?
         planar_draw(pass,if screen && p.first == .Some(i) {p.all} else {pic.bounds},p.targets.size)
     }
 }
@@ -151,7 +152,7 @@ fn PlanarPictures.mark(mut p: PlanarPictures, scene: Scene, encoder: u64, views:
     if p.first.is_some() {
         let pass = reflection_pass(encoder,[coverage],false,surface)?
         defer sgl.gpu.Driver.end(pass)
-        planar_coverage(scene,pass,views,mut pipelines,lit,pictures,true)?
+        planar_coverage(mut p.raster,scene,pass,views,mut pipelines,lit,pictures,true)?
     }
     if p.first.is_some() {
         let pass = reflection_pass(encoder,[coverage],true,0)?
@@ -163,7 +164,7 @@ fn PlanarPictures.mark(mut p: PlanarPictures, scene: Scene, encoder: u64, views:
     if p.opaque || p.first.is_none() {
         let pass = reflection_pass(encoder,[coverage],p.first.is_some(),surface)?
         defer sgl.gpu.Driver.end(pass)
-        planar_coverage(scene,pass,views,mut pipelines,lit,pictures,false)?
+        planar_coverage(mut p.raster,scene,pass,views,mut pipelines,lit,pictures,false)?
     }
     if p.targets.light == 0 { return coverage }
     let pass = reflection_pass(encoder,[p.targets.light,p.targets.exclusion],false,0)?

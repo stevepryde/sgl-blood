@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
+// Every submitted sample retains reusable GPU state. Only the final
+// submission commits camera, simulation and temporal history.
+@derive(Copy,Eq)
+enum FrameSettlement { Discard, Sample, Commit }
+
 fn Renderer.settle(mut r: Renderer, mut s: Scene, mut views: [ViewFrame], submit: bool) -> bool needs { sgl.gpu.Driver } {
     let .Some(attempt) = r.pending else { return false }
     if r.scene_key != s.identity { return false }
@@ -17,16 +22,22 @@ fn Renderer.settle(mut r: Renderer, mut s: Scene, mut views: [ViewFrame], submit
     let intermediate = submit && matches && views.len == 1 && views[0].sample is .Some(x) && x.index+1 < x.count
     let finished = r.prepare.settle(mut s,submit && matches && !intermediate)
     if s.frame.open == .Some(attempt) { let _ = s.discard_frame(attempt) }
-    let commit = submit && matches && finished && !intermediate
-    if intermediate && finished { views[0].view.accumulation.settle(true) }
-    for f in mut views { if f.view.attempted == .Some(attempt) { f.view.settle(commit) } }
-    r.deform.settle(commit)
-    if !commit && !(intermediate && finished) { r.water.forget() }
+    let submitted = submit && matches && finished
+    let commit = submitted && !intermediate
+    let outcome: FrameSettlement = if !submitted { .Discard } else if intermediate { .Sample } else { .Commit }
+    for f in mut views { if f.view.attempted == .Some(attempt) { f.view.settle(outcome) } }
+    r.deform.settle(submitted)
+    if !submitted {
+        r.prepare.forget()
+        r.producers.release()
+        r.water.forget()
+        r.ocean.programs.forget()
+    }
     r.settle_refresh(mut s,commit)
     // A later sample borrows the first submission's atlas. Keep it on
     // cancellation so retrying that sample uses the same illumination.
     let retry = !commit && views.len == 1 && views[0].sample is .Some(x) && x.index > 0
-    if !(intermediate && finished) && !retry { r.settle_gi(commit) }
+    if outcome != .Sample && !retry { r.settle_gi(commit) }
     if r.saved.take() is .Some(old) {
         if commit { old.release() }
         else {
@@ -69,6 +80,11 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
     }
     if r.scene_key != s.identity {
         r.pipelines.release()
+        r.prepare.release()
+        r.producers.release()
+        r.deform.release()
+        r.water.release()
+        r.ocean.release()
         r.scene_key = s.identity
     }
     let continuation = views[0].sample is .Some(x) && x.index > 0
@@ -87,8 +103,8 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
         r.light_scene = s.identity
     }
     let primary = views[0].settings
-    let input = views[0].input.clone()
     let effective = views[0].resolve(r,s,primary)
+    let input = views[0].input.scene_input()
     let sizes = views[0].view.requested
     s.set_ray_time(input.elapsed_seconds)?
     let reflections = effective.world_space
@@ -115,14 +131,22 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
     r.ocean.encode(mut s,encoder,input.camera,sizes.render)?
     r.water.encode(mut s,encoder)?
     r.prepare.encode(mut s,encoder,input.camera,sizes.render)?
-    for f in mut views { f.view.shown = shown_planes(s,f)? }
-    let order = view_order(s,views)?
+    for f in mut views {
+        let shown = std.mem.replace(mut f.view.shown,[])
+        let tested = std.mem.replace(mut f.view.tested,[])
+        defer { f.view.shown = move shown; f.view.tested = move tested }
+        shown_planes(s,f,mut shown,mut tested)?
+    }
+    let order = std.mem.replace(mut r.order,[])
+    defer r.order = move order
+    view_order(s,views,mut order,mut r.remaining,mut r.edges)?
     let baked = r.producers.encode(mut s,encoder)?
     MipChainsStage.refresh_from(mut s,encoder,baked)?
     r.deform.encode(s,encoder)?
     PrepareStage.encode_acceleration_structures(mut s,encoder)
     for index in order {
         views[index].view.attempted = .Some(attempt)
+        views[index].view.select_scene(s.identity)
         views[index].view.previous_stats = views[index].view.stats
         r.recorded.push(views[index].view.id)
         views[index].view.stats = FrameStats {order:r.recorded.len()-1}
@@ -164,7 +188,8 @@ fn Renderer.illuminate(mut r: Renderer, s: Scene, encoder: u64, input: FrameInpu
         return SceneLight {atlas:g.atlas(),uniform:move uniform}
     }
     let history = ViewHistory {}
-    let context = FrameContext.prepare(mut history,input,e.clone(),sizes.render,sizes.output,s.render_origin(),Jitter {},0.0,s.light_grid(),uniform.clone())
+    let context = FrameContext.prepare_into(mut history,input,e.clone(),sizes.render,sizes.output,s.render_origin(),Jitter {},0.0,s.light_grid(),uniform.clone(),std.mem.replace(mut r.gi_cascades,Cascades {}))
+    defer r.gi_cascades = move context.shadow.cascades
     g.uniform_packer.reset()
     context.uniform.write_bytes(mut g.uniform_packer.buf)
     g.frame_uniform.replace_slice(s.gpu,g.uniform_packer.bytes(),64,FrameUniform.BYTE_SIZE)?

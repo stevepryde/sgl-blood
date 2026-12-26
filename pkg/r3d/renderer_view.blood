@@ -18,6 +18,8 @@ pub fn release_views(move views: Vec<ViewFrame>) needs { sgl.gpu.Driver } {
     for f in move views { ViewFrame.release(move f) }
 }
 pub linear struct View {
+    // Planning can warm another scene's caches without changing submitted history.
+    priv scene_key: u64 = 0, priv cache_scene: u64 = 0,
     priv owner: u64, priv id: u64, priv gpu: UploadContext, priv format: sgl.gpu.TextureFormat,
     priv sizes: ViewSizes, priv scale: f32, priv history: ViewHistory = ViewHistory {},
     priv active: std.sync.Shared<std.sync.Mutex<u64>>, priv requested: ViewSizes,
@@ -27,6 +29,7 @@ pub linear struct View {
     priv dof: DepthOfFieldStage = DepthOfFieldStage {}, priv blur: MotionBlurStage = MotionBlurStage {},
     priv outline: OutlineStage = OutlineStage {}, priv post: PostStage = PostStage {},
     priv accumulation: AccumulateStage = AccumulateStage {},
+    priv tested: Vec<PlanarReflectorId> = [], priv pictures_buf: Vec<PlanarPicture> = [], priv reflectors: Vec<PlanarReflectorId> = [],
     priv shown: Vec<ShownPlane> = [], priv mirrors: Vec<MirrorView> = [],
     priv retry_cut: bool = false, priv committed_wet: bool = false, priv pending_wet: bool = false,
     priv previous_stats: FrameStats = FrameStats {},
@@ -72,52 +75,74 @@ pub fn View.occlusion_culling_in_effect(v: View, settings: Settings) -> bool nee
 pub fn View.render_size(v: View) -> [u32;2] { v.sizes.render }
 pub fn View.scene_size(v: View) -> [u32;2] { v.sizes.scene }
 pub fn View.stats(v: View) -> FrameStats { v.stats }
+// A view can skip the frame in which its renderer changes scenes.
+fn View.select_scene(mut v: View, scene: u64) needs { sgl.gpu.Driver } {
+    if v.cache_scene != scene && v.cache_scene != 0 {
+        v.raster.forget_scene()
+        v.reflections.forget_inputs()
+        v.effect.release()
+        v.outline.settle(false)
+    }
+    v.cache_scene = scene
+    if v.scene_key != scene && v.scene_key != 0 {
+        // Scene-specific trace paths use the same rollback slot as a resize.
+        v.reflections.previous_world = v.reflections.world.take()
+    }
+}
 fn View.settle_stale(mut v: View) needs { sgl.gpu.Driver } {
     if v.attempted is .Some(id) {
         let active = v.active.with_mutex { mut token => token }
-        if id != active { v.settle(false) }
+        if id != active { v.settle(.Discard) }
     }
 }
 pub fn View.reset_history(mut v: View) needs { sgl.gpu.Driver } {
     v.settle_stale()
     v.retry_cut = true
 }
-fn View.settle(mut v: View, submit: bool) needs { sgl.gpu.Driver } {
-    if v.attempted.take() is .Some(attempt) && submit { v.last = .Some(attempt); v.raster.targets.finish_depth() }
-    if submit { v.retry_cut = false; v.sizes = v.requested; v.committed_wet = v.pending_wet }
+fn View.settle(mut v: View, outcome: FrameSettlement) needs { sgl.gpu.Driver } {
+    let submitted = outcome != .Discard
+    let commit = outcome == .Commit
+    if v.attempted.take() is .Some(attempt) && commit { v.last = .Some(attempt); v.raster.targets.finish_depth() }
+    if commit {
+        v.scene_key = v.cache_scene
+        v.retry_cut = false
+        v.sizes = v.requested
+        v.committed_wet = v.pending_wet
+    }
     else { v.stats = v.previous_stats; v.requested = v.sizes }
     v.pending_wet = false
     let i = 0u64
     while i < v.mirrors.len() {
         if v.mirrors[i].used {
-            v.mirrors[i].picture.settle(submit)
+            v.mirrors[i].picture.settle(outcome)
             v.mirrors[i].used = false
-            if submit {
+            if commit {
                 v.mirrors[i].idle = 0
                 v.mirrors[i].submitted = .Some(v.mirrors[i].stats())
             }
-        } else if submit { v.mirrors[i].idle += 1 }
-        if v.mirrors[i].idle >= 120 || v.mirrors[i].submitted.is_none() {
+        } else if commit { v.mirrors[i].idle += 1 }
+        let obsolete = commit && v.mirrors[i].scene != v.scene_key
+        if obsolete || v.mirrors[i].idle >= 120 || (!submitted && v.mirrors[i].submitted.is_none()) {
             v.mirrors[i].picture.release()
             if (try v.mirrors.swap_remove(i)) is .Err(_) { break }
         } else { i += 1 }
     }
-    v.history.settle(submit)
-    v.raster.settle(submit)
-    v.aa.settle(submit)
-    v.reflections.settle(submit)
+    v.history.settle(commit)
+    v.raster.settle_sample(outcome)
+    v.aa.settle(commit)
+    v.reflections.settle_sample(outcome)
     if v.crystal.take() is .Some(c) {
-        c.settle(submit)
-        if !submit { c.forget_inputs() }
+        c.settle(commit)
+        if !submitted { c.forget_inputs() }
         v.crystal = .Some(move c)
     }
-    v.exposure.settle(submit)
-    v.effect.settle(submit)
-    v.dof.settle(submit)
-    v.blur.settle(submit)
-    v.outline.settle(submit)
-    v.post.settle(submit)
-    v.accumulation.settle(submit)
+    v.exposure.settle_sample(outcome)
+    v.effect.settle(submitted)
+    v.dof.settle(submitted)
+    v.blur.settle(submitted)
+    v.outline.settle(submitted)
+    v.post.settle(submitted)
+    v.accumulation.settle(submitted)
 }
 pub fn View.release(move v: View) needs { sgl.gpu.Driver } {
     v.settle_stale()

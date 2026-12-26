@@ -7,17 +7,19 @@ struct ShownPlane {
     id: PlanarReflectorId, plane: math.Vec4, clip: math.Vec4, camera: Camera, bounds: ReflectionRect,
     crop: ReflectionCrop, transmitting: bool, opaque: bool
 }
-fn shown_planes(s: Scene, f: ViewFrame) -> Vec<ShownPlane> fails { SceneError } {
-    let shown = Vec.new<ShownPlane>()
-    let .Some(scale) = f.settings.planar_reflections.scale() else { return move shown }
-    let camera = f.input.camera
-    if !is_perspective(camera.projection) { return move shown }
+fn shown_planes(s: Scene, f: ViewFrame, mut shown: Vec<ShownPlane>, mut tested: Vec<PlanarReflectorId>) fails { SceneError } {
+    shown.clear()
+    let settings = f.settings
+    let input = f.input
     let size = f.view.requested.render
+    let .Some(scale) = settings.planar_reflections.scale() else { return }
+    let camera = input.camera
+    if !is_perspective(camera.projection) { return }
     let full = size
     for i in 0..2 { full[i] = std.f32.ceil(size[i].to_f32()*scale).to_u32() }
     let vp = camera.projection.mul(camera.view)
     let margin = math.Vec2.new(2.0/size[0].to_f32(),2.0/size[1].to_f32())
-    let tested = Vec.new<PlanarReflectorId>()
+    tested.clear()
     for surface in s.surfaces.mirrors {
         if shown.len() == 255 { break }
         let id = surface.name.reflector
@@ -33,7 +35,7 @@ fn shown_planes(s: Scene, f: ViewFrame) -> Vec<ShownPlane> fails { SceneError } 
         let retreat = 0.0f32
         let bounds = ReflectionRect {min:math.Vec2.ONE,max:math.Vec2.splat(-1.0)}
         for other in s.surfaces.mirrors {
-            if other.name.reflector != id || !other.enabled(f.input.visibility_mask) { continue }
+            if other.name.reflector != id || !other.enabled(input.visibility_mask) { continue }
             let .Some(b) = projected_bounds(vp.mul(other.pose),other.bounds,margin) else { continue }
             bounds.min = bounds.min.min(b.rect.min)
             bounds.max = bounds.max.max(b.rect.max)
@@ -45,7 +47,7 @@ fn shown_planes(s: Scene, f: ViewFrame) -> Vec<ShownPlane> fails { SceneError } 
         if !transmitting && !opaque { continue }
         let needed = ReflectionRect {min:math.Vec2.new(-bounds.max.x,bounds.min.y),max:math.Vec2.new(-bounds.min.x,bounds.max.y)}
         let held: Option<[u32;2]> = .None
-        for old in f.view.mirrors { if old.id == id { held = .Some(old.picture.raster.targets.sizes.render) } }
+        for old in f.view.mirrors { if old.scene == s.identity && old.id == id { held = .Some(old.picture.raster.targets.sizes.render) } }
         let crop = needed.crop(full,held)
         let .Some(reflected) = reflected_camera(camera,plane,crop.rect) else { continue }
         let clip = plane
@@ -55,7 +57,6 @@ fn shown_planes(s: Scene, f: ViewFrame) -> Vec<ShownPlane> fails { SceneError } 
         eye.projection = projection
         shown.push(ShownPlane {id,plane,clip,camera:move eye,bounds,crop,transmitting,opaque})
     }
-    move shown
 }
 fn auxiliary_settings(settings: Settings) -> Settings {
     let x = settings
@@ -89,16 +90,17 @@ fn AuxiliaryView.release(mut a: AuxiliaryView) needs { sgl.gpu.Driver } {
     a.raster.release()
     a.exposure.release()
 }
-fn AuxiliaryView.settle(mut a: AuxiliaryView, submitted: bool) needs { sgl.gpu.Driver } {
-    a.raster.settle(submitted)
-    a.source.settle(submitted)
-    a.exposure.settle(submitted)
+fn AuxiliaryView.settle(mut a: AuxiliaryView, outcome: FrameSettlement) needs { sgl.gpu.Driver } {
+    a.raster.settle_sample(outcome)
+    a.source.settle_sample(outcome)
+    a.exposure.settle_sample(outcome)
 }
 fn AuxiliaryView.encode(mut a: AuxiliaryView, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput,
     settings: Settings, size: [u32;2], gi: SceneLight, exclude: Option<PlanarReflectorId>, clip: [f32;4]) needs { sgl.gpu.Driver } fails { SceneError } {
     let history = ViewHistory {}
     let e = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
-    let frame = FrameContext.prepare(mut history,input,move e,size,size,s.render_origin(),Jitter {},0.0,s.light_grid(),gi.uniform.clone())
+    let frame = FrameContext.prepare_into(mut history,input,move e,size,size,s.render_origin(),Jitter {},0.0,s.light_grid(),gi.uniform.clone(),std.mem.replace(mut a.raster.cascades,Cascades {}))
+    defer a.raster.cascades = move frame.shadow.cascades
     let sizes = ViewSizes {render:size,scene:size,output:size}
     let timing = GpuTiming {}
     let d = a.raster.draw(mut r,s,encoder,mut timing,input,frame,sizes,gi,settings.diagnostics,exclude,clip)?
@@ -110,20 +112,19 @@ fn AuxiliaryView.encode(mut a: AuxiliaryView, mut r: Renderer, s: Scene, encoder
         let _ = a.raster.transparent.encode(s,encoder,mut r.pipelines,frame,input,a.raster.views,t,d.bindings,options)?
     }
 }
-struct MirrorView { id: PlanarReflectorId, picture: AuxiliaryView, idle: u32 = 0, used: bool = false, submitted: Option<PlanarReflectionStats> = .None }
+struct MirrorView { scene: u64, id: PlanarReflectorId, picture: AuxiliaryView, idle: u32 = 0, used: bool = false, submitted: Option<PlanarReflectionStats> = .None }
 fn MirrorView.stats(m: MirrorView) -> PlanarReflectionStats {
     PlanarReflectionStats {reflector:m.id,size:m.picture.raster.targets.sizes.render,cascades:m.picture.raster.views.cascades.len()}
 }
 fn View.pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
-    gi: SceneLight) -> Vec<PlanarPicture> needs { sgl.gpu.Driver } fails { SceneError } {
-    let pictures = Vec.new<PlanarPicture>()
+    gi: SceneLight, mut pictures: Vec<PlanarPicture>) needs { sgl.gpu.Driver } fails { SceneError } {
+    pictures.clear()
     let options = auxiliary_settings(settings)
     for p in v.shown {
-        let index = for i in 0..v.mirrors.len() { if v.mirrors[i].id == p.id { break i } } else { v.mirrors.len() }
-        if index == v.mirrors.len() { v.mirrors.push(MirrorView {id:p.id,picture:AuxiliaryView.new(s.gpu,options)?}) }
+        let index = for i in 0..v.mirrors.len() { if v.mirrors[i].scene == s.identity && v.mirrors[i].id == p.id { break i } } else { v.mirrors.len() }
+        if index == v.mirrors.len() { v.mirrors.push(MirrorView {scene:s.identity,id:p.id,picture:AuxiliaryView.new(s.gpu,options)?}) }
         let reflected = input.clone()
         reflected.camera = p.camera.clone()
-        reflected.hdr_effect = .None
         reflected.outline = .None
         v.mirrors[index].used = true
         v.mirrors[index].picture.encode(mut r,s,encoder,reflected,options,p.crop.size,gi,.Some(p.id),[p.clip.x,p.clip.y,p.clip.z,p.clip.w])?
@@ -133,7 +134,6 @@ fn View.pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: Fr
             depth:t.depth.view_id,picture_from_world:p.camera.lens().mul(p.camera.view),world_from_picture:inverse,
             plane:p.plane,bounds:p.bounds,fade:p.crop.fade})
     }
-    move pictures
 }
 pub fn View.planar_reflections(v: View) -> Vec<PlanarReflectionStats> {
     let stats = Vec.new<PlanarReflectionStats>()

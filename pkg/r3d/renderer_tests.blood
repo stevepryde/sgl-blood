@@ -46,6 +46,12 @@ test "renderer frame commits only submitted camera and scene attempts" {
         r.render(mut s,4,mut views)?
         assert s.frame.open != previous && views[0].view.stats().frames == 1 && views[1].view.stats().frames == 1
         assert r.finish_frame(mut s,mut views)
+        for _ in 0..4 { r.render(mut s,5,mut views)?; assert r.finish_frame(mut s,mut views) }
+        let created = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        r.render(mut s,6,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == created
         release_views(move views)
         Renderer.release(move r)
         Scene.release(move s)
@@ -127,27 +133,40 @@ test "renderer capture discards an intermediate mean and presents only the final
         c.warmup(1,preview,-1.0,input.clone(),settings)?
         assert c.finish_frame()
         let warmed = c.scene.last_finished()
-        let request = CaptureRequest {frame:1,samples:3,seconds:0.0}
+        let mat = c.scene.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let mesh = c.scene.add_model(regression_triangle(mat,1.0,true)?)?
+        let _ = c.scene.add_instance(InstanceState.new(mesh),.Moving)?
+        let exposure = c.views[0].view.exposure.output()
+        let request = CaptureRequest {frame:1,samples:9,seconds:0.0}
         settings.dynamic_gi = .Low
         let _ = c.compile(1,request,input.clone(),settings)?
         assert c.scene.last_finished() == warmed
         let retry = false
-        for index in [0u32,1,1,2] {
+        for index in [0u32,1,1,2,3,4,5,6,7,8] {
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
             let sample_input = input.clone()
             sample_input.camera.eye.x = index.to_f32()*100.0
             let result = c.capture(1,request,index,move sample_input,settings)?
             let pass = sgl.gpu_mock.Pass {}
             sgl.gpu_mock.Record.pass(sgl.gpu_mock.Record.passes()-1,mut pass)
-            if index < 2 { assert result.is_none() && pass.view_id != 51 }
+            if index < 8 { assert result.is_none() && pass.view_id != 51 }
             else { assert result is .Some(t) && t.format == .Rgba16Float && pass.view_id == 51 }
             if index == 1 && !retry { assert c.discard_frame(); assert c.samples() == 1; retry = true }
             else { assert c.finish_frame() }
-            if index < 2 { assert c.scene.last_finished() == warmed }
+            if index < 8 {
+                assert c.scene.last_finished() == warmed && c.views[0].view.last == warmed
+                assert c.views[0].view.exposure.output().view_id == exposure.view_id
+            }
+            if index >= 4 && index < 8 {
+                assert sgl.gpu_mock.Record.resources() == resources
+                assert std.perf.heap_allocs() == heap
+            }
         }
-        assert c.samples() == 3
+        assert c.samples() == 9
         assert c.renderer.gi is .Some(g) && g.committed is .Some(first) && first.placement.cells[0][0] < 0
         let _ = c.compile(1,request,input.clone(),settings)?
-        assert c.samples() == 3
+        assert c.samples() == 9
         CaptureSession.release(move c)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -185,6 +204,17 @@ test "renderer bakes six faces and publishes live radiance only on submission" {
             if commit { assert r.finish_frame(mut s,mut views) } else { assert r.discard_frame(mut s,mut views) }
         }
         assert !s.probe_needs_refresh(id)?
+        for round in 0..3 {
+            r.render(mut s,1,mut views)?
+            let heap = std.perf.heap_allocs()
+            let created = sgl.gpu_mock.Record.resources()
+            assert r.refresh_specular_probe(s,1,views[0].input,settings,id,.Whole)? == .Published
+            if round > 0 {
+                assert sgl.gpu_mock.Record.resources() == created
+                assert std.perf.heap_allocs() == heap
+            }
+            assert r.finish_frame(mut s,mut views)
+        }
         release_views(move views)
         Renderer.release(move r)
         Scene.release(move s)
@@ -232,6 +262,15 @@ test "renderer compile preserves submitted history and a failed allocation permi
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+fn renderer_mirror(mut s: Scene, pos: math.Vec3) -> PlanarReflectorId needs { sgl.gpu.Driver } fails { SceneError } {
+    let id = s.add_planar_reflector(PlanarReflector.new(pos,math.Vec3.Z))?
+    let surface = SurfaceMaterial.default()
+    surface.planar_reflector = .Some(id)
+    let mat = s.add_material(AssetMaterial.default(),surface,[])?
+    let model = s.add_model(prepare_triangle(mat,false)?)?
+    let _ = view_place(mut s,model,pos.z)?
+    id
+}
 test "renderer planar camera crops and binds a visible mirror and skips its back side" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -241,12 +280,7 @@ test "renderer planar camera crops and binds a visible mirror and skips its back
         let r = Renderer.new(gpu)?
         errdefer Renderer.release(move r)
         let pos = math.Vec3.new(0.0,0.0,-3.0)
-        let id = s.add_planar_reflector(PlanarReflector.new(pos,math.Vec3.Z))?
-        let surface = SurfaceMaterial.default()
-        surface.planar_reflector = .Some(id)
-        let mat = s.add_material(AssetMaterial.default(),surface,[])?
-        let model = s.add_model(prepare_triangle(mat,false)?)?
-        let _ = view_place(mut s,model,-3.0)?
+        let id = renderer_mirror(mut s,pos)?
         let settings = Settings.default()
         settings.preset = .Low
         settings.antialiasing = .Off
@@ -420,7 +454,10 @@ test "renderer feedback orders a separate dependency before the cycle" {
         }
         let attempt = s.begin_frame()
         s.prepare_frame()?
-        let order = view_order(s,views)?
+        let order = Vec.new<u64>()
+        let remaining = Vec.new<bool>()
+        let edges = Vec.new<bool>()
+        view_order(s,views,mut order,mut remaining,mut edges)?
         assert order == [2u64,0,1].to_vec()
         assert s.discard_frame(attempt)
         release_views(move views)
@@ -616,6 +653,14 @@ test "renderer planning and discarding new sizes preserve submitted depth shadow
     }
 }
 
+fn renderer_water(mut s: Scene) needs { sgl.gpu.Driver } fails { SceneError } {
+    let mat = SurfaceMaterial.default()
+    mat.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+    mat.transmission = 0.8
+    let top = s.add_material(AssetMaterial.default(),mat,[])?
+    s.set_water_medium(.Some(WaterMedium {surface:top,bounds:[math.Vec3.new(-1.0,-1.0,-4.0),math.Vec3.new(1.0,1.0,-2.0)],
+        extinction:math.Vec3.ONE,in_scattering:math.Vec3.ZERO}))?
+}
 test "renderer wet history survives discarded departure and resets on retry" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -630,12 +675,7 @@ test "renderer wet history survives discarded departure and resets on retry" {
         let views = Vec.new<ViewFrame>()
         errdefer release_views(move views)
         views.push(test_frame(r,settings,51)?)
-        let mat = SurfaceMaterial.default()
-        mat.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
-        mat.transmission = 0.8
-        let top = s.add_material(AssetMaterial.default(),mat,[])?
-        s.set_water_medium(.Some(WaterMedium {surface:top,bounds:[math.Vec3.new(-1.0,-1.0,-4.0),math.Vec3.new(1.0,1.0,-2.0)],
-            extinction:math.Vec3.ONE,in_scattering:math.Vec3.ZERO}))?
+        renderer_water(mut s)?
         views[0].settings.antialiasing = .Taa
         r.render(mut s,1,mut views)?
         assert r.finish_frame(mut s,mut views)
@@ -993,6 +1033,263 @@ test "skipped render-texture views reject geometry stats" {
         }
         Renderer.release(move r)
         Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "renderer retains many concurrent sprite and advancing particle batches" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        settings.heat_distortion = true
+        views.push(test_frame(r,settings,51)?)
+        views[0].input.atmosphere = true
+        views[0].input.mist.opacity = 0.9
+        let pos = math.Vec3.NEG_Z.scale(3.0)
+        let look = SpriteBatch.new(s.add_sprite_image(scene_pixels())?)
+        look.blend = .Blended
+        look.soft_distance = 0.3
+        let many = Vec.new<Sprite>()
+        let mist = Vec.new<math.Vec3>()
+        for j in 0..320 {
+            let point = math.Vec3.NEG_Z.scale(2.0+((j*17)%32).to_f32()*0.1)
+            many.push(Sprite.new(point,math.Vec2.ONE))
+            mist.push(point)
+        }
+        let blended = s.add_sprite_batch(look)?
+        s.set_sprites(blended,many)?
+        let masked = SpriteBatch.new(look.image)
+        masked.blend = .Masked {cutoff:0.4}
+        let cutout = s.add_sprite_batch(masked)?
+        let pools = Vec.new<ParticlePoolId>()
+        for point in mist {
+            let sprites = s.add_sprite_batch(look)?
+            s.set_sprites(sprites,[Sprite.new(point,math.Vec2.ONE)])?
+        }
+        for _ in 0..20 {
+            pools.push(s.add_particle_pool(ParticlePool.new(16,[pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)]))?)
+        }
+        let g = Glow {position:array3(pos),uv:[0.0;2],color:[1.0;4],kind:.Uniform,soft_distance:0.2}
+        let glow: Vec<GlowBatch> = [GlowBatch.new([g,g,g])]
+        let heat = HeatDistortion {position:array3(pos),displacement:[1.0;2],weight:1.0}
+        for i in 0..6 {
+            let heap = std.perf.heap_allocs()
+            let created = sgl.gpu_mock.Record.resources()
+            s.set_sprites(cutout,[Sprite.new(mist[i],math.Vec2.ONE)])?
+            for pool in pools {
+                s.step_particle_pool(pool,0.1,[ParticleBurst {count:2,position:pos,velocity:math.Vec3.Y,spread:0.2}])?
+            }
+            s.update_effects(glow)?
+            s.update_mist(mist)?
+            s.update_heat_distortion([heat,heat,heat])?
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            if i >= 4 {
+                assert sgl.gpu_mock.Record.resources() == created
+                assert std.perf.heap_allocs() == heap
+            }
+        }
+        assert views[0].view.raster.transparent.visible.len() == 20
+        let listed = views[0].view.raster.views.sprites
+        assert listed.order.len() > 320
+        for j in 1..listed.order.len() { assert listed.order[j-1].depth <= listed.order[j].depth }
+        let uploaded = s.sprite_batch(blended)?.uploaded
+        for j in 1..uploaded.len() {
+            let a = uploaded[j-1]
+            let b = uploaded[j]
+            assert mist[a].z < mist[b].z || (mist[a].z == mist[b].z && a < b)
+        }
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer switching scenes retires the old scene's simulation and view bindings" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let base = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move base)
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        views.push(test_frame(r,settings,51)?)
+        let model = view_model(mut base,false)?
+        let _ = view_place(mut base,model,-3.0)?
+        for _ in 0..3 {
+            r.render(mut base,1,mut views)?
+            assert r.finish_frame(mut base,mut views)
+        }
+        let baseline = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        let old = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move old)
+        let pos = math.Vec3.NEG_Z.scale(3.0)
+        let pool = old.add_particle_pool(ParticlePool.new(16,[pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)]))?
+        old.step_particle_pool(pool,0.1,[ParticleBurst {count:2,position:pos,velocity:math.Vec3.Y,spread:0.2}])?
+        let mat = old.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let mesh = old.add_model(regression_triangle(mat,1.0,true)?)?
+        let _ = old.add_instance(InstanceState.new(mesh),.Moving)?
+        let water = old.add_water_field(WaterBasin {resolution:4,extent:4.0},[])?
+        let _ = old.advance_water(water,0.01,[WaterImpulse {center:[0.5,0.5],radius:0.4,height:0.2}])?
+        r.render(mut old,1,mut views)?
+        assert r.finish_frame(mut old,mut views)
+        assert r.prepare.groups[0].group != 0 && r.water.step_groups[0][0].group != 0
+        for _ in 0..3 {
+            r.render(mut base,1,mut views)?
+            assert r.finish_frame(mut base,mut views)
+        }
+        Scene.release(move old)
+        // The renderer and the reused view are still alive at this point.
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == baseline
+        release_views(move views)
+        Scene.release(move base)
+        Renderer.release(move r)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer scene switch planning and cancellation preserve submitted world water and mirrors" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let other = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move other)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Taa
+        settings.screen_space_reflections = .Half
+        settings.world_space_reflections = .All
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        let _ = renderer_mirror(mut other,math.Vec3.NEG_Z.scale(4.0))?
+        renderer_water(mut s)?
+        renderer_water(mut other)?
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let .Some(world) = views[0].view.reflections.world else { fail SceneError.InvalidFrame }
+        let temporal = world.targets.temporal
+        let water = views[0].view.raster.transparent.paths.images
+        let picture = views[0].view.mirrors[0].picture.raster.targets.composite.view_id
+        let _ = r.compile(mut other,2,mut views)?
+        assert views[0].view.planar_reflections().len() == 1
+        views[0].settings.scene_resolution = .Half
+        r.render(mut other,3,mut views)?
+        assert r.discard_frame(mut other,mut views)
+        views[0].settings.scene_resolution = settings.scene_resolution
+        assert views[0].view.mirrors.len() == 1 && views[0].view.planar_reflections().len() == 1
+        r.render(mut s,4,mut views)?
+        assert views[0].view.stats().history_valid
+        assert views[0].view.reflections.world is .Some(w) && w.targets.temporal == temporal &&
+            w.history.pending is .Some(ray) && ray.count == 1
+        assert views[0].view.raster.transparent.paths.images == water
+        assert views[0].view.raster.transparent.paths.history.pending is .Some(wet) && wet.count == 1
+        assert views[0].view.mirrors[0].used && views[0].view.mirrors[0].picture.raster.targets.composite.view_id == picture
+        assert r.finish_frame(mut s,mut views)
+        r.render(mut other,5,mut views)?
+        assert views[0].view.raster.transparent.paths.history.pending is .Some(first) && first.count == 0
+        assert r.finish_frame(mut other,mut views)
+        assert views[0].view.mirrors.len() == 1 && views[0].view.mirrors[0].picture.raster.targets.composite.view_id != picture
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move other)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer scene switch retires mirror pictures on the first committed frame" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let base = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move base)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        let model = view_model(mut base,false)?
+        let _ = view_place(mut base,model,-3.0)?
+        let old = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move old)
+        let pos = math.Vec3.NEG_Z.scale(3.0)
+        let id = renderer_mirror(mut old,pos)?
+        // Compare first frames after identical switches, with the mirror
+        // facing away on the control run so it never allocates a picture.
+        old.set_planar_reflector(id,PlanarReflector.new(pos,math.Vec3.NEG_Z))?
+        r.render(mut old,1,mut views)?
+        assert r.finish_frame(mut old,mut views)
+        r.render(mut base,1,mut views)?
+        assert r.finish_frame(mut base,mut views)
+        let baseline = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        old.set_planar_reflector(id,PlanarReflector.new(pos,math.Vec3.Z))?
+        r.render(mut old,2,mut views)?
+        assert r.finish_frame(mut old,mut views)
+        assert views[0].view.planar_reflections().len() == 1
+        r.render(mut base,3,mut views)?
+        assert r.finish_frame(mut base,mut views)
+        assert views[0].view.mirrors.is_empty()
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == baseline
+        Scene.release(move old)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move base)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer scene switch bounds custom sky backdrop pipelines" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        let baseline = 0u32
+        for i in 0..4 {
+            let s = Scene.new(gpu,SceneOptions {})?
+            errdefer Scene.release(move s)
+            mock_program(16,false)
+            let sky = Sky.default()
+            sky.layer = .Some(SkyLayer {id:s.add_sky_layer(SKY_LAYER_IDENTITY)?,parameters:[5;96]})
+            views[0].input.environment = .Sky(move sky)
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            assert views[0].view.raster.opaque.backdrop.len() == 1 && views[0].view.raster.opaque.backdrop[0].layer.is_some()
+            Scene.release(move s)
+            let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            if i == 1 { baseline = live } else if i > 1 { assert live == baseline }
+        }
+        release_views(move views)
+        Renderer.release(move r)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }

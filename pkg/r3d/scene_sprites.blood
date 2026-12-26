@@ -3,6 +3,7 @@ namespace sgl.r3d
 
 struct SpriteImage { size: [u32;2], sampled: u64, users: u64 = 0, owned: Handles }
 pub struct SpriteList {
+    priv order: Vec<(f32,u64)> = [], priv packer: BytePacker = BytePacker {}
     batch: SpriteBatch, priv uploaded: Vec<u64> = [], sprites: Vec<Sprite> = []
     priv submitted: bool = false, priv pending: bool = false
     records: Mirror = Mirror {}, velocities: Mirror = Mirror {}, uniform: Mirror = Mirror {}
@@ -10,17 +11,28 @@ pub struct SpriteList {
 pub struct SpriteFootprint { id: SpriteBatchId, departed: bool, list: SpriteList }
 pub struct Sprites {
     priv images: Slots<SpriteImage> = Slots {}, priv batches: Slots<SpriteList> = Slots {}
+    priv spares: Vec<Option<SpriteList>> = []
     footprints: Vec<SpriteFootprint> = []
 }
 // Keep the actual placement streams until a replacement frame submits.
 // An edit after preparation can also replace a draw still in flight.
-fn Sprites.preserve(mut t: Sprites, id: SpriteBatchId, i: u64, departed: bool) {
+@derive(Copy,Eq)
+enum SpriteEdit { Replace, Restyle, Remove }
+fn Sprites.preserve(mut t: Sprites, id: SpriteBatchId, i: u64, edit: SpriteEdit) {
+    let departed = edit != .Replace
     if departed {
         for mark in mut t.footprints { if mark.id == id { mark.departed = true } }
     }
     if !t.batches.values[i].submitted && !t.batches.values[i].pending { return }
     let batch = t.batches.values[i].batch
-    let list = std.mem.replace(mut t.batches.values[i],SpriteList {batch})
+    let next = match t.spares[id.index.to_u64()].take() {
+        .Some(spare) => move spare
+        .None => SpriteList {batch}
+    }
+    next.batch = batch
+    next.sprites.clear()
+    if edit == .Restyle { for sprite in t.batches.values[i].sprites { next.sprites.push(sprite.clone()) } }
+    let list = std.mem.replace(mut t.batches.values[i],move next)
     t.footprints.push(SpriteFootprint {id,departed,list:move list})
 }
 fn Sprites.discard(mut t: Sprites) {
@@ -28,22 +40,25 @@ fn Sprites.discard(mut t: Sprites) {
     for mark in mut t.footprints { mark.list.pending = false }
 }
 fn Sprites.prune_abandoned(mut t: Sprites) needs { sgl.gpu.Driver } {
-    let marks = std.mem.replace(mut t.footprints,[])
-    for mark in move marks {
-        if mark.list.submitted || mark.list.pending { t.footprints.push(move mark) }
-        else { mark.list.release() }
+    // Iterate backwards so retiring the common case (all marks) is linear.
+    let i = t.footprints.len()
+    while i > 0 {
+        i -= 1
+        if t.footprints[i].list.submitted || t.footprints[i].list.pending { continue }
+        let .Ok(mark) = try t.footprints.remove(i) else { break }
+        let slot = mark.id.index.to_u64()
+        if t.batches.find(mark.id.index,mark.id.generation).is_some() && t.spares[slot].is_none() {
+            t.spares[slot] = .Some(move mark.list)
+        } else { mark.list.release() }
     }
 }
 fn Sprites.finish(mut t: Sprites) needs { sgl.gpu.Driver } {
     for b in mut t.batches.values { b.submitted = b.pending; b.pending = false }
-    let marks = std.mem.replace(mut t.footprints,[])
-    for mark in move marks {
-        if mark.list.pending {
-            mark.list.submitted = true
-            mark.list.pending = false
-            t.footprints.push(move mark)
-        } else { mark.list.release() }
+    for mark in mut t.footprints {
+        mark.list.submitted = mark.list.pending
+        mark.list.pending = false
     }
+    t.prune_abandoned()
 }
 fn Sprites.image_index(t: Sprites, id: SpriteImageId) -> u64 fails { SceneError } {
     let .Some(i) = t.images.find(id.index,id.generation) else { fail .UnknownSpriteImage }
@@ -76,6 +91,7 @@ pub fn Scene.add_sprite_batch(mut s: Scene, batch: SpriteBatch) -> SpriteBatchId
     let i = s.sprites.validate(batch)?
     s.sprites.images.values[i].users += 1
     let k = s.sprites.batches.insert(SpriteList {batch})
+    if k.index.to_u64() == s.sprites.spares.len() { s.sprites.spares.push(.None) }
     SpriteBatchId {index:k.index,generation:k.generation}
 }
 fn Sprite.fits(p: Sprite, facing: SpriteFacing, position: math.Vec3) -> bool {
@@ -95,11 +111,7 @@ pub fn Scene.set_sprite_batch(mut s: Scene, id: SpriteBatchId, batch: SpriteBatc
     let old = s.sprites.image_index(s.sprites.batches.values[i].batch.image)?
     s.sprites.images.values[old].users -= 1
     s.sprites.images.values[next].users += 1
-    if s.sprites.batches.values[i].submitted || s.sprites.batches.values[i].pending {
-        let sprites = s.sprites.batches.values[i].sprites.clone()
-        s.sprites.preserve(id,i,true)
-        s.sprites.batches.values[i].sprites = move sprites
-    } else { s.sprites.preserve(id,i,true) }
+    s.sprites.preserve(id,i,.Restyle)
     s.sprites.batches.values[i].batch = batch
 }
 pub fn Scene.set_sprites(mut s: Scene, id: SpriteBatchId, sprites: [Sprite]) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -108,8 +120,9 @@ pub fn Scene.set_sprites(mut s: Scene, id: SpriteBatchId, sprites: [Sprite]) nee
     for p in sprites {
         if !p.valid() || !p.fits(s.sprites.batches.values[i].batch.facing,p.position) { fail .InvalidSprite }
     }
-    s.sprites.preserve(id,i,false)
-    s.sprites.batches.values[i].sprites = sprites.to_vec()
+    s.sprites.preserve(id,i,.Replace)
+    s.sprites.batches.values[i].sprites.clear()
+    for p in sprites { s.sprites.batches.values[i].sprites.push(p.clone()) }
 }
 pub fn Scene.sprite_batch(s: Scene, id: SpriteBatchId) -> view SpriteList fails { SceneError } {
     s.sprites.batches.values[s.sprites.batch_index(id)?]
@@ -117,24 +130,28 @@ pub fn Scene.sprite_batch(s: Scene, id: SpriteBatchId) -> view SpriteList fails 
 fn SpriteList.upload(mut list: SpriteList, gpu: UploadContext, camera: Camera) needs { sgl.gpu.Driver } fails { SceneError } {
     let b = list.batch
     let normal = facing_normal(camera.view,b.facing)
-    let order = Vec.new<(f32,u64)>()
+    let order = std.mem.replace(mut list.order,[])
+    defer list.order = move order
+    order.clear()
     for i in 0..list.sprites.len() {
         order.push((order_key(list.sprites[i].position,normal,camera.eye,b.facing is .Axis(_)),i))
     }
     if b.blend == .Blended {
-        order.sort_by { a,c => if a.0 < c.0 { .Less } else if a.0 > c.0 { .Greater } else { a.1.cmp(c.1) } }
+        order.sort_unstable_by { a,c => if a.0 < c.0 { .Less } else if a.0 > c.0 { .Greater } else { a.1.cmp(c.1) } }
     }
     let velocity = b.facing is .Velocity { .. }
     list.uploaded.clear()
     for i in 0..order.len() {
         list.uploaded.push(order[i].1)
         let p = list.sprites[order[i].1]
-        list.records.write(i*SpriteRecord.BYTE_SIZE,SpriteRecord.new(p).pack_bytes())
+        list.packer.reset()
+        SpriteRecord.new(p).write_bytes(mut list.packer.buf)
+        list.records.write(i*SpriteRecord.BYTE_SIZE,list.packer.bytes())
         if velocity {
-            let bytes = Vec.new<u8>()
-            write_floats(mut bytes,array3(p.velocity))
-            bytes.push_u32_le(0)
-            list.velocities.write(i*16,bytes)
+            list.packer.reset()
+            list.packer.vec3(p.velocity)
+            list.packer.push_u32(0)
+            list.velocities.write(i*16,list.packer.bytes())
         }
     }
     list.records.trim(order.len()*SpriteRecord.BYTE_SIZE)
@@ -143,7 +160,9 @@ fn SpriteList.upload(mut list: SpriteList, gpu: UploadContext, camera: Camera) n
         list.velocities.trim(order.len()*16)
         list.velocities.upload(gpu,128,16)?
     }
-    list.uniform.write(0,SpriteBatchUniform.new(b).pack_bytes())
+    list.packer.reset()
+    SpriteBatchUniform.new(b).write_bytes(mut list.packer.buf)
+    list.uniform.write(0,list.packer.bytes())
     list.uniform.upload(gpu,64,SpriteBatchUniform.BYTE_SIZE)?
 }
 fn SpriteList.release(mut list: SpriteList) needs { sgl.gpu.Driver } {
@@ -155,12 +174,14 @@ pub fn Scene.remove_sprite_batch(mut s: Scene, id: SpriteBatchId) needs { sgl.gp
     let i = s.sprites.batch_index(id)?
     let old = s.sprites.image_index(s.sprites.batches.values[i].batch.image)?
     s.sprites.images.values[old].users -= 1
-    s.sprites.preserve(id,i,true)
+    s.sprites.preserve(id,i,.Remove)
+    if s.sprites.spares[id.index.to_u64()].take() is .Some(spare) { spare.release() }
     s.sprites.batches.values[i].release()
     let _ = s.sprites.batches.remove(id.index,id.generation)
 }
 fn Sprites.release(mut t: Sprites) needs { sgl.gpu.Driver } {
     for mark in mut t.footprints { mark.list.release() }
+    for slot in mut t.spares { if slot.take() is .Some(spare) { spare.release() } }
     for item in mut t.batches.values { item.release() }
     for item in mut t.images.values { item.owned.release() }
 }
