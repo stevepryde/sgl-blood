@@ -87,6 +87,43 @@ test "stage lighting sky submission controls LUT and layer reuse" {
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+test "custom sky keeps its per-view bindings while refreshing time and parameters" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let raster = RasterStages.new(gpu,Settings.default())?
+        mock_program(16,false)
+        let id = s.add_sky_layer(SKY_LAYER_IDENTITY)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let sky = Sky.default()
+        sky.layer = .Some(SkyLayer {id,parameters:[5;96]})
+        input.environment = .Sky(sky.clone())
+        raster.prepare_sky(s,1,input,FrameUniform {})?
+        raster.settle(true)
+        let .Some(first) = raster.layer else { fail SceneError.InvalidFrame }
+        let group = first.group
+        // Warm the second sky uniform buffer exchanged at settlement.
+        raster.prepare_sky(s,1,input,FrameUniform {})?
+        raster.settle(true)
+        sky.layer = .Some(SkyLayer {id,parameters:[7;96]})
+        input.environment = .Sky(move sky)
+        let heap = std.perf.heap_allocs()
+        raster.prepare_sky(s,1,input,FrameUniform {elapsed_seconds:2.0})?
+        assert std.perf.heap_allocs() == heap
+        assert raster.layer is .Some(next) && next.group == group
+        assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),3) == 2.0f32.to_bits()
+        assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,1),0) == 0x07070707
+        raster.settle(true)
+        input.environment = .Sky(Sky.default())
+        raster.prepare_sky(s,1,input,FrameUniform {})?
+        assert raster.layer.is_none()
+        raster.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
 test "stage lighting probe writes seven six-face levels within the destination array" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(1048576)
@@ -180,6 +217,11 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
         assert draw.indirect == views.camera.list.bindings().draws && draw.pipeline != 0
         sgl.gpu_mock.Record.draw(1,pass.draws-1,mut draw)
         assert draw.count == 3 && draw.indirect == 0
+        let raster_heap = std.perf.heap_allocs()
+        let raster_created = sgl.gpu_mock.Record.created()
+        stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Fused,.Early)?
+        assert std.perf.heap_allocs() == raster_heap
+        assert sgl.gpu_mock.Record.created() == raster_created+1 // render pass only
         let start = sgl.gpu_mock.Record.dispatches()
         let ao = stage.ambient_occlusion(s,1,frame,t,.High,1.0)?
         assert sgl.gpu_mock.Record.dispatches() == start+4 && sgl.gpu_mock.Record.bound(stage_dispatch(start+3).group,6) == ao
@@ -205,6 +247,14 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
         let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,0.005)?
         assert sgl.gpu_mock.Record.word(stage.temporal,26) == 0
         stage.settle(true)
+        let ao_heap = std.perf.heap_allocs()
+        let ao_created = sgl.gpu_mock.Record.created()
+        let _ = stage.ambient_occlusion(s,1,frame,t,.Medium,0.5)?
+        stage.settle(true)
+        assert std.perf.heap_allocs() == ao_heap
+        assert sgl.gpu_mock.Record.created() == ao_created+1 // compute pass only
+        assert sgl.gpu_mock.Record.word(stage.params,26) == 0.5f32.to_bits()
+        assert sgl.gpu_mock.Record.word(stage.temporal,26) == 1
         groups.receiver = stage.project_water(s,1,frame,.Low)?
         assert groups.receiver == .Some(receiver)
         let simulate = stage_dispatch(sgl.gpu_mock.Record.dispatches()-2)
@@ -214,7 +264,7 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
         groups.water_lighting = stage.lighting(1,.WaterMaps,0,0)?
         stage.encode(s,1,mut pipelines,t,views.camera.list,groups,.Lighting,.Early)?
         assert sgl.gpu_mock.Record.bound(groups.water_lighting,CAUSTICS_VOLUME) == stage.caustics_volume
-        sgl.gpu_mock.Record.pass(2,mut pass)
+        sgl.gpu_mock.Record.pass(3,mut pass)
         assert pass.targets == 3 && pass.draws >= 2
         // The uncoated layout fits exactly at 42 bytes, including the
         // eight-byte WebGPU charge for RGBA8 F0.
@@ -264,6 +314,7 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
 test "stage lighting cascades indexed casters local atlas contact and portable traced shadow history" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(16777216)
+        sgl.gpu_mock.Record.limit(17,64)
         let gpu = UploadContext {device:1,queue:1}
         let s = Scene.new(gpu,SceneOptions {})?
         errdefer Scene.release(move s)
@@ -351,6 +402,46 @@ test "stage lighting cascades indexed casters local atlas contact and portable t
         assert target.depth == stage.static_view
         sgl.gpu_mock.Record.pass_3d(6,mut target)
         assert target.depth == stage.attachment && sgl.gpu_mock.Record.view_dimension(stage.atlas) == 2
+        // Grow with the first light disabled, so the second owns tile zero.
+        // Reactivating the first must not reorder the survivor on retry.
+        let second = s.add_light(light)?
+        let third = s.add_light(light)?
+        light.intensity = 0.0
+        s.set_light(id,light)?
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        stage.settle(true)
+        let corner = sgl.gpu_mock.Record.word(stage.records.buffer,LocalShadowRecord.BYTE_SIZE.to_u32()/4+16)
+        s.remove_light(third)?
+        light.intensity = 1.0
+        s.set_light(id,light)?
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        stage.settle(true)
+        let before_shrink = sgl.gpu_mock.Record.passes()
+        light.intensity = 0.0
+        s.set_light(second,light)?
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        sgl.gpu_mock.Record.pass(before_shrink+1,mut p)
+        assert p.draws == 6 && sgl.gpu_mock.Record.word(stage.records.buffer,16) == 0
+        stage.settle(false)
+        light.intensity = 1.0
+        s.set_light(second,light)?
+        let retry_pass = sgl.gpu_mock.Record.passes()
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        sgl.gpu_mock.Record.pass(retry_pass+1,mut p)
+        assert p.draws == 12 && sgl.gpu_mock.Record.word(stage.records.buffer,LocalShadowRecord.BYTE_SIZE.to_u32()/4+16) == corner
+        stage.settle(true)
+        let warm = sgl.gpu_mock.Record.created()
+        let heap = std.perf.heap_allocs()
+        stage.local(s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
+        stage.settle(true)
+        assert sgl.gpu_mock.Record.passes() == retry_pass+2
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.created() == warm
+        s.remove_light(second)?
+        let cascade_heap = std.perf.heap_allocs()
+        let cascade_created = sgl.gpu_mock.Record.created()
+        stage.encode(s,1,views,mut pipelines)?
+        assert std.perf.heap_allocs() == cascade_heap
+        assert sgl.gpu_mock.Record.created() == cascade_created+2 // two cascade passes
         let t = ViewTargets {}
         t.resize(gpu,stage_sizes([128;2]),TargetOptions {})?
         let previous = 0u64
@@ -386,6 +477,9 @@ test "stage lighting cascades indexed casters local atlas contact and portable t
             assert sgl.gpu_mock.Record.bound(group,SHADOW_MASK_MASK) == output && sgl.gpu_mock.Record.bound(group,SHADOW_MASK_SLOTS) == stage.slots
             let trace = stage_dispatch(before)
             assert trace.group == lit && trace.group1 == s.instances.objects.group && trace.group3 != 0
+            assert trace.group2 != 0 && trace.group2 == s.ray_maps()
+            assert sgl.gpu_mock.Record.bound(trace.group3,HARDWARE_SCENE_TLAS) == 0
+            assert sgl.gpu_mock.Record.bound(trace.group3,2) == t.f0.view_id
             assert sgl.gpu_mock.Record.bound(trace.group3,0) == t.depth.view_id && trace.x == 8 && trace.y == 16
             assert sgl.gpu_mock.Record.dispatches()-before == (if i == 2 {5} else {6})
             let filter = stage_dispatch(before+2)
@@ -606,9 +700,9 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         views.prepare(s,input,frame,.None)?
         let lighting = ViewLighting {fog:neutral,atlas:0,local_shadows:0,directional:0,gi:neutral,neutral_grid:neutral}
         let f = FrameBindings.for_view(s,views,input.environment,lighting)
-        let key = gi_lighting_key(s,input,true)
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         // Frame 0: full initial build + global relight.
-        stage.encode_frame(s,1,move placement,f,input.visibility_mask,true,key)?
+        stage.encode_frame(s,1,move placement,f,input.visibility_mask,true)?
         assert stage.dirty_bricks == 256 && stage.relight_all && !stage.reused
         stage.settle(true)
         let atlas0 = stage.atlas()
@@ -616,21 +710,56 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         no_gi.position = math.Vec3.new(1.0,1.0,-2.0)
         s.set_light(no_gi_id,no_gi)?
         let d_before_reuse = sgl.gpu_mock.Record.dispatches()
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let p1 = stage.placement(s,math.Vec3.ZERO)?
-        assert stage.try_reuse(s,p1,input.visibility_mask,key)
+        assert stage.try_reuse(s,p1,input.visibility_mask)
         assert stage.reused && stage.atlas() == atlas0 && sgl.gpu_mock.Record.dispatches() == d_before_reuse
         stage.settle(true)
         // Frame 2: moving a short-range GI light triggers incremental compact_relight (0 dirty voxel bricks).
         gi_light.position = math.Vec3.new(0.5,1.0,-2.0)
         s.set_light(gi_light_id,gi_light)?
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let p2 = stage.placement(s,math.Vec3.ZERO)?
-        assert !stage.try_reuse(s,p2,input.visibility_mask,key)
-        stage.encode_frame(s,1,move p2,f,input.visibility_mask,true,key)?
+        assert !stage.try_reuse(s,p2,input.visibility_mask)
+        stage.encode_frame(s,1,move p2,f,input.visibility_mask,true)?
         assert stage.dirty_bricks == 0 && !stage.relight_all && stage.relight_bricks_count > 0 && stage.relight_bricks_count < 256
+        let relit = stage.relight_bricks_count
+        let trial = stage.atlas()
+        stage.settle(false)
+        assert stage.atlas() == atlas0 && trial != atlas0
+        let heap = std.perf.heap_allocs()
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
+        let retry = stage.placement(s,math.Vec3.ZERO)?
+        let warm = sgl.gpu_mock.Record.created()
+        assert !stage.try_reuse(s,retry,input.visibility_mask)
+        let start = sgl.gpu_mock.Record.dispatches()
+        stage.encode_frame(s,1,move retry,f,input.visibility_mask,true)?
+        // The discarded encoder never populated the alternate atlas. After
+        // compact_relight, publish its base and rebuild its mask before tracing.
+        let mips = stage.atlases[1].mips
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(start+1).group,2) == mips[0]
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(start+5).group,2) == mips[4]
+        assert std.perf.heap_allocs() == heap
+        assert sgl.gpu_mock.Record.created() == warm+1 // compute pass only
+        assert stage.atlas() == trial && stage.dirty_bricks == 0 && !stage.relight_all && stage.relight_bricks_count == relit
+        stage.settle(true)
+        // Discard a longer lighting key. Returning to the submitted light
+        // configuration must be a pure reuse with no extra relight dispatch.
+        input.directional_lights[0] = .Some(DirectionalLight.default())
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
+        let changed = stage.placement(s,math.Vec3.ZERO)?
+        stage.encode_frame(s,1,move changed,f,input.visibility_mask,true)?
+        assert stage.relight_all && !stage.reused
+        stage.settle(false)
+        input.directional_lights[0] = .None
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
+        let unchanged = stage.placement(s,math.Vec3.ZERO)?
+        assert stage.try_reuse(s,unchanged,input.visibility_mask) && stage.atlas() == trial
         stage.settle(true)
         // Frame 3: inner-cascade scroll dirties and relights only entering slab bricks, not all 256.
+        gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let p3 = stage.placement(s,math.Vec3.new(1.5,0.0,0.0))?
-        stage.encode_frame(s,1,move p3,f,input.visibility_mask,true,key)?
+        stage.encode_frame(s,1,move p3,f,input.visibility_mask,true)?
         assert stage.dirty_bricks == 16 && !stage.relight_all && stage.relight_bricks_count == 16
         stage.settle(true)
         assert s.finish_frame(attempt)

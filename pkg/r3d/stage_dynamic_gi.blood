@@ -91,8 +91,8 @@ fn GiDirtySet.overlaps(set: GiDirtySet, bounds: [math.Vec3;2]) -> bool {
 priv fn read_u32_le(b: [u8], off: u64) -> u32 {
     b[off].to_u32() | (b[off+1].to_u32() << 8) | (b[off+2].to_u32() << 16) | (b[off+3].to_u32() << 24)
 }
-priv fn gi_lighting_key(scene: Scene, input: FrameInput, local_lights: bool) -> Vec<u8> {
-    let key = Vec.with_capacity<u8>(256)
+priv fn gi_lighting_key(mut key: Vec<u8>, scene: Scene, input: FrameInput, local_lights: bool) {
+    key.clear()
     key.push_u32_le(flag(local_lights,1))
     key.push_u64_le(scene.gi_lighting)
     for dl in input.directional_lights {
@@ -123,14 +123,14 @@ priv fn gi_lighting_key(scene: Scene, input: FrameInput, local_lights: bool) -> 
     write_floats(mut key,input.hemisphere_light.ground_color)
     key.push_u32_le(input.hemisphere_light.intensity.to_bits())
     write_floats(mut key,[input.diffuse_environment.yaw,input.diffuse_environment.intensity])
-    move key
 }
 struct GiFrame {
     placement: VoxelPlacement, revision: u64, light_revision: u64,
-    lighting_key: Vec<u8>, mask: u32, output: u64
+    mask: u32, output: u64, publish_structure: Option<u64> = .None
 }
+@derive(Copy)
 struct GiPlan {
-    dirty: Vec<u8>, relight: Vec<u8>, relight_all: bool,
+    relight_all: bool,
     structural_dirty: bool, scrolled: u32, reuse: bool
 }
 pub struct DynamicGiStage {
@@ -141,7 +141,11 @@ pub struct DynamicGiStage {
     priv relight_bricks: u64, priv relight_groups: u64, priv relight_indirect: u64,
     priv atlases: Vec<GiAtlas>, priv paths: Option<TracePaths> = .None, priv hardware: bool = false,
     priv inputs: [u64;2], priv inject: CachedGroup = CachedGroup {}, priv gather: CachedGroup = CachedGroup {},
-    priv frame_uniform: Mirror = Mirror {},
+    priv views: FrameViews = FrameViews {},
+    priv frame_uniform: Mirror = Mirror {}, priv uniform_packer: BytePacker = BytePacker {},
+    priv lighting_key_buf: Vec<u8> = [], priv committed_key: Vec<u8> = [],
+    priv dirty_scratch: Vec<u8> = [], priv relight_scratch: Vec<u8> = [], priv sections_scratch: Vec<u8> = [],
+    priv batch_packer: BytePacker = BytePacker {}, priv common_words: Vec<u64> = [],
     priv batch_bufs: Vec<Mirror> = [], priv dirty_bufs: Vec<Mirror> = [],
     priv structure_valid: bool = false, priv structure_gen: u64 = 1, priv clusters: Clusters = Clusters {},
     priv committed: Option<GiFrame> = .None, priv pending: Option<GiFrame> = .None
@@ -201,14 +205,14 @@ priv fn placement_cascades_equal(a: VoxelPlacement, b: VoxelPlacement) -> bool {
     }
     true
 }
-fn DynamicGiStage.plan(s: DynamicGiStage, scene: Scene, placement: VoxelPlacement, mask: u32, lighting_key: [u8]) -> GiPlan {
-    let dirty = Vec.new<u8>()
-    let relight = Vec.new<u8>()
+fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: Scene, placement: VoxelPlacement, mask: u32) -> GiPlan {
+    s.dirty_scratch.clear()
+    s.relight_scratch.clear()
     let side = (s.grid.n/VOXEL_BRICK).to_u64()
     let count = s.grid.count.to_u64()
     let has_old = s.structure_valid && s.committed.is_some()
     let same_mask = if s.committed is .Some(old) { old.mask == mask } else { false }
-    let same_lighting = if s.committed is .Some(old) { !lighting_key.is_empty() && old.lighting_key.view_of() == lighting_key } else { false }
+    let same_lighting = s.committed.is_some() && !s.lighting_key_buf.is_empty() && s.committed_key == s.lighting_key_buf
     let edits: Option<[Edit]> = if has_old && same_mask && s.committed is .Some(old) { scene.instances.gi_edits.since(old.revision) } else { .None }
     let light_edits: Option<[Edit]> = if has_old && same_mask && s.committed is .Some(old) { scene.instances.gi_light_edits.since(old.light_revision) } else { .None }
     let base_global_relight = !has_old || !same_mask || !same_lighting || edits.is_none() || light_edits.is_none()
@@ -251,28 +255,28 @@ fn DynamicGiStage.plan(s: DynamicGiStage, scene: Scene, placement: VoxelPlacemen
             } else { hit_structural = true }
             if hit_structural { structural_dirty = true }
             if entering || hit_structural || hit_surface {
-                for v in base { dirty.push_u32_le(v) }
-                dirty.push_u32_le(i.to_u32())
+                for v in base { s.dirty_scratch.push_u32_le(v) }
+                s.dirty_scratch.push_u32_le(i.to_u32())
             }
             if !base_global_relight && !structural_dirty {
                 let hit_light = if light_edits is .Some(lchanges) { edits_overlap(lchanges,lo,span) } else { false }
                 if entering || hit_surface || hit_light {
-                    for v in base { relight.push_u32_le(v) }
-                    relight.push_u32_le(i.to_u32())
+                    for v in base { s.relight_scratch.push_u32_le(v) }
+                    s.relight_scratch.push_u32_le(i.to_u32())
                 }
             }
         }
     }
     let relight_all = base_global_relight || structural_dirty || outer_scrolled
-    if relight_all { relight.clear() }
-    let reuse = has_old && dirty.is_empty() && !relight_all && relight.is_empty() && same_mask && same_lighting &&
+    if relight_all { s.relight_scratch.clear() }
+    let reuse = has_old && s.dirty_scratch.is_empty() && !relight_all && s.relight_scratch.is_empty() && same_mask && same_lighting &&
         (if s.committed is .Some(old) { placement_cascades_equal(placement,old.placement) } else { false })
-    GiPlan {dirty:move dirty,relight:move relight,relight_all,structural_dirty,scrolled,reuse}
+    GiPlan {relight_all,structural_dirty,scrolled,reuse}
 }
-fn DynamicGiStage.try_reuse(mut s: DynamicGiStage, scene: Scene, placement: VoxelPlacement, mask: u32, lighting_key: [u8]) -> bool {
-    if !s.structure_valid || lighting_key.is_empty() { return false }
+fn DynamicGiStage.try_reuse(mut s: DynamicGiStage, scene: Scene, placement: VoxelPlacement, mask: u32) -> bool {
+    if !s.structure_valid || s.lighting_key_buf.is_empty() { return false }
     let .Some(old) = s.committed else { return false }
-    if old.mask != mask || old.lighting_key.view_of() != lighting_key || !placement_cascades_equal(placement,old.placement) { return false }
+    if old.mask != mask || s.committed_key.view_of() != s.lighting_key_buf.view_of() || !placement_cascades_equal(placement,old.placement) { return false }
     let .Some(edits) = scene.instances.gi_edits.since(old.revision) else { return false }
     let .Some(ledits) = scene.instances.gi_light_edits.since(old.light_revision) else { return false }
     if !edits.is_empty() || !ledits.is_empty() { return false }
@@ -281,12 +285,12 @@ fn DynamicGiStage.try_reuse(mut s: DynamicGiStage, scene: Scene, placement: Voxe
     s.relight_all = false
     s.reused = true
     s.pending = .Some(GiFrame {placement:placement.clone(),revision:scene.instances.gi_edits.revision,
-        light_revision:scene.instances.gi_light_edits.revision,lighting_key:lighting_key.to_vec(),mask,output:old.output})
+        light_revision:scene.instances.gi_light_edits.revision,mask,output:old.output})
     true
 }
-fn gi_sections_dirty(scene: Scene, g: VoxelGiUniform, dirty: [u8], mask: u32) -> Vec<u8> fails { SceneError } {
+fn gi_sections_dirty(mut bytes: Vec<u8>, scene: Scene, g: VoxelGiUniform, dirty: [u8], mask: u32) fails { SceneError } {
     let set = GiDirtySet.build(g,dirty)
-    let bytes = Vec.new<u8>()
+    bytes.clear()
     let slots = scene.instances.slots
     for i in 0..slots.len() {
         let item = slots.values[i]
@@ -321,16 +325,14 @@ fn gi_sections_dirty(scene: Scene, g: VoxelGiUniform, dirty: [u8], mask: u32) ->
             }
         }
     }
-    move bytes
 }
-fn DynamicGiStage.rebuild(mut s: DynamicGiStage, scene: Scene, pass: u64, dirty: [u8], sections: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+fn DynamicGiStage.rebuild(mut s: DynamicGiStage, scene: Scene, pass: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     let gpu = scene.gpu
     let d = gpu.device
     let options = KernelOptions {after:StageSet {layout:scene.layouts.scene,group:scene.instances.objects.group}}
     let build = KernelOptions {constants:"ray_hdr_enabled=1\n",after:options.after,
         maps:StageSet {layout:scene.sources.textures.maps.layout,group:scene.ray_maps()}}
-    let batches = Vec.new<u64>()
-    let total = sections.len()/16
+    let total = s.sections_scratch.len()/16
     let n_batches = (total+8191)/8192
     if s.batch_bufs.len() < n_batches {
         s.batch_bufs.reserve(n_batches-s.batch_bufs.len())
@@ -339,27 +341,26 @@ fn DynamicGiStage.rebuild(mut s: DynamicGiStage, scene: Scene, pass: u64, dirty:
     for i in 0..n_batches {
         let start = i*8192
         let count = std.num.min(8192u64,total-start)
-        let data = Vec.with_capacity<u8>(4+count*16)
-        data.push_u32_le(count.to_u32())
-        data.push_bytes(sections[start*16..(start+count)*16])
-        s.batch_bufs[i].replace_bytes(gpu,data,128,16)?
-        batches.push(s.batch_bufs[i].buffer)
+        s.batch_packer.reset()
+        s.batch_packer.push_u32(count.to_u32())
+        s.batch_packer.slice(s.sections_scratch[start*16..(start+count)*16])
+        s.batch_bufs[i].replace_slice(gpu,s.batch_packer.bytes(),128,16)?
     }
-    let n_dirty = (dirty.len()+1023)/1024
+    let n_dirty = (s.dirty_scratch.len()+1023)/1024
     if s.dirty_bufs.len() < n_dirty {
         s.dirty_bufs.reserve(n_dirty-s.dirty_bufs.len())
         while s.dirty_bufs.len() < n_dirty { s.dirty_bufs.push(Mirror {}) }
     }
     for i in 0..n_dirty {
-        let end = std.num.min(dirty.len(),(i+1)*1024)
-        s.dirty_bufs[i].replace_bytes(gpu,dirty[i*1024..end].to_vec(),128,16)?
+        let end = std.num.min(s.dirty_scratch.len(),(i+1)*1024)
+        s.dirty_bufs[i].replace_slice(gpu,s.dirty_scratch[i*1024..end],128,16)?
         let bricks = s.dirty_bufs[i].buffer
         let count = ((end-i*1024)/16).to_u32()
-        for j in 0..batches.len() {
+        for j in 0..n_batches {
             if j != 0 {
                 s.programs.run(d,pass,.VoxelResolve,"reset_section_jobs",[input_binding(6,8,s.jobs),input_binding(7,8,s.large),input_binding(9,8,s.dispatch)],[1,1])?
             }
-            let batch = batches[j]
+            let batch = s.batch_bufs[j].buffer
             let n = std.num.min(8192u64,total-j*8192).to_u32()
             s.programs.bind(d,pass,.VoxelSections,"cull_sections",[input_binding(0,1,s.uniform),input_binding(1,2,bricks),input_binding(4,2,batch),input_binding(6,8,s.jobs)],options)?
             sgl.gpu.Driver.dispatch(pass,(n+63)/64,count,1)
@@ -391,20 +392,21 @@ fn DynamicGiStage.filter(mut s: DynamicGiStage, device: u64, pass: u64, index: u
 }
 pub fn DynamicGiStage.encode(mut s: DynamicGiStage, scene: Scene, encoder: u64, move placement: VoxelPlacement,
     frame: FrameBindings, mask: u32, lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
-    s.encode_frame(scene,encoder,move placement,frame,mask,lights,[])?
+    s.lighting_key_buf.clear()
+    s.encode_frame(scene,encoder,move placement,frame,mask,lights)?
 }
 fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64, move placement: VoxelPlacement,
-    frame: FrameBindings, mask: u32, lights: bool, lighting_key: [u8]) needs { sgl.gpu.Driver } fails { SceneError } {
+    frame: FrameBindings, mask: u32, lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let gpu = scene.gpu
     let d = gpu.device
-    let plan = s.plan(scene,placement,mask,lighting_key)
-    s.dirty_bricks = (plan.dirty.len()/16).to_u32()
-    s.relight_bricks_count = (plan.relight.len()/16).to_u32()
+    let plan = s.plan(scene,placement,mask)
+    s.dirty_bricks = (s.dirty_scratch.len()/16).to_u32()
+    s.relight_bricks_count = (s.relight_scratch.len()/16).to_u32()
     s.relight_all = plan.relight_all
     s.reused = plan.reuse
     if plan.reuse && s.committed is .Some(old) {
         s.pending = .Some(GiFrame {placement:move placement,revision:scene.instances.gi_edits.revision,
-            light_revision:scene.instances.gi_light_edits.revision,lighting_key:lighting_key.to_vec(),mask,output:old.output})
+            light_revision:scene.instances.gi_light_edits.revision,mask,output:old.output})
         return
     }
     let output = if s.committed is .Some(old) { 1-old.output } else { 0u64 }
@@ -414,14 +416,16 @@ fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64
     let lo = vec3(outer.origin)
     let hi = lo.add(vec3([outer.cell*s.grid.n.to_f32();3]))
     s.clusters.world(scene,[lo,hi],lights)?
-    sgl.gpu.Driver.write(gpu.queue,s.uniform,placement.uniform.pack_bytes())
+    s.uniform_packer.reset()
+    placement.uniform.write_bytes(mut s.uniform_packer.buf)
+    s.uniform_packer.upload(gpu.queue,s.uniform)
     let relight_count = s.relight_bricks_count
     let run_relight_dirty = !plan.relight_all && relight_count != 0
     if run_relight_dirty {
-        sgl.gpu.Driver.write(gpu.queue,s.relight_bricks,plan.relight)
+        sgl.gpu.Driver.write(gpu.queue,s.relight_bricks,s.relight_scratch)
         sgl.gpu.Driver.clear_buffer(encoder,s.relight_indirect,0,12)
     }
-    if !plan.dirty.is_empty() {
+    if !s.dirty_scratch.is_empty() {
         // Only the radiance atlas is double buffered. The torus is shared.
         s.structure_valid = false
         sgl.gpu.Driver.clear_buffer(encoder,s.occupied,0,8)
@@ -432,33 +436,37 @@ fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64
     let structure_changed = !s.structure_valid || plan.scrolled != 0 || plan.structural_dirty || s.committed.is_none() ||
         (if s.committed is .Some(old) { old.mask != mask || !placement_cascades_equal(placement,old.placement) } else { true })
     let pass = passes.group(0,0)?
-    if !plan.dirty.is_empty() {
-        s.rebuild(scene,pass,plan.dirty,gi_sections_dirty(scene,placement.uniform,plan.dirty,mask)?)?
+    if !s.dirty_scratch.is_empty() {
+        gi_sections_dirty(mut s.sections_scratch,scene,placement.uniform,s.dirty_scratch,mask)?
+        s.rebuild(scene,pass)?
     }
     if run_relight_dirty {
         s.programs.bind(d,pass,.VoxelFilter,"compact_relight",[input_binding(0,1,s.uniform),input_binding(4,8,s.relight_groups),
             input_binding(5,8,s.relight_indirect),input_binding(6,2,s.counts),input_binding(8,2,s.relight_bricks)],KernelOptions {})?
         sgl.gpu.Driver.dispatch(pass,relight_count,1,1)
     }
-    if structure_changed { s.structure_gen += 1 }
+    // On Low the direct atlas is the output. Higher tiers build the mask
+    // on the output before injection and use a separate direct scratch atlas.
+    let generation = if structure_changed { s.structure_gen+1 } else { s.structure_gen }
+    let needs_structure = s.atlases[output].structure_gen != generation
     let n = s.grid.n/4
     let structural = s.atlases[output].view_id
-    if second && s.atlases[output].structure_gen != s.structure_gen {
+    if second && needs_structure {
         s.programs.bind(d,pass,.VoxelFilter,"publish",[input_binding(0,1,s.uniform),input_binding(1,2,s.surfaces),output_binding(2,25,5,s.atlases[output].mips[0])],KernelOptions {})?
         sgl.gpu.Driver.dispatch(pass,n,n*s.grid.count,n)
         s.filter(d,pass,output,true)?
-        s.atlases[output].structure_gen = s.structure_gen
     }
     let common = [GROUP0_FRAME.to_u64(),1,frame.frame,0,0,GROUP0_CLUSTERS.to_u64(),1,s.clusters.buffer(),0,0,
         GROUP0_DECALS.to_u64(),1,frame.decals,0,0,GROUP0_DECAL_ATLAS.to_u64(),3,frame.decal_atlas,0,0,
         GROUP0_DECAL_SAMPLER.to_u64(),2,scene.samplers.trilinear,0,0,GROUP0_LINEAR_SAMPLER.to_u64(),2,scene.samplers.linear,0,0]
     if plan.relight_all || run_relight_dirty {
-        let words = common.to_vec()
-        group_entry(mut words,GROUP0_LIGHTS,1,frame.lights)
-        group_entry(mut words,GROUP0_LOOKUP_TABLES,3,frame.lookup)
-        group_entry(mut words,GROUP0_ENVIRONMENT_SAMPLER,2,scene.samplers.environment)
-        group_entry(mut words,GROUP0_LIGHT_GRID,3,frame.light_grid)
-        let inject = s.inject.get(d,s.inputs[0],words)?
+        s.common_words.clear()
+        for word in common { s.common_words.push(word) }
+        group_entry(mut s.common_words,GROUP0_LIGHTS,1,frame.lights)
+        group_entry(mut s.common_words,GROUP0_LOOKUP_TABLES,3,frame.lookup)
+        group_entry(mut s.common_words,GROUP0_ENVIRONMENT_SAMPLER,2,scene.samplers.environment)
+        group_entry(mut s.common_words,GROUP0_LIGHT_GRID,3,frame.light_grid)
+        let inject = s.inject.get(d,s.inputs[0],s.common_words)?
         let groups_buf = if plan.relight_all { s.occupied } else { s.relight_groups }
         let args_buf = if plan.relight_all { s.indirect } else { s.relight_indirect }
         let bindings = [input_binding(1,2,s.surfaces),input_binding(2,8,s.direct),input_binding(3,18,structural),
@@ -484,9 +492,7 @@ fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64
     s.programs.bind(d,pass,.VoxelFilter,"publish_direct",[input_binding(0,1,s.uniform),input_binding(1,2,s.surfaces),
         output_binding(2,25,5,s.atlases[direct].mips[0]),input_binding(7,2,s.direct)],KernelOptions {})?
     sgl.gpu.Driver.dispatch(pass,n,n*s.grid.count,n)
-    let low_need_mask = !second && s.atlases[direct].structure_gen != s.structure_gen
-    s.filter(d,pass,direct,low_need_mask)?
-    if low_need_mask { s.atlases[direct].structure_gen = s.structure_gen }
+    s.filter(d,pass,direct,!second && needs_structure)?
     if second {
         let gather = s.gather.get(d,s.inputs[1],common)?
         s.programs.bind(d,pass,.VoxelPropagate,"propagate",[input_binding(1,2,s.surfaces),output_binding(2,25,5,s.atlases[output].mips[0]),
@@ -495,10 +501,19 @@ fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64
         s.filter(d,pass,output,false)?
     }
     s.pending = .Some(GiFrame {placement:move placement,revision:scene.instances.gi_edits.revision,
-        light_revision:scene.instances.gi_light_edits.revision,lighting_key:lighting_key.to_vec(),mask,output})
+        light_revision:scene.instances.gi_light_edits.revision,mask,output,
+        publish_structure:if needs_structure { .Some(generation) } else { .None }})
 }
 pub fn DynamicGiStage.settle(mut s: DynamicGiStage, finished: bool) {
-    if finished { s.committed = s.pending.take(); s.structure_valid = s.committed.is_some() } else { s.pending = .None }
+    if finished {
+        if s.pending is .Some(p) && p.publish_structure is .Some(generation) {
+            s.structure_gen = generation
+            s.atlases[p.output].structure_gen = generation
+        }
+        std.mem.swap(mut s.committed_key,mut s.lighting_key_buf)
+        s.committed = s.pending.take()
+        s.structure_valid = s.committed.is_some()
+    } else { s.pending = .None }
 }
 pub fn DynamicGiStage.release(mut s: DynamicGiStage) needs { sgl.gpu.Driver } {
     for b in mut s.batch_bufs { b.release() }
@@ -506,6 +521,7 @@ pub fn DynamicGiStage.release(mut s: DynamicGiStage) needs { sgl.gpu.Driver } {
     for b in mut s.dirty_bufs { b.release() }
     s.dirty_bufs.clear()
     if s.paths.take() is .Some(paths) { TracePaths.release(move paths) }
+    s.views.release()
     s.frame_uniform.release()
     s.programs.release()
     s.inject.release()

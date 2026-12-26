@@ -35,7 +35,7 @@ fn WaveStep.pack(s: WaveStep, d: WaterBasin, masked: bool, mut bytes: Vec<u8>) {
 struct WaveState { source: u64 = 0, surface: u64 = 0, foam: bool = false, consumed: u64 = 0 }
 struct WaveGrid {
     owned: Handles = Handles {}, states: [u64;3] = [0;3], surfaces: [u64;2] = [0;2],
-    mask: u64 = 0, uniforms: u64 = 0, current: WaveState = WaveState {}, trial: Option<WaveState> = .None,
+    mask: u64 = 0, shore_lines: u64 = 0, uniforms: u64 = 0, current: WaveState = WaveState {}, trial: Option<WaveState> = .None,
     pending: Vec<WaveStep> = [], area: WaveStep = WaveStep {}, deferred: Vec<WaterImpulse> = [],
     remainder: f64 = 0.0, gpu_current: bool = false, reset: bool = true, shore_dirty: bool = true, seed: Vec<u8> = []
 }
@@ -50,23 +50,35 @@ fn WaveGrid.allocate(mut g: WaveGrid, d: u64, cells: u64) needs { sgl.gpu.Driver
     g.uniforms = h.stage_buffer(d,65*256,72)?
     g.owned = move h
 }
-pub struct WaterStage { priv programs: StagePrograms = StagePrograms {} }
+pub struct WaterStage {
+    priv packer: BytePacker = BytePacker {}, priv bits: Vec<u32> = [], priv programs: StagePrograms = StagePrograms {},
+    priv step_groups: Vec<Vec<CachedGroup>> = []
+}
 pub fn WaterStage.new() -> WaterStage { WaterStage {} }
-pub fn WaterStage.release(mut s: WaterStage) needs { sgl.gpu.Driver } { s.programs.release() }
+fn WaterStage.forget(mut s: WaterStage) needs { sgl.gpu.Driver } {
+    for body in mut s.step_groups { for group in mut body { group.release() } }
+    s.programs.forget()
+}
+pub fn WaterStage.release(mut s: WaterStage) needs { sgl.gpu.Driver } {
+    s.forget()
+    s.programs.release()
+}
 pub fn WaterStage.encode(mut s: WaterStage, mut scene: Scene, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     if scene.frame.open.is_none() || scene.frame.prepared { fail .InvalidFrame }
+    let body = 0u64
     for b in mut scene.water.bodies.values {
         if b.grid.trial.is_some() { fail .InvalidFrame }
         {
             let grid = std.mem.replace(mut b.grid,WaveGrid {})
             defer b.grid = move grid
-            s.record(scene.gpu,encoder,b.basin,b.blocked,b.sampled,mut grid)?
+            s.record(scene.gpu,encoder,body,b.basin,b.blocked,b.sampled,mut grid)?
         }
         b.snapshot()
         b.select_inputs(mut scene.resources)
+        body += 1
     }
 }
-fn WaterStage.record(mut s: WaterStage, gpu: UploadContext, encoder: u64, basin: WaterBasin, blocked: [bool],
+fn WaterStage.record(mut s: WaterStage, gpu: UploadContext, encoder: u64, body: u64, basin: WaterBasin, blocked: [bool],
     shore: u64, mut g: WaveGrid) needs { sgl.gpu.Driver } fails { SceneError } {
     let d = gpu.device
     let n = basin.resolution
@@ -96,32 +108,34 @@ fn WaterStage.record(mut s: WaterStage, gpu: UploadContext, encoder: u64, basin:
     }
     if !publish && !build_shore { g.trial = .Some(next); return }
     if build_shore {
-        let bits = Vec.filled((cells+31)/32,0u32)
-        for i in 0..cells { if blocked[i] { bits[i/32] |= 1u32 << (i%32).to_u32() } }
-        let data = Vec.new<u8>()
-        for word in bits { data.push_u32_le(word) }
-        sgl.gpu.Driver.write(gpu.queue,g.mask,data)
+        fill_zero_u32(mut s.bits,(cells+31)/32)
+        for i in 0..cells { if blocked[i] { s.bits[i/32] |= 1u32 << (i%32).to_u32() } }
+        s.packer.reset()
+        for word in s.bits { s.packer.push_u32(word) }
+        s.packer.upload(gpu.queue,g.mask)
     }
-    let bytes = Vec.new<u8>()
-    for step in g.pending { step.pack(basin,shore != 0,mut bytes) }
+    s.packer.reset()
+    for step in g.pending { step.pack(basin,shore != 0,mut s.packer.buf) }
     let surface = g.area.clone()
     surface.grow(n)
-    surface.pack(basin,shore != 0,mut bytes)
-    sgl.gpu.Driver.write(gpu.queue,g.uniforms,bytes)
-    let h = Handles {}
-    defer h.release()
+    surface.pack(basin,shore != 0,mut s.packer.buf)
+    s.packer.upload(gpu.queue,g.uniforms)
     let passes = ComputeGroups.new(encoder,0)
     defer passes.finish()
     let pass = passes.group(0,0)?
     let uniform = StageBinding {slot:0,kind:1,resource:g.uniforms,size:256}
     let mask = input_binding(3,2,g.mask)
     if build_shore {
-        let lines = h.stage_buffer(d,cells*16,128)?
+        if g.shore_lines == 0 { g.shore_lines = g.owned.stage_buffer(d,cells*16,128)? }
         for entry in ["shore_rows","shore_columns"] {
-            s.programs.run(d,pass,.WaterShore,entry,[uniform,input_binding(1,8,lines),output_binding(2,13,10,shore),mask],[(n+63)/64,1])?
+            s.programs.run(d,pass,.WaterShore,entry,[uniform,input_binding(1,8,g.shore_lines),output_binding(2,13,10,shore),mask],[(n+63)/64,1])?
         }
     }
     if publish {
+        if body >= s.step_groups.len() {
+            s.step_groups.reserve(body+1-s.step_groups.len())
+            while s.step_groups.len() <= body { s.step_groups.push([]) }
+        }
         for i in 0..(next.consumed+1) {
             let last = i == next.consumed
             let step = if last {surface.clone()} else {g.pending[i].clone()}
@@ -130,8 +144,8 @@ fn WaterStage.record(mut s: WaterStage, gpu: UploadContext, encoder: u64, basin:
             uniform.offset = i*256
             let target = if last {g.surfaces[next.surface]} else {g.states[to]}
             let grid = [(step.end[0]-step.start[0]+7)/8,(step.end[1]-step.start[1]+7)/8]
-            s.programs.run(d,pass,.WaterSimulation,if last {"publish"} else {"advance"},
-                [uniform,input_binding(1,2,g.states[next.source]),input_binding(2,8,target),mask],grid)?
+            s.programs.run_slot(d,pass,.WaterSimulation,if last {"publish"} else {"advance"},
+                [uniform,input_binding(1,2,g.states[next.source]),input_binding(2,8,target),mask],grid,"",mut s.step_groups[body],i)?
             if !last { next.source = to }
         }
     }

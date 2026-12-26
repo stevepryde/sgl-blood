@@ -82,6 +82,36 @@ test "water stage retains sparse source and shore work until submission and repu
     }
 }
 
+test "water stage reuses wave steps and snapshots across full batches" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = WaterStage.new()
+        let id = s.add_water_field(WaterBasin {resolution:4,extent:4.0},[])?
+        let wave = WaterImpulse {center:[0.5,0.5],radius:0.4,height:0.2}
+        for frame in 0..8 {
+            let attempt = s.begin_frame()
+            let start = sgl.gpu_mock.Record.dispatches()
+            let created = sgl.gpu_mock.Record.created()
+            let heap = std.perf.heap_allocs()
+            for _ in 0..8 { let _ = s.advance_water(id,0.08,[wave])? }
+            stage.encode(mut s,1)?
+            assert sgl.gpu_mock.Record.dispatches() == start+65
+            // Three source states and two output surfaces rotate independently.
+            if frame >= 6 {
+                assert std.perf.heap_allocs() == heap
+                assert sgl.gpu_mock.Record.created() == created+1 // compute pass only
+            }
+            s.prepare_frame()?
+            assert s.finish_frame(attempt)
+        }
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
 test "ocean stage retries both FFT axes and copies paused displacement across camera motion" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(16777216)
@@ -147,12 +177,12 @@ test "fog stage packs visible boxes and fields and keeps unfiltered history acro
         let committed = 0u64
         let integrated = 0u64
         let buffer = sgl.gpu.Driver.buffer(1,1024,192)
-        for i in 0..4 {
+        for i in 0..7 {
             let size = if i == 2 {[96u32,96]} else {[256u32,64]}
             t.resize(gpu,stage_sizes(size),TargetOptions {})?
             let c = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
             c.fog = .Some(.Low)
-            c.fog_filter = true
+            c.fog_filter = i != 1
             c.fog_fields = true
             c.aerial_perspective = i == 1
             let frame = FrameContext.prepare(mut history,input,move c,size,size,[0.0;3],Jitter {},0.0,.None,VoxelGiUniform {})
@@ -160,15 +190,25 @@ test "fog stage packs visible boxes and fields and keeps unfiltered history acro
             let f = test_frame_bindings(buffer,t.normal.view_id)
             f.fog = stage.volume()
             let lit = binding.frame(1,s.layouts,s.samplers,f,true,0)?
+            if i == 5 { s.update_fog_volumes([hidden])? }
+            if i == 6 { s.update_fog_volumes([visible])? }
             let base = sgl.gpu_mock.Record.dispatches()
+            let heap = std.perf.heap_allocs()
+            let warm = sgl.gpu_mock.Record.created()
             stage.encode(s,1,frame,input,lit,t.depth.view_id,0,[0.0;4])?
-            assert sgl.gpu_mock.Record.dispatches() == base+9
+            if i >= 5 {
+                assert std.perf.heap_allocs() == heap
+                assert sgl.gpu_mock.Record.created() == warm+1 // compute pass only
+            }
+            let count = if i == 1 {7u32} else {9u32}
+            assert sgl.gpu_mock.Record.dispatches() == base+count
             let inject = stage_dispatch(base+2)
             let fields = stage_dispatch(base+5)
-            let integrate = stage_dispatch(base+8)
+            let integrate = stage_dispatch(base+count-1)
             let params = sgl.gpu_mock.Record.bound(inject.group1,0)
-            assert sgl.gpu_mock.Record.word(params,57) == 1
-            assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(inject.group1,9),3) == 1
+            assert sgl.gpu_mock.Record.word(params,51) == (if i == 1 {2} else {5})
+            assert sgl.gpu_mock.Record.word(params,57) == (if i == 5 {0} else {1})
+            if i != 5 { assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(inject.group1,9),3) == (if i == 6 {0} else {1}) }
             assert sgl.gpu_mock.Record.word(stage.targets.records,36) == 3.0f32.to_bits()
             assert fields.group2 != 0 && fields.group == lit && fields.z == 16
             let target = sgl.gpu_mock.Record.bound(inject.group1,3)
@@ -179,11 +219,12 @@ test "fog stage packs visible boxes and fields and keeps unfiltered history acro
                 integrated = stage.volume()
                 assert inject.x == 32 && inject.y == 8
             }
-            if i == 1 || i == 3 {
+            if i == 1 || i >= 3 {
                 assert sgl.gpu_mock.Record.bound(inject.group1,1) == committed && target != committed
                 assert sgl.gpu_mock.Record.word(params,55) == 0.9f32.to_bits()
             } else { assert sgl.gpu_mock.Record.word(params,55) == 0 }
-            let submit = i == 0 || i == 3
+            let submit = i == 0 || i >= 3
+            if submit { committed = target }
             stage.settle(submit)
             if !submit {
                 for p in stage.programs.programs { assert p.kernel.group.group == 0 }

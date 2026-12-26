@@ -13,7 +13,7 @@ pub struct SkyStage {
     priv owned: Handles, priv programs: StagePrograms = StagePrograms {}, priv uniform: u64, priv aerial_params: u64,
     priv atlas: u64, priv output: u64, priv scratch: u64, priv input: u64, priv steps: Vec<u64>,
     priv layer_committed: bool = false, priv layer_pending: bool = false,
-    priv committed: Vec<u8> = [], priv pending: Vec<u8> = [],
+    priv committed: BytePacker = BytePacker {}, priv pending: BytePacker = BytePacker {}, priv aerial_buf: BytePacker = BytePacker {},
     priv cycle: Option<SkyAtlasCycle> = .None, priv cycle_pending: Option<(SkyAtlasCycle,bool)> = .None,
     priv cut_owed: bool = false, priv retry_capture: bool = false, priv captured_pending: bool = false,
     transmittance: u64, multiple: u64, sky_view: u64, aerial: u64, environment: u64, axes: u64
@@ -47,23 +47,28 @@ pub fn SkyStage.encode(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, in
         let .Some(bindings) = layer else { fail .InvalidFrame }
         if effect.id != bindings.id { fail .InvalidFrame }
         capture.layer = .Some(effect.id)
-        capture.layer_source = scene.sky.get_view(effect.id)?.validated.source.clone()
+        let shader = scene.sky.get_view(effect.id)?
+        let cached = for p in s.programs.programs {
+            if p.layer == capture.layer && p.entry == "sky_environment_capture" && p.layouts[1] == bindings.layout { break true }
+        } else { false }
+        if !cached { capture.layer_source = shader.validated.source.clone() }
         capture.after = StageSet {layout:bindings.layout,group:bindings.group}
     }
     let gpu = scene.gpu
     let d = gpu.device
     let sampler = scene.samplers.linear
-    let bytes = SkyUniform.of(sky,input.directional_lights,camera.eye).pack_bytes()
+    s.pending.reset()
+    SkyUniform.of(sky,input.directional_lights,camera.eye).write_bytes(mut s.pending.buf)
     let passes = ComputeGroups.new(encoder,0)
     defer passes.finish()
-    let changed = s.committed != bytes
-    let tables = s.committed.is_empty() || s.committed[0..32] != bytes[0..32]
+    let changed = s.committed.buf != s.pending.buf
+    let tables = s.committed.buf.is_empty() || s.committed.buf[0..32] != s.pending.buf[0..32]
     // These outputs are single buffered. Only a completed encode and
     // successful settlement can certify their contents again.
     let capture_changed = changed || sky.layer.is_some() || s.layer_committed || s.retry_capture
-    if capture_changed || tables { s.committed.clear() }
+    if capture_changed || tables { s.committed.reset() }
     // Queue writes survive a discarded command encoder. Restore the submitted sky on retry.
-    sgl.gpu.Driver.write(gpu.queue,s.uniform,bytes)
+    s.pending.upload(gpu.queue,s.uniform)
     if tables {
         let pass = passes.group(0,0)?
         s.programs.run(d,pass,.SkyTransmittance,"transmittance_lut_main",[input_binding(0,1,s.uniform),output_binding(4,13,5,s.transmittance)],[16,8])?
@@ -72,20 +77,17 @@ pub fn SkyStage.encode(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, in
     }
     let inputs = [input_binding(0,1,s.uniform),input_binding(1,5,s.transmittance),input_binding(2,5,s.multiple),input_binding(3,3,sampler)]
     if changed {
-        let view = inputs.to_vec()
-        view.push(output_binding(4,13,5,s.sky_view))
+        let view = [inputs[0],inputs[1],inputs[2],inputs[3],output_binding(4,13,5,s.sky_view)]
         s.programs.run(d,passes.group(0,0)?,.SkyView,"sky_view_lut_main",view,[25,13])?
     }
     if sky.aerial_perspective > 0.0 {
         let .Some(inverse) = camera.view.try_inverse() else { fail .InvalidFrame }
-        let data = Vec.new<u8>()
-        for column in matrix_columns(inverse) { write_floats(mut data,column) }
-        write_floats(mut data,froxel_projection(camera.projection))
-        write_floats(mut data,[sky.aerial_perspective,0.0,0.0,0.0])
-        sgl.gpu.Driver.write(gpu.queue,s.aerial_params,data)
-        let volume = inputs.to_vec()
-        volume.push(input_binding(9,1,s.aerial_params))
-        volume.push(output_binding(10,25,5,s.aerial))
+        s.aerial_buf.reset()
+        s.aerial_buf.mat4(inverse)
+        s.aerial_buf.floats(froxel_projection(camera.projection))
+        s.aerial_buf.floats([sky.aerial_perspective,0.0,0.0,0.0])
+        s.aerial_buf.upload(gpu.queue,s.aerial_params)
+        let volume = [inputs[0],inputs[1],inputs[2],inputs[3],input_binding(9,1,s.aerial_params),output_binding(10,25,5,s.aerial)]
         s.programs.run(d,passes.group(0,0)?,.SkyAerialView,"aerial_view_lut_main",volume,[4,4])?
     }
     // Plan SGL3D's 16-step incremental PMREM atlas refresh (full cycle on
@@ -143,7 +145,6 @@ pub fn SkyStage.encode(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, in
     s.captured_pending = start == 0 && end > 0
     s.cycle_pending = .Some((next_cycle,cut))
     s.layer_pending = sky.layer.is_some()
-    s.pending = move bytes
 }
 pub fn SkyStage.map_axes(mut s: SkyStage, scene: Scene, encoder: u64, lit: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     let passes = ComputeGroups.new(encoder,0)
@@ -151,8 +152,8 @@ pub fn SkyStage.map_axes(mut s: SkyStage, scene: Scene, encoder: u64, lit: u64) 
     let pass = passes.group(0,0)?
     s.programs.bind(scene.gpu.device,pass,.SkyMap,"map_axes",[input_binding(0,8,s.axes)],
         KernelOptions {before:StageSet {layout:scene.layouts.lit,group:lit}})?
-    s.committed.clear()
-    s.pending.clear()
+    s.committed.reset()
+    s.pending.reset()
     s.cycle = .None
     s.cycle_pending = .None
     s.cut_owed = false
@@ -167,12 +168,13 @@ pub fn SkyStage.copy_axes(s: SkyStage, encoder: u64, views: FrameViews) needs { 
 pub fn SkyStage.settle(mut s: SkyStage, finished: bool) {
     if finished {
         s.layer_committed = s.layer_pending
-        s.committed = std.mem.replace(mut s.pending,[])
+        std.mem.swap(mut s.committed,mut s.pending)
+        s.pending.reset()
         if s.cycle_pending.take() is .Some((cycle,_)) { s.cycle = .Some(cycle) }
         s.cut_owed = false
         s.retry_capture = false
     } else {
-        s.pending.clear()
+        s.pending.reset()
         if s.cycle_pending.take() is .Some((_,cut)) { s.cut_owed = cut }
         if s.captured_pending { s.retry_capture = true }
     }

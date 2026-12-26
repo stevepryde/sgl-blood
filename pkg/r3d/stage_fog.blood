@@ -7,9 +7,9 @@ struct FogTargets {
     owned: Handles = Handles {}, size: [u32;3] = [0;3], integrated: [u32;3] = [0;3],
     scatter: [u64;3] = [0;3], bounds: [u64;3] = [0;3], reach: u64 = 0, result: u64 = 0,
     neutral: u64 = 0, params: u64 = 0, empty: StageSet = StageSet {}, fields: StageSet = StageSet {},
-    records: u64 = 0, reached: Mirror = Mirror {}
+    field_group: CachedGroup = CachedGroup {}, records: u64 = 0, reached: Mirror = Mirror {}
 }
-fn FogTargets.release(mut t: FogTargets) needs { sgl.gpu.Driver } { t.reached.release(); t.owned.release() }
+fn FogTargets.release(mut t: FogTargets) needs { sgl.gpu.Driver } { t.field_group.release(); t.reached.release(); t.owned.release() }
 fn Handles.fog_map(mut h: Handles, d: u64, size: [u32;3]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let texture = h.volume(d,size,1)?
     h.stage_view(texture,5,1,0,1)?
@@ -40,6 +40,7 @@ fn FogTargets.new(gpu: UploadContext, size: [u32;3], integrated: [u32;3], fields
     move t
 }
 pub struct FogStage {
+    priv packer: BytePacker = BytePacker {}, priv words_scratch: Vec<u64> = [],
     priv timestamp: TimestampPair = TimestampPair {},
     priv programs: StagePrograms = StagePrograms {}, priv targets: FogTargets = FogTargets {},
     priv old: Option<FogTargets> = .None, priv history: StageHistory = StageHistory {},
@@ -99,8 +100,6 @@ pub fn FogStage.encode(mut s: FogStage, scene: Scene, encoder: u64, frame: Frame
     let f = Froxels {size:[t.integrated[0],t.integrated[1],0],view:input.camera.view,
         projection:froxel_projection(input.camera.projection),length:input.fog.length}
     let count = 0u32
-    let h = Handles {}
-    defer h.release()
     let time = s.timestamp
     s.timestamp = TimestampPair {}
     let passes = ComputeGroups.new(encoder,time.query)
@@ -116,10 +115,10 @@ pub fn FogStage.encode(mut s: FogStage, scene: Scene, encoder: u64, frame: Frame
         index = run.current.to_u64()
         if s.last is .Some(last) && run.count > 0 && frame.history.frames > 0 && last.0 == frame.history.frames-1 { previous = .Some(last.1) }
         s.pending = .Some((frame.history.frames,input.fog.length))
-        let reached = f.reached(scene.transient.fog)
-        count = (reached.len()/32).to_u32()
+        f.reached(scene.transient.fog,mut s.packer.buf)
+        count = (s.packer.bytes().len()/32).to_u32()
         let _ = checked_count(std.num.max(1u64,count.to_u64()),32,storage_limit(d))?
-        t.reached.replace_bytes(scene.gpu,reached,128,32)?
+        t.reached.replace_slice(scene.gpu,s.packer.bytes(),128,32)?
         let before = StageSet {layout:scene.layouts.lit,group:lit}
         for layer in 0..(if fields {2u64} else {1u64}) {
             let dst = if layer == 0 {index} else {2u64}
@@ -137,17 +136,17 @@ pub fn FogStage.encode(mut s: FogStage, scene: Scene, encoder: u64, frame: Frame
             sgl.gpu.Driver.dispatch(pass,columns[0],columns[1],1)
             let after = StageSet {}
             if layer != 0 {
-                let data = f.fields(scene.resources.fog_fields())
-                sgl.gpu.Driver.write(queue,t.records,data)
-                let words = Vec.new<u64>()
-                group_entry(mut words,0,1,t.records)
+                f.fields(scene.resources.fog_fields(),mut s.packer.buf)
+                s.packer.upload(queue,t.records)
+                s.words_scratch.clear()
+                group_entry(mut s.words_scratch,0,1,t.records)
                 let list = scene.resources.fog_fields()
                 for i in 0..MAX_FIELDS.to_u64() {
                     let field = list[if i < list.len() {i} else {0}]
-                    group_entry(mut words,i.to_u32()+1,3,scene.resources.get_view(field.texture)?.handle)
+                    group_entry(mut s.words_scratch,i.to_u32()+1,3,scene.resources.get_view(field.texture)?.handle)
                 }
                 after.layout = t.fields.layout
-                after.group = h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,after.layout,words))?
+                after.group = t.field_group.get(d,after.layout,s.words_scratch)?
             }
             s.programs.bind(d,pass,if layer == 0 {.VolumetricFog} else {.FogFields},if layer == 0 {"inject"} else {"inject_fields"},
                 [params,input_binding(1,18,scatter),input_binding(2,3,sampler),output_binding(3,25,5,t.scatter[dst]),
@@ -161,14 +160,14 @@ pub fn FogStage.encode(mut s: FogStage, scene: Scene, encoder: u64, frame: Frame
                 let from = if axis == 0 {t.scatter[source]} else {t.result}
                 let to = if axis == 0 {t.result} else {t.scatter[2]}
                 s.programs.bind(d,pass,.VolumetricFog,"filter_froxels",[params,input_binding(7,18,from),output_binding(8,25,5,to),input_binding(12,12,t.bounds[index])],
-                    KernelOptions {before:t.empty,constants:"filter_axis=$axis\n"})?
+                    KernelOptions {before:t.empty,constants:if axis == 0 {"filter_axis=0\n"} else {"filter_axis=1\n"}})?
                 sgl.gpu.Driver.dispatch(pass,if axis == 0 {(x+63)/64} else {columns[0]},if axis == 1 {(y+63)/64} else {columns[1]},z)
             }
             source = 2
         }
     }
-    let data = f.pack(frame,input.fog,layout,previous,count,plane)?
-    sgl.gpu.Driver.write(queue,t.params,data)
+    f.pack(frame,input.fog,layout,previous,count,plane,mut s.packer.buf)?
+    s.packer.upload(queue,t.params)
     if fields { empty.constants = "fog_emission=1\n" }
     s.programs.bind(d,pass,.VolumetricFog,"integrate",[params,input_binding(4,18,t.scatter[source]),output_binding(5,25,5,t.result),
         input_binding(10,18,if layout.aerial_slices > 0 && aerial != 0 {aerial} else {t.neutral}),

@@ -2,6 +2,7 @@
 namespace sgl.r3d
 
 pub struct OutlineStage {
+    priv packer: BytePacker = BytePacker {}, priv draw_bindings: Vec<DrawBinding> = [],
     priv owned: Handles = Handles {}, priv screen: Fullscreen = Fullscreen {}, priv bindings: ViewBindings = ViewBindings {},
     priv mask: ViewTarget = ViewTarget {}, priv rows: ViewTarget = ViewTarget {}, priv uniform: u64 = 0, priv camera: u64 = 0
 }
@@ -10,8 +11,10 @@ fn outline_clip(scene: Scene, outline: Outline, stable: math.Mat4, size: [u32;2]
     let low = [size[0].to_f32(),size[1].to_f32()]
     let high = [0.0f32;2]
     let clip = Frustum.from_clip(stable)
-    let selected = scene.selections.live(outline.selection,scene.instances)?
-    for id in selected {
+    let key = outline.selection
+    let .Some(slot) = scene.selections.slots.find(key.index,key.generation) else { fail .UnknownSelection }
+    for id in scene.selections.slots.values[slot] {
+        if scene.instances.slots.find(id.index,id.generation).is_none() { continue }
         let item = scene.instances.get_view(id)?
         let b = item.bounds
         if !item.placement.visible || !clip.reaches(b) { continue }
@@ -61,9 +64,8 @@ fn OutlineStage.composite(mut s: OutlineStage, device: u64, encoder: u64, depth:
     let u = input_binding(0,1,s.uniform)
     s.screen.draw(device,encoder,s.rows,ScreenPass {root:.ScreenOutline,vs:FULLSCREEN_VS_ENTRY,fs:"outline_rows",clear:127.0,scissor},
         [u,input_binding(1,11,s.mask.view_id),input_binding(2,11,depth)],[])?
-    let encode = flag(output.encodes_srgb,1)
     s.screen.draw(device,encoder,output.target,ScreenPass {root:.ScreenOutline,vs:FULLSCREEN_VS_ENTRY,fs:"outline_composite",blend:4,
-        constants:"OUTLINE_ENCODES_SRGB=$encode\n",scissor},[u,input_binding(3,12,s.rows.view_id)],[])?
+        constants:if output.encodes_srgb {"OUTLINE_ENCODES_SRGB=1\n"} else {"OUTLINE_ENCODES_SRGB=0\n"},scissor},[u,input_binding(3,12,s.rows.view_id)],[])?
 }
 pub fn OutlineStage.encode(mut s: OutlineStage, scene: Scene, encoder: u64, mut pipelines: GeometryPipelines,
     views: FrameViews, camera: ViewUniform, selection: Option<Outline>, depth: ViewTarget, output: PostOutput) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -77,22 +79,24 @@ pub fn OutlineStage.encode(mut s: OutlineStage, scene: Scene, encoder: u64, mut 
     if scissor[2] == 0 { return }
     s.resize(gpu,size)?
     errdefer s.settle(false)
-    let bytes = Vec.new<u8>()
+    s.packer.reset()
     for rgba in [o.visible_color,o.hidden_color] {
-        for v in rgba { bytes.push_u32_le((if v.is_nan() {0.0f32} else {std.num.clamp(v,0.0,1.0)}).to_bits()) }
+        for v in rgba { s.packer.push_u32((if v.is_nan() {0.0f32} else {std.num.clamp(v,0.0,1.0)}).to_bits()) }
     }
-    bytes.push_u32_le(width.to_bits()); bytes.push_u32_le(reach)
-    write_floats(mut bytes,render_scale(depth.size,size))
-    write_floats(mut bytes,[camera.jitter[0]*depth.size[0].to_f32(),-camera.jitter[1]*depth.size[1].to_f32(),0.0,0.0])
-    sgl.gpu.Driver.write(gpu.queue,s.uniform,bytes)
-    sgl.gpu.Driver.write(gpu.queue,s.camera,outline_view(camera,size).pack_bytes())
+    s.packer.push_u32(width.to_bits()); s.packer.push_u32(reach)
+    s.packer.floats(render_scale(depth.size,size))
+    s.packer.floats([camera.jitter[0]*depth.size[0].to_f32(),-camera.jitter[1]*depth.size[1].to_f32(),0.0,0.0])
+    s.packer.upload(gpu.queue,s.uniform)
+    s.packer.reset()
+    outline_view(camera,size).write_bytes(mut s.packer.buf)
+    s.packer.upload(gpu.queue,s.camera)
     let frame = s.bindings.shadow_group(gpu.device,scene.layouts,s.camera,views.frame.buffer,0,0)?
     let draws = RasterDraws {pass:.LocalShadow,frame}
-    let bindings = Vec.new<DrawBinding>()
-    for batch in views.selection.batches { bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
+    s.draw_bindings.clear()
+    for batch in views.selection.batches { s.draw_bindings.push(draws.binding(scene,mut pipelines,batch.key,0)?) }
     let pass = shadow_pass(encoder,s.mask.view_id)?
     let binder = Binder.new(pass)
-    let result = try views.selection.draw(mut binder,views.instances,bindings)
+    let result = try views.selection.draw(mut binder,views.instances,s.draw_bindings)
     sgl.gpu.Driver.end(pass)
     if result is .Err(e) { fail move e }
     s.composite(gpu.device,encoder,depth.view_id,output,scissor)?
