@@ -2495,6 +2495,9 @@ pub unsafe extern "C" fn sgl_blas_create(
             flags: gflags,
         });
     }
+    // A scene can leave this model on its portable path if the device
+    // cannot allocate the acceleration structure. Keep validation errors visible.
+    let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let blas = dev.device.create_blas(
         &wgpu::CreateBlasDescriptor {
             label: None,
@@ -2503,8 +2506,13 @@ pub unsafe extern "C" fn sgl_blas_create(
         },
         wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: descs },
     );
+    if pollster::block_on(scope.pop()).is_some() {
+        return 0;
+    }
     arc_into_handle(BlasHandle {
         blas,
+        device: dev.device.clone(),
+        copy_queue: None,
         compact_state: Arc::new(AtomicU8::new(0)),
     })
 }
@@ -2522,6 +2530,11 @@ pub extern "C" fn sgl_blas_prepare_compact(blas: SglHandle) {
         return;
     }
     let state = Arc::clone(&bh.compact_state);
+    if let Some(queue) = &bh.copy_queue {
+        // Called at finish_frame, after the host submitted the compact copy.
+        queue.on_submitted_work_done(move || state.store(2, Ordering::SeqCst));
+        return;
+    }
     bh.blas.prepare_compaction_async(move |res| {
         state.store(if res.is_ok() { 2 } else { 3 }, Ordering::SeqCst);
     });
@@ -2544,9 +2557,15 @@ pub extern "C" fn sgl_blas_compact(queue: SglHandle, blas: SglHandle) -> SglHand
     if !bh.blas.ready_for_compaction() {
         return 0;
     }
+    let scope = bh.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let compacted = q.compact_blas(&bh.blas);
+    if pollster::block_on(scope.pop()).is_some() {
+        return 0;
+    }
     arc_into_handle(BlasHandle {
         blas: compacted,
+        device: bh.device.clone(),
+        copy_queue: Some(q.clone()),
         compact_state: Arc::new(AtomicU8::new(0)),
     })
 }
@@ -2560,12 +2579,16 @@ pub extern "C" fn sgl_tlas_create(
     let Some(dev) = (unsafe { arc_borrow::<DeviceHandle>(device) }) else {
         return 0;
     };
+    let scope = dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let tlas = dev.device.create_tlas(&wgpu::CreateTlasDescriptor {
         label: None,
         max_instances,
         flags: accel_flags(flags),
         update_mode: wgpu::AccelerationStructureUpdateMode::Build,
     });
+    if pollster::block_on(scope.pop()).is_some() {
+        return 0;
+    }
     arc_into_handle(TlasHandle {
         tlas: std::sync::Mutex::new(tlas),
     })

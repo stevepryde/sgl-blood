@@ -132,7 +132,10 @@ that have no saved CPU copy.
 
 Protect external glTF directories against concurrent symlink replacement
 or load self-contained bytes ([#6](https://github.com/stevepryde/sgl-blood/issues/6)).
-Hardware ray queries and acceleration structures remain tracked in
-[#7](https://github.com/stevepryde/sgl-blood/issues/7). The portable path
-uses scene BVHs. Disable ray data consistently on both scene and models to
-omit them.
+Hardware queries require an enabled native ray-query device, nonzero
+acceleration structure limits, scene ray data and a view that opts in.
+Build the TLAS after deformation. Commit BLAS builds and coverage counts
+only on submission. Keep using the original BLAS until its compacted copy
+finishes on the GPU. The portable BVHs cover rigid geometry outside the
+TLAS and remain available to software views in a mixed submission.
+Disable ray data consistently on both scene and models to omit them.

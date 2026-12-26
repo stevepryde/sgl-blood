@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Counts for the last submitted scene. Only rigid omissions have a portable
+// tree. A baseline masked model stays portable without counting as left out.
+@derive(Copy, Eq)
+pub struct RayTracingStats { hardware: u32 = 0, portable: u32 = 0, left_out: u32 = 0 }
+pub fn Scene.ray_tracing_stats(s: Scene) -> RayTracingStats { s.models.geometry.rays.accel.stats }
+
+fn ray_query_form(device: u64) -> RayQueryForm needs { sgl.gpu.Driver } {
+    if sgl.gpu.Driver.limit(device,23) != 0 { .Candidates } else { .Baseline }
+}
+fn Scene.trace_tlas(s: Scene, enabled: bool) -> u64 {
+    let a = s.models.geometry.rays.accel
+    if enabled && a.encoded { a.tlas } else { 0 }
+}
+
+@derive(Copy)
+struct RayBlas {
+    handle: u64 = 0, geometry: u64 = 0, generation: u64 = 0,
+    built: bool = false, compacted: bool = false, copy: u64 = 0, copying: bool = false,
+    used: bool = false
+}
+priv fn RayBlas.release(mut b: RayBlas) needs { sgl.gpu.Driver } {
+    if b.copy != 0 { sgl.gpu.Driver.release(sgl.gpu.BLAS,b.copy) }
+    if b.handle != 0 { sgl.gpu.Driver.release(sgl.gpu.BLAS,b.handle) }
+    b = RayBlas {}
+}
+// Metal does not order traversal through a TLAS against a compact copy.
+// Keep tracing the original until the copy's submission has completed.
+priv fn RayBlas.compact(mut b: RayBlas, queue: u64) needs { sgl.gpu.Driver } {
+    if b.compacted || !b.built { return }
+    if b.copy != 0 {
+        if sgl.gpu.Driver.blas_compact_status(b.copy) == 2 {
+            sgl.gpu.Driver.release(sgl.gpu.BLAS,b.handle)
+            b.handle = b.copy
+            b.copy = 0
+            b.compacted = true
+            b.copying = false
+        }
+        return
+    }
+    if sgl.gpu.Driver.blas_compact_status(b.handle) == 0 { sgl.gpu.Driver.blas_prepare_compact(b.handle) }
+    if sgl.gpu.Driver.blas_compact_status(b.handle) == 2 { b.copy = sgl.gpu.Driver.blas_compact(queue,b.handle) }
+}
+priv fn RayBlas.settle(mut b: RayBlas, submitted: bool) needs { sgl.gpu.Driver } {
+    if b.handle == 0 || (submitted && !b.used) { b.release(); return }
+    if b.copy != 0 && !b.copying {
+        if submitted {
+            sgl.gpu.Driver.blas_prepare_compact(b.copy)
+            b.copying = true
+        } else {
+            sgl.gpu.Driver.release(sgl.gpu.BLAS,b.copy)
+            b.copy = 0
+        }
+    }
+    if submitted { b.built = true }
+    else if !b.built { b.release() }
+    b.used = false
+}
+
+@derive(Copy, Eq)
+enum RayVertices { Rigid, Deformed(u32), Displaced(u64) }
+priv const RAY_BUILD_VERTICES: u64 = 400000
+struct RayBuilds {
+    streams: Vec<RayVertices> = [], sizes: Vec<u32> = [],
+    handles: Vec<u64> = [], counts: Vec<u32> = [], words: Vec<u64> = [],
+    instances: Vec<u64> = [], meta: Vec<u32> = [], transforms: Vec<f32> = [],
+    primitives: u64 = 0, geometries: u64 = 0, form: RayQueryForm = .Baseline,
+    vertices: u64 = 0
+}
+struct RayAccel {
+    requested: bool = false, mixed: bool = false, eye: math.Vec3 = math.Vec3.ZERO,
+    models: Vec<RayBlas> = [], deformed: Vec<RayBlas> = [],
+    tlas: u64 = 0, capacity: u64 = 0, encoded: bool = false,
+    builds: RayBuilds = RayBuilds {}, covered: Vec<bool> = [],
+    stats: RayTracingStats = RayTracingStats {}, pending: RayTracingStats = RayTracingStats {}
+}
+fn RayAccel.release(mut a: RayAccel) needs { sgl.gpu.Driver } {
+    if a.tlas != 0 { sgl.gpu.Driver.release(sgl.gpu.TLAS,a.tlas) }
+    for b in mut a.models { b.release() }
+    for b in mut a.deformed { b.release() }
+    a = RayAccel {}
+}
+fn RayAccel.settle(mut a: RayAccel, submitted: bool) needs { sgl.gpu.Driver } {
+    if submitted && !a.requested { a.release(); return }
+    let commit = submitted && (a.encoded || a.builds.instances.is_empty())
+    for b in mut a.models { b.settle(commit) }
+    for b in mut a.deformed { b.settle(commit) }
+    if submitted { a.stats = if commit { a.pending } else { RayTracingStats {} } }
+    a.pending = RayTracingStats {}
+    a.requested = false
+    a.mixed = false
+    a.encoded = false
+    a.builds.streams.clear()
+    a.builds.handles.clear()
+    a.builds.counts.clear()
+    a.builds.words.clear()
+    a.builds.instances.clear()
+    a.builds.meta.clear()
+    a.builds.transforms.clear()
+    a.builds.vertices = 0
+}
+
+priv fn RayBuilds.resolve(mut work: RayBuilds, mut b: RayBlas, gpu: UploadContext, generation: u64,
+    model: Model, stream: RayVertices) -> u64 needs { sgl.gpu.Driver } {
+    let deform = stream != .Rigid
+    if b.used { return b.handle }
+    b.used = true
+    let replaced = b.handle != 0 && b.generation == generation
+    if b.geometry != model.blas_revision || b.generation != generation {
+        b.release()
+        b.used = true
+        b.geometry = model.blas_revision
+        b.generation = generation
+    }
+    if b.built && !deform { b.compact(gpu.queue); return b.handle }
+    if !deform && !replaced && work.vertices >= RAY_BUILD_VERTICES { return 0 }
+    work.sizes.clear()
+    let triangles = 0u64
+    for mesh in model.meshes {
+        if mesh.ray_class == .None { continue }
+        let count = mesh.indices.len()/3*3
+        triangles += count/3
+        if work.sizes.len()/3 >= work.geometries || triangles > work.primitives || mesh.vertex_count.to_u64() > work.primitives ||
+            mesh.indices.start > 1073741823 || count > 1073741823 { return 0 }
+        work.sizes.push(mesh.vertex_count)
+        work.sizes.push(count.to_u32())
+        work.sizes.push(flag(work.form == .Baseline || mesh.ray_class == .Opaque,1))
+    }
+    if b.handle == 0 {
+        b.handle = sgl.gpu.Driver.blas_create(gpu.device,work.sizes,if deform { 4 } else { 3 })
+        if b.handle == 0 { return 0 }
+    }
+    work.handles.push(b.handle)
+    work.counts.push((work.sizes.len()/3).to_u32())
+    let i = 0u64
+    for mesh in model.meshes {
+        if mesh.ray_class == .None { continue }
+        work.streams.push(stream)
+        let first = match stream {
+            .Rigid => mesh.positions.start
+            .Deformed(positions) => positions.to_u64()/3+mesh.first.to_u64()
+            .Displaced(_) => mesh.vertices.to_u64()/PACKED_VERTEX_WORDS.to_u64()
+        }
+        let stride = if stream is .Displaced(_) { PACKED_VERTEX_WORDS.to_u64()*4 } else { 12u64 }
+        // Buffer handles are filled after pool growth, immediately before encoding.
+        for word in [0u64,stride,first,mesh.vertex_count.to_u64(),0,mesh.indices.start,work.sizes[i+1].to_u64(),work.sizes[i+2].to_u64()] {
+            work.words.push(word)
+        }
+        i += 3
+    }
+    if !deform && !replaced { work.vertices += model.vertex_count.to_u64() }
+    b.handle
+}
+
+@derive(Copy)
+struct RayAdmission { dense: u64, index: u32, distance: f32 }
+fn RaySource.plan_accel(mut rays: RaySource, gpu: UploadContext, objects: Slots<Instance>, models: Slots<Model>, mats: Materials)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    // Mixed submissions need the complete rigid BVH for software cameras.
+    // Otherwise keep only the fallback set and invalidate cached static
+    // leaves whenever a model is admitted, evicted or changes query form.
+    let held = Vec.new<bool>()
+    if rays.accel.requested {
+        held = Vec.filled(objects.record_count(),false)
+        rays.accel.plan(gpu,objects,models,mats,rays.header.visibility_mask,mut held)?
+    }
+    if rays.accel.covered != held {
+        rays.static_key = .None
+        rays.accel.covered = move held
+    }
+}
+priv fn RayAccel.plan(mut a: RayAccel, gpu: UploadContext, objects: Slots<Instance>, models: Slots<Model>, mats: Materials,
+    mask: u32, mut held: [bool]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = gpu.device
+    let maximum = std.num.min(sgl.gpu.Driver.limit(d,21),16777216u64)
+    a.builds.primitives = sgl.gpu.Driver.limit(d,19)
+    a.builds.geometries = sgl.gpu.Driver.limit(d,20)
+    a.builds.form = ray_query_form(d)
+    let entries = Vec.new<RayAdmission>()
+    for i in 0..objects.len() {
+        let item = objects.values[i]
+        let .Some(model) = models.get_view(SlotKey {index:item.model.index,generation:item.model.generation}) else { fail .UnknownModel }
+        if !item.ray_visible(model,mats,mask)? { continue }
+        if !model.deforms() {
+            a.pending.portable += 1
+            if model.ray_class == .Masked && a.builds.form == .Baseline { continue }
+        }
+        let index = objects.keys[i].index
+        if index >= 16777216 { a.pending.left_out += 1; continue }
+        let delta = a.eye.max(item.bounds[0]).min(item.bounds[1]).sub(a.eye)
+        entries.push(RayAdmission {dense:i,index,distance:delta.dot(delta)})
+    }
+    if entries.is_empty() { return }
+    entries.sort_by { x,y => if x.distance < y.distance { .Less } else if x.distance > y.distance { .Greater } else { x.index.cmp(y.index) } }
+    let need = std.num.min(maximum,entries.len())
+    if need > a.capacity {
+        let capacity = std.num.min(maximum,std.num.max(need,a.capacity*2))
+        let next = sgl.gpu.Driver.tlas_create(d,capacity.to_u32(),2)
+        if next != 0 {
+            if a.tlas != 0 { sgl.gpu.Driver.release(sgl.gpu.TLAS,a.tlas) }
+            a.tlas = next
+            a.capacity = capacity
+        }
+    }
+    for candidate in entries {
+        if a.builds.instances.len() >= a.capacity { a.pending.left_out += 1; continue }
+        let item = objects.values[candidate.dense]
+        let .Some(j) = models.find(item.model.index,item.model.generation) else { fail .UnknownModel }
+        let model = models.values[j]
+        let slot = candidate.index.to_u64()
+        let m = item.model.index.to_u64()
+        let blas = 0u64
+        if model.deforms() || item.displaced.is_some() {
+            if a.deformed.len() <= slot {
+                a.deformed.reserve(slot+1-a.deformed.len())
+                while a.deformed.len() <= slot { a.deformed.push(RayBlas {}) }
+            }
+            let stream: RayVertices = if model.deforms() { .Deformed(item.deformation.positions) } else { .Displaced(candidate.dense) }
+            blas = a.builds.resolve(mut a.deformed[slot],gpu,objects.keys[candidate.dense].generation,model,stream)
+        } else {
+            if a.models.len() <= m {
+                a.models.reserve(m+1-a.models.len())
+                while a.models.len() <= m { a.models.push(RayBlas {}) }
+            }
+            blas = a.builds.resolve(mut a.models[m],gpu,item.model.generation,model,.Rigid)
+        }
+        if blas == 0 {
+            if model.deforms() || a.builds.vertices < RAY_BUILD_VERTICES { a.pending.left_out += 1 }
+            continue
+        }
+        if !model.deforms() { a.pending.portable -= 1 }
+        a.pending.hardware += 1
+        held[slot] = !a.mixed
+        let kind = if item.mobility.is_moving() { 2u32 } else { 1u32 }
+        a.builds.instances.push(blas)
+        a.builds.meta.push(candidate.index)
+        a.builds.meta.push(if model.directional_caster { kind | (kind << 2) } else { kind })
+        let columns = matrix_columns(item.pose)
+        for row in 0..3 { for col in 0..4 { a.builds.transforms.push(columns[col][row]) } }
+    }
+}
+fn RayAccel.encode(mut a: RayAccel, objects: Slots<Instance>, encoder: u64, positions: u64, source: u64, indices: u64) needs { sgl.gpu.Driver } {
+    if a.encoded || a.builds.instances.is_empty() { return }
+    for i in 0..a.builds.words.len()/8 {
+        let stream = a.builds.streams[i]
+        a.builds.words[i*8] = if stream == .Rigid { positions } else { source }
+        // The mandatory ray table can evict a displaced stream. Use the same
+        // final address as the hit record, falling back to packed rest data.
+        if stream is .Displaced(j) && objects.values[j].displaced is .Some(d) && d.selection == .Active {
+            a.builds.words[i*8+2] = (d.ray.mesh_word+SCENE_MESH_WORDS).to_u64()/PACKED_VERTEX_WORDS.to_u64()
+        }
+        a.builds.words[i*8+4] = indices
+    }
+    sgl.gpu.Driver.build_accel(encoder,a.builds.handles,a.builds.counts,a.builds.words,a.tlas,
+        a.builds.instances,a.builds.meta,a.builds.transforms)
+    a.encoded = true
+}

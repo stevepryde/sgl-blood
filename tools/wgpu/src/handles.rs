@@ -38,8 +38,11 @@ impl EncoderHandle {
 /// Wrapper for `wgpu::Blas` tracking async compaction readiness.
 pub struct BlasHandle {
     pub blas: wgpu::Blas,
+    pub device: wgpu::Device,
     /// 0 = idle, 1 = pending, 2 = ready, 3 = failed
     pub compact_state: Arc<AtomicU8>,
+    /// On a compact copy, wait for its submission rather than sizing it again.
+    pub copy_queue: Option<wgpu::Queue>,
 }
 
 /// Wrapper for `wgpu::Tlas` with interior mutability for instance updates.

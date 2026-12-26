@@ -814,3 +814,25 @@ uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t vie
     desc.timestampWrites = query ? &stamps : NULL;
     return HANDLE(wgpuCommandEncoderBeginRenderPass(GPU(CommandEncoder,encoder),&desc));
 }
+
+
+// Legacy wgpu-native advertises limit 18 = 0. Provide the link surface for
+// renderers that also support the native wgpu 30 ray-query backend.
+uint64_t sgl_blas_create(uint64_t device, const uint32_t *geometries, size_t words, uint32_t flags) {
+    (void)device; (void)geometries; (void)words; (void)flags;
+    return 0;
+}
+void sgl_blas_prepare_compact(uint64_t blas) { (void)blas; }
+uint32_t sgl_blas_compact_status(uint64_t blas) { (void)blas; return 3; }
+uint64_t sgl_blas_compact(uint64_t queue, uint64_t blas) { (void)queue; (void)blas; return 0; }
+uint64_t sgl_tlas_create(uint64_t device, uint32_t count, uint32_t flags) {
+    (void)device; (void)count; (void)flags;
+    return 0;
+}
+void sgl_build_accel(uint64_t encoder, const uint64_t *handles, size_t count,
+                     const uint32_t *counts, size_t counts_len, const uint64_t *words, size_t words_len,
+                     uint64_t tlas, const uint64_t *instances, size_t instance_count,
+                     const uint32_t *meta, size_t meta_len, const float *transforms, size_t transforms_len) {
+    (void)encoder; (void)handles; (void)count; (void)counts; (void)counts_len; (void)words; (void)words_len;
+    (void)tlas; (void)instances; (void)instance_count; (void)meta; (void)meta_len; (void)transforms; (void)transforms_len;
+}

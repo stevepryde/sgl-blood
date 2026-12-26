@@ -139,7 +139,7 @@ pub struct DynamicGiStage {
     priv uniform: u64, priv dispatch: u64, priv jobs: u64, priv large: u64, priv sums: u64, priv surfaces: u64,
     priv direct: u64, priv counts: u64, priv occupied: u64, priv indirect: u64,
     priv relight_bricks: u64, priv relight_groups: u64, priv relight_indirect: u64,
-    priv atlases: Vec<GiAtlas>,
+    priv atlases: Vec<GiAtlas>, priv paths: Option<TracePaths> = .None, priv hardware: bool = false,
     priv inputs: [u64;2], priv inject: CachedGroup = CachedGroup {}, priv gather: CachedGroup = CachedGroup {},
     priv frame_uniform: Mirror = Mirror {},
     priv batch_bufs: Vec<Mirror> = [], priv dirty_bufs: Vec<Mirror> = [],
@@ -461,8 +461,21 @@ fn DynamicGiStage.encode_frame(mut s: DynamicGiStage, scene: Scene, encoder: u64
         let inject = s.inject.get(d,s.inputs[0],words)?
         let groups_buf = if plan.relight_all { s.occupied } else { s.relight_groups }
         let args_buf = if plan.relight_all { s.indirect } else { s.relight_indirect }
-        s.programs.bind(d,pass,.VoxelDirect,"direct",[input_binding(1,2,s.surfaces),input_binding(2,8,s.direct),input_binding(3,18,structural),
-            input_binding(4,2,s.occupied),input_binding(5,2,groups_buf)],KernelOptions {before:StageSet {layout:s.inputs[0],group:inject}})?
+        let bindings = [input_binding(1,2,s.surfaces),input_binding(2,8,s.direct),input_binding(3,18,structural),
+            input_binding(4,2,s.occupied),input_binding(5,2,groups_buf)]
+        let tlas = scene.trace_tlas(s.hardware)
+        if tlas != 0 {
+            let paths = match s.paths.take() {
+                .Some(existing) => move existing
+                .None => TracePaths.stage(d,s.inputs[0],scene.layouts.scene,scene.sources.textures.maps.layout,.VoxelDirect,
+                    [1,4,2,0,2,4,8,0,3,4,18,0,4,4,2,0,5,4,2,0])?
+            }
+            defer s.paths = .Some(move paths)
+            paths.bind(pass,TraceDispatch {entry:"direct",lit:inject,scene:scene.instances.objects.group,maps:scene.ray_maps(),tlas,
+                resources:stage_words(bindings),grid:[0;2]},false)?
+        } else {
+            s.programs.bind(d,pass,.VoxelDirect,"direct",bindings,KernelOptions {before:StageSet {layout:s.inputs[0],group:inject}})?
+        }
         sgl.gpu.Driver.dispatch_indirect(pass,args_buf,0)
     }
     s.programs.bind(d,pass,.VoxelFilter,"publish_direct",[input_binding(0,1,s.uniform),input_binding(1,2,s.surfaces),
@@ -489,10 +502,37 @@ pub fn DynamicGiStage.release(mut s: DynamicGiStage) needs { sgl.gpu.Driver } {
     s.batch_bufs.clear()
     for b in mut s.dirty_bufs { b.release() }
     s.dirty_bufs.clear()
+    if s.paths.take() is .Some(paths) { TracePaths.release(move paths) }
     s.frame_uniform.release()
     s.programs.release()
     s.inject.release()
     s.gather.release()
     s.clusters.release()
     s.owned.release()
+}
+
+// Direct injection normally walks the voxel torus. Scene queries need group
+// 1 for the pulled geometry, so move the field inputs to the stage group.
+fn gi_trace_program(trace: ShaderModule, arrays: bool) -> str {
+    // Moving GI contributors share the moving mask with non-structural
+    // objects. Apply the same structural filter as voxelization to both walks.
+    let predicate = std.text.replace(WGSL_SCENE_RAYS_PREDICATE,"if receiver.x!=0u",
+        "if (objects[index].flags&OBJECT_GI_STRUCTURAL)==0u { return false; }\n if receiver.x!=0u")
+    let material = std.text.replace(STAGE_DYNAMIC_GI_VOXEL_MATERIAL,"@group(1)","@group(3)")
+    let direct = std.text.replace(STAGE_DYNAMIC_GI_VOXEL_DIRECT,"@group(1)","@group(3)")
+    let code = std.text.replace(direct,"fn structural_visibility(","fn voxel_visibility(")
+    code.push(r#"
+fn structural_visibility(cascade:u32,receiver:vec3<f32>,geometry:vec3<f32>,d:vec3<f32>,limit:f32,sun:bool,budget:ptr<function,u32>)->f32 {
+ if *budget==0u { return 0.; }
+ *budget-=1u;
+ let cell=frame.dynamic_gi.cascades[cascade].cell;
+ let sides=select(SCENE_SIDES_BOTH,SCENE_SIDES_DIRECTIONAL_BOTH,sun);
+ let segment=SceneRay(vec4(receiver+geometry*cell,0.),vec4(d,limit));
+ return f32(scene_trace(segment,SCENE_KINDS_ALL,true,vec2(0u),sides,true).intersection.x==0u);
+}
+"#)
+    let subs: Vec<ModuleSource> = [ModuleSource {id:.SceneRaysPredicate,source:move predicate},
+        ModuleSource {id:.VoxelMaterial,source:move material},ModuleSource {id:.VoxelDirect,source:move code}]
+    if arrays { subs.push(ModuleSource {id:.RayMaps,source:WGSL_SCENE_RAYS_MAPS}) }
+    compose_with([trace,.VoxelDirect],subs)
 }
