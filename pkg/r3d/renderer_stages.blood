@@ -81,7 +81,7 @@ fn RasterStages.prepare_sky(mut a: RasterStages, s: Scene, encoder: u64, input: 
     }
     a.sky_prepared = true
 }
-struct DrawnScene { bindings: FrameBindings, lit: u64, receivers: bool, volumes: bool, visibility: u64 }
+struct DrawnScene { bindings: FrameBindings, lit: u64, receivers: bool, volumes: bool, visibility: u64, features: PipelineFeatures }
 fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u64, mut timing: GpuTiming, input: FrameInput,
     frame: FrameContext, sizes: ViewSizes, light: SceneLight, diagnostics: Diagnostics,
     exclude: Option<PlanarReflectorId>, plane: [f32;4]) -> DrawnScene needs { sgl.gpu.Driver } fails { SceneError } {
@@ -91,7 +91,7 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     let counts = s.materials.counts
     let layout = GBufferTargets {coated:counts.coated > 0,anisotropy:counts.anisotropic > 0,
         source_id:e.world_space != .Off || diagnostics.frame_probe || diagnostics.capture_source_id}
-    let options = TargetOptions {layout,deferred:e.deferred_gi,masks:e.taa || e.fsr,surface:counts.receivers > 0 || e.water,
+    let options = TargetOptions {layout,compact:sgl.gpu.Driver.limit(d,3) != 0,deferred:e.deferred_gi,masks:e.taa || e.fsr,surface:counts.receivers > 0 || e.water,
         volume:e.volume_paths,water:e.water}
     a.opaque.draws = 0
     a.cull.dispatches = 0
@@ -112,8 +112,8 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     let views = a.views
     let t = a.targets
     for slot in views.cascades { a.cull.encode(s,encoder,slot.list,CullOcclusion {},.Early,false)? }
-    a.shadows.encode(s,encoder,views,mut r.pipelines)?
-    a.shadows.local(s,encoder,views.frame.buffer,mut r.pipelines,input.visibility_mask,input.camera.eye)?
+    a.shadows.encode_timed(s,encoder,views,mut r.pipelines,mut timing)?
+    a.shadows.local_for_view(s,encoder,views.frame.buffer,mut r.pipelines,input.visibility_mask,input.camera.eye,frame.view.frustum(math.Mat4.IDENTITY),mut timing)?
     let lighting = ViewLighting {fog:a.fog.volume(),atlas:a.shadows.atlas,local_shadows:a.shadows.records.buffer,
         directional:a.shadows.directional,gi:light.atlas,neutral_grid:r.neutral}
     let layer: Option<SkyLayerGroup> = .None
@@ -133,8 +133,7 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     let unlit = a.bindings.frame(d,s.layouts,s.samplers,bindings,false,0)?
     let positions = a.bindings.caster_group(d,s.layouts,s.models.geometry.positions.mirror.buffer)?
     let disable = diagnostics.disable
-    let features = PipelineFeatures {normal_maps:!disable.normal_maps,bump_maps:!disable.bump_maps,
-        instance_emission:!disable.instance_emission,local_lights:e.local_lights,soft_shadows:e.shadow_filter == .Soft}
+    let features = PipelineFeatures.for_scene(s,e,disable)
     let groups = OpaqueBindings {lit,unlit,positions,layer,features}
     let list = views.camera.list
     let occlusion = CullOcclusion {previous:matrix_columns(frame.history.previous),current:matrix_columns(frame.history.stable),
@@ -143,18 +142,26 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     a.cull.encode(s,encoder,list,occlusion,.Early,counts.outlined > 0)?
     let limit = r.capabilities.attachment_bytes
     let fused = e.fused && fused_fits(t,s.layouts.tier,limit)
-    if !fused { a.lights.encode(s,encoder,views.camera.uniform.buffer,views.clusters,.None)? }
+    if !fused {
+        a.lights.timestamp = timing.reserve("Light culling")
+        a.lights.encode(s,encoder,views.camera.uniform.buffer,views.clusters,.None)?
+    }
     let first: GeometryPass = if fused { .Depth } else { .GBuffer }
     groups.timestamp = timing.reserve("Geometry")
     a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,first,.Early,limit)?
     if list.late {
+        a.cull.timestamp = timing.reserve("Depth pyramid")
         a.cull.build_depth(s,encoder,t.depth)?
         a.cull.timestamp = timing.reserve("Cull")
         groups.timestamp = timing.reserve("Geometry")
         a.cull.encode(s,encoder,list,occlusion,.Late,counts.outlined > 0)?
         a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,first,.Late,limit)?
     }
-    if e.occlusion_culling { a.cull.build_depth(s,encoder,t.depth)? }
+    if e.occlusion_culling {
+        a.cull.timestamp = timing.reserve("Depth pyramid")
+        a.cull.build_depth(s,encoder,t.depth)?
+    }
+    a.lights.timestamp = timing.reserve("Light culling")
     a.lights.encode(s,encoder,views.camera.uniform.buffer,views.clusters,.Some(t.depth.view_id))?
     let mask = 0u64
     if frame.shadow.light is .Some(i) && e.contact_shadows != .Off {
@@ -167,8 +174,12 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     let second: GeometryPass = if fused { .Fused } else { .Lighting }
     groups.timestamp = timing.reserve("Lighting")
     a.opaque.encode_pass(s,encoder,mut r.pipelines,t,list,groups,second,.Early,limit)?
-    let visibility = if e.ambient_occlusion != .Off { a.opaque.ambient_occlusion(s,encoder,frame,t,e.ambient_occlusion,input.ambient_occlusion_radius)? } else { 0u64 }
+    let visibility = if e.ambient_occlusion != .Off {
+        a.opaque.ao_timestamp = timing.reserve("Ambient occlusion")
+        a.opaque.ambient_occlusion(s,encoder,frame,t,e.ambient_occlusion,input.ambient_occlusion_radius)?
+    } else { 0u64 }
     if counts.outlined > 0 { a.opaque.ink(s,encoder,mut r.pipelines,t,list,groups)? }
+    a.fog.timestamp = timing.reserve("Fog")
     a.fog.encode(s,encoder,frame,input,lit,t.depth.view_id,aerial,plane)?
     if diagnostics.frame_probe {
         if a.probe.is_none() { a.probe = .Some(FrameProbeStage.new(d)?) }
@@ -182,5 +193,5 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     let _ = a.transparent.encode_sprite_depth(s,encoder,input,views,t,unlit)?
     let receivers = TransparentStage.encode_receivers(s,encoder,mut r.pipelines,frame,views,t,lit)?
     let volumes = a.transparent.encode_volumes(s,encoder,mut r.pipelines,frame,views,t,lit)?
-    DrawnScene {bindings:move bindings,lit,receivers,volumes,visibility}
+    DrawnScene {bindings:move bindings,lit,receivers,volumes,visibility,features}
 }

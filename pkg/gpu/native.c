@@ -44,7 +44,8 @@ static WGPUTextureFormat texture_format(uint32_t code) {
 }
 
 uint64_t sgl_limit(SglHandle device, uint32_t which) {
-    if (which == 3) return wgpuDeviceHasFeature(GPU(Device, device), (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures);
+    if (which == 3) return wgpuDeviceHasFeature(GPU(Device, device), (WGPUFeatureName)WGPUNativeFeature_TextureAdapterSpecificFormatFeatures) ||
+        wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_RG11B10UfloatRenderable);
     if (which == 5) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_Float32Filterable);
     if (which == 9) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_ShaderF16);
     if (which == 10) return wgpuDeviceHasFeature(GPU(Device, device), WGPUFeatureName_TextureCompressionBC);

@@ -77,11 +77,11 @@ static WGPUAdapter request_adapter(WGPUInstance instance, const WGPURequestAdapt
 static WGPUDevice request_device(WGPUInstance instance, WGPUAdapter adapter, bool timestamps) {
     WGPUDevice device = NULL;
     WGPUDeviceDescriptor desc = WGPU_DEVICE_DESCRIPTOR_INIT;
-    const WGPUFeatureName feature = WGPUFeatureName_TimestampQuery;
-    if (timestamps) {
-        desc.requiredFeatureCount = 1;
-        desc.requiredFeatures = &feature;
-    }
+    WGPUFeatureName features[2];
+    if (timestamps) features[desc.requiredFeatureCount++] = WGPUFeatureName_TimestampQuery;
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable))
+        features[desc.requiredFeatureCount++] = WGPUFeatureName_RG11B10UfloatRenderable;
+    if (desc.requiredFeatureCount) desc.requiredFeatures = features;
     desc.uncapturedErrorCallbackInfo.callback = device_error;
     WGPURequestDeviceCallbackInfo rd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     rd.mode = WGPUCallbackMode_AllowProcessEvents;
