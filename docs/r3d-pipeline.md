@@ -301,8 +301,15 @@ world distance through nonuniform scale.
 
 Set `SceneOptions.ray_data` and `PreparedModelOptions.ray_data` to
 `.Disabled` together to omit ray images, ray records and BVHs. Raster
-pulling still uses the shared geometry buffer. Hardware BLAS and TLAS
-support is tracked in [issue #7](https://github.com/stevepryde/sgl-blood/issues/7).
+pulling still uses the shared geometry buffer.
+
+Native wgpu 30 hosts can opt into [hardware ray queries](../pkg/r3d/README.md#hardware-ray-queries).
+Rigid instances share a BLAS per model. Skinned, morphed and displaced
+instances rebuild individual BLASes from their current positions. The
+TLAS uses the stable object index as its custom index. Its mask distinguishes
+static and moving objects and directional shadow casters. The candidate
+query tests masked triangles in the shader. Baseline queries leave masked
+rigid models on the portable walk.
 
 - Set `set_ray_visibility_mask` before preparation. Group zero is always
   visible. Opaque and masked rigid meshes participate when capture is
@@ -417,11 +424,11 @@ to that cache. Record their use before replacing or releasing them.
   outcome. `MotionTiles.encode` writes tile and neighbourhood maxima into
   the open compute pass. Call `ComputeGroups.finish` before reusing the
   encoder.
-- `TracePaths` composes a stage with the portable BVH provider and caches
+- `TracePaths` composes a stage with the portable or hybrid provider and caches
   ordinary and observed entries. For diagnostics, call `RayObservation.begin`
   once per frame, `prepare` before tracing and `reduce` after the trace pass.
   Use `copy_totals` to stage the counters and `RayWork.read` on the bytes
-  mapped by the host. Hardware ray queries remain optional under [issue #7](https://github.com/stevepryde/sgl-blood/issues/7).
+  mapped by the host.
 
 Use `forget_inputs` to drop cached references when retiring view inputs.
 Call each owner's `release` when done. Compile plans own no GPU resources.
@@ -524,7 +531,7 @@ render size and active methods as it records the frame.
    context. Crystal uses that context. Velvet builds its own depth pyramid
    and filtered history. Planar pictures overlay the result in place.
    World reflections need a source-ID attachment and the `ray_lit` group.
-   They classify tiles, trace the portable BVH and denoise the hits before
+   They classify tiles, trace the scene and denoise the hits before
    opaque composition. With `observe`, copy the stage's `observation`
    totals after resolving. The returned view feeds transparent receivers.
 4. Call `settle(submitted)` on the stage, post effects and view history.
@@ -534,7 +541,7 @@ render size and active methods as it records the frame.
 
 Of the 22 upstream reflection WGSL files, `pkg/r3d/shaders/stage_reflections.blood`
 embeds 19 and `pkg/r3d/shaders/lighting.blood` already supplies the three source
-completion modules. Hardware ray queries remain tracked in [issue #7](https://github.com/stevepryde/sgl-blood/issues/7).
+completion modules.
 
 ### Water, ocean, fog and transparency
 

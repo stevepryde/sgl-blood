@@ -79,6 +79,21 @@ Replace the external target too. Use `reset_history()` on a camera cut.
   Call `begin_frame` before recording and `decode` with resolved ticks
   and the device timestamp period before reusing that timing slot.
 
+### Hardware ray queries
+
+Set `Settings.hardware_ray_tracing` to `true` on a native wgpu 30 host.
+World reflections and direct GI visibility use the scene TLAS when available.
+Set `ray_traced_shadows` to `true` to trace the shadow mask as well.
+The renderer builds acceleration structures after deformation. If recording
+these stages yourself, call `PrepareStage.encode_acceleration_structures`
+after `DeformStage.encode` and before the first tracing pass.
+
+`scene.ray_tracing_stats()` reports the last submitted frame. `hardware`
+counts TLAS instances and `portable` counts rigid instances covered by the
+software path. `left_out` counts instances excluded by capacity or allocation
+failure, including rigid instances also counted in `portable`. Deforming
+instances have no portable tree. Discarding a frame preserves the prior counts.
+
 ### Offline capture and pixel readback
 
 Create `CaptureSession.new(gpu,options,output,settings,move input)?` and

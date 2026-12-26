@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv fn ray_device(form: u64, capacity: u64) needs { sgl.gpu_mock.Record } {
+    sgl.gpu_mock.Record.reset(134217728)
+    sgl.gpu_mock.Record.limit(18,1)
+    sgl.gpu_mock.Record.limit(19,1000)
+    sgl.gpu_mock.Record.limit(20,32)
+    sgl.gpu_mock.Record.limit(21,capacity)
+    sgl.gpu_mock.Record.limit(22,1)
+    sgl.gpu_mock.Record.limit(23,form)
+}
+priv fn ray_settings() -> Settings {
+    let settings = Settings.default()
+    settings.preset = .Low
+    settings.antialiasing = .Off
+    settings.hardware_ray_tracing = true
+    settings.ray_traced_shadows = true
+    settings.screen_space_reflections = .Half
+    settings.world_space_reflections = .All
+    settings.dynamic_gi = .Low
+    settings
+}
+priv fn traced_groups(start: u32, tlas: u64) -> u32 needs { sgl.gpu_mock.Record } {
+    // Later kernels in the same compute pass can inherit an unused group 3.
+    let seen = Set.new<u64>()
+    for i in start.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
+        let d = stage_dispatch(i.to_u32())
+        if d.group3 != 0 && sgl.gpu_mock.Record.recorded_binding(d.group3,16) == tlas { let _ = seen.insert(d.group3) }
+    }
+    seen.len().to_u32()
+}
+test "scene acceleration selects hardware visibility in GI shadows and reflections and returns to portable" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [0u64,1,2] {
+            ray_device(mode%2,8)
+            if mode == 0 { sgl.gpu_mock.Record.limit(18,0) }
+            let gpu = UploadContext {device:1,queue:2}
+            let s = Scene.new(gpu,SceneOptions {})?
+            errdefer Scene.release(move s)
+            let r = Renderer.new(gpu)?
+            errdefer Renderer.release(move r)
+            let model = view_model(mut s,false)?
+            let _ = view_place(mut s,model,-2.0)?
+            let _ = view_place(mut s,model,-3.0)?
+            let surface = SurfaceMaterial.default()
+            surface.alpha = .Mask {cutoff:0.5}
+            let mat = s.add_material(AssetMaterial.default(),surface,[])?
+            let masked = s.add_model(prepare_triangle(mat,false)?)?
+            let _ = view_place(mut s,masked,-4.0)?
+            let views = Vec.new<ViewFrame>()
+            errdefer release_views(move views)
+            views.push(test_frame(r,ray_settings(),51)?)
+            r.render(mut s,1,mut views)?
+            let tlas = s.trace_tlas(true)
+            assert r.finish_frame(mut s,mut views)
+            if mode == 0 {
+                assert tlas == 0 && sgl.gpu_mock.Record.accel_builds() == 0
+                assert s.models.geometry.rays.header.static_root != 0
+            } else {
+                assert tlas != 0 && sgl.gpu_mock.Record.accel_builds() == 1
+                assert sgl.gpu_mock.Record.blas_builds() == (if mode == 1 { 2u32 } else { 1u32 })
+                assert sgl.gpu_mock.Record.tlas_instances() == (if mode == 1 { 3u32 } else { 2u32 })
+                assert traced_groups(0,tlas) == 3
+                if mode == 1 {
+                    assert s.ray_tracing_stats() == RayTracingStats {hardware:3}
+                    assert s.models.geometry.rays.header.static_root == 0
+                } else {
+                    assert s.ray_tracing_stats() == RayTracingStats {hardware:2,portable:1}
+                    assert s.models.geometry.rays.header.static_root != 0
+                }
+                let software = ray_settings()
+                software.hardware_ray_tracing = false
+                views.push(test_frame(r,software,52)?)
+                let mixed = sgl.gpu_mock.Record.dispatches()
+                r.render(mut s,2,mut views)?
+                assert s.models.geometry.rays.header.static_root != 0
+                assert traced_groups(mixed,tlas) == 2
+                assert r.finish_frame(mut s,mut views)
+                views[0].settings.hardware_ray_tracing = false
+                let start = sgl.gpu_mock.Record.dispatches()
+                r.render(mut s,3,mut views)?
+                assert traced_groups(start,tlas) == 0
+                assert s.models.geometry.rays.header.static_root != 0
+                assert r.finish_frame(mut s,mut views)
+                assert s.ray_tracing_stats() == RayTracingStats {}
+            }
+            release_views(move views)
+            Renderer.release(move r)
+            Scene.release(move s)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+priv fn record_accel(mut s: Scene) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let attempt = s.begin_frame()
+    s.models.geometry.rays.accel.requested = true
+    s.prepare_frame()?
+    let stage = DeformStage.new()
+    defer stage.release()
+    stage.encode(s,1)?
+    PrepareStage.encode_acceleration_structures(mut s,1)
+    attempt
+}
+test "scene acceleration retries discarded builds and compact copies and rebuilds skin after deformation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let first = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 1
+        assert s.discard_frame(first)
+        assert s.ray_tracing_stats().hardware == 0
+        let retry = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 2 && s.finish_frame(retry)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let skin = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let id = s.add_instance(InstanceState.new(skin),.Moving)?
+        let cancel = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 3
+        let original = s.models.geometry.rays.accel.models[model.index.to_u64()].handle
+        assert s.models.geometry.rays.accel.models[model.index.to_u64()].copy != 0
+        assert s.discard_frame(cancel)
+        assert s.ray_tracing_stats().hardware == 1
+        let again = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 4 && s.finish_frame(again)
+        s.set_instance_deformation(id,[math.Mat4.from_translation(math.Vec3.X)],[])?
+        let posed = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 5
+        assert s.models.geometry.rays.accel.models[model.index.to_u64()].handle != original
+        assert s.finish_frame(posed) && s.ray_tracing_stats().hardware == 2
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene acceleration leaves distant and oversized geometry in the portable BVH" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(0,1)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-20.0)?
+        let near = view_place(mut s,model,-2.0)?
+        let first = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.tlas_instances() == 1
+        assert s.models.geometry.rays.accel.builds.meta[0] == near.index
+        assert s.models.geometry.rays.accel.builds.meta[1] == 5
+        assert s.models.geometry.rays.accel.builds.transforms.view_of() == [1.0f32,0.0,0.0,-0.5,0.0,1.0,0.0,-0.5,0.0,0.0,1.0,-2.0]
+        assert s.models.geometry.rays.header.static_root != 0
+        assert s.finish_frame(first)
+        assert s.ray_tracing_stats() == RayTracingStats {hardware:1,portable:1,left_out:1}
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        s.set_model(model,regression_triangle(mat,2.0,false)?)?
+        sgl.gpu_mock.Record.limit(19,2)
+        let next = record_accel(mut s)?
+        assert s.trace_tlas(true) == 0 && s.models.geometry.rays.header.static_root != 0
+        assert s.finish_frame(next)
+        assert s.ray_tracing_stats() == RayTracingStats {portable:2,left_out:2}
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene acceleration retries a failed BLAS and uses the selected displaced vertices" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let prepared = prepare_triangle(mat,false)?
+        let model = s.add_model(PreparedModel.with_ray_displacement(move prepared)?)?
+        let id = s.add_instance(InstanceState.new(model),.Static)?
+        s.set_instance_ray_positions(id,.Some([[0.0,0.0,1.5],[1.0,0.0,1.5],[0.0,1.0,1.5]]))?
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        let failed = record_accel(mut s)?
+        assert s.trace_tlas(true) == 0 && s.models.geometry.rays.header.static_root != 0
+        assert s.finish_frame(failed) && s.ray_tracing_stats().left_out == 1
+        let next = record_accel(mut s)?
+        assert sgl.gpu_mock.Record.blas_builds() == 1 && s.trace_tlas(true) != 0
+        let words = s.models.geometry.rays.accel.builds.words
+        assert words[0] == s.models.geometry.source.mirror.buffer
+        let offset = words[1]*words[2]
+        assert std.bytes.load_u32_le(s.models.geometry.source.mirror.bytes,offset+8) == 1.5f32.to_bits()
+        assert s.finish_frame(next) && s.ray_tracing_stats().hardware == 1
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

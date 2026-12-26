@@ -1,41 +1,51 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
-// Each tracing stage supplies its entry points and group 3. The portable
-// provider reads the scene's packed images, so group 2 is empty. Hardware
-// queries and binding arrays are outside the portable driver contract.
+// A stage can serve portable and hardware views in the same submission.
+// Group 3 and the pipeline specialize together, independent of TLAS identity.
 pub struct TracePaths {
-    priv device: u64, priv module: u64, priv layouts: [u64;2], priv empty: u64, priv maps: u64,
+    priv device: u64, priv module: u64 = 0, priv hardware: u64 = 0, priv root: ShaderModule, priv stage: str = "",
+    priv layouts: [u64;2], priv empty: u64, priv maps: u64,
     priv bindings: Vec<u32>, priv paths: Vec<TracePath> = []
 }
 struct TracePath {
-    entry: str, constants: str, observed: bool, pipeline: u64, layout: u64,
+    entry: str, constants: str, observed: bool, hardware: bool, pipeline: u64, layout: u64,
     sets: Vec<CachedGroup> = []
 }
-fn portable_trace_program(stage: str) -> str {
-    let code = compose_trace([ray_trace_root(.None),.SceneRayCosts],false)
-    code.push(stage)
-    move code
-}
 pub fn TracePaths.new(device: u64, layouts: BindLayouts, stage: str, bindings: [u32]) -> TracePaths needs { sgl.gpu.Driver } fails { SceneError } {
-    TracePaths.composed(device,layouts,portable_trace_program(stage),bindings)?
+    let t = TracePaths.stage(device,layouts.lit,layouts.scene,.SceneRayCosts,bindings)?
+    t.stage = stage.clone()
+    move t
 }
-fn TracePaths.composed(device: u64, layouts: BindLayouts, source: str, bindings: [u32]) -> TracePaths needs { sgl.gpu.Driver } fails { SceneError } {
+fn TracePaths.stage(device: u64, lit: u64, scene: u64, root: ShaderModule, bindings: [u32]) -> TracePaths needs { sgl.gpu.Driver } fails { SceneError } {
     let owned = Handles {}
     errdefer owned.release()
-    let module = owned.keep(sgl.gpu.SHADER,sgl.gpu.Driver.shader(device,source))?
     let empty = owned.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(device,[]))?
     let maps = owned.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(device,empty,[]))?
-    sgl.gpu.Driver.retain(sgl.gpu.LAYOUT,layouts.lit)
-    sgl.gpu.Driver.retain(sgl.gpu.LAYOUT,layouts.scene)
-    TracePaths {device,module,layouts:[layouts.lit,layouts.scene],empty,maps,bindings:bindings.to_vec()}
+    sgl.gpu.Driver.retain(sgl.gpu.LAYOUT,lit)
+    sgl.gpu.Driver.retain(sgl.gpu.LAYOUT,scene)
+    TracePaths {device,root,layouts:[lit,scene],empty,maps,bindings:bindings.to_vec()}
 }
-fn TracePaths.path(mut t: TracePaths, entry: str, constants: str, observed: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+fn TracePaths.shader(mut t: TracePaths, hardware: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let cached = if hardware { t.hardware } else { t.module }
+    if cached != 0 { return cached }
+    let trace = ray_trace_root(if hardware { .Some(ray_query_form(t.device)) } else { .None })
+    let root = t.root
+    let code = if root == .VoxelDirect { gi_trace_program(trace) } else { compose_trace([trace,root],false) }
+    code.push(t.stage)
+    let module = sgl.gpu.Driver.shader(t.device,code)
+    if module == 0 { fail .GpuAllocation }
+    if hardware { t.hardware = module } else { t.module = module }
+    module
+}
+priv fn TracePaths.path(mut t: TracePaths, entry: str, constants: str, observed: bool, hardware: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     for i in 0..t.paths.len() {
         let p = t.paths[i]
-        if p.entry == entry && p.constants == constants && p.observed == observed { return i }
+        if p.entry == entry && p.constants == constants && p.observed == observed && p.hardware == hardware { return i }
     }
     let words = t.bindings.clone()
+    let module = t.shader(hardware)?
+    if hardware { bind_entry(mut words,HARDWARE_SCENE_TLAS,4,30) }
     let overrides = constants.clone()
     if observed {
         words.push(17)
@@ -48,17 +58,17 @@ fn TracePaths.path(mut t: TracePaths, entry: str, constants: str, observed: bool
     let layout = sgl.gpu.Driver.layout_ex(t.device,words)
     if layout == 0 { fail .GpuAllocation }
     errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
-    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(t.device,t.module,[t.layouts[0],t.layouts[1],t.empty,layout],entry,overrides)
+    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(t.device,module,[t.layouts[0],t.layouts[1],t.empty,layout],entry,overrides)
     if pipeline == 0 { fail .GpuAllocation }
-    t.paths.push(TracePath {entry:entry.clone(),constants:constants.clone(),observed,pipeline,layout})
+    t.paths.push(TracePath {entry:entry.clone(),constants:constants.clone(),observed,hardware,pipeline,layout})
     t.paths.len()-1
 }
 pub fn TracePaths.pipeline(mut t: TracePaths, entry: str, constants: str, observed: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = t.path(entry,constants,observed)?
+    let i = t.path(entry,constants,observed,false)?
     t.paths[i].pipeline
 }
 pub struct TraceDispatch {
-    entry: str, constants: str = "", set: u32 = 0, lit: u64, scene: u64, costs: u64 = 0,
+    entry: str, constants: str = "", set: u32 = 0, lit: u64, scene: u64, costs: u64 = 0, tlas: u64 = 0,
     resources: Vec<u64>, grid: [u32;2]
 }
 pub fn TracePaths.dispatch(mut t: TracePaths, pass: u64, d: TraceDispatch) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -66,7 +76,7 @@ pub fn TracePaths.dispatch(mut t: TracePaths, pass: u64, d: TraceDispatch) needs
     sgl.gpu.Driver.dispatch(pass,d.grid[0],d.grid[1],1)
 }
 fn TracePaths.bind(mut t: TracePaths, pass: u64, d: TraceDispatch, keep_two: bool) needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = t.path(d.entry,d.constants,d.costs != 0)?
+    let i = t.path(d.entry,d.constants,d.costs != 0,d.tlas != 0)?
     if keep_two {
         t.keep_recent(i)?
         i = t.paths.len()-1
@@ -75,6 +85,7 @@ fn TracePaths.bind(mut t: TracePaths, pass: u64, d: TraceDispatch, keep_two: boo
     while t.paths[i].sets.len() <= n { t.paths[i].sets.push(CachedGroup {}) }
     let layout = t.paths[i].layout
     let words = d.resources.clone()
+    if d.tlas != 0 { group_entry(mut words,HARDWARE_SCENE_TLAS,4,d.tlas) }
     if d.costs != 0 { group_entry(mut words,17,3,d.costs) }
     let group = t.paths[i].sets[n].get(t.device,layout,words)?
     sgl.gpu.Driver.set_compute_pipeline(pass,t.paths[i].pipeline)
@@ -106,5 +117,6 @@ pub fn TracePaths.release(move t: TracePaths) needs { sgl.gpu.Driver } {
     sgl.gpu.Driver.release(sgl.gpu.GROUP,t.maps)
     sgl.gpu.Driver.release(sgl.gpu.LAYOUT,t.empty)
     for l in t.layouts { sgl.gpu.Driver.release(sgl.gpu.LAYOUT,l) }
-    sgl.gpu.Driver.release(sgl.gpu.SHADER,t.module)
+    if t.module != 0 { sgl.gpu.Driver.release(sgl.gpu.SHADER,t.module) }
+    if t.hardware != 0 { sgl.gpu.Driver.release(sgl.gpu.SHADER,t.hardware) }
 }
