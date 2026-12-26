@@ -123,3 +123,24 @@ float3 pmrem_sample(Texture2DArray<float4> map,SamplerState filtering,float3 dir
  }
  return lerp(low,pmrem_bilinear(map,filtering,direction,whole+1.),fraction);
 }
+
+float3 probe_parallax_direction(float3 world,float3 direction,BakedProbe probe) {
+ let p=(mul(float4(world,1.),probe.world_to_local)).xyz;
+ let d=(mul(float4(direction,0.),probe.world_to_local)).xyz;
+ let safe=select(d>=float3(0.), float3(1.), float3(-1.))*max(abs(d),float3(0.000001));
+ // Outside the proxy, project to its closest boundary, so receivers just
+ // past it keep a continuous lookup instead of a seam.
+ let projected=clamp(p,probe.proxy_min.xyz,probe.proxy_max.xyz);
+ let t0=(probe.proxy_min.xyz-projected)/safe;
+ let t1=(probe.proxy_max.xyz-projected)/safe;
+ let far_axis=max(t0,t1);
+ let t_far=max(0.,min(far_axis.x,min(far_axis.y,far_axis.z)));
+ // The hit and the centre both lie in the proxy, which upload keeps within
+ // f32::MAX/4 of the frame's origin, so each halved keeps their difference
+ // within 2^126, where WGSL's division is accurate; divided by its major
+ // axis it rotates back to world without overflow.
+ let toward=(projected+d*t_far)*.5-probe.center.xyz*.5;
+ let major=max(abs(toward.x),max(abs(toward.y),abs(toward.z)));
+ let rotation=float3x3(probe.world_to_local[0].xyz,probe.world_to_local[1].xyz,probe.world_to_local[2].xyz);
+ return mul(toward/max(major,0.000001),transpose(rotation));
+}

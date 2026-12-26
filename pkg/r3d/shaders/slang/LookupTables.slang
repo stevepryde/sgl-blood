@@ -19,3 +19,13 @@ static const int LOOKUP_LTC_WEIGHTS_LAYER=1;
 // sheen perceptual roughness, filtered as lookup_dfg filters the DFG table:
 // Filament ef1a133's prefilteredDFG(...).z (shaders/src/
 // surface_shading_lit.fs 275).
+
+static const int LOOKUP_DFG_LAYER=2;
+
+// Texels on each side of a layer.
+static const float LOOKUP_LAYER_SIZE=64.;
+
+float2 lookup_dfg(Texture2DArray<float4> tables,SamplerState filtering,float nv,float rough) {
+ let uv=clamp(float2(nv,rough),float2(.5/LOOKUP_LAYER_SIZE),float2(1.-.5/LOOKUP_LAYER_SIZE));
+ return tables.SampleLevel(filtering, float3(uv, LOOKUP_DFG_LAYER), 0.).xy;
+}

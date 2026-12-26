@@ -168,3 +168,11 @@ static const uint OBJECT_CAPTURE_VISIBLE=4u;
 static const uint OBJECT_DEFORMING=8u;
 
 static const uint DIRECTIONAL_LIGHT_SHADOW=1u;
+
+// The viewer-distance-attenuated ambient floor for sky-occluded interiors is
+// active (FrameInput::ambient_floor).
+static const uint FRAME_AMBIENT_FLOOR=2048u;
+
+// The frame supplies a non-black specular environment map with positive
+// reflection intensity, so receivers need directional sky visibility.
+static const uint FRAME_SKY_ENVIRONMENT=8192u;

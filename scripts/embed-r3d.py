@@ -146,13 +146,65 @@ for wet in ("", "Wet"):
                 for mask in ("", "_masked"):
                     sprites[f"sprite_ordered_{velocity}vs sprite_{soft}{blend}{mask}_fs"] = frame + batch + "/b0v" + ("/t0f" if soft else "")
 
-wave5b = passes.keys() - wave5a
 specializations = {"AoTemporalHalf": ("AoTemporal", "HALF_PRECISION"),
                    "AmbientOcclusionR16": ("AmbientOcclusion", "DEPTH_R16")}
 specializations.update({root + "Wet": (root, "SGL_WET") for root in ("Mist", "Glow", "ParticleDraw", "SpriteDraw")})
 
+# Reflection render layouts expose every resource to the fragment stage only.
+def fragment(slots):
+    return "/".join(" ".join(slot + "f" for slot in group.split()) for group in slots.split("/"))
+
+
+planar = "b0 t1 t2 t3 t4 t5 t6 s7"
+receiver = planar + " t8 t9"
+world = "///t0 t1 t2 t3 b4"
+completion = "t0 t3 t4 t5 b6 t7 t8 s10 b12 t13 t17 t18 b19 b21 t22 t24 t25 s26"
+compose_screen = fragment("t3 t4 t5 b6 t7 s10 b12 t13 t20 t23 t27 t28")
+wave5c = {
+    "LocalShadowCopy": {"fullscreen_vs copy_fs": "t0f"},
+    "ShadowClear": {"clear_vs": ""},
+    "TracedInputs": {"pack_traced_inputs": "t0 t1 t2 t3 t4 t5 t6 t7"},
+    "TracedShadowsUpsample": {"traced_shadow_upsample": "b0 t1 t2 b3 t4 b5 t6"},
+    "PlanarReflections": {"fullscreen_vs planar_fs": fragment(planar)},
+    "PlanarReceiver": {"fullscreen_vs " + entry: fragment(layout) for entry, layout in [
+        ("receiver_mask_clear_fs", "t2 t8"), ("receiver_planar_fs", receiver),
+        ("receiver_screen_fs", receiver), ("receiver_fade_fs", "b0 t1 t2 t8 t9"), ("receiver_over_fs", "t10")]},
+    "VelvetInputs": {"inputs_half": "t0 t1 t2 t3 b4 t5 t7 t8 t9", "inputs_full": "t0 t1 t2 t3 b4 t5 t6 t7 t8 t9"},
+    "VelvetDownsample": {"main": "t0 t1 t2 t3 t4 t5 t6"},
+    "VelvetHiz": {"main": "t0 t1"},
+    "VelvetTrace": {"main": "t0 t1 t2 t3 t4 b5 b6 s7 t8 t9"},
+    "VelvetTemporal": {"main": "t0 t1 t2 t3 t4 t5 t6 s7 b8 t9 t10"},
+    "VelvetFilter": {"main": "t0 t1 b2 s3"},
+    "VelvetResolve": {"resolve_half": "t0 t1 t2 t3 t4 t5 t6 s7", "resolve_full": "t4 t5 t6 s7"},
+    "WorldClassify": {"world_classify": "t10 t11 t12 t13 b14 b17///t0 t2 t3 b4 t5 t7",
+                      "world_prepare_tiles": "b14 b16 b17///b4", "world_prepare_rays": "b14 b17///b4"},
+    "WorldDenoise": {"world_resolve": "t10 t11 t12 t20 t21 t22 b60" + world,
+                     "world_temporal": "s8 t30 t31 t32 t33 t34 t35 t36 t40 t41 t42 b60" + world + " t7",
+                     "world_upsample": "s8 t50 t51 t52 b60" + world + " t7"},
+    "Completion": {"fullscreen_vs main": fragment(completion), "fullscreen_vs compose_screen_space": compose_screen},
+    "CompletionDeferredGi": {"fullscreen_vs resolve_gi": fragment("t0 t3 t4 t5 b6 t13 t17/b0 t1 s2"),
+                             "fullscreen_vs main": fragment(completion + "/b0 t1 s2 t3 t4 t5 t6")},
+}
+wave5c["VelvetResolveHalf"] = wave5c["VelvetResolve"]
+specializations.update({"VelvetResolveHalf": ("VelvetResolve", "HALF_PRECISION"),
+                        "Completion": ("DeferredGiNone", None),
+                        "CompletionDeferredGi": ("DeferredGi", "DEFERRED_GI")})
+for reach in ("Short", "Medium", "Long"):
+    wave5c["ContactShadows" + reach] = {"contact_shadows": "t0 t1 b2"}
+    specializations["ContactShadows" + reach] = ("ContactShadows", "CONTACT_" + reach.upper())
+for lanes in ("One", "Four"):
+    for name, entry, slots in [
+        ("TracedDenoiseTileclassification", "traced_denoise_tile_classification",
+         "t0 t1 t2 t3 t4 t5 t6 b7 b8 t9 t10 t11 t12 b13 s14 t15 b16 b17 b18"),
+        ("TracedDenoiseFilter", "traced_denoise_filter", "t1 t2 t3 b4 t5 b6 t7 b8 b9"),
+    ]:
+        wave5c[name + lanes] = {entry: slots}
+        specializations[name + lanes] = (name, "SINGLE_LANE" if lanes == "One" else None)
+passes.update(wave5c)
+
 # In the order used by the target switches in the Slang count helpers.
 lengths = {
+    "world_prepare_rays": "0:17",
     "deform": "0:1 0:0", "cull": "0:4 0:2 0:3", "emit": "0:1", "emit_field": "0:1",
     "inject": "0:11 0:16 1:9", "inject_fields": "0:11 0:16",
     "water_fs": "0:14", "water_temporal_fs": "0:14",
@@ -186,7 +238,7 @@ def compact(msl, wgsl, layout, entries):
     refs = lengths.get(entries[-1])
     if refs:
         resources["sgl_sizes"] = "b", counts["b"]
-    if not resources and entries != ["departed_vs", "departed_fs"]:
+    if not resources and entries not in (["departed_vs", "departed_fs"], ["clear_vs"]):
         raise ValueError("no WGSL resources found")
     total_attrs = len(re.findall(r"\[\[(?:texture|buffer|sampler)\(\d+\)\]\]", msl))
     matched_attrs = 0
@@ -221,7 +273,8 @@ def compact(msl, wgsl, layout, entries):
         return f"[[{stage_kind}]]{rewritten}{{"
 
     result = re.sub(r"\[\[(kernel|vertex|fragment)\]\]([^{]+)\{", rewrite_stage, msl)
-    expected_stages = ["kernel"] if len(entries) == 1 else ["vertex", "fragment"]
+    expected_stages = ["vertex"] if entries == ["clear_vs"] else (
+        ["kernel"] if len(entries) == 1 else ["vertex", "fragment"])
     if sorted(stages) != sorted(expected_stages):
         raise ValueError(f"expected Metal stages {expected_stages}, got {stages}")
     if matched_attrs != total_attrs:
@@ -318,6 +371,27 @@ def compile_pass(root, pair, layout, overrides):
     subprocess.run([*args, "-target", "wgsl", "-o", w], check=True)
     subprocess.run([*args, "-target", "metal", "-capability", "metallib_3_1", "-o", m], check=True)
     wgsl, msl = small_uniforms(w.read_text()), m.read_text()
+    # Restore the WGSL uniformity proof for branches around later barriers.
+    # Slang expresses a workgroupUniformLoad as barrier / load / barrier.
+    uniform_loads = {
+        "traced_denoise_tile_classification": (
+            "g_FFX_DNSR_Shadows_false_count", "g_FFX_DNSR_Shadows_region_flags"),
+        "traced_denoise_filter": ("denoise_tile_meta_data",),
+        "resolve_half": ("tile_active_uniform",),
+        "world_classify": ("tile_base",),
+        "world_prepare_tiles": ("tiles_base",),
+    }
+    for name in uniform_loads.get(pair, ()):
+        load = rf"atomicLoad\(&\({name}\)\)" if name.endswith("_false_count") else name
+        wgsl = replace(wgsl, rf"workgroupBarrier\(\);\s+(var \w+ : (?:u32|vec4<u32>) = ){load};\s+workgroupBarrier\(\);",
+                       rf"\1workgroupUniformLoad(&{name});")
+    if module == "ContactShadows":
+        # Slang has no system semantic for the grid's workgroup count.
+        # Only this parameter uses the dispatch ID as a stand-in.
+        wgsl = replace(wgsl, r"@builtin\(global_invocation_id\) (num_workgroups_\d+)",
+                       r"@builtin(num_workgroups) \1")
+        msl = replace(msl, r"(uint3 num_workgroups_\d+) \[\[thread_position_in_grid\]\]",
+                      r"\1 [[threadgroups_per_grid]]")
     if module == "SpriteDraw":
         # Slang drops precise on SV_Position. Mark just the vertex output,
         # leaving the fragment's position input alone.
@@ -329,7 +403,7 @@ def compile_pass(root, pair, layout, overrides):
         wgsl = replace(wgsl, "texture_storage_2d<r32float, write>", "texture_storage_2d<r16float, write>",
                        4 if pair == "prefilter_depths" else 1)
     msl, size_slot = compact(msl, wgsl, layout, entries)
-    if root in wave5b:
+    if root not in wave5a:
         # Slang emits natural Metal layouts, with 16-byte float3 uniforms
         # and scalar-aligned packed storage. WGSL vec3 has size 12, align 16.
         msl = metal_layout(msl)
@@ -339,16 +413,17 @@ def compile_pass(root, pair, layout, overrides):
         wgsl = wgsl.replace("rg32float, read_write", "rg32float, read")
         msl = msl.replace("texture2d<float, access::read_write> water_span", "texture2d<float, access::read> water_span")
     header = "//sgl:msl\n"
-    if len(entries) == 1:
+    if len(entries) == 1 and pair != "clear_vs":
         size = re.search(r"@workgroup_size\((\d+), (\d+), (\d+)\)", wgsl).groups()
         header += f"//sgl:workgroup {pair} {' '.join(size)}\n"
-    elif root not in wave5b:
+    elif root in wave5a:
         msl = vertex_visibility(msl)
     if entries[-1] in lengths:
         header += f"//sgl:sizes {entries[-1]} {size_slot} {lengths[entries[-1]]}\n"
-    if pair == "main":
+    if entries[-1] == "main":
         # Metal reserves main. Export the caller's name via the host ABI.
-        msl = replace(msl, r"\[\[kernel\]\] void main_0\(", '[[kernel, host_name("main")]] void main_0(')
+        stage = "kernel" if len(entries) == 1 else "fragment"
+        msl = replace(msl, rf"\[\[{stage}\]\] (\w+) main_0\(", rf'[[{stage}, host_name("main")]] \1 main_0(')
 
     # WebGPU addresses @id constants by number. Remove the id so that
     # the original string keys work. Keep keys even when DCE eliminated

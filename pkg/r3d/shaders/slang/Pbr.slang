@@ -174,3 +174,21 @@ float3 pbr_hemisphere(float3 n,float3 upper,float3 ground,float intensity) {
 float transmission_eta(float ior) {
  return select(ior==0., 0., 1./max(ior,1.));
 }
+
+static const float PBR_MIN_PERCEPTUAL_ROUGHNESS=.045;
+
+float3 pbr_view(float3 world,float3 eye,float3 backward,bool perspective) {
+ if (perspective) {
+  return normalize(eye-world);
+ }
+ return normalize(backward);
+}
+
+float pbr_coat_fresnel(float3 coat_normal,float3 view,float coat) {
+ let coat_view_cosine=clamp(dot(coat_normal,view),0.,1.);
+ return coat*pbr_fresnel_schlick(coat_view_cosine,float3(.04),1.).x;
+}
+
+float3 pbr_split_sum(float3 f0,float f90,float2 dfg) {
+ return f0*dfg.x+float3(f90*dfg.y);
+}

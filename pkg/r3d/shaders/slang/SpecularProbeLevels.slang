@@ -10,3 +10,7 @@ static const uint SPECULAR_PROBE_LEVELS=7u;
 float specular_probe_roughness(uint level) {
  return float(level)/float(SPECULAR_PROBE_LEVELS-1u);
 }
+
+float specular_probe_lod(float roughness) {
+ return roughness*float(SPECULAR_PROBE_LEVELS-1u);
+}

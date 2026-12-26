@@ -12,3 +12,11 @@ struct VoxelGiUniform {
  uint count; uint cones; uint steps; uint pad;
  VoxelCascadeUniform cascades[VOXEL_CASCADES];
 };
+
+static const uint VOXEL_BRICK = 8u;
+
+static const uint VOXEL_FACES = 6u;
+
+float4 voxel_over(float4 front,float4 back) {
+ return front+(1.-front.a)*back;
+}
