@@ -69,6 +69,21 @@ uint64_t sgl_limit(SglHandle device, uint32_t which) {
     }
 }
 
+// Legacy wgpu-native cannot interleave a MetalFX pass. Limit 27 stays zero.
+uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                            uint32_t color_fmt, uint32_t depth_fmt, uint32_t motion_fmt, uint32_t out_fmt) {
+    (void)device; (void)in_w; (void)in_h; (void)out_w; (void)out_h;
+    (void)color_fmt; (void)depth_fmt; (void)motion_fmt; (void)out_fmt;
+    return 0;
+}
+
+uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color, uint64_t depth, uint64_t motion,
+                            uint64_t out, float jitter_x, float jitter_y, float scale_x, float scale_y, uint32_t reset) {
+    (void)encoder; (void)scaler; (void)color; (void)depth; (void)motion; (void)out;
+    (void)jitter_x; (void)jitter_y; (void)scale_x; (void)scale_y; (void)reset;
+    return 0;
+}
+
 SglHandle sgl_buffer(SglHandle device, uint64_t size, uint32_t usage) {
     WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
     d.size = size;

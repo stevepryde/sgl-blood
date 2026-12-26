@@ -4,30 +4,40 @@ namespace sgl.r3d
 linear struct TemporalState {
     mode: Antialiasing = .Off, render: [u32;2] = [0;2], scene: [u32;2] = [0;2],
     backdrop: Option<TemporalBackdrop> = .None, pending: Option<TemporalBackdrop> = .None,
-    taa: Option<PostFx> = .None, fsr: Option<FsrState> = .None
+    taa: Option<PostFx> = .None, fsr: Option<FsrState> = .None, metalfx: Option<MetalFxState> = .None
 }
 fn TemporalState.release(move s: TemporalState) needs { sgl.gpu.Driver } {
-    let TemporalState {taa,fsr,..} = move s
+    let TemporalState {taa,fsr,metalfx,..} = move s
     if taa.take() is .Some(fx) { PostFx.release(move fx) }
+    if move metalfx is .Some(m) { MetalFxState.release(move m) }
     if move fsr is .Some(u) { FsrState.release(move u) }
 }
 pub linear struct AntialiasingStage {
-    priv active: TemporalState, priv previous: Option<TemporalState> = .None, priv prepared: bool = false, priv failed_fsr: bool = false
+    priv active: TemporalState, priv previous: Option<TemporalState> = .None, priv prepared: bool = false,
+    priv failed_fsr: bool = false, priv failed_metalfx: bool = false
 }
 pub fn AntialiasingStage.new() -> AntialiasingStage { AntialiasingStage {active:TemporalState {}} }
+pub fn AntialiasingStage.metalfx_available(s: AntialiasingStage) -> bool { !s.failed_metalfx }
 pub fn AntialiasingStage.fsr_available(s: AntialiasingStage) -> bool { !s.failed_fsr }
 pub fn AntialiasingStage.render_size(s: AntialiasingStage) -> [u32;2] { s.active.render }
 pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, requested: ViewSizes, selection: Antialiasing,
     history: HistoryFrame) -> Jitter needs { sgl.gpu.Driver } fails { SceneError } {
     let sizes = requested
     let mode = selection
+    if mode == .MetalFx && (s.failed_metalfx || sgl.gpu.Driver.limit(gpu.device,27) == 0) {
+        mode = .Fsr3
+        if !fsr_supported(gpu.device) { mode = .Taa; sizes.render = sizes.scene }
+    }
     if mode == .Fsr3 && s.failed_fsr { mode = .Taa; sizes.render = sizes.scene }
     if s.prepared || mode == .Preset { fail .InvalidFrame }
+    if mode == .MetalFx && (sizes.render[0] > sizes.scene[0] || sizes.render[1] > sizes.scene[1]) { fail .InvalidFrame }
     frame_extent(gpu.device,sizes.render)?
     frame_extent(gpu.device,sizes.scene)?
     let valid = history.valid && history.origin_delta == [0.0;3]
     if mode != s.active.mode || s.active.render != sizes.render || s.active.scene != sizes.scene || (mode == .Fsr3 && !valid) {
-        let next = if mode == .Fsr3 {
+        let next = if mode == .MetalFx {
+            TemporalState {mode,render:sizes.render,scene:sizes.scene,metalfx:.Some(MetalFxState {gpu})}
+        } else if mode == .Fsr3 {
             match try FsrState.new(gpu,sizes) {
                 .Ok(u) => TemporalState {mode,render:sizes.render,scene:sizes.scene,fsr:.Some(move u)}
                 .Err(_) => {
@@ -49,14 +59,41 @@ pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, r
         s.active.taa = .Some(move fx)
     }
     if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
-        jitter = u.prepare(sizes)
+        jitter = u.jitter.prepare(sizes)
         s.active.put(move u)
+    }
+    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) {
+        jitter = m.jitter.prepare(sizes)
+        s.active.put_metalfx(move m)
     }
     jitter
 }
 pub fn AntialiasingStage.encode(mut s: AntialiasingStage, encoder: u64, t: ViewTargets, history: HistoryFrame,
     receivers: bool, options: TemporalFrame, ms: f32, exposure: u64) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
     if !s.prepared || s.active.render != t.sizes.render || s.active.scene != t.sizes.scene { fail .InvalidFrame }
+    if encoder == 0 && s.active.mode == .MetalFx { fail .InvalidFrame }
+    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) {
+        if (try m.encode(encoder,t,history,receivers)) is .Ok(out) {
+            s.active.put_metalfx(move m)
+            return out
+        }
+        let gpu = m.gpu
+        let jitter = m.jitter
+        MetalFxState.release(move m)
+        s.failed_metalfx = true
+        s.active.mode = .Off
+        // Geometry already used this sample. FSR can resolve the same frame
+        // with the same offset. Scene-sized TAA needs a fresh raster next frame.
+        if s.failed_fsr { return t.composite }
+        match try FsrState.new(gpu,t.sizes) {
+            .Ok(u) => {
+                u.jitter = jitter
+                s.active.put(move u)
+                s.active.mode = .Fsr3
+            }
+            .Err(_) => { s.failed_fsr = true; return t.composite }
+        }
+    }
     if s.active.taa.take() is .Some(fx) {
         defer s.active.taa = .Some(move fx)
         fx.begin(encoder,t,history,receivers,.None)?
@@ -83,6 +120,7 @@ pub fn AntialiasingStage.settle(mut s: AntialiasingStage, submitted: bool) needs
         s.active.taa = .Some(move fx)
     }
     if std.mem.replace(mut s.active.fsr,.None) is .Some(u) { u.settle(submitted); s.active.put(move u) }
+    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) { m.settle(submitted); s.active.put_metalfx(move m) }
     if std.mem.replace(mut s.previous,.None) is .Some(old) {
         if submitted { TemporalState.release(move old) }
         else { TemporalState.release(std.mem.replace(mut s.active,move old)) }
@@ -94,12 +132,15 @@ pub fn AntialiasingStage.release(move s: AntialiasingStage) needs { sgl.gpu.Driv
     TemporalState.release(move active)
     if move previous is .Some(old) { TemporalState.release(move old) }
 }
+fn TemporalState.put_metalfx(mut state: TemporalState, move m: MetalFxState) needs { sgl.gpu.Driver } {
+    if std.mem.replace(mut state.metalfx,.Some(move m)) is .Some(old) { MetalFxState.release(move old) }
+}
 fn TemporalState.put(mut state: TemporalState, move u: FsrState) needs { sgl.gpu.Driver } {
     if std.mem.replace(mut state.fsr,.Some(move u)) is .Some(old) { FsrState.release(move old) }
 }
 
 pub fn EffectiveConfig.temporal_mode(e: EffectiveConfig) -> Antialiasing {
-    if e.taa { .Taa } else if e.fsr { .Fsr3 } else if e.antialiasing == .Smaa && e.smaa { .Smaa } else { .Off }
+    if e.taa { .Taa } else if e.metalfx { .MetalFx } else if e.fsr { .Fsr3 } else if e.antialiasing == .Smaa && e.smaa { .Smaa } else { .Off }
 }
 
 // Panorama yaw already reaches TAA via motion. Shadow and fog changes

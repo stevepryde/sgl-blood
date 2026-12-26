@@ -7,7 +7,8 @@ use crate::handles::SglHandle;
 #[cfg(target_os = "macos")]
 mod imp {
     use crate::handles::{
-        DeviceHandle, SglHandle, arc_borrow, arc_into_handle, box_borrow_mut, texture_format,
+        DeviceHandle, EncoderHandle, SglHandle, arc_borrow, arc_into_handle, box_borrow_mut,
+        texture_format,
     };
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
@@ -17,6 +18,7 @@ mod imp {
     };
 
     pub struct MetalFxScaler {
+        device: wgpu::Device,
         scaler: Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
     }
 
@@ -104,7 +106,10 @@ mod imp {
                 })
         };
         match scaler {
-            Some(s) => arc_into_handle(MetalFxScaler { scaler: s }),
+            Some(s) => arc_into_handle(MetalFxScaler {
+                device: dev.device.clone(),
+                scaler: s,
+            }),
             None => 0,
         }
     }
@@ -123,7 +128,7 @@ mod imp {
         motion_scale_y: f32,
         reset: u32,
     ) -> u32 {
-        let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+        let Some(enc) = (unsafe { box_borrow_mut::<EncoderHandle>(encoder) }) else {
             return 0;
         };
         let Some(mfx) = (unsafe { arc_borrow::<MetalFxScaler>(scaler_h) }) else {
@@ -165,7 +170,8 @@ mod imp {
             mfx.scaler.setDepthReversed(true);
             mfx.scaler.setReset(reset != 0);
 
-            let ok = enc.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal_enc| {
+            let mut raw = mfx.device.create_command_encoder(&Default::default());
+            let ok = raw.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal_enc| {
                 let Some(hal_enc) = hal_enc else {
                     return false;
                 };
@@ -175,7 +181,14 @@ mod imp {
                 mfx.scaler.encodeToCommandBuffer(cmd_buf);
                 true
             });
-            if ok { 1 } else { 0 }
+            if !ok {
+                return 0;
+            }
+            let next = mfx.device.create_command_encoder(&Default::default());
+            let before = std::mem::replace(&mut enc.current, next);
+            enc.prior.push(before.finish());
+            enc.prior.push(raw.finish());
+            1
         }
     }
 

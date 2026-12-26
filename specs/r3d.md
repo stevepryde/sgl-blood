@@ -17,9 +17,12 @@ The perspective helper puts the near plane at 1 and infinity at 0.
   temporal history. A Blood `ViewFrame` owns the view and borrows the
   external output through handles. Keep these owners alive across frames.
 - Check positive dimensions against the device limits. A view has output,
-  scene and render sizes. FSR can reduce the render size below the scene
-  size. Unsupported FSR falls back to TAA where the lens permits it.
-  A dispatch failure uses the current composite and disables further FSR
+  scene and render sizes. FSR and opt-in MetalFX use `fsr_quality` to set
+  the render size below or equal to the scene size. MetalFX requires a
+  compatible macOS Metal device and falls back to FSR on unsupported devices
+  or scaler failure. Unsupported FSR falls back to TAA where the lens permits it.
+  A lens without temporal support uses SMAA for a MetalFX request.
+  An FSR dispatch failure uses the current composite and disables further FSR
   attempts on that view. Resize outside an open attempt.
 - Register game WGSL through the scene. Declare ordered input kinds and
   pass parameter bytes matching the validated layout. The driver validates

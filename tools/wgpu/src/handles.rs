@@ -19,6 +19,22 @@ pub struct DeviceHandle {
     pub metalfx_supported: bool,
 }
 
+/// wgpu 30 forbids mixing raw HAL and regular commands in one encoder.
+/// Keep every segment together until the host submits or drops the frame.
+pub struct EncoderHandle {
+    pub current: wgpu::CommandEncoder,
+    pub prior: Vec<wgpu::CommandBuffer>,
+}
+
+impl EncoderHandle {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            current: device.create_command_encoder(&Default::default()),
+            prior: Vec::new(),
+        }
+    }
+}
+
 /// Wrapper for `wgpu::Blas` tracking async compaction readiness.
 pub struct BlasHandle {
     pub blas: wgpu::Blas,

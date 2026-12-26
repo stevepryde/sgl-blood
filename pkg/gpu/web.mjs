@@ -14,7 +14,7 @@ const limits = ["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindi
   "maxComputeWorkgroupsPerDimension", null, null, null, null, "maxTextureDimension3D", "maxTextureArrayLayers",
   "maxColorAttachmentBytesPerSample"];
 const features = {3:"rg11b10ufloat-renderable", 5:"float32-filterable", 9:"shader-f16", 10:"texture-compression-bc",
-  11:"texture-compression-etc2", 12:"texture-compression-astc", 16:"depth-clip-control"};
+  11:"texture-compression-etc2", 12:"texture-compression-astc", 16:"depth-clip-control", 24:"subgroups"};
 const u64 = n => Number(BigInt.asUintN(64, n));
 const compare = [undefined,"less-equal","greater-equal","greater","less","always","equal"];
 const modes = ["clamp-to-edge","repeat","mirror-repeat"];
