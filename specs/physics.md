@@ -3,8 +3,10 @@
 `sgl.physics` uses `sgl.core` and Blood math. The caller supplies all
 state and time. There is no clock, I/O, threading, FFI or unsafe code.
 Use scalar IEEE-754 `f32` operations in axis order without fused multiply-add
-or platform trigonometry. Keep geometric calculations relative to the
-query origin. Use stable numeric tie breaks independent of visitor order.
+or platform trigonometry. Widen intermediate values to `f64` for round-shape
+squared distances and height-field clipping where needed to preserve range
+or precision. Keep geometric calculations relative to the query origin.
+Use stable numeric tie breaks independent of visitor order.
 
 ## Shapes, worlds and motion
 
@@ -24,7 +26,16 @@ query origin. Use stable numeric tie breaks independent of visitor order.
   then lower id, position, normal, shape and cut. Rays meet two-sided
   triangles exactly to rounding. Shape sweeps use a contact tolerance.
   Overlaps and sensor ids are sorted and deduplicated. Closed ray spans
-  include sensors and omit the normal at a clipped endpoint.
+  include sensors. Omit the entry normal at fraction zero and the exit
+  normal at fraction one, including endpoints on the boundary. Spans
+  support 3D convex hulls, two-sided triangle crossings and coplanar rays.
+  A one-vertex hull (point) or two-vertex hull (segment) yields no span.
+- `cast_with` and `ray_with` take a final `QueryFilter`. Both flags default
+  to false, preserving `cast` and `ray`. `include_sensors` admits occupied
+  sensors under the same layer mask. `report_initial_overlap` reports strict
+  overlap at fraction zero, even for zero displacement. A ray starting
+  inside has zero normal. A boundary entry keeps the outward normal.
+  Both queries use the same hit ordering and allocate no heap storage.
 - A mover classifies floors and ceilings against normalized up and a
   threshold strictly between zero and one. Skin, snap distance and
   blocking epsilon are finite and nonnegative. Slides resolve up to three
@@ -44,7 +55,7 @@ One id may cover the surface, otherwise supply one per triangle or cell.
   edge lengths after scaling. The tree has at most four faces per leaf,
   switches from median to half splits at depth 44 and uses a 64-slot stack.
   Test each face's bounds against the region or sweep. More than 4096
-  matching faces fails with `Unanswered`.
+  matching faces fails with `Unanswered` through `World`.
 - Exactly two faces sharing an edge can continue a surface. Bends within
   five degrees continue on either side. A valley continues on its inner
   side. Ridges and open or multiply shared borders retain the kernel
@@ -56,6 +67,14 @@ One id may cover the surface, otherwise supply one per triangle or cell.
   and finite combined span. Split each cell from its front-right to its
   back-left corner, joining `(c+1,r)` to `(c,r+1)`. Clip the cell walk to
   the grid. Height-field contacts retain their kernel normals.
+- Each surface's `World` walk rejects excess work before calling the
+  visitor. Meshes count matching faces and fields limit cells and steps.
+  Direct `visit_near` and `visit_along` calls stream matching faces once,
+  without a counting pass, query cap or heap allocation. Zero displacement
+  visits the same faces as `visit_near`. Fields clip the sweep to the xz
+  grid before computing padding or cell indices, then clip each reached
+  row to the swept footprint. Direct visits fail with `Unanswered` only
+  for nonfinite inputs or unrepresentable coordinates after clipping.
 - Construction errors are `Indices`, `TooMany`, `NotFinite`, `Ids` or
   `Grid`. A downward `ground_under` ray starts at `point.y + max_height`
   and ends at `point.y - depth`. Return the first height, normal and id,

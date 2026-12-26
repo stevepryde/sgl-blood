@@ -35,13 +35,94 @@ priv fn sample(w: HeightField, c: u64, r: u64) -> math.Vec3 {
     math.Vec3.new(w.origin.x + c.to_f32() * w.cell, w.origin.y + w.heights[r * w.columns + c], w.origin.z + r.to_f32() * w.cell)
 }
 
-priv fn walk_field(w: HeightField, q: SurfaceQuery, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
-    let grow = 8.0 * EPS * (q.scale + w.span)
+// Clip before computing f32 padding or converting to cells. Measure time
+// from the crossing of zero on the dominant horizontal axis. This keeps
+// even a short grid crossing resolvable on a very long segment.
+priv fn field_region(w: HeightField, lo: math.Vec3, hi: math.Vec3, d: math.Vec3) -> Option<SurfaceQuery> fails { Unanswered } {
+    if !finite(lo) || !finite(hi) || !finite(d) { fail Unanswered {} }
+    let k = if d.x.abs() >= d.z.abs() { 0u64 } else { 2u64 }
+    let speed = Vector.at(d, k).to_f64()
+    // Avoid a distant time origin for short or vertical sweeps.
+    let origin = Vector.at(lo, k).to_f64()
+    let shift = speed != 0.0 && origin.abs() <= speed.abs()
+    let offset = if shift { origin } else { 0.0f64 }
+    let divisor = if shift { speed } else { 1.0f64 }
+    let start = offset / divisor
+    let end = (offset + divisor) / divisor
+    let lower = [0.0f64; 3]
+    let upper = [0.0f64; 3]
+    let far = sample(w, w.columns - 1, w.rows - 1)
+    for i in 0..3 {
+        let v = Vector.at(d, i).to_f64()
+        lower[i] = (Vector.at(lo, i).to_f64() * divisor - offset * v) / divisor
+        upper[i] = (Vector.at(hi, i).to_f64() * divisor - offset * v) / divisor
+        if i == 1 { continue }
+        let first = Vector.at(w.origin, i).to_f64()
+        let last = Vector.at(far, i).to_f64()
+        if v == 0.0 {
+            lower[i] = std.num.max(first, lower[i])
+            upper[i] = std.num.min(last, upper[i])
+            if lower[i] > upper[i] { return .None }
+        } else {
+            let x = (first - upper[i]) / v
+            let y = (last - lower[i]) / v
+            start = std.num.max(start, std.num.min(x, y))
+            end = std.num.min(end, std.num.max(x, y))
+            if start > end { return .None }
+        }
+    }
+    let a = Vector.zero<math.Vec3>()
+    let b = Vector.zero<math.Vec3>()
+    let motion = Vector.zero<math.Vec3>()
+    for i in 0..3 {
+        let v = Vector.at(d, i).to_f64()
+        Vector.put(mut a, i, (lower[i] + start * v).to_f32())
+        Vector.put(mut b, i, (upper[i] + start * v).to_f32())
+        Vector.put(mut motion, i, ((end - start) * v).to_f32())
+    }
+    .Some(surface_region(a, b, .Some(motion))?)
+}
+
+// Clamp in floating point before narrowing even a very wide box to cells.
+priv fn swept_cells(lo: f32, hi: f32, d: f32, start: f32, end: f32, size: f32, last: i32) -> (i32, i32) {
+    let a = lo + min(start * d, end * d)
+    let b = hi + max(start * d, end * d)
+    let first = clamp(-std.f32.floor(-a / size) - 1.0, (last + 1).to_f32())
+    let final = max(-1.0, min(last.to_f32(), std.f32.floor(b / size)))
+    (first.to_i32(), final.to_i32())
+}
+
+// Within each reached row the swept footprint is one closed interval.
+priv fn field_cells(lo: math.Vec2, hi: math.Vec2, d: math.Vec2, size: f32, limit: CellRange, streaming: bool,
+    emit: sgl.core.IVec3 -> ()) fails { Unanswered } {
+    if !streaming {
+        walk_grid(lo, hi, d, size, .Some(limit), emit)?
+        return
+    }
+    let (first, last) = swept_cells(lo.y, hi.y, d.y, 0.0, 1.0, size, limit.hi[1])
+    for r in first..last + 1 {
+        let start = 0.0f32
+        let end = 1.0f32
+        if d.y != 0.0 {
+            let x = (r.to_f32() * size - hi.y) / d.y
+            let y = ((r + 1).to_f32() * size - lo.y) / d.y
+            start = max(0.0, min(x, y))
+            end = min(1.0, max(x, y))
+            if start > end { continue }
+        }
+        let (left, right) = swept_cells(lo.x, hi.x, d.x, start, end, size, limit.hi[0])
+        for c in left..right + 1 { emit(sgl.core.IVec3.new(c, r, 0)) }
+    }
+}
+
+priv fn walk_field(w: HeightField, lo_world: math.Vec3, hi_world: math.Vec3, delta: math.Vec3, streaming: bool, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+    let .Some(q) = field_region(w, lo_world, hi_world, delta)? else { return }
+    let grow = 8.0 * EPS * q.scale + 8.0 * EPS * w.span
     let lo = math.Vec2.new(q.lo.x - grow - w.origin.x, q.lo.z - grow - w.origin.z)
     let hi = math.Vec2.new(q.hi.x + grow - w.origin.x, q.hi.z + grow - w.origin.z)
     let d = math.Vec2.new(q.delta.x, q.delta.z)
     let limit = CellRange { hi: [(w.columns - 2).to_i32(), (w.rows - 2).to_i32(), 0] }
-    walk_grid(lo, hi, d, w.cell, .Some(limit)) { cell =>
+    field_cells(lo, hi, d, w.cell, limit, streaming) { cell =>
         let c = cell.x.to_u64()
         let r = cell.y.to_u64()
         let id = if w.ids.len() == 1 { w.ids[0] } else { w.ids[r * (w.columns - 1) + c] }
@@ -58,12 +139,21 @@ priv fn walk_field(w: HeightField, q: SurfaceQuery, visit: Collider<math.Vec3> -
     }?
 }
 
+/// Stream all matching faces without the World cell or step limit.
+pub fn HeightField.visit_near(w: HeightField, lo: math.Vec3, hi: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+    walk_field(w, lo, hi, Vector.zero<math.Vec3>(), true, visit)?
+}
+
+pub fn HeightField.visit_along(w: HeightField, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
+    walk_field(w, lo, hi, delta, true, visit)?
+}
+
 impl World for HeightField {
     fn world_axes(w: HeightField) -> u64 { 3 }
     fn colliders_near(w: HeightField, lo: math.Vec3, hi: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
-        walk_field(w, surface_region(lo, hi, .None)?, visit)?
+        walk_field(w, lo, hi, Vector.zero<math.Vec3>(), false, visit)?
     }
     fn colliders_along(w: HeightField, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: Collider<math.Vec3> -> ()) fails { Unanswered } {
-        walk_field(w, surface_region(lo, hi, .Some(delta))?, visit)?
+        walk_field(w, lo, hi, delta, false, visit)?
     }
 }

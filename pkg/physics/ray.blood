@@ -22,7 +22,7 @@ priv fn polygon_edge<V: Vector + std.Copy + std.Storable>(c: Convex<V>, i: u64, 
     outward.put(0, edge.at(1))
     outward.put(1, -edge.at(0))
     let (n, _) = direction(outward) ?? (Vector.zero<V>(), 0.0)
-    (n, dot(n, rel.plus(p)))
+    (n, plane_distance(rel.plus(p), n))
 }
 
 priv fn clamp(x: f32, hi: f32) -> f32 { if x < 0.0 { 0.0 } else if x < hi { x } else { hi } }
@@ -42,26 +42,33 @@ priv fn ray_inside<V: Vector + std.Copy + std.Storable>(s: Shape<V>, rel: V) -> 
         for i in 0..c.count { if !(polygon_edge(c, i, rel).1 > 0.0) { return false } }
         return true
     }
-    let v = nearest(s, rel).negated()
-    let r = shape_radius(s)
-    dot(v, v) < r * r
+    radial_gap(nearest(s, rel), shape_radius(s)) > 0.0
+}
+
+// Widen before squaring so both strict overlap and the chord calculation
+// work across the full range of finite f32 radii.
+priv fn radial_gap<V: Vector + std.Copy + std.Storable>(v: V, r: f32) -> f64 {
+    let distance_squared = 0.0f64
+    for i in 0..Vector.axes<V>() {
+        let c = v.at(i).to_f64()
+        distance_squared += c * c
+    }
+    r.to_f64() * r.to_f64() - distance_squared
 }
 
 priv fn half_chord<V: Vector + std.Copy + std.Storable>(v: V, r: f32, closed: bool) -> Option<f32> {
-    if closed {
-        let distance_squared = 0.0f64
-        for i in 0..Vector.axes<V>() {
-            let c = v.at(i).to_f64()
-            distance_squared += c * c
-        }
-        let rf = r.to_f64()
-        let remaining = rf * rf - distance_squared
-        if remaining >= 0.0 { return .Some(std.f64.sqrt(remaining).to_f32()) }
-        return .None
+    if !closed {
+        // Preserve the upstream f32 rounding for blocking hits. A power
+        // of two keeps the products in range without rounding the inputs.
+        let k = unit_scale([v, splat<V>(r)])
+        let u = v.times(k)
+        let q = (r * k) * (r * k) - dot(u, u)
+        if q < 0.0 { return .None }
+        return .Some(std.f32.sqrt(q) / k)
     }
-    let q = r * r - dot(v, v)
-    if q < 0.0 { return .None }
-    .Some(std.f32.sqrt(q))
+    let remaining = radial_gap(v, r)
+    if remaining >= 0.0 { return .Some(std.f64.sqrt(remaining).to_f32()) }
+    .None
 }
 
 priv fn roots<V: Vector + std.Copy + std.Storable>(s: V, d: V, r: f32, closed: bool) -> Option<(f32, f32)> {
@@ -88,9 +95,8 @@ priv fn ray_capsule<V: Vector + std.Copy + std.Storable>(rel: V, h: V, r: f32, d
     let s = a.negated()
     let u = dot(s, axis)
     let sc = s.minus(axis.times(u))
-    let sc2 = dot(sc, sc)
-    let rr = r * r
-    if sc2 < rr { return ray_ball(a.plus(axis.times(clamp(u, len))), r, delta) }
+    let gamma = -radial_gap(sc, r)
+    if gamma < 0.0 { return ray_ball(a.plus(axis.times(clamp(u, len))), r, delta) }
     let .Some((d, dist)) = direction(delta) else { return .None }
     let v = u + dot(delta, axis)
     if (u < -r && v < -r) || (len + r < u && len + r < v) { return .None }
@@ -98,20 +104,19 @@ priv fn ray_capsule<V: Vector + std.Copy + std.Storable>(rel: V, h: V, r: f32, d
     let det = 1.0 - k * k
     let tr = if det < EPS {
         let perp = d.minus(axis.times(k))
-        let beta = dot(sc, perp)
-        let gamma = sc2 - rr
-        let disc = beta * beta - dot(perp, perp) * gamma
+        let beta = dot(sc, perp).to_f64()
+        let disc = beta * beta - dot(perp, perp).to_f64() * gamma
         if beta >= 0.0 || disc < 0.0 { return .None }
-        gamma / (-beta + std.f32.sqrt(disc))
+        (gamma / (-beta + std.f64.sqrt(disc))).to_f32()
     } else {
         let inv = 1.0 / det
         let sa = dot(s, d)
         let t1 = (u - k * sa) * inv
         let t2 = (k * u - sa) * inv
         let g = s.plus(d.times(t2)).minus(axis.times(t1))
-        let g2 = dot(g, g)
-        if g2 > rr { return .None }
-        let chord = std.f32.sqrt((rr - g2) * inv)
+        let remaining = radial_gap(g, r)
+        if remaining < 0.0 { return .None }
+        let chord = std.f64.sqrt(remaining * inv.to_f64()).to_f32()
         let near = t2 - chord
         if near < 0.0 && t2 + chord >= 0.0 { 0.0 } else { near }
     }
@@ -125,11 +130,11 @@ priv fn ray_capsule<V: Vector + std.Copy + std.Storable>(rel: V, h: V, r: f32, d
 
 priv fn ray_triangle<V: Vector + std.Copy + std.Storable>(c: Convex<V>, rel: V, delta: V) -> Option<Contact<V>> {
     let .Some((n, _)) = triangle_normal(c) else { return .None }
-    let d = dot(n, delta)
+    let d = plane_distance(delta, n)
     if d == 0.0 || !d.is_finite() { return .None }
     let p = [rel.plus(c.vertices[0]), rel.plus(c.vertices[1]), rel.plus(c.vertices[2])]
     let tol = 8.0 * EPS * max(largest(p[0]), max(largest(p[1]), largest(p[2])))
-    let num = dot(n, p[0])
+    let num = plane_distance(p[0], n)
     let t = num / d
     if t < 0.0 {
         if num.abs() > tol { return .None }
@@ -156,7 +161,7 @@ priv fn ray_polygon<V: Vector + std.Copy + std.Storable>(c: Convex<V>, rel: V, d
     let entered: Option<V> = .None
     for i in 0..c.count {
         let (n, x) = polygon_edge(c, i, rel)
-        let d = dot(n, delta)
+        let d = plane_distance(delta, n)
         if d == 0.0 {
             if x <= 0.0 { return .None }
         } else if d < 0.0 && (x < lower * d || (entered is .None && x <= 0.0)) {
@@ -192,4 +197,31 @@ priv fn exact_ray<V: Vector + std.Copy + std.Storable>(
     }
     if hit is .Some(c) && dot(delta, c.normal) < 0.0 { return .Some(Contact { t: c.t + 0.0, ..c }) }
     .None
+}
+
+// Use face intervals for picking so a boundary entry retains its normal,
+// even when the ray also lies along another face. A negative entry alone
+// is insufficient for strict overlap on parallel faces.
+priv fn picking_ray<V: Vector + std.Copy + std.Storable>(p: Pair<V>, c: Collider<V>, d: V) -> Option<Hit<V>> {
+    if p.target is .Ball(_) || p.target is .Capsule { .. } {
+        if ray_inside(p.target, p.rel) {
+            return .Some(Hit { t: 0.0, normal: Vector.zero<V>(), id: c.id })
+        }
+        let .Some(x) = sweep(p, d, .Sweep, TIE_ORDER, .None, rounding(c), { n => dot(d, n) < 0.0 }) else { return .None }
+        return .Some(Hit { t: x.t, normal: x.normal, id: c.id })
+    }
+    let spatial = Vector.axes<V>() == 3 && p.target is .Convex(_)
+    let span = if spatial && p.target is .Convex(h) {
+        hull_span(h, p.rel, d, false)
+    } else {
+        interval(c, p.rel, d)
+    }
+    let .Some(r) = span else { return .None }
+    if r.enter > r.exit || r.enter > 1.0 || r.exit < 0.0 { return .None }
+    if r.enter < 0.0 {
+        if r.exit == 0.0 || (!spatial && !overlap(p)) { return .None }
+        return .Some(Hit { t: 0.0, normal: Vector.zero<V>(), id: c.id })
+    }
+    let .Some(n) = r.first else { return .None }
+    .Some(Hit { t: r.enter + 0.0, normal: n, id: c.id })
 }

@@ -14,6 +14,11 @@ to queries and velocities to the fixed-step APIs.
   a `HeightField` from row-major samples for terrain. Both take one id
   for the whole surface or one per triangle or cell. Handle
   `SurfaceError` at construction. Check `mesh.degenerate()` for dropped faces.
+  Each surface rejects oversized `World` walks before visiting any face
+  (4096 mesh faces or 4096 terrain cells or steps). For larger walks use
+  `visit_near(lo, hi, visit)` or `visit_along(lo, hi, delta, visit)` directly
+  on the surface. Both stream once without allocating. Invalid coordinates
+  can still return `Unanswered`.
 - Use `WorldPair { first, second }` for two worlds of the same dimension.
   Propagate `Unanswered` if a query exceeds a walk limit. A successful
   `.None` means the query found no hit.
@@ -34,6 +39,15 @@ Use its builders to set layers, kind, velocity, push response or a box cut.
 | Probe a floor or ledge | `snap_to_ground`, `find_ledge` |
 | Advance a character | `move_and_slide(mut state, body, dt, world, config, options)` |
 | Sample a wheel's ground in 3D | `ground_under(point, max_height, depth, world, mask)` |
+
+Pass a final `QueryFilter` to `cast_with` or `ray_with` for allocation-free
+picking. Set `include_sensors` to include triggers and `report_initial_overlap`
+to return a hit at zero when starting inside. Both default to false.
+An inside ray has zero normal. A boundary entry keeps its outward normal.
+Use `ray_spans` for closed entry and exit intervals, including 3D hulls
+and triangles. A 3D hull with one point or two endpoints represents a
+point or segment and produces no ray span. A span has no entry normal at
+fraction zero and no exit normal at fraction one.
 
 Create `MoverConfig` from `MoverSettings` with the game's up direction,
 skin, snap distance, floor threshold and blocking epsilon. `MoverOptions`

@@ -58,17 +58,156 @@ priv fn round_span<V: Vector + std.Copy + std.Storable>(rel: V, h: V, radius: f3
     .Some(Interval { enter: a / dist, exit: b / dist, first: span_normal(s, d, a, axis, len), last: span_normal(s, d, b, axis, len) })
 }
 
+// Exact f64 unnormalized plane arithmetic avoids f32 normal-normalization
+// rounding on oblique 3D hull edges while matching f32 vertex tolerance.
+priv const F64_PLANE_TOL: f64 = 4.0 * 0.00000011920928955078125
+
+priv fn v3_f64<V: Vector + std.Copy + std.Storable>(v: V) -> [f64; 3] {
+    [v.at(0).to_f64(), v.at(1).to_f64(), v.at(2).to_f64()]
+}
+priv fn sub_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn add_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+priv fn neg_f64(a: [f64; 3]) -> [f64; 3] { [-a[0], -a[1], -a[2]] }
+priv fn cross_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+priv fn unit_f64<V: Vector + std.Copy + std.Storable>(v: [f64; 3]) -> Option<V> {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if !(len2 > 0.0) || !len2.is_finite() { return .None }
+    let inv = 1.0 / std.f64.sqrt(len2)
+    let out = Vector.zero<V>()
+    out.put(0, (v[0] * inv).to_f32())
+    out.put(1, (v[1] * inv).to_f32())
+    out.put(2, (v[2] * inv).to_f32())
+    .Some(out)
+}
+priv fn plane_distance_f64(v: [f64; 3], n: [f64; 3]) -> f64 {
+    let sum = 0.0f64
+    let magnitude = 0.0f64
+    for i in 0..3 {
+        let term = v[i] * n[i]
+        sum += term
+        magnitude += term.abs()
+    }
+    if sum.abs() <= F64_PLANE_TOL * magnitude { 0.0 } else { sum }
+}
+priv fn plane_sides_f64<V: Vector + std.Copy + std.Storable>(h: Convex<V>, a: [f64; 3], n: [f64; 3]) -> (bool, bool) {
+    let below = false
+    let above = false
+    for p in h.points() {
+        let x = plane_distance_f64(sub_f64(v3_f64(p), a), n)
+        if x < 0.0 { below = true }
+        if x > 0.0 { above = true }
+        if below && above { break }
+    }
+    (below, above)
+}
+@derive(Copy)
+priv struct SpanF64<V> { enter: f64, exit: f64, first: Option<V> = .None, last: Option<V> = .None }
+priv fn clip_plane_f64<V: Vector + std.Copy + std.Storable>(
+    mut r: SpanF64<V>, normal: V, top: f64, speed: f64, closed: bool,
+) -> bool {
+    if speed == 0.0 { return if closed { top >= 0.0 } else { top > 0.0 } }
+    let t = top / speed
+    if speed < 0.0 {
+        if t > r.enter || (t == r.enter && r.first.is_none()) { r.enter = t; r.first = .Some(normal) }
+    } else if t < r.exit || (t == r.exit && r.last.is_none()) {
+        r.exit = t
+        r.last = .Some(normal)
+    }
+    r.enter <= r.exit
+}
+
+// A boundary point or parallel displacement can project to a small residual
+// on a rotated plane. Bound cancellation by the terms of this projection.
+priv fn plane_distance<V: Vector + std.Copy + std.Storable>(v: V, n: V) -> f32 {
+    let sum = 0.0f32
+    let magnitude = 0.0f32
+    for i in 0..Vector.axes<V>() {
+        let term = v.at(i) * n.at(i)
+        sum += term
+        magnitude += term.abs()
+    }
+    if sum.abs() <= 4.0 * EPS * magnitude { 0.0 } else { sum }
+}
+
+// A flat cloud also needs its in-plane edge constraints. Both sides of
+// the face clip a crossing ray to one point with opposing normals.
+priv fn flat_span<V: Vector + std.Copy + std.Storable>(h: Convex<V>, rel: [f64; 3], d: [f64; 3], axis: [f64; 3], closed: bool) -> Option<Interval<V>> {
+    let .Some(unit_axis) = unit_f64<V>(axis) else { return .None }
+    let r: SpanF64<V> = SpanF64 { enter: -std.f64.INFINITY, exit: std.f64.INFINITY }
+    let top = plane_distance_f64(add_f64(rel, v3_f64(h.vertices[0])), axis)
+    let speed = plane_distance_f64(d, axis)
+    if !clip_plane_f64(mut r, unit_axis, top, speed, closed) ||
+        !clip_plane_f64(mut r, unit_axis.negated(), -top, -speed, closed) { return .None }
+    for i in 0..h.count {
+        let a = v3_f64(h.vertices[i])
+        for j in i + 1..h.count {
+            let n = cross_f64(axis, sub_f64(v3_f64(h.vertices[j]), a))
+            let .Some(unit_n) = unit_f64<V>(n) else { continue }
+            let (below, above) = plane_sides_f64(h, a, n)
+            if below && above { continue }
+            let out = if above { neg_f64(n) } else { n }
+            let unit_out = if above { unit_n.negated() } else { unit_n }
+            if !clip_plane_f64(mut r, unit_out, plane_distance_f64(add_f64(rel, a), out), plane_distance_f64(d, out), closed) { return .None }
+        }
+    }
+    .Some(Interval { enter: r.enter.to_f32(), exit: r.exit.to_f32(), first: r.first, last: r.last })
+}
+
+// The cloud contains at most 16 unordered points. Enumerate supporting
+// triples directly so neither a face list nor a temporary mesh is needed.
+priv fn hull_span<V: Vector + std.Copy + std.Storable>(h: Convex<V>, rel: V, d: V, closed: bool) -> Option<Interval<V>> {
+    if h.count < 3 { return .None }
+    let rel64 = v3_f64(rel)
+    let d64 = v3_f64(d)
+    if h.count == 3 {
+        let a0 = v3_f64(h.vertices[0])
+        let axis = cross_f64(sub_f64(v3_f64(h.vertices[1]), a0), sub_f64(v3_f64(h.vertices[2]), a0))
+        if unit_f64<V>(axis) is .Some(_) && plane_distance_f64(d64, axis) != 0.0 {
+            let .Some(hit) = ray_triangle(h, rel, d) else { return .None }
+            return .Some(Interval { enter: hit.t, exit: hit.t, first: .Some(hit.normal), last: .Some(hit.normal.negated()) })
+        }
+    }
+    let r: SpanF64<V> = SpanF64 { enter: -std.f64.INFINITY, exit: std.f64.INFINITY }
+    let found = false
+    let parallel_face = false
+    for i in 0..h.count {
+        let a = v3_f64(h.vertices[i])
+        for j in i + 1..h.count {
+            let u = sub_f64(v3_f64(h.vertices[j]), a)
+            for k in j + 1..h.count {
+                let v = sub_f64(v3_f64(h.vertices[k]), a)
+                let n = cross_f64(u, v)
+                let .Some(unit_n) = unit_f64<V>(n) else { continue }
+                let (below, above) = plane_sides_f64(h, a, n)
+                if below && above { continue }
+                if !below && !above { return flat_span(h, rel64, d64, n, closed) }
+                let out = if above { neg_f64(n) } else { n }
+                let unit_out = if above { unit_n.negated() } else { unit_n }
+                let top = plane_distance_f64(add_f64(rel64, a), out)
+                let speed = plane_distance_f64(d64, out)
+                if top == 0.0 && speed == 0.0 { parallel_face = true }
+                if !clip_plane_f64(mut r, unit_out, top, speed, true) { return .None }
+                found = true
+            }
+        }
+    }
+    if !found || (!closed && parallel_face && r.enter < 0.0) { return .None }
+    .Some(Interval { enter: r.enter.to_f32(), exit: r.exit.to_f32(), first: r.first, last: r.last })
+}
+
 priv fn interval<V: Vector + std.Copy + std.Storable>(c: Collider<V>, rel: V, delta: V) -> Option<Interval<V>> {
     match c.shape {
         .Box(h) => slabs(Vector.zero<V>(), bounds(h, c.cut, rel), delta, TIE_ORDER, true),
         .Ball(r) => round_span(rel, Vector.zero<V>(), r, delta),
         .Capsule { half_axis, radius } => round_span(rel, half_axis, radius, delta),
         .Convex(h) => {
-            if Vector.axes<V>() != 2 { return .None }
+            if Vector.axes<V>() == 3 { return hull_span(h, rel, delta, true) }
             let r: Interval<V> = Interval { enter: -infinity(), exit: infinity() }
             for i in 0..h.count {
                 let (n, x) = polygon_edge(h, i, rel)
-                if !clip_plane(mut r, n, x, dot(n, delta), true) { return .None }
+                if !clip_plane(mut r, n, x, plane_distance(delta, n), true) { return .None }
             }
             .Some(r)
         },
@@ -90,8 +229,8 @@ pub fn ray_spans<V: Vector + std.Copy + std.Storable, W: World>(
         let .Some(r) = interval(owned, owned.position.minus(origin), delta) else { return }
         if !(r.enter <= r.exit && r.enter <= 1.0 && r.exit >= 0.0) { return }
         let span: RaySpan<V> = RaySpan { enter: max(0.0, r.enter) + 0.0, exit: min(1.0, r.exit) + 0.0,
-            enter_normal: if r.enter >= 0.0 { r.first } else { .None },
-            exit_normal: if r.exit <= 1.0 { r.last } else { .None }, id: c.id }
+            enter_normal: if r.enter > 0.0 { r.first } else { .None },
+            exit_normal: if r.exit < 1.0 { r.last } else { .None }, id: c.id }
         found.push((span, owned))
     }?
     found.sort_by { a, b =>
