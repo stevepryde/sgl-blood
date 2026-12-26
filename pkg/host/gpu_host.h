@@ -62,6 +62,8 @@ void sgl_host_capture_stop(uint64_t host);
 uint64_t sgl_host_encoder_new(uint64_t host);
 int32_t sgl_host_encoder_submit(uint64_t host, uint64_t encoder);
 void sgl_host_encoder_drop(uint64_t encoder);
+uint32_t sgl_host_queue_track(uint64_t host);
+uint32_t sgl_host_queue_in_flight(uint64_t host);
 int32_t sgl_host_read_buffer(uint64_t host, uint64_t buffer, uint64_t size, uint8_t *dst, size_t length);
 uint64_t sgl_host_now_ns(void);
 

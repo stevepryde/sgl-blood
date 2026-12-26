@@ -9,7 +9,7 @@ use crate::handles::{
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 const TIMING_SLOTS: usize = 4;
@@ -45,6 +45,7 @@ pub struct SglGpuHost {
     device_handle: SglHandle,
     queue_handle: SglHandle,
     failed: Arc<AtomicBool>,
+    in_flight: Arc<AtomicU32>,
     has_timestamps: bool,
     timestamp_period: f32,
     max_texture_2d: u32,
@@ -293,6 +294,7 @@ fn open_gpu(metal_layer: *mut c_void) -> Option<Box<SglGpuHost>> {
         device_handle,
         queue_handle,
         failed,
+        in_flight: Arc::new(AtomicU32::new(0)),
         has_timestamps,
         timestamp_period,
         max_texture_2d,
@@ -486,6 +488,26 @@ pub extern "C" fn sgl_host_encoder_submit(h: SglHandle, encoder: SglHandle) -> i
     }
     queue.submit(enc.prior.into_iter().chain([cmd]));
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_queue_track(h: SglHandle) -> u32 {
+    let Some(host) = (unsafe { box_borrow_mut::<SglGpuHost>(h) }) else {
+        return 0;
+    };
+    let Some(queue) = host.queue() else { return 0 };
+    let counter = Arc::clone(&host.in_flight);
+    let prev = counter.fetch_add(1, Ordering::SeqCst);
+    queue.on_submitted_work_done(move || {
+        counter.fetch_sub(1, Ordering::SeqCst);
+    });
+    prev + 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sgl_host_queue_in_flight(h: SglHandle) -> u32 {
+    unsafe { box_borrow_mut::<SglGpuHost>(h) }
+        .map_or(0, |host| host.in_flight.load(Ordering::SeqCst))
 }
 
 #[unsafe(no_mangle)]
