@@ -3,7 +3,7 @@
 //! timestamp ring, disk pipeline cache, and Xcode GPU frame capture.
 
 use crate::handles::{
-    DeviceHandle, SglHandle, arc_borrow, arc_into_handle, arc_release, box_borrow_mut,
+    DeviceHandle, EncoderHandle, SglHandle, arc_borrow, arc_into_handle, arc_release, box_borrow_mut,
     box_into_handle, box_take, texture_format,
 };
 use std::ffi::c_void;
@@ -339,7 +339,7 @@ impl SglGpuHost {
     fn drop_active_frame(&mut self) {
         if let Some(frame) = self.active_frame.take() {
             if frame.encoder_handle != 0 {
-                unsafe { drop(box_take::<wgpu::CommandEncoder>(frame.encoder_handle)) };
+                unsafe { drop(box_take::<EncoderHandle>(frame.encoder_handle)) };
             }
             if frame.view_handle != 0 {
                 unsafe { arc_release::<wgpu::TextureView>(frame.view_handle) };
@@ -460,20 +460,17 @@ pub extern "C" fn sgl_host_encoder_new(h: SglHandle) -> SglHandle {
         return 0;
     };
     let Some(dev) = host.device() else { return 0 };
-    box_into_handle(
-        dev.device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default()),
-    )
+    box_into_handle(EncoderHandle::new(&dev.device))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sgl_host_encoder_drop(encoder: SglHandle) {
-    unsafe { drop(box_take::<wgpu::CommandEncoder>(encoder)) };
+    unsafe { drop(box_take::<EncoderHandle>(encoder)) };
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sgl_host_encoder_submit(h: SglHandle, encoder: SglHandle) -> i32 {
-    let Some(enc) = (unsafe { box_take::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { box_take::<EncoderHandle>(encoder) }) else {
         return 0;
     };
     let Some(host) = (unsafe { box_borrow_mut::<SglGpuHost>(h) }) else {
@@ -483,11 +480,11 @@ pub extern "C" fn sgl_host_encoder_submit(h: SglHandle, encoder: SglHandle) -> i
         return 0;
     }
     let Some(queue) = host.queue() else { return 0 };
-    let cmd = enc.finish();
+    let cmd = enc.current.finish();
     if host.failed.load(Ordering::SeqCst) {
         return 0;
     }
-    queue.submit(std::iter::once(cmd));
+    queue.submit(enc.prior.into_iter().chain([cmd]));
     1
 }
 
@@ -856,9 +853,7 @@ pub unsafe extern "C" fn sgl_host_surface_begin_frame(
     let view = surface_texture
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
-    let enc = dev
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let enc = EncoderHandle::new(&dev.device);
     if host.failed.load(Ordering::SeqCst) {
         return -1;
     }

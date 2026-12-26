@@ -58,7 +58,15 @@ typedef struct {
 } CopyRegion;
 typedef struct { uint64_t buffer, offset, size; } Clear;
 
+typedef struct {
+    uint64_t scaler, color, depth, motion, output;
+    float jitter[2], scale[2];
+    uint32_t reset;
+} MetalFxEncode;
+
 static _Thread_local struct {
+    MetalFxEncode metalfx;
+    int fail_metalfx;
     Dispatch *dispatch;
     uint32_t dispatch_cap;
     Dispatch compute;
@@ -171,6 +179,8 @@ void record_reset(uint64_t max_buffer) {
     logbook.tlas_instances = 0;
     logbook.ray_maps_groups = 0;
     logbook.metalfx_encodes = 0;
+    logbook.metalfx = (MetalFxEncode){0};
+    logbook.fail_metalfx = 0;
     logbook.max_buffer = max_buffer;
     memset(logbook.limits, 0, sizeof logbook.limits);
     logbook.override_limits = 0;
@@ -215,6 +225,8 @@ uint32_t record_accel_builds(void) { return logbook.accel_builds; }
 uint32_t record_blas_builds(void) { return logbook.blas_builds; }
 uint32_t record_tlas_instances(void) { return logbook.tlas_instances; }
 uint32_t record_ray_maps_groups(void) { return logbook.ray_maps_groups; }
+void record_last_metalfx(MetalFxEncode *out) { *out = logbook.metalfx; }
+void record_fail_metalfx_encode(void) { logbook.fail_metalfx = 1; }
 uint32_t record_metalfx_encodes(void) { return logbook.metalfx_encodes; }
 
 static uint64_t create(uint32_t kind) {
@@ -943,12 +955,15 @@ uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint3
 }
 
 uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_tex, uint64_t depth_tex, uint64_t motion_tex, uint64_t out_tex, float jitter_x, float jitter_y, float motion_scale_x, float motion_scale_y, uint32_t reset) {
-    (void)encoder; (void)jitter_x; (void)jitter_y; (void)motion_scale_x; (void)motion_scale_y; (void)reset;
+    (void)encoder;
+    logbook.metalfx = (MetalFxEncode){scaler, color_tex, depth_tex, motion_tex, out_tex,
+        {jitter_x, jitter_y}, {motion_scale_x, motion_scale_y}, reset};
     live(scaler, 14);
     live(color_tex, 4);
     live(depth_tex, 4);
     live(motion_tex, 4);
     live(out_tex, 4);
+    if (logbook.fail_metalfx) { logbook.fail_metalfx = 0; return 0; }
     ++logbook.metalfx_encodes;
     return 1;
 }

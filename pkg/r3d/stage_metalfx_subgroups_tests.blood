@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+test "MetalFX uses live textures and submitted jitter through retries, teleport and rebasing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(27,1)
+        let gpu = UploadContext {device:1,queue:2}
+        let sizes = ViewSizes {render:[64,48],scene:[128,96],output:[128,96]}
+        let t = ViewTargets {}
+        t.resize(gpu,sizes,TargetOptions {surface:true,masks:true})?
+        let aa = AntialiasingStage.new()
+        errdefer AntialiasingStage.release(move aa)
+        let history = ViewHistory {}
+        let last = sgl.gpu_mock.MetalFxEncode {}
+        for i in 0..6 {
+            let eye = if i >= 4 { math.Vec3.new(5.0,0.0,0.0) } else { math.Vec3.ZERO }
+            let origin: [f64;3] = if i == 5 { [1.0,0.0,0.0] } else { [0.0;3] }
+            let f = history.begin(FrameInput.new(test_camera(eye)),Jitter {},origin,2.0)
+            let jitter = aa.prepare(gpu,sizes,.MetalFx,f)?
+            assert jitter.mip_bias < 0.0 && jitter.ndc != [0.0f32;2]
+            f.camera.jitter = jitter
+            let receivers = i%2 != 0
+            let out = aa.encode(3,t,f,receivers,TemporalFrame {},16.0,0)?
+            let call = sgl.gpu_mock.MetalFxEncode {}
+            sgl.gpu_mock.Record.last_metalfx(mut call)
+            assert call.color == t.composite.texture && call.motion == t.motion.texture
+            assert call.depth == (if receivers { t.surface_depth.texture } else { t.depth.texture })
+            assert call.output == out.texture && out.size == sizes.scene && out.texture != t.composite.texture
+            assert call.scale == [-64.0f32,-48.0] && call.jitter == [jitter.ndc[0]*32.0,-jitter.ndc[1]*24.0]
+            assert (call.reset != 0) == (i < 2 || i >= 4)
+            if i == 1 || i == 3 { assert call.jitter == last.jitter }
+            if i == 2 { assert call.jitter != last.jitter }
+            if i >= 2 { assert call.scaler == last.scaler && call.output == last.output }
+            last = call
+            let submit = i != 0 && i != 2
+            aa.settle(submit)
+            history.settle(submit)
+        }
+        assert sgl.gpu_mock.Record.metalfx_encodes() == 6
+        AntialiasingStage.release(move aa)
+        t.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "MetalFX selection sizes the renderer and falls back to FSR or full resolution TAA" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [Antialiasing.MetalFx,Antialiasing.Fsr3,Antialiasing.Taa] {
+            sgl.gpu_mock.Record.reset(67108864)
+            sgl.gpu_mock.Record.limit(27,if mode == .MetalFx {1} else {0})
+            if mode == .Taa { sgl.gpu_mock.Record.limit(5,0) }
+            let gpu = UploadContext {device:1,queue:2}
+            let scene = Scene.new(gpu,SceneOptions {})?
+            errdefer Scene.release(move scene)
+            let r = Renderer.new(gpu)?
+            errdefer Renderer.release(move r)
+            let settings = Settings.default()
+            settings.preset = .Low
+            settings.antialiasing = .MetalFx
+            settings.fsr_quality = .Performance
+            let views = Vec.new<ViewFrame>()
+            errdefer release_views(move views)
+            views.push(test_frame(r,settings,51)?)
+            let e = EffectiveConfig.for_scene(settings,views[0].input,scene,ViewCapabilities {})
+            assert e.temporal_mode() == mode && views[0].view.antialiasing_in_effect(settings) == mode
+            let side: u32 = if mode == .Taa {64} else {32}
+            assert views[0].view.render_size() == [side;2]
+            r.render(mut scene,1,mut views)?
+            assert r.finish_frame(mut scene,mut views)
+            assert views[0].view.stats().antialiasing == mode && views[0].view.render_size() == [side;2]
+            assert (sgl.gpu_mock.Record.metalfx_encodes() > 0) == (mode == .MetalFx)
+            release_views(move views)
+            Renderer.release(move r)
+            Scene.release(move scene)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "MetalFX respects the camera projection and disabled upscaling layer" {
+    let settings = Settings.default()
+    settings.antialiasing = .MetalFx
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    settings.diagnostics.disable.fsr = true
+    assert EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {}).temporal_mode() == .Off
+    settings.diagnostics.disable.fsr = false
+    input.camera.projection = math.Mat4.IDENTITY
+    assert EffectiveConfig.resolve(settings,input,.Basic,ViewCapabilities {}).temporal_mode() == .Smaa
+}
+
+test "MetalFX scaler allocation and encoding failures resolve the current frame with FSR" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for allocation in [true,false] {
+            sgl.gpu_mock.Record.reset(67108864)
+            sgl.gpu_mock.Record.limit(27,1)
+            let gpu = UploadContext {device:1,queue:2}
+            let sizes = ViewSizes {render:[64,48],scene:[128,96],output:[128,96]}
+            let t = ViewTargets {}
+            t.resize(gpu,sizes,TargetOptions {masks:true})?
+            let history = ViewHistory {}
+            let aa = AntialiasingStage.new()
+            errdefer AntialiasingStage.release(move aa)
+            let f = history.begin(FrameInput.new(test_camera(math.Vec3.ZERO)),Jitter {},[0.0;3],0.0)
+            f.camera.jitter = aa.prepare(gpu,sizes,.MetalFx,f)?
+            if allocation {
+                // Scaler creation follows the output texture and its view.
+                sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
+            } else { sgl.gpu_mock.Record.fail_metalfx_encode() }
+            let out = aa.encode(3,t,f,false,TemporalFrame {},16.0,0)?
+            assert !aa.metalfx_available() && aa.active.mode == .Fsr3
+            assert out.size == sizes.scene && sgl.gpu_mock.Record.dispatches() > 0
+            aa.settle(true)
+            AntialiasingStage.release(move aa)
+            t.release()
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "exposure switches histogram pipelines without changing coverage or average output" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let h = Handles {}
+        let frame = h.frame_target(gpu,[129,65],.Rgba16Float,20)?
+        let stage = ExposureStage.new(gpu)?
+        let auto = Exposure {stops:0.0,automatic:.Some(AutoExposure.default())}
+        for enabled in [0u64,1,0] {
+            sgl.gpu_mock.Record.limit(24,enabled)
+            let n = sgl.gpu_mock.Record.dispatches()
+            let result = stage.encode(gpu,3,frame,auto,16.0,true)?
+            assert sgl.gpu_mock.Record.dispatches() == n+2
+            let hist = stage_dispatch(n)
+            let average = stage_dispatch(n+1)
+            assert hist.x == 3 && hist.y == 2 && average.x == 1 && average.y == 1
+            assert (stage_dispatch(0).pipeline != hist.pipeline) == (enabled != 0)
+            assert sgl.gpu_mock.Record.bound(average.group,5) == result.view_id
+            stage.settle(true)
+        }
+        stage.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

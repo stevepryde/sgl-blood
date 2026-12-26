@@ -389,7 +389,7 @@ Keep each resource owner on one device. Handles returned by a cache belong
 to that cache. Record their use before replacing or releasing them.
 
 - Resolve render, scene and output extents with `ViewSizes.resolve`, passing
-  whether FSR is running. Call `ViewTargets.resize` with those sizes and
+  whether FSR or MetalFX is running. Call `ViewTargets.resize` with those sizes and
   `TargetOptions` before recording. Only changed attachments are replaced.
   An allocation failure leaves the previous set usable. Set `masks` when
   drawing temporal masks and `keep_masks` to hold them between uses.
@@ -581,15 +581,18 @@ same submission result. On failure, discard the encoder and call
 `settle(false)` before retrying. This preserves the last submitted temporal
 images, exposure and sample count. Release the stages when retiring the
 view. The linear owner `AntialiasingStage.release(move aa)` releases its
-TAA context or FidelityFX upscaler and shared resources.
+TAA context, FidelityFX upscaler or MetalFX scaler and associated resources.
 
-- Include `aa.fsr_available()` in the device FSR capability before resolving
-  settings. Resolve `ViewSizes` with `effective.fsr`. Preview history with
+- Include `aa.fsr_available()` and `aa.metalfx_available()` in the corresponding
+  view capabilities before calling `EffectiveConfig.for_scene`. Resolve
+  `ViewSizes` with `effective.fsr || effective.metalfx`. Preview history with
   `ViewHistory.begin(input, Jitter {}, origin, teleport)`. Pass that frame
   and `effective.temporal_mode()` to `AntialiasingStage.prepare`. Use
-  `aa.render_size()` for target allocation. Creation failure selects scene-sized
-  TAA immediately. Dispatch failure returns the composite and disables FSR
-  for later frames. Supply
+  `aa.render_size()` for target allocation. MetalFX creates its scaler from
+  the live textures on first encode. A failure disables MetalFX on that view
+  and tries FSR with the same jitter. FSR creation failure during preparation
+  selects scene-sized TAA immediately. If both upscalers fail during encoding,
+  the frame uses the composite and later frames use scene-sized TAA. Supply
   its jitter to `FrameContext.prepare` with the same origin and teleport
   distance. For TAA, call `responsive` with the prepared frame uniform and
   the view's rigid motion flag. Pass the result to `encode`. Off and SMAA
@@ -598,7 +601,9 @@ TAA context or FidelityFX upscaler and shared resources.
   bind the returned view. Automatic exposure uses the last submitted value
   (initially 1.0). Call `encode` on the HDR composite with the same settings
   and pass the returned multiplier to FSR, HDR effects and post processing.
-  Durations are in milliseconds.
+  Durations are in milliseconds. With subgroup support, exposure combines
+  matching histogram bins within each subgroup and depth of field reduces
+  tile extrema before updating workgroup atomics.
 - Prepare `HdrEffectStage` with the scene and the frame's effect during
   scene preparation. It retains its own bindings and parameter snapshot
   through registration changes. Encode it with the camera and primary sun.

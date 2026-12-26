@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 const RAY_MAP_SAMPLERS: u32 = 18;
 
+unsafe fn current_encoder<'a>(encoder: SglHandle) -> Option<&'a mut wgpu::CommandEncoder> {
+    unsafe { box_borrow_mut::<crate::handles::EncoderHandle>(encoder) }.map(|e| &mut e.current)
+}
+
 fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
     if len == 0 {
         return Some(&[]);
@@ -598,6 +602,9 @@ pub unsafe extern "C" fn sgl_shader(
     let Some(dev) = (unsafe { arc_borrow::<DeviceHandle>(device) }) else {
         return 0;
     };
+    // Naga 30 exposes subgroup builtins via Features::SUBGROUP, but rejects
+    // the standard WGSL directive (wgpu#5555). Keep browser WGSL intact.
+    let code = code.strip_prefix("enable subgroups;\n").unwrap_or(code);
     let module = dev
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1569,7 +1576,7 @@ pub extern "C" fn sgl_begin(
     start: u32,
     end: u32,
 ) -> SglHandle {
-    let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { current_encoder(encoder) }) else {
         return 0;
     };
     let Some(color_view) = (unsafe { arc_borrow::<wgpu::TextureView>(color) }) else {
@@ -1653,7 +1660,7 @@ pub unsafe extern "C" fn sgl_begin_mrt(
     if count == 0 || count > 4 || op_count != count * 2 || clear_count != count * 4 {
         return 0;
     }
-    let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { current_encoder(encoder) }) else {
         return 0;
     };
     let mut color_atts: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
@@ -1755,7 +1762,7 @@ pub unsafe extern "C" fn sgl_begin_render_3d(
     if !valid_pass(vs, resolves_len, os, clears_len, depth_view, zops, depth_clear) {
         return 0;
     }
-    let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { current_encoder(encoder) }) else {
         return 0;
     };
     let mut color_atts: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
@@ -2119,7 +2126,7 @@ pub extern "C" fn sgl_begin_compute(
     start: u32,
     end: u32,
 ) -> SglHandle {
-    let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { current_encoder(encoder) }) else {
         return 0;
     };
     let ts_writes = unsafe { arc_borrow::<wgpu::QuerySet>(query) }.map(|q| {
@@ -2310,7 +2317,7 @@ pub extern "C" fn sgl_copy_buffer(
         return;
     }
     if let (Some(enc), Some(s), Some(d)) = (
-        unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) },
+        unsafe { current_encoder(encoder) },
         unsafe { arc_borrow::<wgpu::Buffer>(src) },
         unsafe { arc_borrow::<wgpu::Buffer>(dst) },
     ) {
@@ -2335,7 +2342,7 @@ pub extern "C" fn sgl_copy_texture(
         return;
     }
     if let (Some(enc), Some(s), Some(d)) = (
-        unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) },
+        unsafe { current_encoder(encoder) },
         unsafe { arc_borrow::<wgpu::Texture>(src_tex) },
         unsafe { arc_borrow::<wgpu::Texture>(dst_tex) },
     ) {
@@ -2388,7 +2395,7 @@ pub extern "C" fn sgl_copy_texture_to_buffer(
         return;
     }
     if let (Some(enc), Some(s), Some(d)) = (
-        unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) },
+        unsafe { current_encoder(encoder) },
         unsafe { arc_borrow::<wgpu::Texture>(src_tex) },
         unsafe { arc_borrow::<wgpu::Buffer>(dst_buf) },
     ) {
@@ -2427,7 +2434,7 @@ pub extern "C" fn sgl_clear_buffer(
         return;
     }
     if let (Some(enc), Some(b)) = (
-        unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) },
+        unsafe { current_encoder(encoder) },
         unsafe { arc_borrow::<wgpu::Buffer>(buffer) },
     ) {
         let len = if size == u64::MAX { None } else { Some(size) };
@@ -2591,7 +2598,7 @@ pub unsafe extern "C" fn sgl_build_accel(
     tlas_transforms: *const f32,
     tlas_transforms_len: usize,
 ) {
-    let Some(enc) = (unsafe { box_borrow_mut::<wgpu::CommandEncoder>(encoder) }) else {
+    let Some(enc) = (unsafe { current_encoder(encoder) }) else {
         return;
     };
     let Some(b_handles) = slice_from_raw(blas_handles, blas_count) else {
