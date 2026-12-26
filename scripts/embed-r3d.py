@@ -204,8 +204,68 @@ for lanes in ("One", "Four"):
         specializations[name + lanes] = (name, "SINGLE_LANE" if lanes == "One" else None)
 passes.update(wave5c)
 
+# Wave 5e. Group 2's argument buffers and group 3's TLAS all use Metal
+# buffer indices. Keep unused slots in each pass's actual pipeline layout.
+voxel_inputs = "b1 s7 b10 b11 s20 t22 t23 s24 b25 t30"
+direct_slots = "b1 b2 t3 b4 b5"
+scene_slots = "b0 b1 b2"
+wave5e = {
+    "SkyEnvironment": {"sky_environment_capture": "b0 s3 b5 t6 t8 b9",
+                       "sky_environment_filter": "s3 b5 t7 t8"},
+    "VoxelSections": {"cull_sections": "b0 b1 b4 b6/" + scene_slots},
+    "VoxelResolve": {
+        "reset_section_jobs": "b6 b7 b9", "prepare_tri_dispatch": "b6 b9",
+        "prepare_large_dispatch": "b7 b9", "reset_jobs": "b0 b1 b3 b6 b7 b9",
+        "resolve": "b0 b1 b2 b3 b5 b8",
+    },
+    "VoxelFilter": {
+        "compact": "b0 b4 b5 b6", "compact_relight": "b0 b4 b5 b6 b8",
+        "reduce": "t2 t3", "macro_mask": "t2 t3", "publish": "b0 b1 t2",
+        "publish_direct": "b0 b1 t2 b7",
+    },
+    "VoxelPropagate": {"propagate": "b1 b11 s20 t23 s24 b25/b1 t2 t3 b4"},
+    "VoxelDirect": {"direct": voxel_inputs + "/" + direct_slots},
+    "ScreenRayReduce": {"reduce_rays": "t0 b1"},
+    "Leaves": {"sgl_leaves": "b0 b1 b2"},
+}
+trace_jobs = {}
+for maps in (False, True):
+    suffix = "Maps" if maps else ""
+    table = "b0 b1" if maps else ""
+    defines = ("RAY_MAPS",) if maps else ()
+    wave5e["Voxelize" + suffix] = {
+        entry: slots + "/" + scene_slots + "/" + table
+        for entry, slots in (("voxelize", "b0 b1 b2 b4 b6 b7"), ("voxelize_large", "b0 b1 b2 b4 b7"))
+    }
+    specializations["Voxelize" + suffix] = ("Voxelize", defines)
+    for form in ("Portable", "Baseline", "Candidates"):
+        for module, entry, group0, group3 in (
+            ("TracedShadowsTrace", "traced_shadow_rays", lit, "t0 t1 t2 b3 b4 t5 t6 t7"),
+            ("WorldTrace", "world_trace", lit, "t0 t1 t2 b4 t6 t8 t9 t10 t11 t12"),
+            ("VoxelDirect", "direct", voxel_inputs, direct_slots),
+        ):
+            name = module + form + suffix
+            layout = "/".join((group0, scene_slots, table, group3))
+            flags = defines
+            if form != "Portable":
+                layout += " b16"
+                flags += (form.upper(),)
+            if entry == "direct":
+                # direct has no cost-store entry. A trailing unused texture
+                # in an observed layout cannot change any active slot.
+                flags += ("GI_TRACE",)
+            wave5e[name] = {entry: layout}
+            if entry != "direct":
+                wave5e[name][entry + "_observed"] = layout + " t17"
+            specializations[name] = module, flags
+            trace_jobs[name] = module, form, maps
+passes.update(wave5e)
+
 # In the order used by the target switches in the Slang count helpers.
 lengths = {
+    "world_trace": "0:11 0:16 0:13 1:2", "world_trace_observed": "0:11 0:16 0:13 1:2",
+    "traced_shadow_rays": "1:2 0:10", "traced_shadow_rays_observed": "1:2 0:10",
+    "propagate": "0:11", "direct": "0:11",
     "world_prepare_rays": "0:17",
     "deform": "0:1 0:0", "cull": "0:4 0:2 0:3", "emit": "0:1", "emit_field": "0:1",
     "inject": "0:11 0:16 1:9", "inject_fields": "0:11 0:16",
@@ -220,7 +280,7 @@ def replace(text, pattern, replacement, expected=1):
     return result
 
 
-def compact(msl, wgsl, layout, entries):
+def compact(msl, wgsl, layout, entries, refs):
     indices = {}
     visibility = {}
     counts = dict(b=0, t=0, s=0)
@@ -237,7 +297,6 @@ def compact(msl, wgsl, layout, entries):
     bindings = {name: (int(g), int(b)) for b, g, name in re.findall(
         r"@binding\((\d+)\) @group\((\d+)\) var(?:<[^>]+>)? (\w+) :", wgsl)}
     resources = {name: indices[key] for name, key in bindings.items()}
-    refs = lengths.get(entries[-1])
     if refs:
         resources["sgl_sizes"] = "b", counts["b"]
     if not resources and entries not in (["departed_vs", "departed_fs"], ["clear_vs"]):
@@ -333,7 +392,28 @@ def small_uniforms(wgsl):
     return wgsl
 
 
-def metal_layout(msl):
+def ray_records(module, flags, entry):
+    # Counts of 3-component fields and packed 2/4-component fields in
+    # the host records. Temporary vectors and native float4s need no edit.
+    records = {}
+    if module in ("VoxelSections", "Voxelize") or entry in ("reset_jobs", "resolve"):
+        records["DirtyBrick_natural"] = (1, 0)
+    if entry == "compact_relight":
+        records["RelightBrick_natural"] = (1, 0)
+    if entry == "sky_environment_capture":
+        records["SkyLight"] = (2, 0)
+    if module in ("VoxelSections", "Voxelize", "WorldTrace", "TracedShadowsTrace") or "GI_TRACE" in flags:
+        records["Object_natural"] = (1, 1)
+    if module in ("WorldTrace", "TracedShadowsTrace", "VoxelDirect", "VoxelPropagate"):
+        records["PrimarySun"] = (2, 0)
+        if module != "VoxelPropagate":
+            records["Light_natural"] = (5, 1)
+        if module != "TracedShadowsTrace":
+            records["Decal_natural"] = (3, 4)
+    return records
+
+
+def metal_layout(msl, expected=None):
     # Follow the fields of uniform and storage arguments, including nested
     # records and array wrappers. Temporary vectors must stay native for
     # Metal's matrix constructor overloads.
@@ -347,16 +427,79 @@ def metal_layout(msl):
             records.add(name)
             pending.extend(re.findall(r"\b\w+\b", structs[name]))
 
+    changes = {}
+
     def align(match):
         body = match[0]
         if match[1] not in records:
             return body
-        body = re.sub(r"(?m)^    (?:packed_)?(float|uint|int)3 (\w+);",
-                      r"    alignas(16) packed_\g<1>3 \2;", body)
-        body = re.sub(r"(?m)^    packed_((?:float|uint|int)([24])) (\w+);",
-                      lambda m: f"    alignas({4*int(m[2])}) packed_{m[1]} {m[3]};", body)
+        body, triples = re.subn(r"(?m)^    (?:packed_)?(float|uint|int)3 (\w+);",
+                                r"    alignas(16) packed_\g<1>3 \2;", body)
+        body, packed = re.subn(r"(?m)^    packed_((?:float|uint|int)([24])) (\w+);",
+                               lambda m: f"    alignas({4*int(m[2])}) packed_{m[1]} {m[3]};", body)
+        if triples or packed:
+            name = match[1].rsplit("_", 1)[0]
+            if expected is not None and name in changes:
+                raise ValueError(f"duplicate Metal buffer record {name}")
+            changes[name] = triples, packed
         return body
-    return re.sub(pattern, align, msl)
+    result = re.sub(pattern, align, msl)
+    if expected is not None and changes != expected:
+        raise ValueError(f"Metal buffer fields: expected {expected}, got {changes}")
+    return result
+
+
+def ray_targets(wgsl, msl, flags, entry):
+    if entry in ("sky_environment_capture", "sky_environment_filter"):
+        # The host packs this top-level step uniform into 24 bytes.
+        wgsl = replace(wgsl, r"struct SkyEnvironmentStep_std140_\d+\s*\{[^}]+\}",
+                       lambda m: replace(m[0], r"@align\(\d+\) ", "", 5))
+    # These entries need both thread and grid identities. Slang has no
+    # num_workgroups semantic, so reserve the otherwise unused local ID.
+    if entry in ("traced_shadow_rays_observed", "reduce_rays", "sgl_leaves", "sky_environment_capture"):
+        wgsl = replace(wgsl, r"@builtin\(local_invocation_id\) (grid_\d+)", r"@builtin(num_workgroups) \1")
+        msl = replace(msl, r"(uint3 grid_\d+) \[\[thread_position_in_threadgroup\]\]",
+                      r"\1 [[threadgroups_per_grid]]")
+    if "RAY_MAPS" in flags:
+        wgsl = "enable wgpu_binding_array;\n" + wgsl
+        # Tier 2 tables each contain one MTLResourceID per descriptor.
+        # Slang emits unsized texture/sampler arrays in both the context
+        # and the kernel signature, without a Metal binding attribute.
+        msl = replace(msl, "using namespace metal;",
+                      "using namespace metal;\ntemplate<typename T> struct SglArgWrap { T inner; };")
+        for name, ty in (("ray_maps", "texture2d<float, access::sample>"), ("ray_samplers", "sampler")):
+            decl = f"constant SglArgWrap<{ty}>* {name}"
+            raw = rf"{ty}  {name}\[\]"
+            msl = replace(msl, raw + ";", decl + ";")
+            msl = replace(msl, raw + r"(?=[,)])", decl + " [[buffer(0)]]")
+            msl = replace(msl, rf"(->{name}\[\w+\])", r"\1.inner")
+    if "BASELINE" in flags or "CANDIDATES" in flags:
+        wgsl = "enable wgpu_ray_query;\n" + wgsl
+        wgsl = replace(wgsl, r"(?m)^(@binding\(1\) @group\(1\) var<storage, read> scene_source :)",
+                       r"@binding(16) @group(3) var scene_tlas : acceleration_structure;\n\1")
+        # Slang 2026.24.2 maps force-opacity but omits the first-hit bit.
+        msl = replace(msl, r"raytracing::intersection_params params;",
+                      r"\g<0>\n                params.accept_any_intersection((flags & 4u) != 0u);")
+    return wgsl, msl
+
+
+# Only these constants are read by each entry. The driver can still supply
+# the full preset when a particular entry does not use every switch.
+def ray_overrides(module, flags):
+    local = {"spot_lights_enabled", "rect_lights_enabled"}
+    trace = {"ray_hdr_enabled", "ray_observation_enabled"}
+    if module == "WorldTrace":
+        return local | trace | set("""
+            light_cookies_enabled clearcoat_enabled sheens_enabled films_enabled decals_enabled
+            instance_emission_enabled world_reach_all normal_maps_enabled bump_maps_enabled
+            anisotropy_enabled occlusion_specular_maps_enabled diffuse_transmission_enabled
+            local_lights_enabled ray_toon_enabled deferred_gi_enabled soft_shadows_enabled
+        """.split())
+    if module == "TracedShadowsTrace":
+        return local | trace | {"trace_directional_only"}
+    if module == "VoxelDirect":
+        return local | {"light_cookies_enabled", "decals_enabled"} | (trace if "GI_TRACE" in flags else set())
+    return {"VoxelPropagate": {"decals_enabled"}, "Voxelize": {"ray_hdr_enabled"}}.get(module, set())
 
 
 def compile_pass(root, pair, layout, overrides):
@@ -365,14 +508,19 @@ def compile_pass(root, pair, layout, overrides):
     module, define = specializations.get(root, (root, None))
     args = [".local/slang/bin/slangc", source / (module + ".slang"), "-matrix-layout-row-major",
             "-no-mangle", "-line-directive-mode", "none"]
-    if define and define != "DEPTH_R16":
+    flags = (define or ()) if root in wave5e else ()
+    if root in wave5e:
+        args.extend("-D" + flag for flag in flags)
+    elif define and define != "DEPTH_R16":
         args.append("-D" + define)
     for entry in entries:
         args.extend(["-entry", entry])
     w, m = stem.with_suffix(".wgsl"), stem.with_suffix(".metal")
-    subprocess.run([*args, "-target", "wgsl", "-o", w], check=True)
+    subprocess.run([*args, "-target", "wgsl", "-DSGL_WGSL", "-o", w], check=True)
     subprocess.run([*args, "-target", "metal", "-capability", "metallib_3_1", "-o", m], check=True)
-    wgsl, msl = small_uniforms(w.read_text()), m.read_text()
+    wgsl, msl = w.read_text(), m.read_text()
+    if root not in wave5e:
+        wgsl = small_uniforms(wgsl)
     # Restore the WGSL uniformity proof for branches around later barriers.
     # Slang expresses a workgroupUniformLoad as barrier / load / barrier.
     uniform_loads = {
@@ -404,24 +552,31 @@ def compile_pass(root, pair, layout, overrides):
     if define == "DEPTH_R16":
         wgsl = replace(wgsl, "texture_storage_2d<r32float, write>", "texture_storage_2d<r16float, write>",
                        4 if pair == "prefilter_depths" else 1)
-    msl, size_slot = compact(msl, wgsl, layout, entries)
+    refs = lengths.get(entries[-1])
+    if root in wave5e:
+        wgsl, msl = ray_targets(wgsl, msl, flags, pair)
+        if "GI_TRACE" in flags:
+            refs = "0:11 1:2"
+    msl, size_slot = compact(msl, wgsl, layout, entries, refs)
     if root not in wave5a:
         # Slang emits natural Metal layouts, with 16-byte float3 uniforms
         # and scalar-aligned packed storage. WGSL vec3 has size 12, align 16.
-        msl = metal_layout(msl)
+        msl = metal_layout(msl, ray_records(module, flags, pair) if root in wave5e else None)
         if root == "DepthPyramid" and "first" in pair:
             # Metal depth gather has no component argument.
             msl = replace(msl, r", metal::component[(][(]int[(]0[)][)][)]", "")
-        wgsl = wgsl.replace("rg32float, read_write", "rg32float, read")
-        msl = msl.replace("texture2d<float, access::read_write> water_span", "texture2d<float, access::read> water_span")
+    if root == "HeatWet" or "t32f" in layout:
+        wgsl = replace(wgsl, "rg32float, read_write", "rg32float, read")
+        msl = replace(msl, "texture2d<float, access::read_write> water_span",
+                      "texture2d<float, access::read> water_span", 3 if root == "HeatWet" else 2)
     header = "//sgl:msl\n"
     if len(entries) == 1 and pair != "clear_vs":
         size = re.search(r"@workgroup_size\((\d+), (\d+), (\d+)\)", wgsl).groups()
         header += f"//sgl:workgroup {pair} {' '.join(size)}\n"
     elif root in wave5a:
         msl = vertex_visibility(msl)
-    if entries[-1] in lengths:
-        header += f"//sgl:sizes {entries[-1]} {size_slot} {lengths[entries[-1]]}\n"
+    if refs:
+        header += f"//sgl:sizes {entries[-1]} {size_slot} {refs}\n"
     if entries[-1] == "main":
         # Metal reserves main. Export the caller's name via the host ABI.
         stage = "kernel" if len(entries) == 1 else "fragment"
@@ -430,8 +585,17 @@ def compile_pass(root, pair, layout, overrides):
     # WebGPU addresses @id constants by number. Remove the id so that
     # the original string keys work. Keep keys even when DCE eliminated
     # their uses, since callers supply whole presets to individual passes.
+    expected_ray = set(ray_overrides(module, flags)) if root in wave5e else set()
+    missing_ray = expected_ray - overrides.keys()
+    if missing_ray:
+        raise ValueError(f"missing expected ray override declarations in {root}: {sorted(missing_ray)}")
     for key, (kind, default) in overrides.items():
-        if f"override {key} :" in wgsl:
+        if key in expected_ray:
+            wgsl = replace(wgsl, rf"@id\(\d+\) override {key} :", f"override {key} :")
+            msl = replace(msl, rf"constant bool fc_{key} \[\[function_constant\(\d+\)\]\];\n"
+                          rf"constant bool {key} = is_function_constant_defined\(fc_{key}\) [^;]+;",
+                          f"constant bool sgl_{key} = bool({key});\n#undef {key}\nconstant bool {key} = sgl_{key};")
+        elif root not in wave5e and f"override {key} :" in wgsl:
             wgsl = replace(wgsl, rf"@id\(\d+\) override {key} :", f"override {key} :")
             msl = replace(msl, rf"constant {kind} fc_{key} \[\[function_constant\(\d+\)\]\];\n"
                           rf"constant {kind} {key} = is_function_constant_defined\(fc_{key}\) [^;]+;",
@@ -448,6 +612,7 @@ def compile_pass(root, pair, layout, overrides):
     wgsl = "".join(line.rstrip() + "\n" for line in wgsl.splitlines())
     msl = header + "".join(line.rstrip() + "\n" for line in msl.splitlines())
     data = wgsl.encode()
+    w.write_text(wgsl)
     m.write_text(msl)
     if validate(data, len(data), len(data)):
         raise ValueError("Naga rejected WGSL")
@@ -510,6 +675,26 @@ def provenance(out, modules):
             else:
                 idx += 1
     print("namespace sgl.r3d", file=out)
+
+
+# Keep selection and compilation in lockstep for the three trace roots.
+with (tmp / "TraceSources.blood").open("w") as out:
+    print("// SPDX-License-Identifier: MIT OR Apache-2.0", file=out)
+    print("// Generated by scripts/compile-slang-r3d.sh.\nnamespace sgl.r3d\n", file=out)
+    print("priv fn trace_source(metal: bool, root: ShaderModule, trace: ShaderModule, arrays: bool, observed: bool) -> str {", file=out)
+    for name, (module, form, maps) in trace_jobs.items():
+        query = {"Portable": "Portable", "Baseline": "HybridOpaque", "Candidates": "HybridCandidates"}[form]
+        test = "arrays" if maps else "!arrays"
+        print(f"    if root == .{module} && trace == .SceneRays{query} && {test} {{", file=out)
+        for entry in reversed(wave5e[name]):
+            key = f"{name}_{entry}"
+            value = f"if metal {{ MS_{key} }} else {{ WG_{key} }}"
+            if entry.endswith("_observed"):
+                print(f"        if observed {{ return {value} }}", file=out)
+            else:
+                print(f"        return {value}", file=out)
+        print("    }", file=out)
+    print('    ""\n}', file=out)
 
 
 checks = []

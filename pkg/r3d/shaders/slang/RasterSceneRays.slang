@@ -39,14 +39,3 @@ PackedFrame scene_deformed_frame(uint normals,uint mesh,uint vertex) {
  let at=normals+scene_deformed_vertex(mesh,vertex)*DEFORMED_NORMAL_WORDS;
  return PackedFrame(scene_v3(at),scene_v4(at+DEFORMED_TANGENT));
 }
-
-static const uint SCENE_MESH_UV_RECT=4u;
-static const uint SCENE_MESH_SHADER_DATA=10u;
-static const uint SCENE_MESH_UV1=11u;
-// A mesh's second UV set: the rectangle its packed UVs span (min in xy,
-// extent in zw), then a word a vertex, packed as its first set's is
-// (packed_vertex_uv).
-static const uint SCENE_UV1_RECT=0u;
-static const uint SCENE_UV1_VERTICES=4u;
-// A vertex's shader data: four f32 words.
-static const uint SCENE_SHADER_DATA_WORDS=4u;

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#pragma once
+#include "Dimensions.slang"
+#include "Packing.slang"
+#include "SceneRayReduce.slang"
+
+[shader("compute")]
+[numthreads(1,1,1)]
+void reduce_rays(uint3 group : SV_GroupID,uint3 grid : SV_GroupThreadID) {
+ scene_sum_costs(group.y*grid.x+group.x,0u);
+}

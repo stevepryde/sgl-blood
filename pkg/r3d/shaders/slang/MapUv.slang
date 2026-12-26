@@ -109,3 +109,5 @@ float3x3 map_uv_relief_frame(float3 du,float3 dv,float3 n,float3 facing) {
  let orientation=sign(dot(cross(du,dv),facing));
  return map_uv_texel_frame(cross(dv,n)*orientation,cross(n,du)*orientation,n);
 }
+
+static const uint MATERIAL_BINDING_NO_DIRECTIONAL_SHADOW=2u;

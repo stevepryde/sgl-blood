@@ -28,3 +28,12 @@ uint shadow_mask_layer(uint slot) {
 uint shadow_mask_channel(uint slot) {
  return slot%4u;
 }
+
+// The key a slot of the slot table holds (shadow_mask_slots.wgsl). Reads
+// `shadow_mask_slots`, which the program's bindings declare: the lighting
+// pass's (bind_shadow_mask.wgsl) or the ray-traced shadow stage's own.
+// The key slot `slot` holds: SHADOW_MASK_EMPTY, SHADOW_MASK_DIRECTIONAL or
+// a scene light's index.
+uint shadow_mask_slot_key(uint slot) {
+ return shadow_mask_slots.lights[shadow_mask_layer(slot)][shadow_mask_channel(slot)];
+}

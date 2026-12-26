@@ -172,6 +172,11 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
                                 size_t bytes, SglPlan *plan, MTLSize *threads) {
     if (!shader || !len || !entry || (bytes && !overrides) || count > MaxGroups || (count && !layouts))
         return nil;
+    const char *disabled = getenv("SGL_DISABLE_WGSL_TRANSLATOR");
+    if (shader->language != MSL && disabled && strcmp(disabled, "1") == 0) {
+        NSLog(@"SGL_DISABLE_WGSL_TRANSLATOR=1 requires offline MSL for entry %@", utf8(entry, len));
+        return nil;
+    }
     SglMslBinding map[MaxGroups * MaxEntries];
     unsigned n = 0, buffers = 0, textures = 0, samplers = 0;
     bool storage = false;

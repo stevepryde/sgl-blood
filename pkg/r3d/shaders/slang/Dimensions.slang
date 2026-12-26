@@ -56,3 +56,21 @@ uint2 textureDimensions(DepthTexture2DArray tex) {
     tex.GetDimensions(w,h,layers);
     return uint2(w,h);
 }
+
+uint3 textureDimensions(WTexture3D<float4> tex) {
+    uint w,h,z;
+    tex.GetDimensions(w,h,z);
+    return uint3(w,h,z);
+}
+
+uint2 textureDimensions(Texture2DArray<uint4> tex) {
+    uint w,h,z;
+    tex.GetDimensions(w,h,z);
+    return uint2(w,h);
+}
+
+uint2 textureDimensions(WTexture2DArray<uint4> tex) {
+    uint w,h,z;
+    tex.GetDimensions(w,h,z);
+    return uint2(w,h);
+}

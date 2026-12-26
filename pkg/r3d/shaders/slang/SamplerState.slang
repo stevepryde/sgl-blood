@@ -45,3 +45,5 @@ int sampler_wrap(int p,int size,uint mode) {
  }
  return ((p%size)+size)%size;
 }
+
+static const uint SAMPLER_MIP_LINEAR=2u;

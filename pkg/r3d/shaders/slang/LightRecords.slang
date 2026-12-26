@@ -103,3 +103,6 @@ static const uint LOCAL_SHADOW_CUBE=1u;
 
 // A requested shadow map outside the view or beyond atlas capacity.
 static const uint LOCAL_SHADOW_UNAVAILABLE=3u;
+
+// Light.flags: voxel GI gathers direct illumination from this light (Light::emits_into_gi).
+static const uint LIGHT_EMITS_INTO_GI=2u;

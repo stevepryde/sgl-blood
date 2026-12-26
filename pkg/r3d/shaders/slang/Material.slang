@@ -364,3 +364,9 @@ bool material_cut_out(Material m,float alpha) {
 bool material_blends(uint flags,bool faded) {
  return (flags&MATERIAL_ALPHA_BLEND)!=0u || (faded && (flags&MATERIAL_ALPHA_MASK)==0u);
 }
+
+static const uint MATERIAL_DOUBLE_SIDED=2u;
+// Global illumination gathers the light it gives off itself, its emission
+// and an unlit material's whole colour (SurfaceMaterial::emits_into_gi).
+static const uint MATERIAL_EMITS_INTO_GI=512u;
+static const uint MATERIAL_TOON=4096u;

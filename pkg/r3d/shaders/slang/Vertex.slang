@@ -81,7 +81,4 @@ float4 scene_raster_clip(float4 world) {
  return float4(clip.xy+2.*view.jitter*clip.w,clip.zw);
 }
 
-static const uint OBJECT_HAS_OVERRIDE=16u;
-static const uint OBJECT_OVERRIDE_BLENDED=32u;
-static const uint OBJECT_MIRRORED=64u;
 static const uint OBJECT_PREVIOUS_MIRRORED=256u;

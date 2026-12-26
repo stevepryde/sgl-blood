@@ -14,8 +14,8 @@ const LOOP_ERROR: u32 = 2;
 /// declarations, and 2 for an unbounded or over-budget loop.
 ///
 /// Passing `style_start == len` selects trusted whole-module offline validation
-/// (no appended game style), which additionally permits `enable subgroups;`
-/// while keeping the custom-style capability set unchanged.
+/// (no appended game style). Built-ins may use subgroups, f16, ray queries
+/// and binding arrays without expanding the custom-style capability set.
 ///
 /// # Safety
 /// `wgsl` must be readable for `len` bytes in one allocation for this call.
@@ -40,6 +40,12 @@ pub unsafe extern "C" fn sgl_validate(wgsl: *const u8, len: usize, style_start: 
         | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
     if start == len && source.starts_with("enable f16;") {
         capabilities |= naga::valid::Capabilities::SHADER_FLOAT16;
+    }
+    if start == len {
+        // Trusted offline scene queries and Tier 2 material tables only.
+        capabilities |= naga::valid::Capabilities::RAY_QUERY
+            | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
     }
     let normalized;
     let source = if start == len && source.starts_with("enable subgroups;\n") {

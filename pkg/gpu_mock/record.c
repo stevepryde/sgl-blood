@@ -83,6 +83,8 @@ static _Thread_local struct {
     uint64_t upload_bytes, max_buffer, limits[32];
     uint32_t override_limits, fail_at;
     uint32_t offsets[64], offset_count;
+    struct { uint8_t *source; size_t len; } expected[2];
+    size_t pending;
     uint8_t validation[4096];
     size_t validation_len;
     Upload upload;
@@ -163,6 +165,7 @@ static Draw *alloc_draw(uint32_t pass_idx) {
 }
 
 void record_reset(uint64_t max_buffer) {
+    while (logbook.pending) free(logbook.expected[--logbook.pending].source);
     logbook.dispatches = 0;
     logbook.clears = 0;
     logbook.copies = 0;
@@ -347,7 +350,27 @@ uint64_t sgl_sampler_filter(uint64_t d, uint32_t linear, uint32_t compare, uint3
     (void)d; (void)linear; (void)compare; (void)repeat; (void)aniso;
     return create(2);
 }
-uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) { (void)d; return !source && n ? 0 : create(5); }
+// Compare whole module submissions at the driver boundary. A displacement
+// pass submits the custom program and the built-in leaf update together.
+void record_expect_shader(const uint8_t *source, size_t n) {
+    if (!source || !n || logbook.pending >= 2) abort();
+    size_t i = logbook.pending++;
+    logbook.expected[i].source = malloc(n);
+    if (!logbook.expected[i].source) abort();
+    memcpy(logbook.expected[i].source, source, n);
+    logbook.expected[i].len = n;
+}
+uint32_t record_shader_received(void) { return !logbook.pending; }
+uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) {
+    (void)d;
+    if (!source && n) return 0;
+    if (logbook.pending) {
+        if (n != logbook.expected[0].len || memcmp(logbook.expected[0].source, source, n)) return 0;
+        free(logbook.expected[0].source);
+        if (--logbook.pending) logbook.expected[0] = logbook.expected[1];
+    }
+    return create(5);
+}
 uint64_t sgl_layout(uint64_t d, const uint32_t *words, size_t n) { (void)d; return !words && n ? 0 : create(6); }
 static uint64_t group_entries(uint64_t layout, const uint64_t *words, size_t n, size_t stride) {
     if ((!words && n) || n % stride || n / stride > MAX_LAYOUT_ENTRIES) return 0;

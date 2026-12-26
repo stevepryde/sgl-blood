@@ -13,3 +13,9 @@ float4 round_even(float4 v) {
     default: return round(v);
     }
 }
+float3 round_even(float3 v) {
+    __target_switch {
+    case metal: __intrinsic_asm "rint($0)";
+    default: return round(v);
+    }
+}

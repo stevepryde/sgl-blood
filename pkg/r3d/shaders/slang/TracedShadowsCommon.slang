@@ -165,3 +165,6 @@ uint traced_pack(float4 visibility) {
  let bytes=uint4(round_even(saturate(visibility)*255.))<<TRACED_CHANNEL_SHIFTS;
  return bytes.x|bytes.y|bytes.z|bytes.w;
 }
+
+// The pixels of a tracing texel's 2×2 block, by index: x, then y.
+static const uint TRACED_BLOCK_PIXELS=4u;

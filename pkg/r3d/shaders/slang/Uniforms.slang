@@ -176,3 +176,9 @@ static const uint FRAME_AMBIENT_FLOOR=2048u;
 // The frame supplies a non-black specular environment map with positive
 // reflection intensity, so receivers need directional sky visibility.
 static const uint FRAME_SKY_ENVIRONMENT=8192u;
+
+static const uint OBJECT_HAS_OVERRIDE=16u;
+static const uint OBJECT_OVERRIDE_BLENDED=32u;
+static const uint OBJECT_MIRRORED=64u;
+static const uint OBJECT_NO_GI_EMISSION=128u;
+static const uint OBJECT_GI_STRUCTURAL=512u;

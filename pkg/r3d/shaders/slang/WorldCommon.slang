@@ -284,3 +284,21 @@ float3 world_position(float2 uv,float z) {
 float world_linear_depth(float z) {
  return linear_depth(world.eye.w,z);
 }
+
+static const float WORLD_FLT_MAX=3.402823466e+38;
+// A receiver pixel the classification already listed to trace (`lit == true`):
+// needs no `world_f0` load, leaving the trace's 16th sampled-texture slot free
+// for `world_anisotropy` (`gbuffer_environment_scale`, S3D-1).
+WorldSurface world_traced_receiver(int2 p) {
+ let q=world_clamped(p);
+ let depth=world_depth[q];
+ let normals=world_normal[q];
+ let material=gbuffer_material(world_material[q]);
+ return WorldSurface(depth,gbuffer_reflection_normal(normals,material.coat),gbuffer_traced_roughness(material,true));
+}
+float2 world_random(uint2 p,uint2 sequence) {
+ return float2(world_random_bits(p,sequence)>>uint2(8u))*(1./16777216.);
+}
+uint2 world_unpack_ray(uint word) {
+ return uint2(word&0xffffu,word>>16u);
+}
