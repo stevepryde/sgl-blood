@@ -34,7 +34,7 @@ if [[ "$target_os" == Linux ]]; then
     slang_default="$slang/lib/libslang.so"
 else
     win_src="pkg/host/window_win32.c"
-    link_libs=(-luser32 -lgdi32 -lkernel32 -lstdc++)
+    link_libs=(-luser32 -lgdi32 -lkernel32 -lws2_32 -luserenv -lntdll -lbcrypt -lstdc++)
     slang_default="$slang/bin/slang.dll"
 fi
 

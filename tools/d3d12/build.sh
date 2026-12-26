@@ -49,6 +49,6 @@ if [[ ${1:-} == --lib-only ]]; then exit 0; fi
 wgsl_lib="${SGL_WGSL_LIB:-$CARGO_TARGET_DIR/release/libsgl_wgsl.a}"
 for test in d3d12_core_test d3d12_accel_test; do
     "$cxx" "${cxxflags[@]}" "tools/d3d12/$test.cpp" "$out/libsgl_d3d12.a" "$wgsl_lib" \
-        -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 \
+        -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 -lws2_32 -luserenv -lntdll -lbcrypt \
         -o "$out/$test.exe"
 done
