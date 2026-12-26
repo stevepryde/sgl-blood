@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../diagnostic_readback_test.h"
 
 #define STR(s) (const uint8_t *)(s), sizeof(s) - 1
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -266,6 +267,7 @@ int main(void) {
     test_headless_frames();
     test_ordering();
     test_render_and_winding();
+    test_diagnostic_readback(host, device, queue);
     test_compute_and_timings();
     test_embedded_slang_spv();
     test_slang_runtime();

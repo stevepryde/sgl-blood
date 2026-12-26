@@ -826,6 +826,7 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
     uint64_t id = create(8);
     logbook.objects[id].cull = state[2];
     if (targets_len) {
+        logbook.objects[id].format = targets[0];
         logbook.objects[id].blend = targets[1];
         logbook.objects[id].mask = targets[2];
     }

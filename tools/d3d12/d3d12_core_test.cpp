@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include "../diagnostic_readback_test.h"
 
 #define STR(s) reinterpret_cast<const uint8_t *>(s), sizeof(s) - 1
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -151,6 +152,7 @@ int main() {
 
     test_headless_frames();
     test_render_hlsl();
+    test_diagnostic_readback(host, device, queue);
     test_compute_and_timings();
 
     assert(!sgl_host_gpu_error(host));

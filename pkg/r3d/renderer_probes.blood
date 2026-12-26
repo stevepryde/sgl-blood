@@ -186,7 +186,8 @@ pub fn Renderer.bake_probe(mut r: Renderer, s: Scene, encoder: u64, input: Frame
     move filter
 }
 struct RefreshFlight {
-    work: Option<ProbeWork> = .None,
+    array_generation: u64 = 0, target_layer: u64 = 0,
+    work: Option<ProbeWork> = .None, flight_epoch: u64 = 0, world: [f64;3] = [0.0;3],
     id: LiveSpecularProbeId, origin: [f64;3], probe: LiveSpecularProbe, capture: CaptureTargets,
     filter: ProbePrefilterStage, faces: u32 = 0, pending: Option<u32> = .None
 }
@@ -235,15 +236,47 @@ pub fn Renderer.refresh_specular_probe(mut r: Renderer, s: Scene, encoder: u64, 
         else { r.refresh = .Some(move f) }
     }
     if f.id != id || f.pending.is_some() { return .Waiting }
+    if f.faces == 0 {
+        // prepare_view has observed instance edits. Later edits must survive publication.
+        f.flight_epoch = s.probes.epoch
+        f.world = s.probes.live.values[i].anchor.world
+    }
     let end = if pace == .FacePerCall {std.num.min(6u32,f.faces+1)} else {6u32}
     r.faces(s,encoder,input,settings,f.probe,f.capture,true,f.faces,end,mut f.work)?
     if pace != .Whole && f.faces != 6 { f.pending = .Some(end); return .InFlight }
     errdefer { f.settle_work(false); f.filter.settle(false) }
     f.filter.encode(s.gpu.device,encoder,f.capture,s.samplers.trilinear)?
     let n = s.probes.baked.len()
-    f.filter.copy_to(encoder,s.probes.texture,(n+i).to_u32(),(n+s.probes.live.len()).to_u32())?
+    f.array_generation = s.probes.array_generation
+    f.target_layer = n+i
+    f.filter.copy_to(encoder,s.probes.texture,f.target_layer.to_u32(),(n+s.probes.live.len()).to_u32())?
     f.pending = .Some(7)
     .Published
+}
+pub fn Renderer.refresh_next_dirty_probe(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    pace: ProbeRefreshPace) -> Option<(LiveSpecularProbeId,ProbeRefresh)> needs { sgl.gpu.Driver } fails { SceneError } {
+    r.check_capture(s,encoder)?
+    let n = s.probes.live.len()
+    let start = 0u64
+    if r.refresh is .Some(f) {
+        let idle = f.faces == 0 && f.pending.is_none()
+        if s.probes.live.find(f.id.index,f.id.generation) is .Some(i) && (idle || f.origin == s.render_origin()) {
+            if !idle {
+                let id = f.id
+                return .Some((id,r.refresh_specular_probe(s,encoder,input,settings,id,pace)?))
+            }
+            // The idle flight retains the last published id as our round-robin cursor.
+            start = i+1
+        } else if r.refresh.take() is .Some(stale) { stale.release() }
+    }
+    for offset in 0..n {
+        let key = s.probes.live.keys[(start+offset)%n]
+        let id = LiveSpecularProbeId {index:key.index,generation:key.generation}
+        if s.probe_needs_refresh(id)? {
+            return .Some((id,r.refresh_specular_probe(s,encoder,input,settings,id,pace)?))
+        }
+    }
+    .None
 }
 fn Renderer.settle_refresh(mut r: Renderer, mut s: Scene, submitted: bool) needs { sgl.gpu.Driver } {
     let .Some(f) = r.refresh.take() else { return }
@@ -253,10 +286,15 @@ fn Renderer.settle_refresh(mut r: Renderer, mut s: Scene, submitted: bool) needs
     if f.pending.take() is .Some(next) && submitted {
         if next == 7 {
             if (try s.probes.resolve(f.id)) is .Ok(i) {
-                s.probes.live.values[i].pixels.clear()
-                s.probes.live.values[i].dirty = false
-                s.probes.live.values[i].captured = .Some(f.probe.center)
-                s.probes.metadata_dirty = true
+                if s.probes.array_generation == f.array_generation && s.probes.baked.len()+i == f.target_layer {
+                    s.probes.live.values[i].pixels.clear()
+                    s.probes.live.values[i].publish(f.probe.center,f.world,f.flight_epoch)
+                    s.probes.metadata_dirty = true
+                } else {
+                    // The copy missed the current slot. Keep any replayed CPU image until retry.
+                    s.probes.epoch += 1
+                    s.probes.live.values[i].dirty_epoch = s.probes.epoch
+                }
             }
             f.faces = 0
             r.refresh = .Some(move f)

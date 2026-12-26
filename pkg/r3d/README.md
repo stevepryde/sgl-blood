@@ -49,6 +49,14 @@ rendered views through settlement. A recording failure rolls back the
 attempt. Rendering again supersedes a pending attempt on the same scene.
 Resize with `views[0].view.resize(size,scale,settings)?` between attempts.
 Replace the external target too. Use `reset_history()` on a camera cut.
+For a format-only switch, call `view.set_output_format(target.format)?`
+between attempts and replace the output. This preserves camera history.
+Read the selected format with `view.output_format()`.
+
+Use `scene.move_origin(delta)?` for relative shifts or `set_render_origin(world)?`
+for an absolute origin. Both rebase lights and specular probes with instances.
+Use `add_world_light(light,world)?` and `set_world_light(id,light,world)?` for
+absolute f64 positions.
 
 - The first view drives simulation and GI. Its `Settings.ocean` selects
   ocean quality for all cameras, including water shading. Standalone scene
@@ -72,6 +80,11 @@ Replace the external target too. Use `reset_history()` on a camera cut.
   commit the copy. Bakes include static geometry and shadows. Live
   refreshes include moving objects and hide groups only in the faces,
   keeping their shadows. Release a baked cube after its last use.
+  To schedule live captures automatically, call
+  `renderer.refresh_next_dirty_probe(scene,encoder,input,settings,pace)?`
+  once per frame. It returns `.Some((id,status))` or `.None` when clean.
+  Call `scene.invalidate_live_probes()` when changing sky, environment or
+  sun through frame inputs.
 - For optional diagnostics, set `ViewFrame.probe_buffer` or `ray_buffer`
   and the corresponding diagnostic switch. Decode completed bytes using
   `FrameProbeReport.read` or `RayWork.read`. Supply a query set and query
@@ -120,6 +133,18 @@ Use `frame.rgba8` directly or call `frame.encode_png()?`. For the HDR mean,
 use `read.decode_hdr(bytes)?` to preserve linear float RGBA.
 Unmap on the host and call `Readback.release(move read)`. Both native and
 WebAssembly hosts use the same decoders.
+
+For repeated copies, use `ReadbackRing.new()` and
+`ring.encode(device,encoder,target)?` to get `(buffer,bytes,pitch)`.
+Unmap each slot before reuse and call `ReadbackRing.release(move ring)`
+at shutdown. Use `view.diagnostic_target(.SourceId)` with
+`settings.diagnostics.capture_source_id`, or request `.Depth` or `.Normal`.
+For a single `Readback`, use `read.decode_source_ids(bytes,mut ids)?`,
+`read.decode_depth(bytes,near,far,orthographic,mut depths)?` or
+`read.decode_normals(bytes,mut normals)?` to check the source format.
+For ring slots, pass padded bytes, target size and reusable vectors to
+`decode_diagnostic_source_ids`, `decode_diagnostic_depth` (also takes
+`near,far,orthographic` before the vector) or `decode_diagnostic_normals`.
 
 ## Loading a scene
 

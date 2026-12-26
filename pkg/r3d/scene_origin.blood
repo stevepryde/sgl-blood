@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
+fn RenderOrigin.absolute(o: RenderOrigin, p: math.Vec3) -> [f64;3] {
+    [o.world[0]+p.x.to_f64(),o.world[1]+p.y.to_f64(),o.world[2]+p.z.to_f64()]
+}
+fn RenderOrigin.relative_point(o: RenderOrigin, world: [f64;3]) -> math.Vec3 fails { SceneError } {
+    o.relative(world,math.Mat4.IDENTITY)?.w_axis.truncate()
+}
 fn shifted_point(v: math.Vec3, by: math.Vec3) -> math.Vec3 fails { SceneError } {
     let next = v.sub(by)
     if !next.is_finite() { fail .InvalidOrigin }
@@ -25,14 +31,22 @@ fn shift_grid(mut grid: LightGrid, by: math.Vec3, apply: bool) fails { SceneErro
     if !valid_box(SpecularProbeBox {min:g.origin,max:g.origin.add(size.mul(g.cell_size))}) || !g.valid() { fail .InvalidOrigin }
     if apply { grid = g }
 }
-fn shift_probe(mut p: ProbeEntry, by: math.Vec3, apply: bool) -> [math.Vec3;2] fails { SceneError } {
+fn shift_probe(mut p: ProbeEntry, origin: RenderOrigin, apply: bool) -> [math.Vec3;2] fails { SceneError } {
     let d = p.desc.clone()
-    d.center = shifted_point(d.center,by)?
-    d.world_to_local = d.world_to_local.mul(math.Mat4.from_translation(by))
-    if !d.world_to_local.is_finite() { fail .InvalidOrigin }
+    d.center = origin.relative_point(p.anchor.world)?
+    // Recompute T + R * delta from the authored transform, never the previous rounded translation.
+    let cols = matrix_columns(d.world_to_local)
+    for row in 0..4 {
+        let t = p.anchor.translation[row].to_f64()
+        for j in 0..3 { t += cols[j][row].to_f64()*(origin.world[j]-p.anchor.origin[j]) }
+        cols[3][row] = t.to_f32()
+    }
+    d.world_to_local = view_matrix(cols)
+    if (try d.validate_placement()) is .Err(_) { fail .InvalidOrigin }
     let bounds = d.world_bounds()?
-    if p.captured is .Some(center) {
-        let next = shifted_point(center,by)?
+    if p.captured.is_some() {
+        let next = origin.relative_point(p.captured_world)?
+        if !d.world_to_local.transform_point3(next).is_finite() { fail .InvalidOrigin }
         if apply { p.captured = .Some(next) }
     }
     if apply { p.desc = move d }
@@ -40,12 +54,13 @@ fn shift_probe(mut p: ProbeEntry, by: math.Vec3, apply: bool) -> [math.Vec3;2] f
 }
 // Both passes evaluate the same translations against the same local values.
 // No driver calls or reference changes occur on the commit pass.
-fn Scene.shift_world(mut s: Scene, by: math.Vec3, apply: bool) fails { SceneError } {
-    for l in mut s.lights.slots.values {
-        let p = shifted_point(l.position,by)?
+fn Scene.shift_world(mut s: Scene, origin: RenderOrigin, by: math.Vec3, apply: bool) fails { SceneError } {
+    for i in 0..s.lights.slots.len() {
+        let l = s.lights.slots.values[i]
+        let p = origin.relative_point(s.lights.world[s.lights.slots.keys[i].index.to_u64()])?
         let b = grown([p,p],l.range)
         if !valid_box(SpecularProbeBox {min:b[0],max:b[1]}) { fail .InvalidOrigin }
-        if apply { l.position = p; s.lights.dirty = true }
+        if apply { s.lights.slots.values[i].position = p; s.lights.dirty = true }
     }
     for d in mut s.decals.slots.values {
         let next = d.clone()
@@ -76,10 +91,10 @@ fn Scene.shift_world(mut s: Scene, by: math.Vec3, apply: bool) fails { SceneErro
         defer s.probe_grid = .Some(move v)
         shift_grid(mut v.volume.grid,by,apply)?
     }
-    for p in mut s.probes.live.values { let _ = shift_probe(mut p,by,apply)?; if apply { s.probes.metadata_dirty = true } }
+    for p in mut s.probes.live.values { let _ = shift_probe(mut p,origin,apply)?; if apply { s.probes.metadata_dirty = true } }
     let grid: Option<[math.Vec3;2]> = .None
     for p in mut s.probes.baked.values {
-        let b = shift_probe(mut p,by,apply)?
+        let b = shift_probe(mut p,origin,apply)?
         if apply { s.probes.metadata_dirty = true }
         if grid is .Some(old) { grid = .Some(union_bounds(old,b)) } else { grid = .Some(b) }
     }
@@ -184,15 +199,22 @@ fn Scene.shift_world(mut s: Scene, by: math.Vec3, apply: bool) fails { SceneErro
         if apply { v = p }
     }
 }
+pub fn Scene.move_origin(mut s: Scene, delta: [f64;3]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let next = s.instances.origin
+    next.shift(delta)?
+    s.set_render_origin(next.world)?
+}
 pub fn Scene.set_render_origin(mut s: Scene, world: [f64;3]) needs { sgl.gpu.Driver } fails { SceneError } {
     if world == s.instances.origin.world { return }
     let delta = world
     for i in 0..3 { delta[i] -= s.instances.origin.world[i] }
     let by = math.Vec3.new(delta[0].to_f32(),delta[1].to_f32(),delta[2].to_f32())
     if !by.is_finite() { fail .InvalidOrigin }
-    s.shift_world(by,false)?
-    s.instances.rebase_to(RenderOrigin {world,revision:s.instances.origin.revision+1})?
-    s.shift_world(by,true)?
+    let next = RenderOrigin {world,revision:s.instances.origin.revision+1}
+    s.shift_world(next,by,false)?
+    s.instances.rebase_to(next)?
+    s.shift_world(next,by,true)?
+    s.probes.invalidate()
     if s.frame.prepared { s.abandon() }
 }
 pub fn Scene.render_origin(s: Scene) -> [f64;3] { s.instances.origin.world }

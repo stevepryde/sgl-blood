@@ -3,25 +3,42 @@ namespace sgl.r3d
 
 @derive(Copy,Eq)
 pub struct BakedSpecularProbeId { priv index: u32, priv generation: u64 }
+@derive(Copy)
+struct ProbeAnchor { world: [f64;3], origin: [f64;3], translation: [f32;4] }
+fn ProbeAnchor.new(origin: RenderOrigin, p: LiveSpecularProbe) -> ProbeAnchor {
+    ProbeAnchor {world:origin.absolute(p.center),origin:origin.world,translation:matrix_columns(p.world_to_local)[3]}
+}
 struct ProbeEntry {
-    desc: LiveSpecularProbe
+    desc: LiveSpecularProbe, anchor: ProbeAnchor
     pixels: Vec<u8> = []
-    captured: Option<math.Vec3> = .None, dirty: bool = true
+    captured: Option<math.Vec3> = .None, captured_world: [f64;3] = [0.0;3]
+    dirty_epoch: u64 = 1, captured_epoch: u64 = 0
 }
 pub struct Probes {
-    priv upload_bytes: Vec<u8> = [], priv bounds: Vec<[math.Vec3;2]> = [], priv indices: Vec<u32> = [],
+    priv array_generation: u64 = 0
+    priv epoch: u64 = 1, priv upload_bytes: Vec<u8> = [], priv bounds: Vec<[math.Vec3;2]> = [], priv indices: Vec<u32> = [],
     priv baked: Slots<ProbeEntry> = Slots {}, priv live: Slots<ProbeEntry> = Slots {}
     texture: u64 = 0, sampled: u64 = 0, metadata: Mirror = Mirror {}
     priv owned: Handles = Handles {}, priv compressed: bool = false
-    priv gi_revision: u64 = 0, priv gi_light_revision: u64 = 0, priv static_revision: u64 = 0, priv metadata_dirty: bool = true
+    priv gi_revision: u64 = 0, priv static_revision: u64 = 0, priv metadata_dirty: bool = true
 }
-fn Probes.invalidate(mut t: Probes) { for p in mut t.live.values { p.dirty = true } }
+fn ProbeEntry.publish(mut p: ProbeEntry, center: math.Vec3, world: [f64;3], epoch: u64) {
+    p.captured = .Some(center)
+    p.captured_world = world
+    p.captured_epoch = epoch
+}
+pub fn Scene.invalidate_live_probes(mut s: Scene) { s.probes.invalidate() }
+fn Probes.invalidate(mut t: Probes) {
+    t.epoch += 1
+    for p in mut t.live.values { p.dirty_epoch = t.epoch }
+}
+fn Probes.pending_edits(t: Probes, instances: Instances) -> bool {
+    t.gi_revision != instances.gi_edits.revision || t.static_revision != instances.static_edits.revision
+}
 fn Probes.observe(mut t: Probes, instances: Instances) {
-    if t.gi_revision != instances.gi_edits.revision || t.gi_light_revision != instances.gi_light_edits.revision ||
-        t.static_revision != instances.static_edits.revision {
+    if t.pending_edits(instances) {
         t.invalidate()
         t.gi_revision = instances.gi_edits.revision
-        t.gi_light_revision = instances.gi_light_edits.revision
         t.static_revision = instances.static_edits.revision
     }
 }
@@ -86,12 +103,13 @@ fn Probes.rebuild(mut t: Probes, gpu: UploadContext) needs { sgl.gpu.Driver } fa
     for i in 0..t.live.len() { t.write(gpu,texture,i+t.baked.len(),side,t.live.values[i].pixels) }
     // GPU-only captures have no CPU image to replay into a rebuilt array.
     for entry in mut t.live.values {
-        if entry.pixels.is_empty() { entry.captured = .None; entry.dirty = true }
+        if entry.pixels.is_empty() { entry.captured = .None; entry.captured_epoch = 0 }
     }
     t.owned.release()
     t.owned = move owned
     t.sampled = sampled
     t.texture = texture
+    t.array_generation += 1
     t.metadata_dirty = true
 }
 pub fn Scene.set_baked_specular_probes(mut s: Scene, probes: [BakedSpecularProbe]) -> Vec<BakedSpecularProbeId> needs { sgl.gpu.Driver } fails { SceneError } {
@@ -110,7 +128,7 @@ pub fn Scene.set_baked_specular_probes(mut s: Scene, probes: [BakedSpecularProbe
         let bc = p.radiance.texels is .Bc6hUfloat(_)
         if next.len() > 0 && bc != compressed { fail .Probe(.MixedRadiance) }
         compressed = bc
-        let k = next.insert(ProbeEntry {desc:move desc,pixels:probe_bytes(p.radiance)?,dirty:false})
+        let k = next.insert(ProbeEntry {anchor:ProbeAnchor.new(s.instances.origin,desc),desc:move desc,pixels:probe_bytes(p.radiance)?})
         ids.push(BakedSpecularProbeId {index:k.index,generation:k.generation})
     }
     let before = std.mem.replace(mut s.probes.baked,move next)
@@ -122,7 +140,7 @@ pub fn Scene.set_baked_specular_probes(mut s: Scene, probes: [BakedSpecularProbe
 }
 pub fn Scene.add_live_specular_probe(mut s: Scene, p: LiveSpecularProbe) -> LiveSpecularProbeId needs { sgl.gpu.Driver } fails { SceneError } {
     p.check(s.gpu)?
-    let k = s.probes.live.insert(ProbeEntry {desc:p.clone()})
+    let k = s.probes.live.insert(ProbeEntry {anchor:ProbeAnchor.new(s.instances.origin,p),desc:p.clone(),dirty_epoch:s.probes.epoch})
     errdefer { let _ = s.probes.live.remove(k.index,k.generation) }
     s.probes.rebuild(s.gpu)?
     LiveSpecularProbeId {index:k.index,generation:k.generation}
@@ -135,15 +153,17 @@ pub fn Scene.live_specular_probe(s: Scene, id: LiveSpecularProbeId) -> view Live
     s.probes.live.values[s.probes.resolve(id)?].desc
 }
 pub fn Scene.probe_needs_refresh(s: Scene, id: LiveSpecularProbeId) -> bool fails { SceneError } {
-    s.probes.live.values[s.probes.resolve(id)?].dirty || s.probes.static_revision != s.instances.static_edits.revision ||
-        s.probes.gi_revision != s.instances.gi_edits.revision || s.probes.gi_light_revision != s.instances.gi_light_edits.revision
+    let entry = s.probes.live.values[s.probes.resolve(id)?]
+    entry.captured_epoch < entry.dirty_epoch || s.probes.pending_edits(s.instances)
 }
 pub fn Scene.set_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId, p: LiveSpecularProbe) needs { sgl.gpu.Driver } fails { SceneError } {
     let i = s.probes.resolve(id)?
     p.check(s.gpu)?
     if p.face_size != s.probes.live.values[i].desc.face_size { fail .Probe(.MixedRadiance) }
     s.probes.live.values[i].desc = p.clone()
-    s.probes.live.values[i].dirty = true
+    s.probes.live.values[i].anchor = ProbeAnchor.new(s.instances.origin,p)
+    s.probes.epoch += 1
+    s.probes.live.values[i].dirty_epoch = s.probes.epoch
     s.probes.metadata_dirty = true
 }
 pub fn Scene.publish_live_probe(mut s: Scene, id: LiveSpecularProbeId, r: SpecularProbeRadiance) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -153,8 +173,9 @@ pub fn Scene.publish_live_probe(mut s: Scene, id: LiveSpecularProbeId, r: Specul
     s.probes.observe(s.instances)
     s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+i,r.face_size,bytes)
     s.probes.live.values[i].pixels = move bytes
-    s.probes.live.values[i].captured = .Some(s.probes.live.values[i].desc.center)
-    s.probes.live.values[i].dirty = false
+    let center = s.probes.live.values[i].desc.center
+    let world = s.probes.live.values[i].anchor.world
+    s.probes.live.values[i].publish(center,world,s.probes.epoch)
     s.probes.metadata_dirty = true
 }
 pub fn Scene.remove_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -162,10 +183,11 @@ pub fn Scene.remove_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId) n
     let _ = s.probes.live.remove(id.index,id.generation)
     s.probes.metadata_dirty = true
     if i < s.probes.live.len() {
+        s.probes.array_generation += 1
         let j = i
         if s.probes.live.values[j].pixels.is_empty() {
             s.probes.live.values[j].captured = .None
-            s.probes.live.values[j].dirty = true
+            s.probes.live.values[j].captured_epoch = 0
         }
         let item = s.probes.live.values[j]
         s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+j,item.desc.face_size,item.pixels)
@@ -175,6 +197,7 @@ pub fn Scene.remove_baked_specular_probe(mut s: Scene, id: BakedSpecularProbeId)
     let .Some(i) = s.probes.baked.find(id.index,id.generation) else { fail .UnknownBakedSpecularProbe }
     let _ = s.probes.baked.remove(id.index,id.generation)
     s.probes.metadata_dirty = true
+    if i < s.probes.baked.len() || s.probes.live.len() > 0 { s.probes.array_generation += 1 }
     if s.probes.baked.len() == 0 { s.probes.compressed = false }
     if i < s.probes.baked.len() {
         let j = i
@@ -184,7 +207,7 @@ pub fn Scene.remove_baked_specular_probe(mut s: Scene, id: BakedSpecularProbeId)
     for j in 0..s.probes.live.len() {
         if s.probes.live.values[j].pixels.is_empty() {
             s.probes.live.values[j].captured = .None
-            s.probes.live.values[j].dirty = true
+            s.probes.live.values[j].captured_epoch = 0
         }
         let item = s.probes.live.values[j]
         s.probes.write(s.gpu,s.probes.texture,s.probes.baked.len()+j,item.desc.face_size,item.pixels)

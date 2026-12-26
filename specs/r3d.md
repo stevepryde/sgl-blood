@@ -24,6 +24,14 @@ The perspective helper puts the near plane at 1 and infinity at 0.
   A lens without temporal support uses SMAA for a MetalFX request.
   An FSR dispatch failure uses the current composite and disables further FSR
   attempts on that view. Resize outside an open attempt.
+  `View.set_output_format` also requires a settled view. Changing only
+  the presentation format retains all temporal targets and history.
+  The output must match the view. Depth and integer IDs are copy-only
+  diagnostics for this API.
+- `Scene.move_origin(delta)` and `set_render_origin(world)` validate all
+  placements before committing. Lights and live and baked specular probes
+  retain double-precision world anchors. Rebase the authored probe transform
+  and the last captured center independently. Invalid shifts change nothing.
 - Register game WGSL through the scene. Declare ordered input kinds and
   pass parameter bytes matching the validated layout. The driver validates
   source, bindings and entry points through the WGSL adapter. Changes to
@@ -99,7 +107,15 @@ Later cancellations keep the submitted faces for retry.
 Prefilter seven levels. A live refresh may record all work together,
 separate filtering, or advance one face per call. Only a submitted final
 copy publishes the cube. Rebuilding the array invalidates GPU-only images
-that have no saved CPU copy.
+that have no saved CPU copy. A submitted copy into a retired array or a
+reassigned layer leaves the probe dirty.
+
+`refresh_next_dirty_probe` continues a live capture at the same origin,
+then rotates through dirty probes in scene order. Publication commits the
+lighting epoch from face zero. Edits through final submission keep the probe
+dirty. Scene lighting, sky parameters, static or GI edits and origin changes
+invalidate captures. Local lights affect direct lighting even when
+`emits_into_gi` is false. Signal frame-input changes with `invalidate_live_probes()`.
 
 ## Capture, inspection and readback
 
@@ -127,6 +143,20 @@ that have no saved CPU copy.
   RGBA16F. Specify whether stored RGB already has the sRGB transfer.
   HDR decoding preserves four linear half-float channels as f32. Unmap
   before releasing the staging buffer. The host owns PNG file I/O.
+- `ReadbackRing` cycles through 1–8 slots (depth clamped, default 3) on
+  one device. Each slot allocates on first use or a size or format change.
+  The host completes mapping and unmaps before slot reuse or release.
+  Diagnostic decoders replace caller-owned vector contents in row order.
+  RG32Uint yields two u32 words per pixel (object index + 1, primitive,
+  with zero object for background). Depth32Float yields view distance
+  (near / depth, infinity at zero, or far to near for orthographic).
+  RGBA16Float yields base world normal XYZ from signed octahedral RG.
+  CPU `decode_diagnostic_normals` uses IEEE-754 `f32` normalization with
+  absolute error <= 1e-5 per component relative to GPU `rsqrt`. If either R
+  or G is non-finite, the result is `[0.0, 0.0, 0.0]`.
+  `Readback.decode_source_ids`, `decode_depth` and `decode_normals` require
+  RG32Uint, Depth32Float and RGBA16Float respectively. A wrong format
+  returns `FormatMismatch` before reading bytes or changing the output.
 
 ## Platform limits
 

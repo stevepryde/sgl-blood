@@ -128,7 +128,8 @@ void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint32_t mip, ui
     SglVkTexture *t = VK_OBJ(SglVkTexture, src_h);
     SglVkBuffer *b = VK_OBJ(SglVkBuffer, dst_h);
     if (!enc || !t || !b || !w || !h || mip >= t->mips) return;
-    if (t->format == 6 || t->format == 22 || t->format == 23) return;
+    // D32 uses the same single depth aspect for the layout barriers and copy.
+    if (t->samples != 1 || (t->full_aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     uint32_t mw = t->width >> mip; if (!mw) mw = 1;
     uint32_t mh = t->height >> mip; if (!mh) mh = 1;
     uint32_t block = t->format >= 24 ? 4u : 1u;

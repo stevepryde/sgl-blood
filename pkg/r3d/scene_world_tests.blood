@@ -231,3 +231,109 @@ test "scene world failed atlas edit restores old pins and an invalid glow list r
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "scene rebases world lights and authored probe transforms without losing fractional placement" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let light = Light.default()
+        light.position = math.Vec3.new(0.015625,-0.125,0.0)
+        let local = s.add_light(light)?
+        let distant = s.add_world_light(light,[1000000.015625,0.0,0.0])?
+        let p = scene_probe()
+        p.center = math.Vec3.new(0.0078125,0.25,0.0)
+        p.world_to_local = math.Mat4.from_translation(math.Vec3.new(-0.015625,0.25,0.0))
+        let baked = BakedSpecularProbe {center:p.center,world_to_local:p.world_to_local,influence:p.influence,
+            blend:p.blend,proxy:.None,radiance:scene_radiance()}
+        let _ = s.set_baked_specular_probes([baked])?
+        let live = s.add_live_specular_probe(p)?
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-2.0)?
+        let pose = s.instance(id)?.pose
+        s.publish_live_probe(live,scene_radiance())?
+        for _ in 0..3 {
+            s.move_origin([1000000.0,0.0,0.0])?
+            assert s.probe_needs_refresh(live)? && s.light(distant)?.position.x == 0.015625
+            assert s.live_specular_probe(live)?.center.x == -1000000.0
+            assert s.probes.baked.values[0].desc.world_to_local.w_axis.x == 1000000.0
+            s.move_origin([-1000000.0,0.0,0.0])?
+            assert s.light(local)?.position == light.position && s.instance(id)?.pose == pose
+            assert s.live_specular_probe(live)?.center == p.center && s.live_specular_probe(live)?.world_to_local == p.world_to_local
+            assert s.probes.live.values[0].captured == .Some(p.center)
+            assert s.probes.baked.values[0].desc.world_to_local == p.world_to_local
+        }
+        s.set_world_light(distant,light,[0.0078125,0.0,0.0])?
+        assert s.light(distant)?.position.x == 0.0078125
+        light.range = 1.0e16
+        s.set_light(local,light)?
+        s.set_light(distant,light)?
+        s.publish_live_probe(live,scene_radiance())?
+        // Both lights still fit here, but the probe influence collapses even in f64.
+        assert (try s.move_origin([1.0e20,0.0,0.0])) is .Err(.InvalidOrigin)
+        assert s.render_origin() == [0.0;3] && s.instance(id)?.pose == pose && s.light(local)?.position == light.position
+        assert !s.probe_needs_refresh(live)? && s.live_specular_probe(live)?.world_to_local == p.world_to_local
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "probe regression rejects rounded proxy placement before moving any scene state" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-2.0)?
+        let pose = s.instance(id)?.pose
+        let light = s.add_light(Light.default())?
+        let p = scene_probe()
+        p.center = math.Vec3.X.scale(0.03)
+        p.world_to_local = math.Mat4.from_translation(p.center)
+        p.proxy = .Some(SpecularProbeBox {min:math.Vec3.new(0.05,-1.0,-1.0),max:math.Vec3.ONE})
+        let live = s.add_live_specular_probe(p)?
+        for baked in [false,true] {
+            if baked {
+                // Only the baked probe has a proxy on the second attempt.
+                let _ = s.set_baked_specular_probes([BakedSpecularProbe {center:p.center,world_to_local:p.world_to_local,
+                    influence:p.influence,blend:p.blend,proxy:p.proxy,radiance:scene_radiance()}])?
+                p.proxy = .None
+                s.set_live_specular_probe(live,p)?
+            }
+            s.publish_live_probe(live,scene_radiance())?
+            // The rebased f32 center and translation cancel to zero, outside the proxy.
+            assert (try s.move_origin([1000000.0,0.0,0.0])) is .Err(.InvalidOrigin)
+            assert s.render_origin() == [0.0;3] && s.instance(id)?.pose == pose && s.light(light)?.position == math.Vec3.ZERO
+            assert s.live_specular_probe(live)?.center == p.center && s.live_specular_probe(live)?.world_to_local == p.world_to_local
+            assert s.probes.live.values[0].captured == .Some(p.center) && !s.probe_needs_refresh(live)?
+            if baked {
+                let desc = s.probes.baked.values[0].desc
+                assert desc.center == p.center && desc.world_to_local == p.world_to_local
+            }
+        }
+        Scene.release(move s)
+    }
+}
+test "probe regression direct light edits invalidate captures without GI emission" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let live = s.add_live_specular_probe(scene_probe())?
+        let light = Light.default()
+        light.emits_into_gi = false
+        s.publish_live_probe(live,scene_radiance())?
+        let id = s.add_light(light)?
+        assert s.probe_needs_refresh(live)?
+        s.publish_live_probe(live,scene_radiance())?
+        s.set_light(id,light)?
+        assert !s.probe_needs_refresh(live)?
+        light.intensity = 10.0
+        s.set_light(id,light)?
+        assert s.probe_needs_refresh(live)?
+        s.publish_live_probe(live,scene_radiance())?
+        s.remove_light(id)?
+        assert s.probe_needs_refresh(live)?
+        Scene.release(move s)
+    }
+}

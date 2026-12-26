@@ -9,17 +9,22 @@ pub linear struct Readback { buffer: u64, bytes: u64, pitch: u32, priv format: s
 
 fn pixel_stride(format: sgl.gpu.TextureFormat) -> u64 fails { ReadbackError } {
     match format {
-        .Rgba16Float => 8
+        .Rg32Uint | .Rgba16Float => 8
+        .Depth32Float => 4
         .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgb10a2Unorm => 4
         _ => { fail .UnsupportedFormat }
     }
+}
+// Depth and integer attachments can be copied, but cannot receive presentation shading.
+fn output_format_supported(format: sgl.gpu.TextureFormat) -> bool {
+    !(format is .Rg32Uint | .Depth32Float) && (try pixel_stride(format)).is_ok()
 }
 pub fn row_pitch(width: u32, format: sgl.gpu.TextureFormat) -> u32 fails { ReadbackError } {
     let bytes = width.to_u64()*pixel_stride(format)?
     if bytes == 0 || bytes > 0xffffff00 { fail .InvalidExtent }
     ((bytes+255)/256*256).to_u32()
 }
-pub fn Readback.encode(device: u64, encoder: u64, source: ViewTarget) -> Readback needs { sgl.gpu.Driver } fails { ReadbackError } {
+fn readback_layout(device: u64, encoder: u64, source: ViewTarget) -> (u64,u32) needs { sgl.gpu.Driver } fails { ReadbackError } {
     if source.samples != 1 || source.texture == 0 || encoder == 0 { fail .InvalidTexture }
     let w = source.size[0]
     let h = source.size[1]
@@ -27,10 +32,17 @@ pub fn Readback.encode(device: u64, encoder: u64, source: ViewTarget) -> Readbac
     if h == 0 { fail .InvalidExtent }
     let bytes = pitch.to_u64()*h.to_u64()
     if bytes > sgl.gpu.Driver.limit(device,1) || std.num.max(w,h).to_u64() > sgl.gpu.Driver.limit(device,0) { fail .DeviceLimit }
+    (bytes,pitch)
+}
+pub fn Readback.encode(device: u64, encoder: u64, source: ViewTarget) -> Readback needs { sgl.gpu.Driver } fails { ReadbackError } {
+    let (bytes,pitch) = readback_layout(device,encoder,source)?
     let buffer = sgl.gpu.Driver.buffer(device,bytes,9)
     if buffer == 0 { fail .Allocation }
-    sgl.gpu.Driver.copy_texture_to_buffer(encoder,source.texture,0,0,0,0,w,h,buffer,0,pitch,h)
+    copy_readback(encoder,source,buffer,pitch)
     Readback {buffer,bytes,pitch,format:source.format,size:source.size}
+}
+fn copy_readback(encoder: u64, source: ViewTarget, buffer: u64, pitch: u32) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,source.texture,0,0,0,0,source.size[0],source.size[1],buffer,0,pitch,source.size[1])
 }
 pub fn Readback.decode(r: Readback, expected: PostOutput, bytes: [u8]) -> OutputFrame fails { ReadbackError } {
     if expected.target.format != r.format { fail .FormatMismatch }
@@ -40,6 +52,19 @@ pub fn Readback.decode(r: Readback, expected: PostOutput, bytes: [u8]) -> Output
 pub fn Readback.decode_hdr(r: Readback, bytes: [u8]) -> HdrFrame fails { ReadbackError } {
     if r.format != .Rgba16Float { fail .FormatMismatch }
     decode_hdr_bytes(bytes,r.size)?
+}
+pub fn Readback.decode_source_ids(r: Readback, bytes: [u8], mut out: Vec<u32>) fails { ReadbackError } {
+    if r.format != .Rg32Uint { fail .FormatMismatch }
+    decode_diagnostic_source_ids(bytes,r.size,mut out)?
+}
+pub fn Readback.decode_depth(r: Readback, bytes: [u8], near: f32, far: f32, orthographic: bool,
+    mut out: Vec<f32>) fails { ReadbackError } {
+    if r.format != .Depth32Float { fail .FormatMismatch }
+    decode_diagnostic_depth(bytes,r.size,near,far,orthographic,mut out)?
+}
+pub fn Readback.decode_normals(r: Readback, bytes: [u8], mut out: Vec<f32>) fails { ReadbackError } {
+    if r.format != .Rgba16Float { fail .FormatMismatch }
+    decode_diagnostic_normals(bytes,r.size,mut out)?
 }
 pub fn Readback.release(move r: Readback) needs { sgl.gpu.Driver } {
     let Readback {buffer,..} = move r
@@ -71,6 +96,7 @@ pub fn PostOutput.decode(output: PostOutput, bytes: [u8]) -> OutputFrame fails {
     decode_output_bytes(bytes,output.target.size,format,encoded)?
 }
 pub fn decode_output_bytes(bytes: [u8], size: [u32;2], format: sgl.gpu.TextureFormat, stored_srgb: bool) -> OutputFrame fails { ReadbackError } {
+    if !output_format_supported(format) { fail .UnsupportedFormat }
     let pitch = mapped_pitch(bytes,size,format)?
     let stride = pixel_stride(format)?
     let out = Vec.new<u8>()
@@ -98,4 +124,72 @@ pub fn decode_hdr_bytes(bytes: [u8], size: [u32;2]) -> HdrFrame fails { Readback
 pub fn OutputFrame.encode_png(frame: OutputFrame) -> Vec<u8> fails { ReadbackError } {
     let .Ok(png) = try image.png_encode(image.Image {w:frame.width,h:frame.height,pixels:frame.rgba8.clone()}) else { fail .Png }
     move png
+}
+
+@derive(Copy)
+struct ReadbackSlot { buffer: u64 = 0, size: [u32;2] = [0;2], format: sgl.gpu.TextureFormat = .Rgba8Unorm }
+// The host must finish mapping and unmap a slot before it cycles back.
+pub linear struct ReadbackRing {
+    priv depth: u64, priv next: u64 = 0, priv device: u64 = 0,
+    priv slots: [ReadbackSlot;8] = [ReadbackSlot {};8]
+}
+pub fn ReadbackRing.new(depth: u32 = 3) -> ReadbackRing {
+    ReadbackRing {depth:std.num.clamp(depth,1,8).to_u64()}
+}
+pub fn ReadbackRing.encode(mut ring: ReadbackRing, device: u64, encoder: u64, source: ViewTarget) -> (u64,u64,u32)
+    needs { sgl.gpu.Driver } fails { ReadbackError } {
+    if ring.device != 0 && ring.device != device { fail .InvalidTexture }
+    let (bytes,pitch) = readback_layout(device,encoder,source)?
+    let i = ring.next
+    let slot = ring.slots[i]
+    if slot.size != source.size || slot.format != source.format {
+        let buffer = sgl.gpu.Driver.buffer(device,bytes,9)
+        if buffer == 0 { fail .Allocation }
+        if slot.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,slot.buffer) }
+        ring.slots[i] = ReadbackSlot {buffer,size:source.size,format:source.format}
+        ring.device = device
+    }
+    let buffer = ring.slots[i].buffer
+    copy_readback(encoder,source,buffer,pitch)
+    ring.next = (i+1)%ring.depth
+    (buffer,bytes,pitch)
+}
+pub fn ReadbackRing.release(move ring: ReadbackRing) needs { sgl.gpu.Driver } {
+    let ReadbackRing {slots,..} = move ring
+    for slot in slots { if slot.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,slot.buffer) } }
+}
+
+// RasterVertexPull.slang stores (object + 1, primitive). Preserve zero for background.
+pub fn decode_diagnostic_source_ids(bytes: [u8], size: [u32;2], mut out: Vec<u32>) fails { ReadbackError } {
+    let pitch = mapped_pitch(bytes,size,.Rg32Uint)?
+    out.clear()
+    for y in 0..size[1].to_u64() {
+        for i in 0..size[0].to_u64()*2 { out.push(std.bytes.load_u32_le(bytes,y*pitch+i*4)) }
+    }
+}
+pub fn decode_diagnostic_depth(bytes: [u8], size: [u32;2], near: f32, far: f32, orthographic: bool,
+    mut out: Vec<f32>) fails { ReadbackError } {
+    let pitch = mapped_pitch(bytes,size,.Depth32Float)?
+    out.clear()
+    for y in 0..size[1].to_u64() {
+        for x in 0..size[0].to_u64() {
+            let z = std.f32.from_bits(std.bytes.load_u32_le(bytes,y*pitch+x*4))
+            // perspective() is infinite reversed Z. Only orthographic lenses have a far plane.
+            out.push(if orthographic { near*z+far*(1.0-z) } else if z == 0.0 { std.f32.INFINITY } else { near/z })
+        }
+    }
+}
+// IEEE-754 f32 normalization matches GPU rsqrt to within 1e-5 per component.
+// A non-finite R or G in Rgba16Float decodes to [0.0, 0.0, 0.0].
+pub fn decode_diagnostic_normals(bytes: [u8], size: [u32;2], mut out: Vec<f32>) fails { ReadbackError } {
+    let pitch = mapped_pitch(bytes,size,.Rgba16Float)?
+    out.clear()
+    for y in 0..size[1].to_u64() {
+        for x in 0..size[0].to_u64() {
+            let i = y*pitch+x*8
+            // Gbuffer.slang gbuffer_base_normal uses signed RG. BA is the coat.
+            let n = octahedral_decode([half_at(bytes,i),half_at(bytes,i+2)])
+            out.push(n.x); out.push(n.y); out.push(n.z)
+        }
+    }
 }

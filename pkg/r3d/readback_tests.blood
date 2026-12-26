@@ -23,7 +23,7 @@ test "readback preserves linear HDR range and alpha and clamps exceptional value
     assert display.rgba8 == [188u8,255,0,255,0,255,0,255].to_vec()
     assert (try decode_hdr_bytes(pixels,[1,2])) is .Err(.ShortBuffer)
     assert (try row_pitch(std.u32.MAX,.Rgba16Float)) is .Err(.InvalidExtent)
-    assert (try row_pitch(10,.Depth32Float)) is .Err(.UnsupportedFormat)
+    assert (try row_pitch(10,.Rg8Unorm)) is .Err(.UnsupportedFormat)
     assert (try decode_output_bytes([],[1,0],.Rgba8Unorm,true)) is .Err(.InvalidExtent)
 }
 test "readback staging obeys buffer limits and encodes a row aligned texture copy" {
@@ -75,4 +75,102 @@ test "renderer timing counts overlapping passes once and drops stale query data"
     assert frame.passes.len() == 2 && frame.passes[0].ms == 0.03 && frame.passes[1].ms == 0.07
     assert frame.total_ms == 0.1 && frame.last == 210
     assert timing.decode([100,140,130,180,175,210,230,228],1000.0,210).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_padded_diagnostics(bytes: [u8], mut ids: Vec<u32>, mut data: Vec<f32>) fails { ReadbackError } {
+    decode_diagnostic_source_ids(bytes,[1,2],mut ids)?
+    assert ids.len() == 4 && ids[0] == 0x3f800000 && ids[1] == 17 && ids[2] == 0x3e800000 && ids[3] == 0xabcdef12
+    decode_diagnostic_depth(bytes,[1,2],0.5,10.5,false,mut data)?
+    assert data.len() == 2 && data[0] == 0.5 && data[1] == 2.0
+    decode_diagnostic_depth(bytes,[1,2],0.5,10.5,true,mut data)?
+    assert data.len() == 2 && data[0] == 0.5 && data[1] == 8.0
+    decode_diagnostic_normals(bytes[8..],[1,2],mut data)?
+    assert data.len() == 6 && data[0] == 0.0 && data[1] == 0.0 && data[2] == 1.0
+    // Signed (-0.75, 0.75) folds into the lower hemisphere.
+    assert math.Vec3.new(data[3],data[4],data[5]).distance(math.Vec3.new(-0.4082483,0.4082483,-0.8164966)) < 0.00001
+}
+test "diagnostic readback strips row padding and decodes both ID words, reversed depth and signed base normals" {
+    let bytes = [0u8;272]
+    std.bytes.store_u32_le_slice(mut bytes,0,0x3f800000)
+    std.bytes.store_u32_le_slice(mut bytes,4,17)
+    std.bytes.store_u32_le_slice(mut bytes,12,0x3c003c00)
+    std.bytes.store_u32_le_slice(mut bytes,256,0x3e800000)
+    std.bytes.store_u32_le_slice(mut bytes,260,0xabcdef12)
+    std.bytes.store_u32_le_slice(mut bytes,264,0x3a00ba00)
+    let ids = Vec.filled(4,0u32)
+    let data = Vec.filled(6,0.0f32)
+    decode_padded_diagnostics(bytes,mut ids,mut data)?
+    assert (try decode_diagnostic_normals(bytes[8..271],[1,2],mut data)) is .Err(.ShortBuffer)
+    assert (try decode_output_bytes(bytes,[1,2],.Rg32Uint,false)) is .Err(.UnsupportedFormat)
+}
+@budget(max_heap_allocs: 0)
+priv fn cycle_readbacks(mut ring: ReadbackRing, targets: [ViewTarget], buffers: [u64])
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { ReadbackError } {
+    for i in 0..targets.len {
+        let (buffer,bytes,pitch) = ring.encode(1,1,targets[i])?
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(sgl.gpu_mock.Record.copies()-1,mut copy)
+        assert buffer == buffers[i] && copy.dst == buffer && copy.src == targets[i].texture
+        assert pitch == (if i == 1 {512u32} else {768u32}) && bytes == pitch.to_u64()*3 && copy.pitch == pitch
+    }
+}
+test "diagnostic readback ring reuses independent buffers and preserves a slot after failed replacement" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(4096)
+        let h = Handles {}
+        errdefer h.release()
+        let gpu = UploadContext {device:1,queue:2}
+        let targets = [h.frame_target(gpu,[65,3],.Rg32Uint,17)?,h.frame_target(gpu,[65,3],.Depth32Float,17)?,
+            h.frame_target(gpu,[65,3],.Rgba16Float,17)?]
+        let ring = ReadbackRing.new()
+        errdefer ReadbackRing.release(move ring)
+        let buffers = [0u64;3]
+        for i in 0..3 { buffers[i] = ring.encode(1,1,targets[i])?.0 }
+        assert buffers[0] != buffers[1] && buffers[0] != buffers[2] && buffers[1] != buffers[2]
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert (try ring.encode(1,1,targets[1])) is .Err(.Allocation)
+        let resources = sgl.gpu_mock.Record.resources()
+        for _ in 0..3 { cycle_readbacks(mut ring,targets,buffers)? }
+        assert sgl.gpu_mock.Record.resources() == resources
+        let changed = h.frame_target(gpu,[33,1],.Rg32Uint,17)?
+        assert ring.encode(1,1,changed)?.1 == 512
+        ReadbackRing.release(move ring)
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "diagnostic readback checks format before decoding and zeros non-finite normal pairs" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(4096)
+        let h = Handles {}
+        errdefer h.release()
+        let gpu = UploadContext {device:1,queue:2}
+        let ids = Vec.new<u32>()
+        let data = Vec.new<f32>()
+        let source = Readback.encode(1,1,h.frame_target(gpu,[1,1],.Rg32Uint,17)?)?
+        errdefer Readback.release(move source)
+        source.decode_source_ids([4,0,0,0,17,0,0,0],mut ids)?
+        assert ids.len() == 2 && ids[0] == 4 && ids[1] == 17
+        assert (try source.decode_depth([],0.5,10.0,false,mut data)) is .Err(.FormatMismatch)
+        assert (try source.decode_normals([],mut data)) is .Err(.FormatMismatch)
+        let depth = Readback.encode(1,1,h.frame_target(gpu,[1,1],.Depth32Float,17)?)?
+        errdefer Readback.release(move depth)
+        depth.decode_depth([0,0,128,62],0.5,10.0,false,mut data)?
+        assert data.len() == 1 && data[0] == 2.0
+        let normal = Readback.encode(1,1,h.frame_target(gpu,[3,1],.Rgba16Float,17)?)?
+        errdefer Readback.release(move normal)
+        assert (try normal.decode_source_ids([],mut ids)) is .Err(.FormatMismatch)
+        assert ids.len() == 2 && ids[1] == 17
+        // NaN in R, negative infinity in G, then finite RG with non-finite coat channels.
+        normal.decode_normals([0,126,0,60,0,0,0,0, 0,60,0,252,0,0,0,0, 0,0,0,0,0,124,0,126],mut data)?
+        assert data.len() == 9
+        for i in 0..8 { assert data[i] == 0.0 }
+        assert data[8] == 1.0
+        Readback.release(move normal)
+        Readback.release(move depth)
+        Readback.release(move source)
+        h.release()
+    }
 }

@@ -96,7 +96,14 @@ extern "C" void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint3
     auto *enc = d3d_obj<SglD3dEncoder>(enc_h);
     auto *t = d3d_obj<SglD3dTexture>(src_h);
     auto *b = d3d_obj<SglD3dBuffer>(dst_h);
-    if (!enc || !t || !b || !w || !h || mip >= t->mips || t->is_depth) return;
+    if (!enc || !t || !b || !w || !h || mip >= t->mips || t->samples != 1) return;
+    // Depth copies must cover a full subresource with a null source box.
+    // Only D32_FLOAT has a single plane backed by R32_TYPELESS.
+    if (t->is_depth) {
+        uint32_t mw = t->width >> mip, mh = t->height >> mip;
+        if (t->rtv_format != DXGI_FORMAT_D32_FLOAT || x || y ||
+            w != (mw ? mw : 1u) || h != (mh ? mh : 1u)) return;
+    }
     uint32_t block = t->format >= 24 ? 4u : 1u;
     uint32_t cw = (w + block - 1) / block * block;
     uint32_t ch = (h + block - 1) / block * block;
@@ -111,14 +118,14 @@ extern "C" void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint3
     dloc.pResource = b->res;
     dloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dloc.PlacedFootprint.Offset = offset;
-    dloc.PlacedFootprint.Footprint.Format = t->rtv_format;
+    dloc.PlacedFootprint.Footprint.Format = t->is_depth ? t->dxgi_format : t->rtv_format;
     dloc.PlacedFootprint.Footprint.Width = cw;
     dloc.PlacedFootprint.Footprint.Height = ch;
     dloc.PlacedFootprint.Footprint.Depth = 1;
     dloc.PlacedFootprint.Footprint.RowPitch = pitch;
 
     D3D12_BOX box{x, y, t->is_3d ? layer : 0, x + cw, y + ch, t->is_3d ? (layer + 1) : 1};
-    enc->list->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, &box);
+    enc->list->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, t->is_depth ? nullptr : &box);
     sgl_d3d_encoder_ref(enc, t);
     sgl_d3d_encoder_ref(enc, b);
 }

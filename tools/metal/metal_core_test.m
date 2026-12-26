@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../diagnostic_readback_test.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -459,6 +460,7 @@ int main(void) {
         trackedSubmission();
         ordering();
         transfers();
+        test_diagnostic_readback(host, device, queue);
         render();
         offlineWorkgroup();
         offlineSizes();
