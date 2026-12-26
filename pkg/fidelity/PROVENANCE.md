@@ -12,17 +12,17 @@ AMD does not maintain this port.
 | `sp-fidelity/src/fsr3upscaler/{mod,component,private,resources}.rs` | Public descriptions, history, resource allocation, constants and dispatch |
 | `sp-fidelity/src/gpu/{core_cpu,fsr1,spd}.rs` | Half packing, RCAS and SPD setup |
 | `sp-fidelity/src/blob_accessors/fsr3upscaler_shaderblobs.rs` | Active FP32 binding tables and permutation selection |
-| `sp-fidelity/shaders/wgsl` | Three core modules, FSR1, SPD and all 25 upscaler modules in Blood raw strings, with trailing whitespace removed |
-| `sp-fidelity/src/shaders.rs` | Directive evaluation and marked loop expansion, adapted using this workspace's MIT post_fx parser |
+| `sp-fidelity/shaders/wgsl` | FP32 Slang port of the core helpers, FSR1 RCAS, SPD and FSR3 upscaler passes compiled offline to MSL 3.1 and WGSL |
 | `sp-fidelity-wgpu/src/{lib,storage}.rs` | Core storage declarations, split SPD dispatch, atomic buffer transfer and group caching |
 
-The shader tests use BLAKE3 digests of the Rust assembler's complete output
-for the SGL HDR, inverted depth, low resolution motion permutation. Use
-`ffx_get_upscaler_wgsl_source` with Core formats, strict bounds, buffer atomics,
-no wave operations, FP32 and no Lanczos lookup. Select sharpening for
-AccumulateSharpen, both tile and tail variants for luma and tiles for the
-shading-change pyramid. Apply the Core storage widening from `storage.rs`
-and strip trailing whitespace on each line, retaining LF terminators.
+The canonical sources in `shaders/slang/` retain the upstream Core format
+widening, explicit bounds handling, buffer atomics and split SPD reduction.
+`depth.slang` ports the Blood backend's depth clear and transfer helpers.
+`scripts/compile-slang-fidelity.sh` emits both WGSL and Metal from these
+sources, validates all WGSL permutations with Naga, and writes the embedded
+Blood modules under `shaders/`. Only PrepareInputs and the two accumulation
+passes vary with context flags. Low-resolution motion has already passed
+through jitter cancellation before accumulation.
 
 Blood uses explicit layouts in place of runtime shader reflection. It clears
 the atomic depth buffer directly before reconstruction and exports the result
