@@ -5,12 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { CAPACITY = 2048, BLOCK = 256 };
+enum { CAPACITY = 4096, BLOCK = 256, FADE_FRAMES = 32 };
 typedef struct Entry {
     uint64_t id;
     struct Entry *next;
     AudioQueueRef queue;
     _Atomic uint64_t read, write;
+    float last_l, last_r;
+    uint32_t fade_in;
+    bool starved;
     float *pcm;
     size_t frames;
 } Entry;
@@ -60,14 +63,46 @@ static AudioStreamBasicDescription stereo(double rate) {
 
 static void refill(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
     Entry *e = context;
-    uint64_t r = atomic_load(&e->read);
-    uint64_t n = atomic_load(&e->write) - r;
+    uint64_t r = atomic_load_explicit(&e->read, memory_order_relaxed);
+    uint64_t w = atomic_load_explicit(&e->write, memory_order_acquire);
+    uint64_t n = w - r;
     if (n > BLOCK) n = BLOCK;
     float *out = buffer->mAudioData;
-    for (size_t i = 0; i < n; ++i)
-        memcpy(out + 2*i, e->pcm + 2*((r+i) % CAPACITY), 8);
-    atomic_store(&e->read, r+n);
-    memset(out + 2*n, 0, (BLOCK-n)*8);
+    if (n > 0) {
+        if (e->starved) {
+            e->starved = false;
+            e->fade_in = FADE_FRAMES;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            float l = e->pcm[2 * ((r + i) % CAPACITY)];
+            float ri = e->pcm[2 * ((r + i) % CAPACITY) + 1];
+            if (e->fade_in > 0) {
+                float g = (float)(FADE_FRAMES - e->fade_in + 1) / (float)FADE_FRAMES;
+                l *= g;
+                ri *= g;
+                e->fade_in--;
+            }
+            out[2 * i] = l;
+            out[2 * i + 1] = ri;
+        }
+        e->last_l = out[2 * (n - 1)];
+        e->last_r = out[2 * (n - 1) + 1];
+        atomic_store_explicit(&e->read, r + n, memory_order_release);
+    }
+    if (n < BLOCK) {
+        e->starved = true;
+        float l = e->last_l, ri = e->last_r;
+        for (size_t i = n; i < BLOCK; ++i) {
+            l *= 0.85f;
+            ri *= 0.85f;
+            if (l > -1e-6f && l < 1e-6f) l = 0.0f;
+            if (ri > -1e-6f && ri < 1e-6f) ri = 0.0f;
+            out[2 * i] = l;
+            out[2 * i + 1] = ri;
+        }
+        e->last_l = l;
+        e->last_r = ri;
+    }
     buffer->mAudioDataByteSize = BLOCK*8;
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
@@ -95,7 +130,9 @@ fail:
 int64_t sgl_audio_available(uint64_t id) {
     pthread_mutex_lock(&lock);
     Entry *e = lookup(id);
-    int64_t n = e && e->queue ? CAPACITY - (int64_t)(atomic_load(&e->write) - atomic_load(&e->read)) : -1;
+    int64_t n = e && e->queue ? CAPACITY - (int64_t)(atomic_load_explicit(&e->write, memory_order_relaxed) -
+                                                     atomic_load_explicit(&e->read, memory_order_acquire))
+                              : -1;
     pthread_mutex_unlock(&lock);
     return n;
 }
@@ -105,12 +142,13 @@ bool sgl_audio_push_frames(uint64_t id, const float *pcm, size_t count) {
     Entry *e = lookup(id);
     bool ok = e && e->queue && count % 2 == 0;
     if (ok) {
-        uint64_t w = atomic_load(&e->write);
-        ok = count/2 <= CAPACITY - (w - atomic_load(&e->read));
+        uint64_t w = atomic_load_explicit(&e->write, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&e->read, memory_order_acquire);
+        ok = count/2 <= CAPACITY - (w - r);
         if (ok) {
             for (size_t i = 0; i < count/2; ++i)
                 memcpy(e->pcm + 2*((w+i) % CAPACITY), pcm + 2*i, 8);
-            atomic_store(&e->write, w + count/2);
+            atomic_store_explicit(&e->write, w + count/2, memory_order_release);
         }
     }
     pthread_mutex_unlock(&lock);
