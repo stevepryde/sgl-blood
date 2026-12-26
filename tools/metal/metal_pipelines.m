@@ -39,6 +39,76 @@ static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint
     return true;
 }
 
+static bool parsePosDec(const char **p, NSUInteger *out) {
+    const char *s = *p;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s < '0' || *s > '9')
+        return false;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        uint64_t d = (uint64_t)(*s - '0');
+        if (v > (UINT64_MAX - d) / 10)
+            return false;
+        v = v * 10 + d;
+        s++;
+    }
+    if (!v || v > NSUIntegerMax || (*s != '\0' && *s != ' ' && *s != '\t'))
+        return false;
+    *out = (NSUInteger)v;
+    *p = s;
+    return true;
+}
+
+// MSL has no required local size. Offline compilers preserve numthreads
+// in the leading comment block, one record per compute entry.
+static bool workgroupSize(NSString *source, NSString *entry, MTLSize *threads) {
+    bool declared = false;
+    const char *want = entry.UTF8String;
+    if (!want)
+        return false;
+    size_t wantLen = strlen(want);
+    for (NSUInteger at = 0; at < source.length;) {
+        NSUInteger start = at, end;
+        [source getLineStart:NULL end:&at contentsEnd:&end forRange:NSMakeRange(at, 0)];
+        NSString *line = [source substringWithRange:NSMakeRange(start, end - start)];
+        const char *s = line.UTF8String;
+        if (!s)
+            return false;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (*s == '\0')
+            continue;
+        if (s[0] != '/' || s[1] != '/')
+            break;
+        if (strncmp(s, "//sgl:workgroup", 15) != 0)
+            continue;
+        s += 15;
+        if (*s != ' ' && *s != '\t')
+            return false;
+        declared = true;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        const char *nameStart = s;
+        while (*s && *s != ' ' && *s != '\t')
+            s++;
+        size_t nameLen = (size_t)(s - nameStart);
+        NSUInteger x = 0, y = 0, z = 0;
+        if (!nameLen || !parsePosDec(&s, &x) || !parsePosDec(&s, &y) || !parsePosDec(&s, &z))
+            return false;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (*s != '\0')
+            return false;
+        if (nameLen == wantLen && memcmp(nameStart, want, wantLen) == 0) {
+            *threads = MTLSizeMake(x, y, z);
+            return true;
+        }
+    }
+    *threads = MTLSizeMake(1, 1, 1);
+    return !declared;
+}
+
 // Compile one independent argument table per stage. Slots 23..30 are
 // reserved for vertex streams, so even a sizes table can never alias one.
 static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t *layouts, size_t count,
@@ -92,9 +162,8 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
             }
             options.preprocessorMacros = macros;
         }
-        // Raw MSL kernels specify no WGSL-style workgroup dimensions.
-        if (threads)
-            *threads = MTLSizeMake(1, 1, 1);
+        if (stage == 4 && threads && !workgroupSize(source, name, threads))
+            return nil;
     } else {
         SglMslResult result = {0};
         bool ok = shader->language == Slang
@@ -180,10 +249,11 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     @autoreleasepool {
         SglComputePipeline *p = [SglComputePipeline new];
         MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
-        desc.computeFunction = function(d, SGL_OBJECT(SglShader *, shader), layouts, count, 4, entry, len,
-                                        overrides, bytes, &p->plan, &p->threads);
-        if (!desc.computeFunction)
+        id<MTLFunction> fn = function(d, SGL_OBJECT(SglShader *, shader), layouts, count, 4, entry, len,
+                                      overrides, bytes, &p->plan, &p->threads);
+        if (!fn)
             return fail(d, @"compute function creation failed");
+        desc.computeFunction = fn;
         markImmutable(desc.buffers, layouts, count, &p->plan, NULL, 0);
         NSError *err = nil;
         if (d->archive) {
@@ -207,8 +277,13 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
         }
         if (!p->state)
             return fail(d, err.localizedDescription);
+        MTLSize axis = d->metal.maxThreadsPerThreadgroup;
+        NSUInteger maxTotal = p->state.maxTotalThreadsPerThreadgroup;
         if (!p->threads.width || !p->threads.height || !p->threads.depth ||
-            p->threads.width * p->threads.height * p->threads.depth > p->state.maxTotalThreadsPerThreadgroup)
+            p->threads.width > axis.width || p->threads.height > axis.height ||
+            p->threads.depth > axis.depth || p->threads.width > maxTotal ||
+            p->threads.height > maxTotal / p->threads.width ||
+            p->threads.depth > maxTotal / (p->threads.width * p->threads.height))
             return fail(d, @"invalid workgroup size");
         return owned(p);
     }
@@ -334,13 +409,15 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
         p->depth = [d->metal newDepthStencilStateWithDescriptor:depth];
         if (!p->depth)
             return fail(d, @"depth state creation failed");
-        desc.vertexFunction =
+        id<MTLFunction> vfn =
             function(d, module, layouts, count, 1, vs, vn, overrides, extended ? bytes : 0, &p->vertex, NULL);
-        if (fn)
-            desc.fragmentFunction =
-                function(d, module, layouts, count, 2, fs, fn, overrides, bytes, &p->fragment, NULL);
-        if (!desc.vertexFunction || (fn && !desc.fragmentFunction))
+        id<MTLFunction> ffn =
+            fn ? function(d, module, layouts, count, 2, fs, fn, overrides, bytes, &p->fragment, NULL) : nil;
+        if (!vfn || (fn && !ffn))
             return fail(d, @"render function creation failed");
+        desc.vertexFunction = vfn;
+        if (ffn)
+            desc.fragmentFunction = ffn;
         markImmutable(desc.vertexBuffers, layouts, count, &p->vertex, attrs, an);
         if (fn)
             markImmutable(desc.fragmentBuffers, layouts, count, &p->fragment, NULL, 0);

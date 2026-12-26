@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Slang port of DiligentFX Shaders/PostProcess/ScreenSpaceReflection/private/SSR_Common.fxh
+// (https://github.com/DiligentGraphics/DiligentFX, revision
+// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
+// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
+// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// VanDerCorputSequenceBase2, HammersleySequence, VogelDiskSample and
+// MapSquareToDisk are unused by the passes and omitted.
+
+#ifndef _SSR_COMMON_FXH_
+#define _SSR_COMMON_FXH_
+
+#include "PostFX_Common.slang"
+
+#if SSR_OPTION_INVERTED_DEPTH
+    float ClosestDepth(float a, float b) { return max(a, b); }
+    #define DepthFarPlane 0.0
+#else
+    float ClosestDepth(float a, float b) { return min(a, b); }
+    #define DepthFarPlane 1.0
+#endif // SSR_OPTION_INVERTED_DEPTH
+
+// PROVENANCE.md DFX-61: background is the far plane's own depth, or beyond
+// it, whatever the near plane. Upstream's 1e-6 margin is reached at a view
+// depth the near plane sets (909 m with a 1 mm near plane and a 10 km far one).
+// DFX-71: the far plane lies `FarPlaneDepth` (the attributes', or the
+// constants' for a previous depth) short of the depth buffer's own, so a
+// depth buffer whose projection has none still has one here.
+bool IsBackground(float Depth, float FarPlaneDepth)
+{
+#if SSR_OPTION_INVERTED_DEPTH
+    return Depth <= DepthFarPlane + FarPlaneDepth;
+#else
+    return Depth >= DepthFarPlane - FarPlaneDepth;
+#endif // SSR_OPTION_INVERTED_DEPTH
+}
+
+bool IsReflectionSample(float Roughness, float Depth, float RoughnessThreshold, float FarPlaneDepth)
+{
+    return Roughness <= RoughnessThreshold && !IsBackground(Depth, FarPlaneDepth);
+}
+
+// PROVENANCE.md DFX-62, DFX-72: whether a texel of the mask
+// (ComputeStencilMaskAndExtractRoughnessCS: the roughness in R, the 0/1
+// eligibility in G) holds a pixel the effect traces. Passes after the mask
+// take eligibility from it rather than re-testing the 8-bit roughness.
+bool IsMaskedReflectionSample(float4 MaskTexel)
+{
+    return MaskTexel.g > 0.5;
+}
+
+bool IsMirrorReflection(float Roughness)
+{
+    return Roughness < 0.01;
+}
+
+// IEEE binary16 quantizer that preserves subnormals down to 2^-24 across
+// Metal, Vulkan (where SPIR-V OpQuantizeToF16 mandates subnormal FTZ), and DX12.
+float RoundToBinary16(float x)
+{
+    if (abs(x) < 6.103515625e-5) {
+        return round(x * 16777216.0) * (1.0 / 16777216.0);
+    }
+    return f16tof32(f32tof16(x));
+}
+
+#endif // _SSR_COMMON_FXH_

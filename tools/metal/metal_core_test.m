@@ -188,6 +188,51 @@ static void render(void) {
     puts("PASS MRT, dynamic uniform bounds, vertex stream, blend and depth");
 }
 
+static void offlineWorkgroup(void) {
+    // Leading blank line, tab separator, and prefix-colliding entry before `grid`.
+    static const char source[] =
+        "//sgl:msl\n\n//sgl:workgroup\tgrid_extra\t8 8 1\n//sgl:workgroup\tgrid 4 3 2\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void grid_extra() {}\n"
+        "kernel void grid(device uint *out [[buffer(0)]], uint3 p [[thread_position_in_grid]],"
+        "                 uint3 size [[threads_per_grid]]) {"
+        "if (all(p == 0)) { out[0] = size.x; out[1] = size.y; out[2] = size.z; } }";
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t layout = sgl_layout_ex(device, (uint32_t[]){0, 4, 8, 0}, 4);
+    uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, TEXT("grid"), TEXT(""));
+    uint64_t output = sgl_buffer(device, 12, Storage | CopySrc);
+    uint64_t group = sgl_group(device, layout, (uint64_t[]){0, 1, output}, 3);
+    assert(pipe && group);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint64_t pass = sgl_begin_compute(enc, 0, 0, 0);
+    sgl_set_compute_pipeline(pass, pipe);
+    sgl_set_compute_group(pass, 0, group);
+    sgl_dispatch(pass, 2, 3, 5);
+    sgl_end_compute(pass);
+    assert(sgl_host_encoder_submit(host, enc));
+    uint32_t grid[3];
+    assert(sgl_host_read_buffer(host, output, sizeof(grid), (uint8_t *)grid, sizeof(grid)));
+    assert(grid[0] == 8 && grid[1] == 9 && grid[2] == 10);
+    // Reject malformed and overflowing workgroup declarations.
+    static const char *bad[] = {
+        "//sgl:msl\n//sgl:workgroup grid 8+8+1\n#include <metal_stdlib>\nkernel void grid() {}",
+        "//sgl:msl\n//sgl:workgroup grid 0 1 1\n#include <metal_stdlib>\nkernel void grid() {}",
+        "//sgl:msl\n//sgl:workgroup grid 4194304 4194304 1048576\n#include <metal_stdlib>\nkernel void grid() {}",
+    };
+    for (size_t i = 0; i < COUNT(bad); i++) {
+        uint64_t bs = sgl_shader(device, (const uint8_t *)bad[i], strlen(bad[i]));
+        assert(!sgl_compute_pipeline(device, bs, 0, 0, TEXT("grid"), TEXT("")));
+        sgl_host_gpu_clear_error(host);
+        sgl_release(5, bs);
+    }
+    sgl_release(7, group);
+    sgl_release(1, output);
+    sgl_release(9, pipe);
+    sgl_release(6, layout);
+    sgl_release(5, shader);
+    puts("PASS offline MSL per-entry 3D dispatch");
+}
+
 static void computeAndTiming(void) {
     static const char source[] =
         "enable subgroups;\nenable f16;\n"
@@ -340,6 +385,7 @@ int main(void) {
         ordering();
         transfers();
         render();
+        offlineWorkgroup();
         computeAndTiming();
         slang();
         assert(!sgl_host_gpu_error(host));

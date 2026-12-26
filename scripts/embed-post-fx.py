@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Specialize the post_fx passes offline and embed both targets together."""
+import ctypes
+import itertools
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+tmp, libs = map(Path, sys.argv[1:])
+source = tmp.parent / "slang"
+library = "libsgl_wgsl.dylib" if sys.platform == "darwin" else "libsgl_wgsl.so"
+validate = ctypes.CDLL(str(libs.resolve() / library)).sgl_validate
+validate.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32]
+validate.restype = ctypes.c_uint32
+
+# A row of a Slang matrix is a column in the uploaded camera matrices.
+slangc = [".local/slang/bin/slangc", "-matrix-layout-row-major", "-no-mangle",
+          "-line-directive-mode", "none", "-DSUPPORTED_SHADER_SRV=1", "-DSSR_TILE_SIZE=8"]
+depth = "SSR_OPTION_INVERTED_DEPTH"
+half = "SSR_OPTION_HALF_RESOLUTION"
+compact = "SSR_OPTION_COMPACT_FORMATS"
+lists = "SSR_LISTS_HALF_RESOLUTION"
+# Only axes that affect this pass. The list entry never reads depth or writes a mask.
+passes = {
+    "ComputeBlueNoiseTexture": ["BLUE_NOISE_COMPUTE"],
+    "FullScreenTriangleVS": [],
+    "PostFXContext_ScreenTriangleVS": [],
+    "PostFXContext_CopyTexturePS": [],
+    "TemporalAA": ["MASKS"],
+    "SSR_ComputeHierarchicalDepthBuffer": [depth, "SSR_HIERARCHY_FIRST"],
+    "SSR_ComputeStencilMaskAndExtractRoughness": [lists, depth, half, compact],
+    "SSR_ComputeIntersection": [depth, half, "SSR_OPTION_PREVIOUS_FRAME", compact],
+    "SSR_ComputeDenoiserTiles": [half],
+    "SSR_ComputeSpatialReconstruction": [depth, half],
+    "SSR_ComputeTemporalAccumulation": [depth, compact],
+    "SSR_ComputeBilateralCleanup": [depth],
+}
+
+
+def variants(axes):
+    if lists in axes:
+        yield {lists: 1}
+        axes = axes[1:]
+    # Emit enabled options first so the more specific branches win.
+    for values in itertools.product(*((2, 1, 0) if key == "MASKS" else (1, 0) for key in axes)):
+        yield dict(zip(axes, values))
+
+
+def vertex(match):
+    # Slang includes the entire module's argument table on both stages.
+    # The fullscreen vertex stage has no visible resources.
+    signature, body = match.groups()
+    signature = re.sub(r", [^()\[]+? \[\[(?:buffer|texture|sampler)\(\d+\)\]\]", "", signature)
+    body = re.sub(r"^ +\(&kernelContext_\d+\)->(\w+) = \1;\n", "", body, flags=re.M)
+    return signature + body
+
+
+def compile_pass(name, flags):
+    defines = [f"-D{key}={flags.get(key, 0)}" for key in dict.fromkeys([depth, half, compact, *passes[name]])]
+    args = [*slangc, source / (name + ".slang"), *defines]
+    wgsl, metal = tmp / "pass.wgsl", tmp / "pass.metal"
+    # Slang 2026.24.2 warns and substitutes rgba32float for the optional
+    # storage formats. Restore their actual layout below before validation.
+    optional_formats = flags.get(compact) or flags.get("BLUE_NOISE_COMPUTE")
+    wgsl_flags = ["-Wno-31105"] if optional_formats else []
+    subprocess.run([*args, "-target", "wgsl", *wgsl_flags, "-o", wgsl], check=True)
+    subprocess.run([*args, "-target", "metal", "-capability", "metallib_3_1", "-o", metal], check=True)
+    w, m = wgsl.read_text(), metal.read_text()
+    # Preserve upstream WGSL entry names. Metal reserves main.
+    if name == "PostFXContext_ScreenTriangleVS":
+        w = w.replace("fn screen(", "fn main(")
+    w = w.replace("fn copyColor(", "fn main(")
+    if optional_formats:
+        for var, fmt in [("g_OutputMask", "rg8unorm"), ("g_OutputSourceMotionDisagreement", "r8unorm"),
+                         ("g_OutputVariance", "r16float"), ("g_NoiseXY", "rg8unorm"), ("g_NoiseZW", "rg8unorm")]:
+            w = re.sub(rf"(var {var} : texture_storage_2d<)\w+,", rf"\g<1>{fmt},", w)
+    m = re.sub(r"^(\[\[vertex\]\] .*?)(\)\n\{[\s\S]*?^\})", vertex, m, flags=re.M)
+    # Depth gathers take only sampler, UV and offset in MSL 3.1.
+    m = re.sub(r"(->\w*depth\)\.gather\(.*?), metal::component\(\(int\(0\)\)\)", r"\1", m)
+    header = "//sgl:msl\n"
+    for size, entry in re.findall(r"@workgroup_size\(([^)]+)\)\s*fn (\w+)", w):
+        header += f"//sgl:workgroup {entry} {size.replace(',', '')}\n"
+    w = re.sub(r"[ \t]+$", "", w, flags=re.M)
+    data = w.encode()
+    if validate(data, len(data), len(data)):
+        raise SystemExit(f"Naga rejected {name} {flags}")
+    return w, header + re.sub(r"[ \t]+$", "", m, flags=re.M)
+
+
+def credits(path, seen):
+    if path in seen:
+        return ""
+    seen.add(path)
+    text = path.read_text()
+    header = re.match(r"(?://.*\n)+", text)[0]
+    if len(seen) > 1:
+        header = "//\n" + header.split("\n", 1)[1]
+    return header + "".join(credits(source / child, seen)
+                            for child in re.findall(r'^#include "(.*)"', text, re.M))
+
+
+count = 0
+for name, axes in passes.items():
+    with (tmp / (name + ".blood")).open("w") as out:
+        print(credits(source / (name + ".slang"), set()), end="", file=out)
+        print("// Generated by scripts/compile-slang-post-fx.sh.\nnamespace sgl.post_fx\n", file=out)
+        modules = {}
+        print(f"priv fn source_{name}(metal: bool, macros: [(str, str)]) -> str {{", file=out)
+        for flags in variants(axes):
+            pair = compile_pass(name, flags)
+            count += 1
+            names = []
+            for lang, text in zip(("WGSL", "MSL"), pair):
+                key = modules.setdefault(text, f"{lang}_{name}_{len(modules)}")
+                names.append(key)
+            condition = " && ".join(f'option(macros, "{k}") == "{v}"' for k, v in flags.items() if v)
+            if condition:
+                print(f"    if {condition} {{ return if metal {{ {names[1]} }} else {{ {names[0]} }} }}", file=out)
+            else:
+                print(f"    if metal {{ {names[1]} }} else {{ {names[0]} }}", file=out)
+        print("}", file=out)
+        for text, key in modules.items():
+            print(f'\npriv const {key}: str = r#"{text}"#', file=out)
+print(f"Compiled {count} post_fx variants to Metal and validated all {count} WGSL modules with Naga.")

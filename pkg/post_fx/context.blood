@@ -36,6 +36,7 @@ pub struct PostFxContext {
     priv tables: [u64; 2]
     priv noise: [u64; 2]
     priv computed: bool = false
+    priv noise_frame: u64
     priv blue: PostFxTechnique
     priv copies: Vec<CopyPass> = []
 }
@@ -49,21 +50,34 @@ priv fn table(device: u64, queue: u64, w: u32, h: u32, data: [u8]) -> u64 needs 
     id
 }
 
+priv fn noise_technique(device: u64, compute: bool) -> PostFxTechnique needs { sgl.gpu.Driver } {
+    if compute {
+        PostFxTechnique.kernel(device, shader_source_for(device, "ComputeBlueNoiseTexture", [("BLUE_NOISE_COMPUTE","1")]),
+            "ComputeBlueNoiseTexture", [.UintTexture, .UintTexture, .ConstantBuffer, .StorageTexture(15), .StorageTexture(15)])
+    } else {
+        PostFxTechnique.graphics(device, shader_source_for(device, "ComputeBlueNoiseTexture", []),
+            "FullScreenTriangleVS", "ComputeBlueNoiseTexturePS", [.UintTexture, .UintTexture], [15,0,0, 15,0,0])
+    }
+}
+
 pub fn PostFxContext.new(device: u64, queue: u64, settings: CreateInfo) -> PostFxContext needs { sgl.gpu.Driver } {
+    // RG8 storage writes are available on Direct Metal. Portable adapters
+    // keep the two-target draw and pass the sequence index as first vertex.
+    let compute = sgl.gpu.Driver.limit(device, 30) != 0
+    let usage = if compute { sgl.gpu.TEX_STORAGE_BINDING } else { sgl.gpu.TEX_RENDER_ATTACHMENT }
     PostFxContext {
         device, queue, settings
         camera_buffer: uniform(device, 1216)
         sampler: sgl.gpu.Driver.sampler_filter(device, 1, 0, 0, 1)
         tables: [table(device, queue, 256, 1, SOBOL_256D), table(device, queue, 512, 256, SCRAMBLING_TILE)]
-        noise: [target(device, 128, 128, 15, sgl.gpu.TEX_RENDER_ATTACHMENT),
-                target(device, 128, 128, 15, sgl.gpu.TEX_RENDER_ATTACHMENT)]
-        blue: PostFxTechnique.graphics(device, fullscreen("ComputeBlueNoiseTexture", []),
-            "FullScreenTriangleVS", "ComputeBlueNoiseTexturePS", [.UintTexture, .UintTexture], [15,0,0, 15,0,0])
+        noise: [target(device, 128, 128, 15, usage), target(device, 128, 128, 15, usage)]
+        noise_frame: if compute { uniform(device, 4) } else { 0 }
+        blue: noise_technique(device, compute)
     }
 }
 
 pub fn PostFxContext.resources_ready(c: PostFxContext) -> bool {
-    c.camera_buffer != 0 && c.sampler != 0 && c.tables[0] != 0 && c.tables[1] != 0 &&
+    (!c.blue.compute || c.noise_frame != 0) && c.camera_buffer != 0 && c.sampler != 0 && c.tables[0] != 0 && c.tables[1] != 0 &&
         c.noise[0] != 0 && c.noise[1] != 0 && c.blue.pipeline_handle() != 0
 }
 
@@ -76,6 +90,7 @@ pub fn PostFxContext.release(move c: PostFxContext) needs { sgl.gpu.Driver } {
     c.forget_inputs()
     for id in c.tables { if id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) } }
     for id in c.noise { if id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) } }
+    if c.noise_frame != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER, c.noise_frame) }
     if c.camera_buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER, c.camera_buffer) }
     if c.sampler != 0 { sgl.gpu.Driver.release(sgl.gpu.SAMPLER, c.sampler) }
     let PostFxContext { blue, copies, .. } = move c
@@ -122,7 +137,15 @@ pub fn PostFxContext.get_2d_blue_noise_srv(c: PostFxContext, dim: BlueNoiseDimen
 
 pub fn PostFxContext.compute_blue_noise_texture(mut c: PostFxContext, encoder: u64) needs { sgl.gpu.Driver } {
     if !c.computed && c.is_psos_ready() {
-        draw(mut c.blue, encoder, c.tables, c.noise, 3 * (c.frame.index % 256))
+        let frame = c.frame.index % 256
+        if c.blue.compute {
+            sgl.gpu.Driver.write(c.queue, c.noise_frame, [frame.to_u8(), 0, 0, 0])
+            let pass = sgl.gpu.Driver.begin_compute(encoder,0,0,0)
+            dispatch(pass, mut c.blue, [c.tables[0],c.tables[1],c.noise_frame,c.noise[0],c.noise[1]], .Direct(16,16))
+            sgl.gpu.Driver.end_compute(pass)
+        } else {
+            draw(mut c.blue, encoder, c.tables, c.noise, 3 * frame)
+        }
         c.computed = true
     }
 }
@@ -137,11 +160,10 @@ pub fn PostFxContext.copy_texture_color(mut c: PostFxContext, encoder: u64, src:
     let i = 0u64
     while i < c.copies.len() && c.copies[i].format != format.code() { i += 1 }
     if i == c.copies.len() {
-        // The driver takes both stages in one module. Give the vertex entry a distinct name.
-        let source = shader_source("PostFXContext_CopyTexturePS", [])
-        source.push(WGSL_POST_FXCONTEXT_SCREEN_TRIANGLE_VS.replace("fn main(", "fn screen("))
+        let source = shader_source_for(c.device, "PostFXContext_CopyTexturePS", [])
+        let fragment = if sgl.gpu.Driver.limit(c.device, 30) != 0 { "copyColor" } else { "main" }
         let tech = PostFxTechnique.graphics(c.device,
-            source, "screen", "main", [.FilterableTexture, .FilteringSampler], [format.code(),0,0])
+            source, "screen", fragment, [.FilterableTexture, .FilteringSampler], [format.code(),0,0])
         if tech.pipeline_handle() == 0 { tech.release(); return }
         c.copies.push(CopyPass { format: format.code(), tech: move tech })
     }

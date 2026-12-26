@@ -49,8 +49,17 @@ in the `sgl.post_fx` namespace before releasing the device.
 See the [frame contract](../../specs/post_fx.md) and
 [upstream algorithm notes](PROVENANCE.md). This package ports
 `crates/sgl-post-fx` at SGL revision `a5bdb34e44bba3e50072561d86806a347c5e0277`.
-Paths and test names in the copied notes refer to that checkout. The 23 WGSL
-modules are embedded as raw strings in [shaders](shaders/) with their original
-comments. The two binary tables are byte literals in [blue_noise.blood](blue_noise.blood).
+Paths and test names in the copied notes refer to that checkout.
+
+Edit the 23 [Slang modules](shaders/slang/) and run
+`scripts/compile-slang-post-fx.sh` with Slang 2026.24.2 in `.local/slang`.
+It specializes SSR and TAA options offline, validates each WGSL variant with
+Naga and embeds both WGSL and Metal 3.1 in [shaders](shaders/). Direct Metal
+uses the MSL modules without a runtime translator. Declare resources in
+binding order within each kind so Metal slots follow the pass layout.
+The public `shader_source` function returns WGSL. The original `.fxh`
+snippets remain available to callers composing custom modules.
+
+The two binary tables are byte literals in [blue_noise.blood](blue_noise.blood).
 The upstream DiligentFX licence is copied from `vendor/DiligentFX/License.txt`.
 Include the [notices](../../THIRD_PARTY_NOTICES.txt) when distributing the effects.

@@ -23,11 +23,11 @@ effect. Submit each frame before uploading the next frame's uniforms.
   previous minus current view-space Z where W is positive. Set TAA's
   `depth_motion` when these channels exist. WebGPU view handles carry no
   queryable source format.
-- Blue noise is lazy. The first request after context execution draws a
-  triangle at first vertex `3 * (index % 256)` into two 128×128 RG8Unorm
-  attachments. This matches the upstream fragment shader and works without
-  optional storage formats. Color copy uses a linear clamp sampler and a
-  destination-format-specific pipeline.
+- Blue noise is lazy. The first request after context execution writes two
+  128×128 RG8Unorm textures for sequence `index % 256`. Direct Metal dispatches
+  16×16 groups of 8×8 threads. Portable devices draw a triangle at first
+  vertex `3 * (index % 256)` to avoid requiring optional storage formats.
+  Color copy uses a linear clamp sampler and a destination-format-specific pipeline.
 
 ## Reflections
 
