@@ -8,6 +8,12 @@ float3 frame_fog(float3 color,float2 pixel,float depth) {
  return frame_fog_premultiplied(color,float3(1.),pixel,depth);
 }
 float3 frame_fog_premultiplied(float3 color,float3 alpha,float2 pixel,float depth) {
+#ifdef SGL_RASTER
+ if (!SGL_WATER_FOG) {
+  if ((frame.flags&FRAME_FOG)==0u) { return color; }
+  return fog_composite_premultiplied(color,alpha,fog_volume_sample(fog_volume,fog_sampler,pixel/view.viewport,depth,fogParameters()));
+ }
+#endif
  let uv=pixel/view.viewport;
  let interval=water_span[int2(pixel)].xy;
  // The sign marks total internal reflection. Discard the entire

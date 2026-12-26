@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+#ifdef SGL_RASTER
+BakedProbe collection_probe(uint index) { return raster_probe(index); }
+uint collection_count() { return collection[0]; }
+#else
+#define collection_probe(index) collection[0].probes[index]
+#define collection_count() collection[0].counts.x
+#endif
 // Baked specular probes (Lagarde and Zanuttini, "Local Image-based Lighting
 // With Parallax-corrected Cubemaps", SIGGRAPH 2012). Consumers declare
 // `collection` (ProbeCollection) and `baked` (the cube array).
@@ -23,7 +30,7 @@ float probe_influence(float3 world,BakedProbe probe) {
 // (`View::probe_face`), with roughness by mip as specular_probe_levels.wgsl
 // maps it.
 float3 probe_radiance(uint index,float3 world,float3 direction,float rough,SamplerState filter_sampler) {
- let probe=collection[0].probes[index];
+ let probe=collection_probe(index);
  var d=direction;
  if (probe.center.w>0.5) {
   d=probe_parallax_direction(world,direction,probe);
@@ -44,12 +51,12 @@ struct ProbeSum {
  float3 radiance;
  float weight;};
 uint collection_buckets() {
- return min((collection[0].counts.x+PROBE_BUCKET_PROBES-1u)/PROBE_BUCKET_PROBES,PROBE_BUCKETS);
+ return min((collection_count()+PROBE_BUCKET_PROBES-1u)/PROBE_BUCKET_PROBES,PROBE_BUCKETS);
 }
 // Adds probe `index` if it contains the receiver.
 ProbeSum collection_add(ProbeSum sum,uint index,float3 world,float3 direction,float rough,SamplerState filter_sampler) {
  var result=sum;
- let weight=probe_influence(world,collection[0].probes[index]);
+ let weight=probe_influence(world,collection_probe(index));
  if (weight>0.) {
   result.radiance+=weight*probe_radiance(index,world,direction,rough,filter_sampler);
   result.weight+=weight;

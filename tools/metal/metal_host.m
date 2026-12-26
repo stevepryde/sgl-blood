@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #import "metal_internal.h"
+#include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 @implementation SglDevice
 @end
 @implementation SglQueue
@@ -73,13 +75,22 @@ void sgl_host_gpu_close(uint64_t h) {
         SglDevice *d = host->device;
         if (d->archive) {
             NSError *error = nil;
-            if (![[NSFileManager defaultManager]
-                           createDirectoryAtURL:d->archiveURL.URLByDeletingLastPathComponent
-                    withIntermediateDirectories:YES
-                                     attributes:nil
-                                          error:&error] ||
-                ![d->archive serializeToURL:d->archiveURL error:&error])
+            NSURL *dir = d->archiveURL.URLByDeletingLastPathComponent;
+            NSString *tmpName = [NSString stringWithFormat:@".%@.tmp.%d.%lu",
+                                                           d->archiveURL.lastPathComponent, (int)getpid(),
+                                                           (unsigned long)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)];
+            NSURL *tmpURL = [dir URLByAppendingPathComponent:tmpName];
+            if (![[NSFileManager defaultManager] createDirectoryAtURL:dir
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:&error] ||
+                ![d->archive serializeToURL:tmpURL error:&error]) {
                 NSLog(@"sgl.metal archive: %@", error);
+                unlink(tmpURL.fileSystemRepresentation);
+            } else if (rename(tmpURL.fileSystemRepresentation, d->archiveURL.fileSystemRepresentation) != 0) {
+                NSLog(@"sgl.metal archive rename failed");
+                unlink(tmpURL.fileSystemRepresentation);
+            }
         }
     }
 }

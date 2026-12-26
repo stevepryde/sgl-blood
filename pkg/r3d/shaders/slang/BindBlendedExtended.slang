@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#pragma once
+// The blended pipelines' group 3 bindings of the Extended binding tier
+// alone, beside bind_blended.wgsl's: the transparent stage's mipmapped copy
+// of the composed frame, which transmitted light samples
+// (transmission_extended.wgsl), the opaque depth and the volume layers.
+// Rust layout: shading::bind::blended.
+[[vk::binding(3, 3)]] Texture2D<float4> blended_transmission;
+// The opaque depth, which the blended draws test without writing it: the
+// scene depth a game's shader reads (shader_scene_depth.wgsl).
+[[vk::binding(4, 3)]] DepthTexture2D blended_scene_depth;
+// The transparent stage's volume layers (stages/transparent/volumes.rs),
+// each the depth of the nearest faces of the blended materials whose shader
+// reads its volume path, 0 where there is none, whatever opaque surface
+// lies in front: front faces (entry), back faces (exit), and back faces
+// behind the exit layer's (second exit); the opaque depth in their place
+// where BlendedTrace.volumes is 0. A game's shader reads them through scene_volume_path
+// (shader_scene_depth.wgsl), and the second exit's pass the exit layer.
+
+[[vk::binding(6, 3)]] DepthTexture2D blended_volume_exit;

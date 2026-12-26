@@ -38,6 +38,7 @@ float3 scene_deformed_position(uint slot,uint mesh,uint vertex) {
 // shows it this frame, as the pulled passes read it: deformed when the
 // instance deforms (its object record's deformed slot), else its packed
 // rest position and frame. Deformation leaves its UVs and colour unchanged.
+#ifndef SGL_SCATTER
 float3 scene_shown_position(uint index,uint mesh,uint vertex) {
  let deformed=objects[index].deformed_positions;
  if (deformed!=0u) {
@@ -45,3 +46,4 @@ float3 scene_shown_position(uint index,uint mesh,uint vertex) {
  }
  return scene_vertex_position(scene_vertex_word(mesh,vertex));
 }
+#endif
