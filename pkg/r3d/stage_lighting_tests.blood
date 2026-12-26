@@ -15,7 +15,7 @@ test "stage lighting constructors roll back allocations before a failed view" {
         assert (try ShadowsStage.new(gpu,128,256)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+5)
         assert (try ProbePrefilterStage.new(gpu,64)) is .Err(.GpuAllocation)
-        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+12)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+15)
         assert (try DynamicGiStage.new(1,.Medium)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.limit(13,16)
         assert (try SkyStage.new(gpu)) is .Err(.DeviceLimit)
@@ -567,6 +567,72 @@ test "stage lighting voxel GI fully rebuilds across opposite extreme camera orig
             assert stage.dirty_bricks == 192
             stage.settle(true)
         }
+        assert s.finish_frame(attempt)
+        stage.release()
+        h.release()
+        views.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage lighting voxel GI reuses unchanged field and incrementally relights lights and inner scroll" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let no_gi = Light.default()
+        no_gi.emits_into_gi = false
+        no_gi.position = math.Vec3.new(0.0,1.0,-2.0)
+        let no_gi_id = s.add_light(no_gi)?
+        let gi_light = Light.default()
+        gi_light.emits_into_gi = true
+        gi_light.range = 1.5
+        gi_light.position = math.Vec3.new(0.0,1.0,-2.0)
+        let gi_light_id = s.add_light(gi_light)?
+        let stage = DynamicGiStage.new(1,.Medium)?
+        let h = Handles {}
+        let neutral = h.sampled(h.volume(1,[1;3],1)?,5,1,1,0)?
+        let views = FrameViews {}
+        let history = ViewHistory {}
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let attempt = s.begin_frame()
+        s.prepare_view(input.camera,[64;2])?
+        let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+        let placement = stage.placement(s,math.Vec3.ZERO)?
+        let frame = FrameContext.prepare(mut history,input,move config,[64;2],[64;2],s.render_origin(),Jitter {},1.0,.None,placement.uniform.clone())
+        views.prepare(s,input,frame,.None)?
+        let lighting = ViewLighting {fog:neutral,atlas:0,local_shadows:0,directional:0,gi:neutral,neutral_grid:neutral}
+        let f = FrameBindings.for_view(s,views,input.environment,lighting)
+        let key = gi_lighting_key(s,input,true)
+        // Frame 0: full initial build + global relight.
+        stage.encode_frame(s,1,move placement,f,input.visibility_mask,true,key)?
+        assert stage.dirty_bricks == 256 && stage.relight_all && !stage.reused
+        stage.settle(true)
+        let atlas0 = stage.atlas()
+        // Frame 1: moving an opted-out light reuses the committed field with zero dispatches.
+        no_gi.position = math.Vec3.new(1.0,1.0,-2.0)
+        s.set_light(no_gi_id,no_gi)?
+        let d_before_reuse = sgl.gpu_mock.Record.dispatches()
+        let p1 = stage.placement(s,math.Vec3.ZERO)?
+        assert stage.try_reuse(s,p1,input.visibility_mask,key)
+        assert stage.reused && stage.atlas() == atlas0 && sgl.gpu_mock.Record.dispatches() == d_before_reuse
+        stage.settle(true)
+        // Frame 2: moving a short-range GI light triggers incremental compact_relight (0 dirty voxel bricks).
+        gi_light.position = math.Vec3.new(0.5,1.0,-2.0)
+        s.set_light(gi_light_id,gi_light)?
+        let p2 = stage.placement(s,math.Vec3.ZERO)?
+        assert !stage.try_reuse(s,p2,input.visibility_mask,key)
+        stage.encode_frame(s,1,move p2,f,input.visibility_mask,true,key)?
+        assert stage.dirty_bricks == 0 && !stage.relight_all && stage.relight_bricks_count > 0 && stage.relight_bricks_count < 256
+        stage.settle(true)
+        // Frame 3: inner-cascade scroll dirties and relights only entering slab bricks, not all 256.
+        let p3 = stage.placement(s,math.Vec3.new(1.5,0.0,0.0))?
+        stage.encode_frame(s,1,move p3,f,input.visibility_mask,true,key)?
+        assert stage.dirty_bricks == 16 && !stage.relight_all && stage.relight_bricks_count == 16
+        stage.settle(true)
         assert s.finish_frame(attempt)
         stage.release()
         h.release()
