@@ -103,7 +103,8 @@ fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, vi
 }
 struct ShadowFace {
     slot: u32, origin: [u32;2], position: math.Vec3, range: f32, view: ViewData, frustum: Frustum,
-    key: FaceCacheKey, light_moved: bool, static_miss: bool, frame_action: u32, uniform_slot: u64
+    key: FaceCacheKey, light_moved: bool, static_miss: bool, frame_action: u32, uniform_slot: u64,
+    light_reach_id: u64
 }
 struct LocalBindingCache { keys: Vec<DrawKey> = [], values: Vec<DrawBinding> = [] }
 priv fn LocalBindingCache.get(mut c: LocalBindingCache, draws: RasterDraws, scene: Scene, mut pipelines: GeometryPipelines, key: DrawKey) -> DrawBinding needs { sgl.gpu.Driver } fails { SceneError } {
@@ -282,9 +283,11 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     if next_mov.len() < total_tiles { next_mov.reserve(total_tiles-next_mov.len()); while next_mov.len() < total_tiles { next_mov.push(0u64) } }
     let next_stamps = Vec.filled(record_count,LightStamp {})
     let faces = Vec.new<ShadowFace>()
+    let light_reaches = Vec.new<Vec<u64>>()
     let records = Vec.new<u8>()
     let any_static_miss = false
     let any_light_moved = false
+    let has_clusters = !scene.shadows.casters.is_empty()
     for i in 0..record_count {
         let rec = LocalShadowRecord {}
         if i < lights.locations.len() && lights.locations[i].generation != 0 {
@@ -311,6 +314,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     spot_angle = outer_angle
                 }
                 let base = base_slots[i]
+                let reach_id = std.u64.MAX
                 for j in 0..n {
                     let index = base+j.to_u32()
                     let origin = [index%across*side,index/across*side]
@@ -334,8 +338,18 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     let static_miss = !direct_all && !static_hit
                     if static_miss { any_static_miss = true }
                     if direct_all { any_light_moved = true }
+                    if has_clusters && (static_miss || direct_all) && reach_id == std.u64.MAX {
+                        reach_id = light_reaches.len()
+                        let hit = Vec.new<u64>()
+                        for ci in 0..scene.shadows.casters.len() {
+                            let c = scene.shadows.casters[ci]
+                            if !c.casts_shadow || (c.visibility_group & mask) != c.visibility_group { continue }
+                            if within_light(c.bounds,light.position,light.range) { hit.push(ci) }
+                        }
+                        light_reaches.push(move hit)
+                    }
                     faces.push(ShadowFace {slot:index,origin,position:light.position,range:light.range,view:move view,frustum:move frustum,
-                        key:move fkey,light_moved:direct_all,static_miss,frame_action:0,uniform_slot:0})
+                        key:move fkey,light_moved:direct_all,static_miss,frame_action:0,uniform_slot:0,light_reach_id:reach_id})
                 }
             }
         }
@@ -354,7 +368,6 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         return
     }
     let moving_casters = if moving { gather_local_casters(scene,mask,.Moving,false)? } else { Vec.new<LocalCaster>() }
-    let has_clusters = !scene.shadows.casters.is_empty()
     let static_casters = if any_static_miss || any_light_moved { gather_local_casters(scene,mask,.Static,has_clusters)? } else { Vec.new<LocalCaster>() }
     let all_casters = Vec.new<LocalCaster>()
     if any_light_moved {
@@ -362,6 +375,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         for c in static_casters { all_casters.push(c) }
         for c in moving_casters { all_casters.push(c) }
     }
+    let empty_clusters = Vec.new<u64>()
     let static_lists = Vec.new<DrawList>()
     let any_static = false
     s.local_static_drawn.clear()
@@ -369,8 +383,14 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         let list = DrawList {}
         if faces[fi].static_miss {
             any_static = true
-            list.build_local(mut s.local_static_drawn,scene,faces[fi].view,faces[fi].frustum,
-                DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Static},static_casters,has_clusters)?
+            let rid = faces[fi].light_reach_id
+            if rid != std.u64.MAX {
+                list.build_local(mut s.local_static_drawn,scene,faces[fi].view,faces[fi].frustum,
+                    DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Static},static_casters,light_reaches[rid])?
+            } else {
+                list.build_local(mut s.local_static_drawn,scene,faces[fi].view,faces[fi].frustum,
+                    DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Static},static_casters,empty_clusters)?
+            }
             let tile = faces[fi].slot.to_u64()
             next_static[tile] = if can_cache { faces[fi].key.clone() } else { FaceCacheKey {} }
         }
@@ -385,8 +405,14 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         if faces[fi].light_moved {
             any_frame = true
             faces[fi].frame_action = 2
-            list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
-                DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.All},all_casters,has_clusters)?
+            let rid = faces[fi].light_reach_id
+            if rid != std.u64.MAX {
+                list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
+                    DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.All},all_casters,light_reaches[rid])?
+            } else {
+                list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
+                    DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.All},all_casters,empty_clusters)?
+            }
             next_static[tile] = FaceCacheKey {}
             next_frame[tile] = FaceCacheKey {}
             next_mov[tile] = std.u64.MAX
@@ -401,7 +427,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                 faces[fi].frame_action = 1
                 if mov_hash != 0 {
                     list.build_local(mut s.local_frame_drawn,scene,faces[fi].view,faces[fi].frustum,
-                        DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Moving},moving_casters,false)?
+                        DrawOptions {population:.LocalShadow,mask,position:faces[fi].position,range:faces[fi].range,casters:.Moving},moving_casters,empty_clusters)?
                 }
                 next_frame[tile] = if can_cache { faces[fi].key.clone() } else { FaceCacheKey {} }
                 next_mov[tile] = mov_hash
@@ -461,7 +487,14 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,ViewUniform.BYTE_SIZE,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}
             let bindings = Vec.new<DrawBinding>()
-            for batch in static_lists[fi].batches { bindings.push(binding_cache.get(draws,scene,mut pipelines,batch.key)?) }
+            let plain_mat = 0u64
+            for batch in static_lists[fi].batches {
+                let b = binding_cache.get(draws,scene,mut pipelines,batch.key)?
+                if batch.key.class == .Opaque && scene.materials.get_view(batch.key.material)?.values.shader.is_none() {
+                    if plain_mat == 0 { plain_mat = b.groups[2] } else { b.groups[2] = plain_mat }
+                }
+                bindings.push(b)
+            }
             static_lists[fi].draw(mut binder,s.local_static_drawn,bindings)?
             if scatter_enabled { local_scatter(scene,faces[fi],draws,mut pipelines,mut binder,mask,eye)? }
         }
@@ -496,7 +529,14 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,ViewUniform.BYTE_SIZE,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}
             let bindings = Vec.new<DrawBinding>()
-            for batch in frame_lists[fi].batches { bindings.push(binding_cache.get(draws,scene,mut pipelines,batch.key)?) }
+            let plain_mat = 0u64
+            for batch in frame_lists[fi].batches {
+                let b = binding_cache.get(draws,scene,mut pipelines,batch.key)?
+                if batch.key.class == .Opaque && scene.materials.get_view(batch.key.material)?.values.shader.is_none() {
+                    if plain_mat == 0 { plain_mat = b.groups[2] } else { b.groups[2] = plain_mat }
+                }
+                bindings.push(b)
+            }
             frame_lists[fi].draw(mut binder,s.local_frame_drawn,bindings)?
             if scatter { local_scatter(scene,faces[fi],draws,mut pipelines,mut binder,mask,eye)? }
         }
