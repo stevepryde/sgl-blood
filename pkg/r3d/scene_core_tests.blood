@@ -188,6 +188,86 @@ test "scene retained geometry drives LOD candidates, submission history, selecti
     }
 }
 
+fn animated_triangle(mat: MaterialId) -> PreparedModel fails { SceneError } {
+    let m = triangle_mesh(mat)
+    m.deformation.influences = Vec.filled(3,Influence {joints:[0;4],weights:[0.5,0.5,0.0,0.0]})
+    let delta = MorphDelta {position:[0.0,0.0,1.0],normal:[0.0;3],tangent:[0.0;3]}
+    m.deformation.morph_targets.push(MorphTarget {weight:0,deltas:Vec.filled(3,delta)})
+    let meshes = Vec.new<ModelMesh>()
+    meshes.push(move m)
+    PreparedModel.new(move meshes)?
+}
+
+test "warmed scene deformation reuses pose storage and rejects partial poses" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(animated_triangle(mat)?)?
+        let id = s.add_instance(InstanceState.new(model),.Moving)?
+        // Warm both position slots and the first incremental draw update.
+        for i in 1..23 {
+            let x = i.to_f32()
+            let joint = math.Mat4.from_translation(math.Vec3.X.scale(x))
+            let heap = std.perf.heap_allocs()
+            let created = sgl.gpu_mock.Record.created()
+            s.set_instance_deformation(id,[joint],[x*0.25])?
+            if i > 1 { assert std.perf.heap_allocs() == heap }
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            assert s.finish_frame(frame)
+            if i > 2 {
+                assert std.perf.heap_allocs() == heap
+                assert sgl.gpu_mock.Record.created() == created
+            }
+            assert s.instance(id)?.deformation.bounds[0][1] == math.Vec3.new(x+1.0,1.0,x*0.25)
+        }
+        s.set_instance_deformation(id,[math.Mat4.IDENTITY],[0.5f32])?
+        let revision = s.instance(id)?.deformation.revision
+        assert (try s.set_instance_deformation(id,[math.Mat4.from_translation(math.Vec3.X)],[std.f32.NAN])) is .Err(.DeformationMismatch)
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        let d = s.instance(id)?.deformation
+        assert d.revision == revision && d.bounds[0][1] == math.Vec3.new(1.0,1.0,0.5)
+        let source = s.models.geometry.source.mirror.bytes
+        assert std.bytes.load_u32_le(source,(d.positions.to_u64()+2)*4) == 0.5f32.to_bits()
+        assert std.bytes.load_u32_le(source,(d.joints.to_u64()+12)*4) == 0
+        assert s.finish_frame(frame)
+        Scene.release(move s)
+    }
+}
+
+test "warmed scene edits retain light history and retire only submitted static edits without allocating" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let light = Light.default()
+        light.emits_into_gi = true
+        let id = s.add_light(light)?
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        assert s.finish_frame(frame)
+        let edits = StaticEdits {}
+        edits.record([math.Vec3.ZERO;2])
+        edits.record([math.Vec3.X;2])
+        let heap = std.perf.heap_allocs()
+        for i in 1..321 {
+            light.position.x = i.to_f32()
+            s.set_light(id,light)?
+        }
+        edits.finish(1)
+        edits.record([math.Vec3.Y;2])
+        assert std.perf.heap_allocs() == heap
+        assert edits.entries.len() == 2 && edits.entries[0].bounds[0] == math.Vec3.X
+        let history = s.instances.gi_light_edits
+        assert history.since(history.revision-257).is_none()
+        assert history.since(history.revision-256) is .Some(recent) && recent[255].bounds[1].x == 320.0+light.range
+        Scene.release(move s)
+    }
+}
+
 test "scene deformation validates joint and morph data, updates bounds and rotates GPU position slots" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(65536)
@@ -200,14 +280,8 @@ test "scene deformation validates joint and morph data, updates bounds and rotat
         let resources = ShaderResources {}
         let mats = Materials {}
         let mat = mats.add(gpu,layouts,samplers,mut src,AssetMaterial.default(),SurfaceMaterial.default(),[])?
-        let m = triangle_mesh(mat)
-        m.deformation.influences = Vec.filled(3,Influence {joints:[0;4],weights:[0.5,0.5,0.0,0.0]})
-        let delta = MorphDelta {position:[0.0,0.0,1.0],normal:[0.0;3],tangent:[0.0;3]}
-        m.deformation.morph_targets.push(MorphTarget {weight:0,deltas:Vec.filled(3,delta)})
-        let meshes = Vec.new<ModelMesh>()
-        meshes.push(move m)
         let models = Models {gpu}
-        let model = models.add(mut mats,PreparedModel.new(move meshes)?)?
+        let model = models.add(mut mats,animated_triangle(mat)?)?
         let instances = Instances {}
         assert (try instances.add(mut models,mats,InstanceState.new(model),.Static)).err() is .Some(.DeformingModel)
         let id = instances.add(mut models,mats,InstanceState.new(model),.Moving)?

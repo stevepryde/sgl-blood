@@ -18,6 +18,7 @@ pub enum TextureError {
     DataLength { expected: u64, actual: u64 }
     DiffuseNotUploaded
     SizeMismatch { expected: (u32,u32), actual: (u32,u32) }
+    GpuAllocation
 }
 fn check_texture(tex: Texture, max: u32) fails { TextureError } {
     let width = tex.width
@@ -54,9 +55,10 @@ priv struct Batch {
     first: u32, count: u32 = 1, page: u64, free: bool, clip: [u32;4]
 }
 priv struct Channel { camera: u64, group: u64, batches: Vec<Batch> = [], count: u32 = 0 }
-priv fn Channel.new(device: u64, layout: u64) -> Channel needs { sgl.gpu.Driver } {
-    let camera = uniform_buffer(device,64)
-    Channel { camera, group: sgl.gpu.Driver.group(device,layout,[0,1,camera]) }
+priv fn Channel.new(device: u64, layout: u64) -> Channel needs { sgl.gpu.Driver } fails { RenderError } {
+    let camera = uniform_buffer(device,64)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.BUFFER,camera)
+    Channel { camera, group: gpu_handle(sgl.gpu.Driver.group(device,layout,[0,1,camera]))? }
 }
 priv fn Channel.release(c: Channel) needs { sgl.gpu.Driver } {
     sgl.gpu.Driver.release(sgl.gpu.GROUP,c.group)
@@ -81,24 +83,36 @@ priv const SPRITE_ATTRS: [u32;66] = [
 ]
 
 pub fn SpritePass.new(device: u64, queue: u64, space: LightingSpace, screen_format: sgl.gpu.TextureFormat) -> SpritePass needs { sgl.gpu.Driver } {
-    let cameras = sgl.gpu.Driver.layout(device,[0,1,1])
-    let layout = sgl.gpu.Driver.layout(device,[0,2,5,1,2,3,2,2,5])
-    let shader = r2d_shader(device,WGSL_SPRITE,MSL_SPRITE)
-    let scene = sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_scene",
-        [format_code(albedo_format(space)),3,0, format_code(NORMAL_FORMAT),3,0, format_code(MASK_FORMAT),3,0],1,0,"",SPRITE_ATTRS)
+    require_gpu(try SpritePass.try_new(device,queue,space,screen_format))
+}
+pub fn SpritePass.try_new(device: u64, queue: u64, space: LightingSpace, screen_format: sgl.gpu.TextureFormat) -> SpritePass needs { sgl.gpu.Driver } fails { RenderError } {
+    let cameras = gpu_handle(sgl.gpu.Driver.layout(device,[0,1,1]))?
+    defer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,cameras)
+    let layout = gpu_handle(sgl.gpu.Driver.layout(device,[0,2,5,1,2,3,2,2,5]))?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
+    let shader = r2d_shader(device,WGSL_SPRITE,MSL_SPRITE)?
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let scene = gpu_handle(sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_scene",
+        [format_code(albedo_format(space)),3,0, format_code(NORMAL_FORMAT),3,0, format_code(MASK_FORMAT),3,0],1,0,"",SPRITE_ATTRS))?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,scene)
     let linear: u32 = if space == .Linear { 1 } else { 0 }
     let srgb: u32 = if screen_format.is_srgb() { 1 } else { 0 }
-    let screen = sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_main",
-        [format_code(screen_format),3,0],1,0,"PAGE_LINEAR=$linear\nTARGET_SRGB=$srgb",SPRITE_ATTRS)
-    sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
-    let channels: [Channel;2] = [Channel.new(device,cameras),Channel.new(device,cameras)]
-    sgl.gpu.Driver.release(sgl.gpu.LAYOUT,cameras)
-    let quad = vertex_buffer(device,48)
+    let screen = gpu_handle(sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_main",
+        [format_code(screen_format),3,0],1,0,"PAGE_LINEAR=$linear\nTARGET_SRGB=$srgb",SPRITE_ATTRS))?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,screen)
+    let world_channel = Channel.new(device,cameras)?
+    errdefer world_channel.release()
+    let screen_channel = Channel.new(device,cameras)?
+    errdefer screen_channel.release()
+    let quad = vertex_buffer(device,48)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.BUFFER,quad)
     sgl.gpu.Driver.write_rows(queue,quad,[[0.0,0.0,1.0,0.0],[1.0,1.0,0.0,0.0],[1.0,1.0,0.0,1.0]])
-    let flat = GpuImage.sampled(device,1,1,NORMAL_FORMAT)
+    let flat = GpuImage.sampled(device,1,1,NORMAL_FORMAT)?
+    errdefer flat.release()
     sgl.gpu.Driver.write_texture(queue,flat.texture,0,0,0,1,1,4,[128,128,255,255])
     SpritePass { device, space, max_dim: sgl.gpu.Driver.limit(device,0).to_u32(), scene, screen, layout,
-        sampler: sgl.gpu.Driver.sampler_filter(device,0,0,0,1), flat, quad, channels: move channels,
+        sampler: gpu_handle(sgl.gpu.Driver.sampler_filter(device,0,0,0,1))?, flat, quad,
+        channels: [move world_channel,move screen_channel],
         limit: std.num.min(sgl.gpu.Driver.limit(device,1)/INSTANCE_BYTES,std.u32.MAX.to_u64()) }
 }
 pub fn SpritePass.release(move s: SpritePass) needs { sgl.gpu.Driver } {
@@ -113,21 +127,36 @@ pub fn SpritePass.release(move s: SpritePass) needs { sgl.gpu.Driver } {
     if s.instances != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.instances) }
     let SpritePass { .. } = move s
 }
-priv fn SpritePass.rebind(mut s: SpritePass, i: u64) needs { sgl.gpu.Driver } {
-    let old = s.pages[i].group
-    if old != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,old) }
-    let normal = s.pages[i].normal.view_id
+priv fn SpritePass.page_group(s: SpritePass, diffuse: u64, normal: u64, sampler: u64) -> u64 needs { sgl.gpu.Driver } fails { TextureError } {
     let view_id = if normal != 0 { normal } else { s.flat.view_id }
-    s.pages[i].group = sgl.gpu.Driver.group(s.device,s.layout,[0,3,s.pages[i].diffuse.view_id,1,2,s.sampler,2,3,view_id])
+    let group = sgl.gpu.Driver.group(s.device,s.layout,[0,3,diffuse,1,2,sampler,2,3,view_id])
+    if group == 0 { fail .GpuAllocation }
+    group
 }
 pub fn SpritePass.set_filter(mut s: SpritePass, filter: SpriteFilter) needs { sgl.gpu.Driver } {
     if s.filter == filter { return }
-    s.filter = filter
-    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler)
-    s.sampler = sgl.gpu.Driver.sampler_filter(s.device,if filter == .Linear { 1 } else { 0 },0,0,1)
-    for i in 0..s.pages.len() { if s.pages[i].diffuse.texture != 0 { s.rebind(i) } }
+    s.change_filter(filter) ?? return
 }
-priv fn SpritePass.place(mut s: SpritePass, w: u32, h: u32) -> Placement needs { sgl.gpu.Driver } {
+priv fn SpritePass.change_filter(mut s: SpritePass, filter: SpriteFilter) needs { sgl.gpu.Driver } fails { TextureError } {
+    let sampler = sgl.gpu.Driver.sampler_filter(s.device,if filter == .Linear { 1 } else { 0 },0,0,1)
+    if sampler == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.SAMPLER,sampler)
+    let groups = Vec.new<u64>()
+    errdefer { for group in groups { if group != 0 { sgl.gpu.Driver.release(sgl.gpu.GROUP,group) } } }
+    for p in s.pages {
+        if p.diffuse.texture == 0 { groups.push(0); continue }
+        groups.push(s.page_group(p.diffuse.view_id,p.normal.view_id,sampler)?)
+    }
+    for i in 0..groups.len() {
+        if groups[i] == 0 { continue }
+        sgl.gpu.Driver.release(sgl.gpu.GROUP,s.pages[i].group)
+        s.pages[i].group = groups[i]
+    }
+    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler)
+    s.sampler = sampler
+    s.filter = filter
+}
+priv fn SpritePass.place(mut s: SpritePass, w: u32, h: u32) -> Placement needs { sgl.gpu.Driver } fails { TextureError } {
     let atlas = w <= MAX_ATLAS_DIM && h <= MAX_ATLAS_DIM && s.max_dim >= ATLAS_PAGE_SIZE
     let page = s.pages.len()
     for i in 0..s.pages.len() {
@@ -139,10 +168,12 @@ priv fn SpritePass.place(mut s: SpritePass, w: u32, h: u32) -> Placement needs {
     let pw = if atlas { ATLAS_PAGE_SIZE } else { w }
     let ph = if atlas { ATLAS_PAGE_SIZE } else { h }
     let format: sgl.gpu.TextureFormat = if s.space == .Linear { .Rgba8UnormSrgb } else { .Rgba8Unorm }
-    let p = Page { diffuse: GpuImage.sampled(s.device,pw,ph,format), w: pw, h: ph, atlas, packer: ShelfPacker.new(pw,ph) }
+    let diffuse = GpuImage.sampled(s.device,pw,ph,format) ?? fail .GpuAllocation
+    errdefer diffuse.release()
+    let group = s.page_group(diffuse.view_id,0,s.sampler)?
+    let p = Page { diffuse, group, w: pw, h: ph, atlas, packer: ShelfPacker.new(pw,ph) }
     if atlas { let _ = p.packer.insert(w,h) }
     if page == s.pages.len() { s.pages.push(move p) } else { s.pages[page] = move p }
-    s.rebind(page)
     Placement { page,w,h }
 }
 
@@ -227,7 +258,7 @@ pub fn SpritePass.upload(mut s: SpritePass, queue: u64, handle: Handle<Texture>,
         s.entries.reserve(need-s.entries.len())
         while s.entries.len() < need { s.entries.push(Entry {}) }
     }
-    let spot = s.place(tex.width,tex.height)
+    let spot = s.place(tex.width,tex.height)?
     s.entries[i].spot = spot
     rewrite(mut s.entries[i],s.space,queue,s.pages[spot.page].diffuse.texture,tex)
 }
@@ -238,6 +269,7 @@ pub fn SpritePass.replace(mut s: SpritePass, queue: u64, handle: Handle<Texture>
         let i = handle.index()
         let p = s.entries[i].spot
         if p.w != tex.width || p.h != tex.height {
+            let spot = s.place(tex.width,tex.height)?
             if !s.pages[p.page].atlas {
                 for c in 0..2 { s.channels[c].batches.clear(); s.channels[c].count = 0 }
                 s.pages[p.page].release()
@@ -245,7 +277,6 @@ pub fn SpritePass.replace(mut s: SpritePass, queue: u64, handle: Handle<Texture>
                 s.pages[p.page].normal = GpuImage {}
                 s.pages[p.page].group = 0
             }
-            let spot = s.place(tex.width,tex.height)
             s.entries[i] = Entry { spot }
         }
         let texture = s.pages[s.entries[i].spot.page].diffuse.texture
@@ -268,8 +299,12 @@ pub fn SpritePass.upload_normal(mut s: SpritePass, queue: u64, diffuse: Handle<T
     if p.normal == .Some(normal.index()) { return }
     let i = p.page
     if s.pages[i].normal.texture == 0 {
-        s.pages[i].normal = GpuImage.sampled(s.device,s.pages[i].w,s.pages[i].h,NORMAL_FORMAT)
-        s.rebind(i)
+        let image = GpuImage.sampled(s.device,s.pages[i].w,s.pages[i].h,NORMAL_FORMAT) ?? fail .GpuAllocation
+        errdefer image.release()
+        let group = s.page_group(s.pages[i].diffuse.view_id,image.view_id,s.sampler)?
+        sgl.gpu.Driver.release(sgl.gpu.GROUP,s.pages[i].group)
+        s.pages[i].normal = image
+        s.pages[i].group = group
     }
     sgl.gpu.Driver.write_texture(queue,s.pages[i].normal.texture,p.x,p.y,0,p.w,p.h,p.w*4,tex.rgba)
     s.entries[diffuse.index()].spot.normal = .Some(normal.index())
@@ -381,6 +416,10 @@ priv fn SpritePass.convert(mut s: SpritePass, channel: u64, sprites: [SpriteInst
 }
 pub fn SpritePass.prepare(mut s: SpritePass, queue: u64, list: DrawList, world: Option<Camera>, screen: math.Mat4,
                           target: (u32,u32), scale: f32) needs { sgl.gpu.Driver } {
+    s.try_prepare(queue,list,world,screen,target,scale) ?? return
+}
+fn SpritePass.try_prepare(mut s: SpritePass, queue: u64, list: DrawList, world: Option<Camera>, screen: math.Mat4,
+                          target: (u32,u32), scale: f32) needs { sgl.gpu.Driver } fails { RenderError } {
     s.target_w = target.0
     s.target_h = target.1
     s.rows.clear()
@@ -394,9 +433,12 @@ pub fn SpritePass.prepare(mut s: SpritePass, queue: u64, list: DrawList, world: 
     if s.rows.is_empty() { return }
     let count = s.rows.len()/9
     if count > s.capacity {
+        let capacity = grown_shadow_capacity(count,s.limit)
+        errdefer { for i in 0..2 { s.channels[i].batches.clear(); s.channels[i].count = 0 } }
+        let buffer = vertex_buffer(s.device,capacity*INSTANCE_BYTES)?
         if s.instances != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.instances) }
-        s.capacity = grown_shadow_capacity(count,s.limit)
-        s.instances = vertex_buffer(s.device,s.capacity*INSTANCE_BYTES)
+        s.capacity = capacity
+        s.instances = buffer
     }
     sgl.gpu.Driver.write_rows(queue,s.instances,s.rows)
 }

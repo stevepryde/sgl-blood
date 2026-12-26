@@ -30,9 +30,11 @@ Invalid paths fail with `InvalidConfig` before the probe. Relative paths
 starting with a dash or containing a colon before the first slash or
 backslash get a literal `./` prefix when passed to FFmpeg.
 
-Audio starts at frame zero. FFmpeg encodes AAC using `apad` and
-`-shortest` to pad or trim to the video duration. Invalid or truncated
-PCM can fail during writing or finish.
+Audio starts at frame zero. FFmpeg pads short WAVs with silence and
+trims long WAVs to the video duration. Keep audio through the end of
+the last video frame, including any AAC packet that straddles the video
+end. Audio may extend past the video by less than one AAC packet.
+Invalid or truncated PCM can fail during writing or finish.
 
 ## Ownership and errors
 

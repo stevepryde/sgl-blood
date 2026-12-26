@@ -347,6 +347,7 @@ uint64_t sgl_sampler(uint64_t d, uint32_t compare, uint32_t repeat, uint32_t ani
     return create(2);
 }
 uint64_t sgl_sampler_filter(uint64_t d, uint32_t linear, uint32_t compare, uint32_t repeat, uint32_t aniso) {
+    if (fail_creation()) return 0;
     (void)d; (void)linear; (void)compare; (void)repeat; (void)aniso;
     return create(2);
 }
@@ -362,6 +363,7 @@ void record_expect_shader(const uint8_t *source, size_t n) {
 }
 uint32_t record_shader_received(void) { return !logbook.pending; }
 uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) {
+    if (fail_creation()) return 0;
     (void)d;
     if (!source && n) return 0;
     if (logbook.pending) {
@@ -371,7 +373,7 @@ uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) {
     }
     return create(5);
 }
-uint64_t sgl_layout(uint64_t d, const uint32_t *words, size_t n) { (void)d; return !words && n ? 0 : create(6); }
+uint64_t sgl_layout(uint64_t d, const uint32_t *words, size_t n) { (void)d; return (!words && n) || fail_creation() ? 0 : create(6); }
 static uint64_t group_entries(uint64_t layout, const uint64_t *words, size_t n, size_t stride) {
     if ((!words && n) || n % stride || n / stride > MAX_LAYOUT_ENTRIES) return 0;
     Resource *desc = live(layout, 6);
@@ -421,6 +423,7 @@ uint64_t sgl_pipeline(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, con
 uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, const uint8_t *vs, size_t nv,
                          const uint8_t *fs, size_t nf, const uint32_t *targets, size_t words, uint32_t samples,
                          uint32_t depth, const uint8_t *overrides, size_t length, const uint32_t *attrs, size_t n) {
+    if (fail_creation()) return 0;
     (void)d; (void)shader; (void)l0; (void)l1; (void)samples; (void)depth;
     if ((!vs && nv) || (!fs && nf) || !targets || words < 3 || (!overrides && length) || (!attrs && n)) return 0;
     uint64_t id = create(8);
