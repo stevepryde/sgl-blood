@@ -51,4 +51,10 @@ and queue throughout. See [host handles](../gpu/README.md) before integrating.
   supplied helper against a 256-iteration budget including nested calls.
   Construction reports invalid scenes or custom styles through `Error`.
 
+Edit built-ins in [shaders/slang](shaders/slang) and run
+[`scripts/compile-slang-velox.sh`](../../scripts/compile-slang-velox.sh) with Slang
+2026.24.2 under `.local/slang`. It embeds Metal 3.1 and WGSL and validates
+the default and Thalassa styles with Naga. Direct Metal uses the embedded MSL
+for the default style. Custom styles and other backends use WGSL.
+
 See the [contract](../../specs/velox.md) and [source history](PROVENANCE.md).
