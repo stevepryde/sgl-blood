@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv fn prepare_maps(mut s: Scene) needs { sgl.gpu.Driver } fails { SceneError } {
+    let attempt = s.begin_frame()
+    s.prepare_frame()?
+    assert s.finish_frame(attempt)
+}
+
+test "ray maps keep packed texels on portable devices and omit ray images when disabled" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [RayData.Enabled,.Disabled] {
+            sgl.gpu_mock.Record.reset(1048576)
+            sgl.gpu_mock.Record.limit(17,if mode == .Enabled {0} else {64})
+            let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {ray_data:mode})?
+            errdefer Scene.release(move s)
+            let id = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[9,12,24,255]}))?
+            prepare_maps(mut s)?
+            let span = s.sources.textures.get_view(id)?.ray
+            if mode == .Enabled {
+                let buffer = s.models.geometry.source.mirror.buffer
+                assert sgl.gpu_mock.Record.word(buffer,span.start.to_u32()+3) == 1
+                assert sgl.gpu_mock.Record.word(buffer,span.start.to_u32()+6) == 0xff180c09
+            } else { assert span.len() == 0 }
+            assert sgl.gpu_mock.Record.ray_maps_groups() == 0
+            Scene.release(move s)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "ray maps preserve raster indices across overflow, dense swaps and slot reuse" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        sgl.gpu_mock.Record.limit(17,2)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = s.add_texture(scene_pixels())?
+        prepare_maps(mut s)?
+        let first = s.ray_maps()
+        let b = s.add_texture(scene_pixels())?
+        prepare_maps(mut s)?
+        let both = s.ray_maps()
+        assert first != both && sgl.gpu_mock.Record.ray_maps_groups() == 2
+        let extra = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[23,47,56,255]}))?
+        prepare_maps(mut s)?
+        assert s.ray_maps() == both && sgl.gpu_mock.Record.ray_maps_groups() == 2
+        let span = s.sources.textures.get_view(b)?.ray
+        let offset = span.start.to_u32()
+        let packed = s.sources.textures.get_view(extra)?.ray.start.to_u32()
+        let buffer = s.models.geometry.source.mirror.buffer
+        assert span.len() == 6 && sgl.gpu_mock.Record.word(buffer,offset+3) == 0
+        let color = sgl.gpu_mock.Record.word(buffer,offset+4).to_u64()
+        let data = sgl.gpu_mock.Record.word(buffer,offset+5).to_u64()
+        assert sgl.gpu_mock.Record.format(s.sources.textures.maps.views[color]) == sgl.gpu.TextureFormat.Rgba8UnormSrgb.code()
+        assert sgl.gpu_mock.Record.format(s.sources.textures.maps.views[data]) == sgl.gpu.TextureFormat.Rgba8Unorm.code()
+        assert sgl.gpu_mock.Record.word(buffer,packed+3) == 1 && sgl.gpu_mock.Record.word(buffer,packed+6) == 0xff382f17
+        s.remove_texture(a)?
+        prepare_maps(mut s)?
+        assert sgl.gpu_mock.Record.ray_maps_groups() == 3
+        s.remove_texture(extra)?
+        let replacement = s.add_texture(scene_pixels())?
+        prepare_maps(mut s)?
+        assert sgl.gpu_mock.Record.ray_maps_groups() == 4
+        assert s.sources.textures.get_view(replacement)?.ray.len() == 6
+        assert s.sources.textures.maps.views[color] == s.sources.textures.get_view(b)?.srgb
+        assert s.sources.textures.maps.views[data] == s.sources.textures.get_view(b)?.linear
+        assert (try s.remove_texture(a)) is .Err(.UnknownTexture)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "ray maps retry failed preparation and release automatic textures with their last material" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        sgl.gpu_mock.Record.limit(17,1)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = AssetMaterial.default()
+        a.base_texture = .Some(MaterialTexture.new(0))
+        let ids = s.add_materials([a],[scene_pixels()])?
+        let attempt = s.begin_frame()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert (try s.prepare_frame()) is .Err(.GpuAllocation)
+        assert s.discard_frame(attempt)
+        prepare_maps(mut s)?
+        let material = s.material(ids[0])?.ray.start
+        let image_word = std.bytes.load_u32_le(s.models.geometry.source.mirror.bytes,(material+SCENE_MATERIAL_TEXTURES.to_u64())*4)
+        let source = s.models.geometry.source.mirror.buffer
+        assert image_word != 0 && sgl.gpu_mock.Record.word(source,image_word) == 2
+        assert sgl.gpu_mock.Record.word(source,image_word+3) == 0
+        s.remove_material(ids[0])?
+        prepare_maps(mut s)?
+        assert sgl.gpu_mock.Record.ray_maps_groups() == 2
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "ray maps bind group two for voxelization, world reflections and traced shadows" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        sgl.gpu_mock.Record.limit(17,64)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let a = AssetMaterial.default()
+        a.base_texture = .Some(MaterialTexture.new(0))
+        let id = s.add_texture(scene_pixels())?
+        let mat = s.add_material(a,SurfaceMaterial.default(),[id])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = view_place(mut s,model,-2.0)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        settings.dynamic_gi = .Low
+        settings.screen_space_reflections = .Half
+        settings.world_space_reflections = .All
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        r.render(mut s,1,mut views)?
+        assert sgl.gpu_mock.Record.ray_maps_groups() == 1
+        let maps = s.ray_maps()
+        let voxel = false
+        let lit = 0u64
+        for i in 0..sgl.gpu_mock.Record.dispatches().to_u64() {
+            let d = stage_dispatch(i.to_u32())
+            if d.group1 != s.instances.objects.group { continue }
+            if r.gi is .Some(g) && d.indirect == g.dispatch {
+                assert d.group2 == maps
+                voxel = true
+            }
+            if views[0].view.reflections.world is .Some(w) && d.indirect == w.targets.count && d.group3 != 0 {
+                assert d.group2 == maps
+                lit = d.group
+            }
+        }
+        assert voxel && lit != 0
+        // The renderer currently exposes traced shadows through the stage API.
+        let input = views[0].input
+        let config = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+        let history = ViewHistory {}
+        let frame = FrameContext.prepare(mut history,input,move config,[64;2],[64;2],s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+        let stage = ShadowsStage.new(gpu,64,128)?
+        errdefer stage.release()
+        let table = stage.assign(.Some(0),[])
+        let before = sgl.gpu_mock.Record.dispatches()
+        let _ = stage.traced(s,1,frame,views[0].view.raster.targets,lit,table,.Low)?
+        assert stage_dispatch(before).group2 == maps
+        stage.settle(true)
+        assert r.finish_frame(mut s,mut views)
+        stage.release()
+
+        // A cached pipeline must bind the replacement group on the next frame.
+        let next = s.add_texture(scene_pixels())?
+        s.set_material(mat,a,SurfaceMaterial.default(),[next])?
+        s.remove_texture(id)?
+        let start = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,2,mut views)?
+        assert s.ray_maps() != maps && sgl.gpu_mock.Record.ray_maps_groups() == 2
+        let rebound = false
+        for i in start.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
+            let d = stage_dispatch(i.to_u32())
+            if views[0].view.reflections.world is .Some(w) && d.indirect == w.targets.count &&
+                d.group1 == s.instances.objects.group && d.group3 != 0 {
+                assert d.group2 == s.ray_maps()
+                rebound = true
+            }
+        }
+        assert rebound && r.finish_frame(mut s,mut views)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
