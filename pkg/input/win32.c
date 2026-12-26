@@ -16,7 +16,6 @@ enum { MAX_SLOTS = 4 };
 typedef DWORD (WINAPI *XInputGetStateFn)(DWORD, XINPUT_STATE *);
 typedef DWORD (WINAPI *XInputSetStateFn)(DWORD, XINPUT_VIBRATION *);
 
-static HMODULE g_xinput_dll;
 static XInputGetStateFn g_xinput_get;
 static XInputSetStateFn g_xinput_set;
 
@@ -29,7 +28,6 @@ static bool load_xinput(void) {
         XInputGetStateFn get_fn = (XInputGetStateFn)(void *)GetProcAddress(m, "XInputGetState");
         XInputSetStateFn set_fn = (XInputSetStateFn)(void *)GetProcAddress(m, "XInputSetState");
         if (get_fn && set_fn) {
-            g_xinput_dll = m;
             g_xinput_get = get_fn;
             g_xinput_set = set_fn;
             return true;
