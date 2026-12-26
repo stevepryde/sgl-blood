@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn driver_bytes() -> u64 needs { sgl.gpu_mock.Record } {
+    sgl.gpu_mock.Record.upload_bytes()+sgl.gpu_mock.Record.buffer_bytes()
+}
+fn cookie_light(id: DecalImageId) -> Light {
+    let l = Light.default()
+    l.shape = .Spot {direction:math.Vec3.NEG_Z,inner_angle:0.1,outer_angle:0.5,radius:0.05}
+    l.cookie = .Some(LightCookie {image:id,up:math.Vec3.Y})
+    move l
+}
+@budget(max_heap_allocs: 0)
+fn transfer_cookie(mut s: Scene, a: LightId, b: LightId, id: DecalImageId) needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    let lit = cookie_light(id)
+    let bare = lit.clone()
+    bare.cookie = .None
+    for _ in 0..3 {
+        s.set_light(a,bare)?
+        assert s.estimate_decal_image_upload_bytes(id,false)? == 0
+        s.set_light(b,lit)?
+        let start = driver_bytes()
+        let frame = s.begin_frame()
+        s.prepare_frame()?
+        assert s.frame_upload_bytes() == driver_bytes()-start
+        assert s.finish_frame(frame)
+        assert s.frame_upload_bytes() == 0
+        s.set_light(a,lit)?
+        s.set_light(b,bare)?
+        let next = s.begin_frame()
+        s.prepare_frame()?
+        assert s.finish_frame(next)
+    }
+}
+test "scene uploads retain a detached cookie and write only a new or recycled tile" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let id = s.add_decal_image(scene_pixels())?
+        let a = s.add_light(cookie_light(id))?
+        let b = s.add_light(Light.default())?
+        for _ in 0..3 {
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            assert s.finish_frame(frame)
+        }
+        let resources = sgl.gpu_mock.Record.resources()
+        let uploads = sgl.gpu_mock.Record.uploads()
+        transfer_cookie(mut s,a,b,id)?
+        assert sgl.gpu_mock.Record.resources() == resources && sgl.gpu_mock.Record.uploads() == uploads
+        let first = s.atlas.rect(id,false)?
+        for i in 0..2 {
+            let extra = s.add_decal_image(scene_pixels())?
+            let estimate = s.estimate_decal_image_upload_bytes(extra,false)?
+            let start = sgl.gpu_mock.Record.upload_bytes()
+            s.set_light(b,cookie_light(extra))?
+            s.atlas.upload(s.gpu)?
+            let u = sgl.gpu_mock.Upload {}
+            sgl.gpu_mock.Record.last_upload(mut u)
+            assert u.mip == 2 && (u.x != 0 || u.y != 0) && u.w == 3 && u.h == 3
+            assert sgl.gpu_mock.Record.uploads() == uploads+3*(i.to_u32()+1)
+            assert sgl.gpu_mock.Record.upload_bytes()-start == 756 && estimate == 756
+            assert s.frame_upload_bytes() == 756
+            assert sgl.gpu_mock.Record.resources() == resources && s.atlas.rect(id,false)? == first
+            s.set_light(b,Light.default())?
+            s.remove_decal_image(extra)?
+            s.reset_upload_bytes()
+        }
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scene uploads grow the atlas atomically and compact out unused images" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let id = s.add_decal_image(scene_pixels())?
+        let light = s.add_light(cookie_light(id))?
+        s.atlas.upload(s.gpu)?
+        let old = s.atlas.sampled
+        let rect = s.atlas.rect(id,false)?
+        let pixels = Image.Rgba8(image.Image {w:64,h:64,pixels:Vec.filled(16384,150u8)})
+        let big = s.add_decal_image(pixels)?
+        let expected = s.estimate_decal_image_upload_bytes(big,true)?
+        let d = Decal.new(id)
+        d.normal = .Some(big)
+        let decal = s.add_decal(d)?
+        let before = sgl.gpu_mock.Record.upload_bytes()
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        for n in [1u32,2] {
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+n)
+            assert (try s.atlas.upload(s.gpu)) is .Err(.GpuAllocation)
+            assert s.atlas.sampled == old && s.atlas.rect(id,false)? == rect
+            assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        }
+        s.atlas.upload(s.gpu)?
+        assert s.atlas.sampled != old && sgl.gpu_mock.Record.upload_bytes()-before == expected
+        assert s.estimate_decal_image_upload_bytes(big,true)? == 0
+        s.remove_decal(decal)?
+        s.remove_light(light)?
+        let start = sgl.gpu_mock.Record.upload_bytes()
+        let estimate = s.estimate_decal_image_upload_bytes(big,false)?
+        let _ = s.add_light(cookie_light(big))?
+        s.atlas.upload(s.gpu)?
+        assert sgl.gpu_mock.Record.upload_bytes()-start == estimate && estimate == expected
+        assert s.estimate_decal_image_upload_bytes(big,true)? > 0
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "scatter add and replace charge initial uploads to frame_upload_bytes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(PreparedModel.new([triangle_mesh(mat)])?)?
+        s.reset_upload_bytes()
+        let before = driver_bytes()
+        let id = s.add_scatter(model,[ScatterInstance.new(math.Mat4.IDENTITY)])?
+        let after_add = driver_bytes()-before
+        assert after_add > 0 && s.frame_upload_bytes() == after_add
+        s.set_scatter(id,[ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(2.0,0.0,0.0)))])?
+        let after_set = driver_bytes()-before
+        assert after_set > after_add && s.frame_upload_bytes() == after_set
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

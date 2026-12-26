@@ -80,7 +80,7 @@ static _Thread_local struct {
     uint32_t objects_cap;
     uint32_t created, resources, released, uploads, writes, total_draws, passes;
     uint32_t accel_builds, blas_builds, tlas_instances, ray_maps_groups, metalfx_encodes;
-    uint64_t upload_bytes, max_buffer, limits[32];
+    uint64_t upload_bytes, buffer_bytes, max_buffer, limits[32];
     uint32_t override_limits, fail_at;
     uint32_t offsets[64], offset_count;
     struct { uint8_t *source; size_t len; } expected[2];
@@ -177,6 +177,7 @@ void record_reset(uint64_t max_buffer) {
     logbook.writes = 0;
     logbook.total_draws = 0;
     logbook.upload_bytes = 0;
+    logbook.buffer_bytes = 0;
     logbook.passes = 0;
     logbook.accel_builds = 0;
     logbook.blas_builds = 0;
@@ -214,6 +215,7 @@ uint32_t record_created(void) { return logbook.created; }
 uint32_t record_released(void) { return logbook.released; }
 uint32_t record_uploads(void) { return logbook.uploads; }
 uint64_t record_upload_bytes(void) { return logbook.upload_bytes; }
+uint64_t record_buffer_bytes(void) { return logbook.buffer_bytes; }
 uint32_t record_writes(void) { return logbook.writes; }
 uint32_t record_draws(void) { return logbook.total_draws; }
 void record_upload(Upload *out) { *out = logbook.upload; }
@@ -282,6 +284,7 @@ void sgl_write(uint64_t q, uint64_t id, const uint8_t *bytes, size_t n) {
     if (!bytes || !n) return;
     Resource *r = live(id, 1);
     assert(n <= r->size);
+    logbook.buffer_bytes += n;
     ++logbook.writes;
     memcpy(r->words, bytes, n < sizeof r->words ? n : sizeof r->words);
     if ((r->usage & 64) && n <= sizeof logbook.uniforms) memcpy(logbook.uniforms, bytes, n);
@@ -291,6 +294,7 @@ void sgl_rows(uint64_t q, uint64_t id, const float (*rows)[4], size_t n) {
     if (!rows || !n || n > SIZE_MAX / 16) return;
     Resource *r = live(id, 1);
     if (n > r->size / 16 || ((r->usage & 64) && n > sizeof logbook.uniforms / 16)) return;
+    logbook.buffer_bytes += n * 16;
     ++logbook.writes;
     if (r->usage & 32) memcpy(logbook.vertices, rows, n > 128 ? sizeof logbook.vertices : n * 16);
     if (r->usage & 64 && n > 4) {
@@ -707,7 +711,7 @@ uint64_t sgl_sampler_ex(uint64_t device, uint32_t linear, uint32_t mip_linear, u
 
 uint64_t sgl_sampler_material(uint64_t device, uint32_t mag, uint32_t min, uint32_t mip, uint32_t addr_u, uint32_t addr_v, uint32_t anisotropy) {
     (void)device;
-    if (mag > 1 || min > 1 || mip > 2 || !valid_sampler(mag && min,mip == 2,0,addr_u,addr_v,0,anisotropy)) return 0;
+    if (mag > 1 || min > 1 || mip > 2 || !valid_sampler(mag && min,mip == 2,0,addr_u,addr_v,0,anisotropy) || fail_creation()) return 0;
     return create(2);
 }
 
@@ -729,6 +733,7 @@ void sgl_write_offset(uint64_t queue, uint64_t buffer, uint64_t offset, const ui
     if (!data || !data_len) return;
     Resource *r = live(buffer,1);
     assert(offset <= r->size && data_len <= r->size - offset);
+    logbook.buffer_bytes += data_len;
     ++logbook.writes;
     if (offset >= sizeof r->words) return;
     size_t room = sizeof r->words - offset;

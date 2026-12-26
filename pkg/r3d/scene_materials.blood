@@ -7,6 +7,7 @@ pub struct FeatureCounts {
     diffuse_transmission: i64 = 0, occlusion_specular: i64 = 0
 }
 pub struct Materials {
+    priv written: u64 = 0
     priv frame_edits: Set<MaterialId> = Set.new<MaterialId>()
     priv slots: Slots<Material> = Slots {}
     counts: FeatureCounts = FeatureCounts {}
@@ -54,7 +55,7 @@ fn Materials.mark(mut t: Materials, id: MaterialId) {
 }
 pub fn Materials.add(mut t: Materials, gpu: UploadContext, layouts: BindLayouts, common: Samplers,
     mut src: MaterialSources, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) -> MaterialId needs { sgl.gpu.Driver } fails { SceneError } {
-    let m = Material.build(gpu,layouts,common,src,authored,values,images)?
+    let m = Material.build(gpu,layouts,common,src,authored,values,images,mut t.written)?
     m.account(mut src,mut t.counts,1)
     let k = t.slots.insert(move m)
     let id = MaterialId {index:k.index,generation:k.generation}
@@ -79,7 +80,7 @@ pub fn Materials.set(mut t: Materials, id: MaterialId, models: Models, mut insta
     if old.scatter_users > 0 && !values.scatter_eligible() { fail .InvalidScatter }
     if old.untangented > 0 && values.anisotropy_strength > 0.0 { fail .MissingAnisotropyTangents }
     if old.without_outline > 0 && values.outline.is_some() { fail .MissingOutlineGeometry }
-    let m = Material.build(gpu,layouts,common,src,authored,values,images)?
+    let m = Material.build(gpu,layouts,common,src,authored,values,images,mut t.written)?
     let map_edit: MapEdit = if old.base_texture != m.base_texture || std.bytes.cmp(old.base_uv_state,m.base_uv_state) != .Equal { .Coverage }
         else if old.textures != m.textures || std.bytes.cmp(old.uniform_bytes,m.uniform_bytes) != .Equal ||
             std.bytes.cmp(old.bindings_bytes,m.bindings_bytes) != .Equal ||
@@ -90,7 +91,7 @@ pub fn Materials.set(mut t: Materials, id: MaterialId, models: Models, mut insta
     m.references = old.references
     m.without_outline = old.without_outline
     m.untangented = old.untangented
-    if m.untangented > 0 { m.sync_flags() }
+    if m.untangented > 0 { m.sync_flags(mut t.written) }
     if old.values.shader is .Some(a) && values.shader is .Some(b) && a.shader == b.shader {
         m.params = old.params.clone()
         m.submitted = old.submitted
@@ -98,6 +99,7 @@ pub fn Materials.set(mut t: Materials, id: MaterialId, models: Models, mut insta
         m.committed = old.committed.clone()
         if !m.params.is_empty() {
             sgl.gpu.Driver.write(gpu.queue,m.this_frame,m.params)
+            t.written += 2*m.params.len()
             if m.committed is .Some(previous) { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,previous) }
             else { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,m.params) }
         }
@@ -126,7 +128,8 @@ pub fn Materials.set_params(mut t: Materials, id: MaterialId, queue: u64, data: 
         t.slots.values[i].params_dirty = true
     } else {
         sgl.gpu.Driver.write(queue,this_frame,data)
-        if !submitted { sgl.gpu.Driver.write(queue,previous_frame,data) }
+        t.written += data.len()
+        if !submitted { sgl.gpu.Driver.write(queue,previous_frame,data); t.written += data.len() }
         t.slots.values[i].params_dirty = false
     }
     t.mark(id)
@@ -142,8 +145,8 @@ pub fn Materials.discard_frame(mut t: Materials, queue: u64) needs { sgl.gpu.Dri
         if t.slots.values[i].params_dirty {
             let m = t.slots.values[i]
             if !m.params.is_empty() {
-                sgl.gpu.Driver.write(queue,m.this_frame,m.params)
-                if !m.submitted { sgl.gpu.Driver.write(queue,m.previous_frame,m.params) }
+                sgl.gpu.Driver.write(queue,m.this_frame,m.params); t.written += m.params.len()
+                if !m.submitted { sgl.gpu.Driver.write(queue,m.previous_frame,m.params); t.written += m.params.len() }
             }
             t.slots.values[i].params_dirty = false
         }
@@ -160,14 +163,14 @@ pub fn Materials.finish_frame(mut t: Materials, queue: u64) needs { sgl.gpu.Driv
     t.frame_edits.clear()
     for i in 0..t.slots.len() {
         if t.slots.values[i].frame.take() is .Some(data) {
-            if !data.is_empty() { sgl.gpu.Driver.write(queue,t.slots.values[i].previous_frame,data) }
+            if !data.is_empty() { sgl.gpu.Driver.write(queue,t.slots.values[i].previous_frame,data); t.written += data.len() }
             t.slots.values[i].submitted = true
             if t.slots.values[i].committed.take() is .Some(old) { t.slots.values[i].spare_params = move old }
             t.slots.values[i].committed = .Some(move data)
         }
         if t.slots.values[i].params_dirty {
             let m = t.slots.values[i]
-            if !m.params.is_empty() { sgl.gpu.Driver.write(queue,m.this_frame,m.params) }
+            if !m.params.is_empty() { sgl.gpu.Driver.write(queue,m.this_frame,m.params); t.written += m.params.len() }
             t.slots.values[i].params_dirty = false
         }
     }
@@ -200,4 +203,59 @@ pub fn Materials.release(mut t: Materials, mut src: MaterialSources) needs { sgl
         t.slots.values[i].owned.release()
     }
     t = Materials {}
+}
+
+// Stage every resized parameter pair and its dependent group before publishing any.
+struct ParameterChange {
+    slot: u64, entries: Vec<u64>, bytes: Vec<u8>, current: u64, previous: u64, group: u64
+}
+fn Materials.reload(mut t: Materials, gpu: UploadContext, id: ShaderId, program: ValidatedShader) needs { sgl.gpu.Driver } fails { SceneError } {
+    let staged = Handles {}
+    errdefer staged.release()
+    let changes = Vec.new<ParameterChange>()
+    let size = program.layout.size.to_u64()
+    for i in 0..t.slots.len() {
+        let m = t.slots.values[i]
+        if !(m.values.shader is .Some(v) && v.shader == id) || m.params.len() == size { continue }
+        let bytes = Vec.filled(size,0u8)
+        let current = staged.buffer(gpu,bytes,64)?
+        t.written += size
+        let previous = staged.buffer(gpu,bytes,64)?
+        t.written += size
+        let entries = m.entries.clone()
+        for j in 0..entries.len()/5 {
+            if entries[j*5] == GROUP2_SHADER_PARAMS.to_u64() { entries[j*5+2] = current }
+            if entries[j*5] == GROUP2_PREVIOUS_SHADER_PARAMS.to_u64() { entries[j*5+2] = previous }
+        }
+        let group = staged.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,m.layout,entries))?
+        changes.push(ParameterChange {slot:i,entries:move entries,bytes:move bytes,current,previous,group})
+    }
+    for change in move changes {
+        t.slots.values[change.slot].install_params(move change)
+    }
+    for i in 0..t.slots.len() {
+        let m = t.slots.values[i]
+        if !(m.values.shader is .Some(v) && v.shader == id) { continue }
+        let coated = m.values.clearcoat > 0.0 || program.may_coat
+        if coated != m.coated {
+            if coated { t.counts.coated += 1 } else { t.counts.coated -= 1 }
+            t.slots.values[i].coated = coated
+        }
+        let k = t.slots.keys[i]
+        t.mark(MaterialId {index:k.index,generation:k.generation})
+    }
+}
+fn Material.install_params(mut m: Material, move change: ParameterChange) needs { sgl.gpu.Driver } {
+    m.owned.exchange(sgl.gpu.GROUP,m.group,change.group)
+    m.owned.exchange(sgl.gpu.BUFFER,m.this_frame,change.current)
+    m.owned.exchange(sgl.gpu.BUFFER,m.previous_frame,change.previous)
+    m.entries = move change.entries
+    m.group = change.group
+    m.this_frame = change.current
+    m.previous_frame = change.previous
+    m.params = move change.bytes
+    m.params_dirty = false
+    m.frame = .None
+    m.submitted = false
+    m.committed = .None
 }

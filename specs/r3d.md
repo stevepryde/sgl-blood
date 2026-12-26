@@ -36,6 +36,37 @@ The perspective helper puts the near plane at 1 and infinity at 0.
   pass parameter bytes matching the validated layout. The driver validates
   source, bindings and entry points through the WGSL adapter. Changes to
   shader inputs invalidate dependent pipeline specializations.
+- `replace_shader(id,source)` validates against the current input kinds.
+  Equal parameter sizes preserve material values and history. Size changes
+  stage zeroed current and previous buffers and groups for every user.
+  A successful edit retains the ID and invalidates the shader’s raster and
+  displacement programs. Failure preserves the old program and materials.
+- `set_world_instance_model` commits placement and model together. Static
+  instances reject deforming models. Matching joint and morph weight counts
+  preserve the palette and recompute positions and bounds on the new mesh.
+  Other layouts start with identity joints and zero weights. Failed edits
+  preserve the instance, its allocation and model references.
+
+## Scene upload budgets
+
+- `estimate_asset_upload_bytes(asset)` sums decoded vertex, index, skin and
+  morph delta streams once per mesh, including instanced meshes, plus the
+  texture payloads written by import. RGBA uses both mip chains. BC7 uses
+  one block chain shared by both views. Material buffers and later packed
+  scene writes are accounted at upload time.
+- Decals and cookies share an atlas. Colour and data have separate tiles
+  with four-texel gutters and four-texel alignment. Detaching the final
+  user leaves a tile resident. Removing its image frees the slot. Preparation
+  writes only missing tiles unless space requires compaction or growth.
+  Rebuilds keep active tiles and publish only after texture and view creation.
+  Sides are bounded by the device and 16,384. A failed rebuild is retryable.
+  `estimate_decal_image_upload_bytes(id,data)` returns zero for a resident
+  tile, otherwise the three mip payloads for the tile or the whole rebuild.
+- `frame_upload_bytes()` counts scene content queue writes after construction,
+  including edits before frame preparation and writes made before an error.
+  Read it before successful finish or discard, which reset the counter.
+  `reset_upload_bytes()` starts a new interval explicitly. Renderer passes,
+  view buffers and GPU-to-GPU copies are outside the scene budget.
 
 ## One submission
 

@@ -4,58 +4,110 @@ namespace sgl.r3d
 struct AtlasImage {
     pixels: image.Image
     users: [u64;2] = [0;2]
-    rects: [[f32;4];2] = [[0.0;4];2]
+    tiles: [Option<AtlasTile>;2] = [.None;2]
 }
 pub struct DecalAtlas {
     priv images: Slots<AtlasImage> = Slots {}
     priv owned: Handles = Handles {}
     priv dirty: bool = true
     priv revision: u64 = 0
+    priv texture: u64 = 0, priv width: u64 = 0, priv height: u64 = 0, priv limit: u64 = 0
+    priv free: Vec<AtlasTile> = [], priv written: u64 = 0
     sampled: u64 = 0
 }
 @derive(Copy)
-struct AtlasPlace { image_index: u64, channel: u64, x: u64, y: u64 }
-struct Shelf { places: Vec<AtlasPlace> = [], width: u64 = 1, height: u64 = 1 }
+struct AtlasTile { x: u64, y: u64, w: u64, h: u64 }
+@derive(Copy)
+struct AtlasPlace { image_index: u64, channel: u64, tile: AtlasTile }
+struct AtlasPlan { places: Vec<AtlasPlace> = [], free: Vec<AtlasTile> = [], width: u64, height: u64, rebuild: bool = false }
 fn tile_side(side: u32) -> u64 { (side.to_u64()+11)/4*4 }
-fn DecalAtlas.pack(a: DecalAtlas, limit: u64) -> Shelf fails { SceneError } {
-    let limit_side = std.num.min(limit,MAX_IMAGE_SIDE.to_u64())
-    let shelf = Shelf {}
-    let x = 0u64
-    let y = 0u64
-    // Four-texel gutters and alignment isolate the three sampled mip levels.
+
+// Split a free rectangle into the shelf tail and the rows below it.
+// Every edge (including the four-texel gutter) stays aligned at mip 2.
+fn AtlasPlan.place(mut plan: AtlasPlan, i: u64, c: u64, w: u64, h: u64) -> bool {
+    let best = plan.free.len()
+    for j in 0..plan.free.len() {
+        let r = plan.free[j]
+        if r.w >= w && r.h >= h && (best == plan.free.len() || r.h < plan.free[best].h ||
+            (r.h == plan.free[best].h && r.w < plan.free[best].w)) { best = j }
+    }
+    let .Ok(r) = try plan.free.swap_remove(best) else { return false }
+    if r.w > w { plan.free.push(AtlasTile {x:r.x+w,y:r.y,w:r.w-w,h}) }
+    if r.h > h { plan.free.push(AtlasTile {x:r.x,y:r.y+h,w:r.w,h:r.h-h}) }
+    plan.places.push(AtlasPlace {image_index:i,channel:c,tile:AtlasTile {x:r.x,y:r.y,w,h}})
+    true
+}
+fn DecalAtlas.plan(a: DecalAtlas, limit: u64, extra: Option<(u64,u64)>) -> AtlasPlan fails { SceneError } {
+    if limit < 4 { fail .DeviceLimit }
+    let width = std.num.min(std.num.max(64u64,a.width),limit)
+    let height = std.num.min(std.num.max(64u64,a.height),limit)
+    let rebuild = a.texture == 0 || width != a.width || height != a.height
     let order = Vec.new<(u64,u64,u32,u64)>()
-    for i in 0..a.images.len() {
-        let item = a.images.values[i]
-        if item.users != [0u64;2] {
-            order.push((tile_side(item.pixels.h),tile_side(item.pixels.w),a.images.keys[i].index,i))
+    loop {
+        order.clear()
+        for i in 0..a.images.len() {
+            let item = a.images.values[i]
+            for c in 0..2 {
+                if item.users[c] == 0 && extra != .Some((i,c)) { continue }
+                if !rebuild && item.tiles[c].is_some() { continue }
+                let h = tile_side(item.pixels.h)
+                let w = tile_side(item.pixels.w)
+                if w > limit || h > limit { fail .DeviceLimit }
+                if rebuild {
+                    while width < w { width = std.num.min(width*2,limit) }
+                    while height < h { height = std.num.min(height*2,limit) }
+                }
+                order.push((h,w,a.images.keys[i].index,i))
+                break
+            }
         }
-    }
-    order.sort_unstable_by { a,b =>
-        if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) }
-    }
-    for entry in order {
-        let i = entry.3
-        let item = a.images.values[i]
-        let w = entry.1
-        let h = entry.0
-        for c in 0..2 {
-            if item.users[c] == 0 { continue }
-            if x+w > limit_side { x = 0; y = shelf.height }
-            if w > limit_side || y+h > limit_side { fail .DeviceLimit }
-            shelf.places.push(AtlasPlace {image_index:i,channel:c,x:x+4,y:y+4})
-            x += w
-            shelf.width = std.num.max(shelf.width,x)
-            shelf.height = std.num.max(shelf.height,y+h)
+        order.sort_unstable_by { a,b =>
+            if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) }
         }
+        let plan = AtlasPlan {width,height,rebuild,free:if rebuild { [AtlasTile {x:0,y:0,w:width,h:height}] } else { a.free.clone() }}
+        let fits = true
+        for entry in order {
+            let i = entry.3
+            let item = a.images.values[i]
+            for c in 0..2 {
+                if item.users[c] == 0 && extra != .Some((i,c)) { continue }
+                if !rebuild && item.tiles[c].is_some() { continue }
+                if !plan.place(i,c,entry.1,entry.0) { fits = false; break }
+            }
+            if !fits { break }
+        }
+        if fits { return move plan }
+        if rebuild {
+            if width == limit && height == limit { fail .DeviceLimit }
+            if width <= height { width = std.num.min(width*2,limit) }
+            else { height = std.num.min(height*2,limit) }
+        }
+        rebuild = true
     }
-    move shelf
+}
+fn atlas_limit(device: u64) -> u64 needs { sgl.gpu.Driver } {
+    std.num.min(sgl.gpu.Driver.limit(device,0),MAX_IMAGE_SIDE.to_u64())/4*4
+}
+pub fn Scene.estimate_decal_image_upload_bytes(s: Scene, id: DecalImageId, data: bool) -> u64 fails { SceneError } {
+    let a = s.atlas
+    let i = a.resolve(id)?
+    let c = if data {1u64} else {0}
+    let item = a.images.values[i]
+    if item.tiles[c].is_some() { return 0 }
+    let plan = a.plan(a.limit,.Some((i,c)))?
+    let area = if plan.rebuild { plan.width*plan.height } else { tile_side(item.pixels.w)*tile_side(item.pixels.h) }
+    area*4+area+area/4
 }
 fn DecalAtlas.resolve(a: DecalAtlas, id: DecalImageId) -> u64 fails { SceneError } {
     let .Some(i) = a.images.find(id.index,id.generation) else { fail .UnknownDecalImage }
     i
 }
 pub fn DecalAtlas.rect(a: DecalAtlas, id: DecalImageId, data: bool) -> [f32;4] fails { SceneError } {
-    a.images.values[a.resolve(id)?].rects[if data {1u64} else {0}]
+    let item = a.images.values[a.resolve(id)?]
+    let .Some(tile) = item.tiles[if data {1u64} else {0}] else { return [0.0;4] }
+    let w = a.width.to_f32()
+    let h = a.height.to_f32()
+    [(tile.x+4).to_f32()/w,(tile.y+4).to_f32()/h,item.pixels.w.to_f32()/w,item.pixels.h.to_f32()/h]
 }
 fn DecalAtlas.count(mut a: DecalAtlas, ids: [Option<DecalImageId>], more: bool) {
     for j in 0..ids.len() {
@@ -70,51 +122,75 @@ fn DecalAtlas.replace(mut a: DecalAtlas, gpu: UploadContext, old: [Option<DecalI
     if old == next { return }
     let added = false
     for j in 0..next.len() {
-        if next[j] is .Some(id) && a.images.values[a.resolve(id)?].users[std.num.min(1u64,j)] == 0 { added = true }
+        if next[j] is .Some(id) && a.images.values[a.resolve(id)?].tiles[std.num.min(1u64,j)].is_none() { added = true }
     }
     a.count(old,false)
     a.count(next,true)
     errdefer { a.count(next,false); a.count(old,true) }
-    if !added { return }
-    let _ = a.pack(sgl.gpu.Driver.limit(gpu.device,0))?
+    if !added && !a.dirty { return }
+    let limit = atlas_limit(gpu.device)
+    let _ = a.plan(limit,.None)?
+    a.limit = limit
     a.dirty = true
 }
-fn DecalAtlas.upload(mut a: DecalAtlas, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
-    if !a.dirty { return }
-    let shelf = a.pack(sgl.gpu.Driver.limit(gpu.device,0))?
-    let w = shelf.width
-    let h = shelf.height
-    let _ = checked_count(w,4,std.u32.MAX.to_u64())?
-    let pixels = Vec.filled(w*h*4,0u8)
-    for place in shelf.places {
-        let p = a.images.values[place.image_index].pixels
-        for y in 0..tile_side(p.h) {
-            let sy = std.num.min(std.num.max(y,4u64)-4,p.h.to_u64()-1)
-            for x in 0..tile_side(p.w) {
-                let sx = std.num.min(std.num.max(x,4u64)-4,p.w.to_u64()-1)
-                let dest = ((place.y+y-4)*w+place.x+x-4)*4
-                for c in 0..4 {
-                    let v = p.pixels[(sy*p.w.to_u64()+sx)*4+c]
-                    pixels[dest+c] = if place.channel == 0 && c < 3 { std.f32.round(srgb_to_linear(v.to_f32()/255.0)*255.0).to_u8() } else { v }
-                }
+fn DecalAtlas.paint(a: DecalAtlas, place: AtlasPlace, mut base: image.Image, x0: u64, y0: u64) {
+    let p = a.images.values[place.image_index].pixels
+    for y in 0..place.tile.h {
+        let sy = std.num.min(std.num.max(y,4u64)-4,p.h.to_u64()-1)
+        for x in 0..place.tile.w {
+            let sx = std.num.min(std.num.max(x,4u64)-4,p.w.to_u64()-1)
+            let dest = ((y0+y)*base.w.to_u64()+x0+x)*4
+            for c in 0..4 {
+                let v = p.pixels[(sy*p.w.to_u64()+sx)*4+c]
+                base.pixels[dest+c] = if place.channel == 0 && c < 3 { std.f32.round(srgb_to_linear(v.to_f32()/255.0)*255.0).to_u8() } else { v }
             }
         }
     }
-    let base = image.Image {w:w.to_u32(),h:h.to_u32(),pixels:move pixels}
-    let .Ok(chain) = try Rgba8MipChain.new(base) else { fail .EmptyImage }
-    let levels = chain.levels(false)
-    let owned = Handles {}
-    errdefer owned.release()
-    let sampled = owned.rgba(gpu,levels[0..std.num.min(3u64,levels.len())],1)?
-    for p in shelf.places {
-        let src = a.images.values[p.image_index].pixels
-        a.images.values[p.image_index].rects[p.channel] = [p.x.to_f32()/w.to_f32(),p.y.to_f32()/h.to_f32(),src.w.to_f32()/w.to_f32(),src.h.to_f32()/h.to_f32()]
+}
+fn write_atlas(gpu: UploadContext, texture: u64, x: u64, y: u64, move mip: image.Image) -> u64 needs { sgl.gpu.Driver } {
+    let bytes = 0u64
+    for level in 0..3 {
+        let l = level.to_u32()
+        sgl.gpu.Driver.write_texture_3d(gpu.queue,texture,x.to_u32()>>l,y.to_u32()>>l,0,l,mip.w,mip.h,1,mip.w*4,mip.h,mip.pixels)
+        bytes += mip.pixels.len()
+        if level < 2 { mip = downsample(mip,false,[]) }
     }
-    a.owned.release()
-    a.owned = move owned
-    a.sampled = sampled
+    bytes
+}
+fn DecalAtlas.upload(mut a: DecalAtlas, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !a.dirty { return }
+    let limit = atlas_limit(gpu.device)
+    let plan = a.plan(limit,.None)?
+    if plan.rebuild {
+        let owned = Handles {}
+        errdefer owned.release()
+        let w = plan.width.to_u32()
+        let h = plan.height.to_u32()
+        let texture = owned.image(gpu,w,h,1,3,1,6)?
+        let sampled = owned.sampled(texture,1,1,3,0)?
+        let base = image.Image {w,h,pixels:Vec.filled(plan.width*plan.height*4,0u8)}
+        for p in plan.places { a.paint(p,mut base,p.tile.x,p.tile.y) }
+        a.written += write_atlas(gpu,texture,0,0,move base)
+        for item in mut a.images.values { item.tiles = [.None;2] }
+        a.owned.release()
+        a.owned = move owned
+        a.texture = texture
+        a.sampled = sampled
+        a.width = plan.width
+        a.height = plan.height
+        a.revision += 1
+    } else {
+        for p in plan.places {
+            let t = p.tile
+            let base = image.Image {w:t.w.to_u32(),h:t.h.to_u32(),pixels:Vec.filled(t.w*t.h*4,0u8)}
+            a.paint(p,mut base,0,0)
+            a.written += write_atlas(gpu,a.texture,t.x,t.y,move base)
+        }
+    }
+    for p in plan.places { a.images.values[p.image_index].tiles[p.channel] = .Some(p.tile) }
+    a.free = move plan.free
+    a.limit = limit
     a.dirty = false
-    a.revision += 1
 }
 pub fn Scene.add_decal_image(mut s: Scene, src: Image) -> DecalImageId fails { SceneError } {
     if src is .Compressed(p) && !p.is_valid() { fail .InvalidCompressedImage }
@@ -126,5 +202,7 @@ pub fn Scene.add_decal_image(mut s: Scene, src: Image) -> DecalImageId fails { S
 pub fn Scene.remove_decal_image(mut s: Scene, id: DecalImageId) fails { SceneError } {
     let i = s.atlas.resolve(id)?
     if s.atlas.images.values[i].users != [0u64;2] { fail .DecalImageInUse }
-    let _ = s.atlas.images.remove(id.index,id.generation)
+    if s.atlas.images.remove(id.index,id.generation) is .Some(item) {
+        for tile in item.tiles { if tile is .Some(t) { s.atlas.free.push(t) } }
+    }
 }

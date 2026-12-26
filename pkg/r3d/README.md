@@ -192,6 +192,21 @@ fn read_model(bytes: [u8]) -> sgl.r3d.Asset fails { sgl.r3d.Error } {
   bump maps. Unknown required extensions fail. Unsupported optional
   extensions are reported in `Asset.ignored`.
 
+### Streaming and live edits
+
+Use `estimate_asset_upload_bytes(asset)` for decoded mesh staging plus
+texture uploads. Call `scene.estimate_decal_image_upload_bytes(id,data)?`
+with `false` for colour or a spot cookie and `true` for data maps. Detached
+tiles remain resident until removal or repacking. Read actual scene writes
+with `scene.frame_upload_bytes()` before finish or discard. Both reset the
+count, as does `scene.reset_upload_bytes()`.
+
+`scene.set_world_instance_model(id,model,move placement)?` keeps the
+instance ID and reapplies compatible skin and morph poses.
+`scene.replace_shader(id,source)?` keeps the shader ID and input resources.
+Material parameters survive a same-size edit and reset to zero on resize.
+Both operations leave existing content intact on failure.
+
 ## Other CPU APIs
 
 `Settings.default()` and the per-option resolution methods select quality
