@@ -54,6 +54,9 @@ pub fn frame(mut renderer: sgl.r2d.Renderer, queue: u64, encoder: u64, target: u
   Use `try_with_lighting` for explicit lighting space. Both return
   `RenderError.GpuAllocation` if a GPU resource cannot be created. The original
   `new` and `with_lighting` constructors assert on failure.
+  For a BGRA overlay use `try_with_scene_format(device,queue,w,h,surface,space,.Bgra8Unorm)?`.
+  `scene_format()` reports RGBA8 or BGRA8 UNORM. Surfaces also allow sRGB.
+  Unsupported combinations return `RenderError.InvalidFormat` before allocation.
   Match the final view's format. Use `set_filter(.Linear)` for smooth sprite scaling.
 - `render_scene` records only the offscreen scene. To add a HUD over a different
   renderer's output, render into `scene_view()`, then call `encode_screen` and
@@ -61,7 +64,7 @@ pub fn frame(mut renderer: sgl.r2d.Renderer, queue: u64, encoder: u64, target: u
   fixed and pass the new window dimensions to the blit for letterboxing.
   A failed resize preserves the old canvas. Use `try_set_target_size` to detect it.
 - For a PNG, copy `scene_texture()` to a readback buffer on the host. Strip row
-  padding and call `encode_scene_png(w,h,rgba)?` or `save_scene_png(path,w,h,rgba)?`.
+  padding, swap red and blue for BGRA scenes, and call `encode_scene_png(w,h,rgba)?` or `save_scene_png(path,w,h,rgba)?`.
 - Release the renderer once with `sgl.r2d.Renderer.release(move renderer)` before
   releasing the device.
 

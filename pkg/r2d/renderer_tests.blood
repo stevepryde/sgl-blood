@@ -293,16 +293,19 @@ test "warmed lit sprite and text frames reuse resources and heap storage" {
 
 test "renderer construction unwinds every failed GPU allocation" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
-        sgl.gpu_mock.Record.reset(65536)
-        let renderer = Renderer.try_new(1,2,80,60,.Bgra8Unorm)?
-        let count = sgl.gpu_mock.Record.created()
-        finish_renderer(move renderer)
-        for i in 1..count.to_u64()+1 {
+        for (space,scene) in [(LightingSpace.Gamma,SCENE_FORMAT),(.Linear,.Bgra8Unorm)] {
             sgl.gpu_mock.Record.reset(65536)
-            sgl.gpu_mock.Record.fail_at(i.to_u32())
-            match try Renderer.try_new(1,2,80,60,.Bgra8Unorm) {
-                .Ok(r) => { finish_renderer(move r); assert false }
-                .Err(.GpuAllocation) => { assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released() }
+            let renderer = Renderer.try_with_scene_format(1,2,80,60,.Bgra8Unorm,space,scene)?
+            let count = sgl.gpu_mock.Record.created()
+            finish_renderer(move renderer)
+            for i in 1..count.to_u64()+1 {
+                sgl.gpu_mock.Record.reset(65536)
+                sgl.gpu_mock.Record.fail_at(i.to_u32())
+                match try Renderer.try_with_scene_format(1,2,80,60,.Bgra8Unorm,space,scene) {
+                    .Ok(r) => { finish_renderer(move r); assert false }
+                    .Err(e) => { assert e == .GpuAllocation }
+                }
+                assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
             }
         }
     }
@@ -313,6 +316,7 @@ test "renderer keeps the old target on failed resize and retries lighting after 
         sgl.gpu_mock.Record.reset(65536)
         let r = Renderer.try_new(1,2,64,64,.Bgra8Unorm)?
         defer finish_renderer(move r)
+        assert sgl.gpu_mock.Record.format(r.scene_view()) == 1
         let view_id = r.scene_view()
         let cam = Camera.new(64,64)
         let list = DrawList.new()
@@ -327,7 +331,7 @@ test "renderer keeps the old target on failed resize and retries lighting after 
         let allocations = sgl.gpu_mock.Record.resources()-before
         for i in 1..4 {
             sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i.to_u32())
-            r.set_target_size(128,96)
+            assert (try r.try_set_target_size(128,96)) is .Err(.GpuAllocation)
             assert r.scene_view() == view_id && r.target_size() == (64,64) && r.ui_size() == xy(64.0,64.0)
         }
         r.encode_blit_scene(3,999,128,96)
@@ -343,5 +347,185 @@ test "renderer keeps the old target on failed resize and retries lighting after 
             assert sgl.gpu_mock.Record.passes() == passes+5
             assert recorded_pass(passes+4).view_id == next.scene_view()
         }
+    }
+}
+
+test "unsupported formats fail before allocating" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        for (surface,scene) in [(sgl.gpu.TextureFormat.Rgba16Float,SCENE_FORMAT),
+            (.Depth32Float,.Bgra8Unorm),(.Bgra8Unorm,.Bgra8UnormSrgb),(.Rgba8Unorm,.Rgba8UnormSrgb),(.Rgba8Unorm,.Rgba16Float)] {
+            match try Renderer.try_with_scene_format(1,2,64,64,surface,.Gamma,scene) {
+                .Err(e) => { assert e == .InvalidFormat }
+                .Ok(r) => { finish_renderer(move r); assert false }
+            }
+        }
+        assert sgl.gpu_mock.Record.created() == 0
+    }
+}
+
+fn check_target(pass: u32, format: u32) needs { sgl.gpu_mock.Record } {
+    let info = recorded_pass(pass)
+    assert sgl.gpu_mock.Record.format(info.view_id) == format && info.draws > 0
+    for draw in 0..info.draws.to_u64() {
+        assert sgl.gpu_mock.Record.format(recorded_draw(pass,draw.to_u32()).pipeline) == format
+    }
+}
+
+test "BGRA overlays, lit world, composite and blit use matching attachments across resize" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for surface in [sgl.gpu.TextureFormat.Bgra8Unorm,.Bgra8UnormSrgb] {
+            for space in [LightingSpace.Gamma,.Linear] {
+                sgl.gpu_mock.Record.reset(65536)
+                let r = Renderer.try_with_scene_format(1,2,64,64,surface,space,.Bgra8Unorm)?
+                defer finish_renderer(move r)
+                let target = GpuImage.target(1,128,128,surface)?
+                defer target.release()
+                let assets = Assets.new<Texture>()
+                let id = r.white_texture(mut assets)?
+                let list = DrawList.new()
+                let pos = xy(32.0,32.0)
+                list.push_screen(SpriteInstance.new(id,pos))
+                list.push_world(SpriteInstance.new(id,pos))
+                let lights = LightFrame { lights: [PointLight.analytic(pos,18.0,2.0)] }
+                for size in [64u32,128] {
+                    r.try_set_target_size(size,size)?
+                    let cam = Camera.new(size,size)
+                    assert r.scene_format() == .Bgra8Unorm && sgl.gpu_mock.Record.format(r.scene_texture()) == 3
+                    r.encode_screen(2,3,mut list)
+                    check_target(sgl.gpu_mock.Record.passes()-1,3)
+                    if space == .Gamma {
+                        r.render_scene(2,3,cam,mut list,LightFrame {})
+                        check_target(sgl.gpu_mock.Record.passes()-1,3)
+                    }
+                    let first = sgl.gpu_mock.Record.passes()
+                    r.render_lit(2,3,target.view_id,128,128,cam,mut list,lights)
+                    check_target(first,if space == .Gamma { 3 } else { 5 })
+                    check_target(first+1,5)
+                    check_target(first+2,3)
+                    check_target(first+3,3)
+                    check_target(first+4,if surface.is_srgb() { 4 } else { 3 })
+                }
+            }
+        }
+    }
+}
+
+test "standalone gamma sprites keep RGBA world attachments with a BGRA screen" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let sprites = SpritePass.try_new(1,2,.Gamma,.Bgra8Unorm)?
+        defer SpritePass.release(move sprites)
+        let world = GpuImage.target(1,64,64,.Rgba8Unorm)?
+        defer world.release()
+        let normal = GpuImage.target(1,64,64,NORMAL_FORMAT)?
+        defer normal.release()
+        let mask = GpuImage.target(1,64,64,MASK_FORMAT)?
+        defer mask.release()
+        let screen = GpuImage.target(1,64,64,.Bgra8Unorm)?
+        defer screen.release()
+        let assets = Assets.new<Texture>()
+        let tex = flat_texture(1,1)
+        let id = assets.insert("pixel",tex.clone())
+        sprites.upload(2,id,tex)?
+        let list = DrawList.new()
+        list.push_world(SpriteInstance.new(id,xy(32.0,32.0)))
+        list.push_screen(SpriteInstance.new(id,xy(32.0,32.0)))
+        sprites.prepare(2,list,.Some(Camera.new(64,64)),Camera.screen_view_proj(64,64),(64,64),1.0)
+        let pass = sgl.gpu.Driver.begin_mrt(3,[world.view_id,normal.view_id,mask.view_id],[0,1,0,1,0,1],[0.0f32;12],0,0,0)
+        sprites.draw_world(pass)
+        sgl.gpu.Driver.end(pass)
+        let hud = sgl.gpu.Driver.begin_mrt(3,[screen.view_id],[0,1],[0.0f32;4],0,0,0)
+        sprites.draw_screen(hud)
+        sgl.gpu.Driver.end(hud)
+        check_target(0,1)
+        check_target(1,3)
+    }
+}
+
+test "standalone passes unwind every failed allocation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let sprites = SpritePass.try_new(1,2,.Gamma,.Bgra8Unorm)?
+        SpritePass.release(move sprites)
+        let sprite_count = sgl.gpu_mock.Record.created()
+        let lights = LightPass.try_new(1,2)?
+        LightPass.release(move lights)
+        let light_count = sgl.gpu_mock.Record.created()-sprite_count
+        for i in 1..sprite_count.to_u64()+1 {
+            sgl.gpu_mock.Record.reset(65536)
+            sgl.gpu_mock.Record.fail_at(i.to_u32())
+            match try SpritePass.try_new(1,2,.Gamma,.Bgra8Unorm) {
+                .Ok(s) => { SpritePass.release(move s); assert false }
+                .Err(e) => { assert e == .GpuAllocation }
+            }
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+        for i in 1..light_count.to_u64()+1 {
+            sgl.gpu_mock.Record.reset(65536)
+            sgl.gpu_mock.Record.fail_at(i.to_u32())
+            match try LightPass.try_new(1,2) {
+                .Ok(l) => { LightPass.release(move l); assert false }
+                .Err(e) => { assert e == .GpuAllocation }
+            }
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "world attachment and resize unwind each failed allocation without disturbing live targets" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let probe = Renderer.try_with_scene_format(1,2,64,64,.Bgra8Unorm,.Linear,.Bgra8Unorm)?
+        let before = sgl.gpu_mock.Record.created()
+        assert (try probe.attach_world()) is .Ok(_)
+        let attached = sgl.gpu_mock.Record.created()
+        assert (try probe.try_set_target_size(128,96)) is .Ok(_)
+        let resize = sgl.gpu_mock.Record.created()-attached
+        finish_renderer(move probe)
+        for i in 1..(attached-before+resize).to_u64()+1 {
+            sgl.gpu_mock.Record.reset(65536)
+            let r = Renderer.try_with_scene_format(1,2,64,64,.Bgra8Unorm,.Linear,.Bgra8Unorm)?
+            defer finish_renderer(move r)
+            let view_id = r.scene_view()
+            let texture = r.scene_texture()
+            sgl.gpu_mock.Record.fail_at(before+i.to_u32())
+            if i <= (attached-before).to_u64() {
+                assert (try r.attach_world()) is .Err(.GpuAllocation)
+                r.attach_world()?
+            } else {
+                r.attach_world()?
+                assert (try r.try_set_target_size(128,96)) is .Err(.GpuAllocation)
+            }
+            assert r.scene_view() == view_id && r.scene_texture() == texture && r.target_size() == (64,64)
+            let list = DrawList.new()
+            r.render_lit(2,3,999,64,64,Camera.new(64,64),mut list,LightFrame {})
+            assert recorded_pass(2).view_id == view_id && recorded_pass(3).view_id == 999
+        }
+    }
+}
+
+test "standalone light target replacement keeps the previous accumulation view on failure" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let normal = GpuImage.target(1,64,64,NORMAL_FORMAT)?
+        let mask = GpuImage.target(1,64,64,MASK_FORMAT)?
+        let lights = LightPass.try_new(1,2)?
+        let before = sgl.gpu_mock.Record.created()
+        assert (try lights.try_set_targets(normal.view_id,mask.view_id,64,64)) is .Ok(_)
+        let count = sgl.gpu_mock.Record.created()-before
+        let view_id = lights.accum_view()
+        for i in 1..count.to_u64()+1 {
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i.to_u32())
+            assert (try lights.try_set_targets(normal.view_id,mask.view_id,64,64)) is .Err(.GpuAllocation)
+            assert lights.accum_view() == view_id
+        }
+        lights.prepare(2,Camera.new(64,64),LightFrame {})
+        lights.run(3)
+        assert recorded_pass(0).view_id == view_id
+        LightPass.release(move lights)
+        normal.release()
+        mask.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }

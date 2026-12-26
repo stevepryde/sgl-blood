@@ -41,7 +41,10 @@ white single-texel fills can adopt a neighboring page. Mapped and underlay
 sprites still need their own page. The instance stream uses 144-byte records
 and stops at the device buffer limit. Draw statistics describe the last preparation.
 
-The composited RGBA8 UNORM texture always holds sRGB code values. Its view and
+The scene stores sRGB code values in RGBA8 UNORM by default. The explicit
+scene constructor also accepts BGRA8 UNORM. Unsupported scene or surface formats
+fail with `InvalidFormat` before allocation. Gamma albedo matches the scene.
+Resize preserves its format and keeps the previous canvas on allocation failure. Its view and
 texture handles are borrowed until resize or release. Each axis is at least one
 pixel. One common downscale respects the device dimension limit and a
 16,777,216-pixel area budget. UI layout accounts for this downscale and the

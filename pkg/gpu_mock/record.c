@@ -427,6 +427,7 @@ uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, 
     (void)d; (void)shader; (void)l0; (void)l1; (void)samples; (void)depth;
     if ((!vs && nv) || (!fs && nf) || !targets || words < 3 || (!overrides && length) || (!attrs && n)) return 0;
     uint64_t id = create(8);
+    logbook.objects[id].format = targets[0];
     logbook.objects[id].blend = targets[1];
     logbook.objects[id].mask = targets[2];
     return id;

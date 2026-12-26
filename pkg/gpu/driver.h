@@ -124,6 +124,7 @@ uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, s
 uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *entry, size_t entry_len, const uint8_t *overrides, size_t overrides_len);
 uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len, const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len, const uint8_t *overrides, size_t overrides_len, const uint32_t *attribs, size_t attribs_len);
 uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t views_len, const uint64_t *resolves, size_t resolves_len, const uint32_t *ops, size_t ops_len, const float *clears, size_t clears_len, uint64_t depth_view, const uint32_t *depth_ops, size_t depth_ops_len, float depth_clear, uint32_t stencil_clear, uint64_t query, uint32_t start, uint32_t end);
+uint32_t sgl_wgsl_diagnose(const uint8_t *wgsl, size_t len, uint8_t *out, size_t out_cap);
 uint32_t sgl_r3d_validate(uint32_t kind, uint32_t tier, const uint8_t *prefix, size_t prefix_len, const uint8_t *source, size_t source_len, const uint8_t *programs, size_t programs_len, const uint8_t *inputs, size_t inputs_len, uint8_t *out, size_t out_len);
 // Extended hardware capabilities (limits 17..29): ray_maps slots, hw_rt,
 // max_blas_prims, max_blas_geoms, max_tlas_insts, max_accel_per_stage,

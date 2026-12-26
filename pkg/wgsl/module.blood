@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace wgsl
+
+@derive(Copy, Eq)
+enum ShaderStage { Vertex, Fragment, Compute }
+@derive(Copy)
+struct Attributes {
+    stage: Option<ShaderStage> = .None, workgroup: bool = false
+    location: bool = false, builtin: bool = false
+    depth_output: bool = false, mask_output: bool = false, position: bool = false
+}
+struct Signature { id: u64, attrs: Attributes = Attributes {}, output: Attributes = Attributes {}, params: Vec<(str,str)> = [], result: str = "void", body: u64 = 0 }
+struct Field { name: str, ty: str, attrs: Attributes }
+struct Shader {
+    tokens: Vec<Token>, at: u64 = 0, depth: u64 = 0,
+    types: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
+    aliases: std.BTreeMap<str,u64> = std.BTreeMap.new<str,u64>(),
+    calls: Vec<Vec<(u64,u64)>> = [],
+    functions: std.BTreeMap<str,Signature> = std.BTreeMap.new<str,Signature>(),
+    variables: Vec<(str,str,bool)> = [], result: str = "void", stage: Option<ShaderStage> = .None,
+    loop_depth: u32 = 0, switch_depth: u32 = 0,
+    fields: std.BTreeMap<str,Vec<Field>> = std.BTreeMap.new<str,Vec<Field>>(),
+    scope: u64 = 0,
+}
+fn Shader.peek(p: Shader) -> str { p.tokens[p.at].text.clone() }
+fn Shader.bad(p: Shader, msg: str) -> Diagnostic { p.tokens[p.at].error(msg) }
+fn Shader.eat(mut p: Shader, word: str) -> bool {
+    if p.tokens[p.at].text != word { return false }
+    p.at += 1
+    true
+}
+fn Shader.need(mut p: Shader, word: str) fails { Diagnostic } {
+    if !p.eat(word) { fail p.bad("expected '$word'") }
+}
+fn Shader.name(mut p: Shader) -> str fails { Diagnostic } {
+    let name = p.peek()
+    if name.is_empty() || !ident(name.byte(0)) { fail p.bad("expected identifier") }
+    p.at += 1
+    name
+}
+fn Shader.identifier(mut p: Shader) -> str fails { Diagnostic } {
+    let token = p.tokens[p.at].clone()
+    let name = p.name()?
+    if name.starts_with("__") { fail token.error("reserved identifier") }
+    match name {
+        "_" | "alias" | "break" | "case" | "const" | "const_assert" | "continue" | "continuing" | "default"
+        | "diagnostic" | "discard" | "else" | "enable" | "false" | "fn" | "for" | "if" | "let" | "loop"
+        | "override" | "requires" | "return" | "struct" | "switch" | "true" | "var" | "while" => fail token.error("reserved identifier"),
+        _ => name,
+    }
+}
+fn Shader.diagnostic_control(mut p: Shader) fails { Diagnostic } {
+    p.need("(")?
+    match p.name()? {
+        "off" | "info" | "warning" | "error" => (),
+        _ => fail p.tokens[p.at-1].error("invalid diagnostic severity"),
+    }
+    p.need(",")?
+    let _ = p.name()?
+    if p.eat(".") { let _ = p.name()? }
+    let _ = p.eat(",")
+    p.need(")")?
+}
+fn Shader.enter(mut p: Shader) fails { Diagnostic } {
+    if p.depth >= 96 { fail p.bad("WGSL nesting too deep") }
+    p.depth += 1
+}
+fn Shader.attr_number(mut p: Shader, attr: str) fails { Diagnostic } {
+    let token = p.tokens[p.at].clone()
+    let t = p.expr(1)?
+    if !integer(t) { fail token.error("expected integer attribute") }
+    if attr == "workgroup_size" && (token.text == "0" || token.text == "0u" || token.text == "0i") {
+        fail token.error("expected positive workgroup size")
+    }
+}
+fn Shader.attrs(mut p: Shader) -> Attributes fails { Diagnostic } {
+    let a = Attributes {}
+    while p.eat("@") {
+        let token = p.tokens[p.at].clone()
+        let attr = p.name()?
+        match attr {
+            "vertex" | "fragment" | "compute" => {
+                if a.stage.is_some() { fail token.error("multiple entry-point stages") }
+                a.stage = .Some(match attr { "vertex" => .Vertex, "fragment" => .Fragment, _ => .Compute })
+            },
+            "invariant" | "must_use" => continue,
+            "diagnostic" => p.diagnostic_control()?,
+            "builtin" | "interpolate" => {
+                p.need("(")?
+                let value = p.name()?
+                if attr == "builtin" {
+                    if a.builtin || a.location { fail token.error("conflicting IO bindings") }
+                    a.builtin = true
+                    a.position = value == "position"
+                    a.depth_output = value == "frag_depth"
+                    a.mask_output = value == "sample_mask"
+                }
+                if attr != "builtin" && p.eat(",") { let _ = p.name()? }
+                p.need(")")?
+            },
+            "group" | "binding" | "location" | "id" | "align" | "size" | "workgroup_size" | "blend_src" => {
+                p.need("(")?
+                if attr == "location" {
+                    if a.builtin || a.location { fail token.error("conflicting IO bindings") }
+                    a.location = true
+                }
+                if attr == "workgroup_size" && a.workgroup { fail token.error("duplicate workgroup size") }
+                p.attr_number(attr)?
+                if attr == "workgroup_size" { a.workgroup = true }
+                if attr == "workgroup_size" && p.eat(",") {
+                    p.attr_number(attr)?
+                    if p.eat(",") { p.attr_number(attr)? }
+                }
+                p.need(")")?
+            },
+            _ => fail token.error("unknown attribute $attr"),
+        }
+    }
+    a
+}
+fn Shader.qualifier(mut p: Shader) -> bool fails { Diagnostic } {
+    if !p.eat("<") { return true }
+    let space = p.address_space()?
+    let writable = p.access(space)?
+    p.need(">")?
+    writable
+}
+fn Shader.address_space(mut p: Shader) -> str fails { Diagnostic } {
+    let space = p.name()?
+    match space {
+        "uniform" | "storage" | "workgroup" | "private" | "function" => space,
+        _ => fail p.tokens[p.at-1].error("invalid address space"),
+    }
+}
+fn Shader.access(mut p: Shader, space: str) -> bool fails { Diagnostic } {
+    if !p.eat(",") { return space != "uniform" && space != "storage" }
+    if space != "storage" { fail p.bad("access mode requires storage") }
+    match p.name()? {
+        "read" => false, "read_write" => true, _ => fail p.tokens[p.at-1].error("invalid storage access mode"),
+    }
+}
+
+fn template_type(name: str) -> bool {
+    match name {
+        "array" | "atomic" | "ptr" | "vec2" | "vec3" | "vec4" | "texture_1d" | "texture_2d" | "texture_3d"
+        | "texture_cube" | "texture_2d_array" | "texture_cube_array" | "texture_multisampled_2d"
+        | "texture_storage_1d" | "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => true,
+        _ => matrix_template(name),
+    }
+}
+
+// Follow forward aliases at the use site, sharing the type nesting bound.
+// Cache their resolved types for subsequent signatures and constructors.
+fn Shader.named_type(mut p: Shader, token: Token) -> str fails { Diagnostic } {
+    let name = token.text
+    if p.types.get_cloned(name) is .Some(t) { return t }
+    let at = p.aliases.get_cloned(name) ?? fail token.error("unknown type $name")
+    let resume = p.at
+    p.at = at
+    p.need("=")?
+    let resolved = p.ty()?
+    p.at = resume
+    p.types.insert(name.clone(),resolved.clone())
+    resolved
+}
+
+fn Shader.ty(mut p: Shader) -> str fails { Diagnostic } {
+    p.enter()?
+    let token = p.tokens[p.at].clone()
+    let name = p.name()?
+    let t = match name {
+        "bool" | "u32" | "i32" | "f32" | "f16" | "sampler" | "sampler_comparison" | "texture_external"
+        | "texture_depth_2d" | "texture_depth_cube" | "texture_depth_2d_array" | "texture_depth_cube_array" => name.clone(),
+        "vec2f" | "vec3f" | "vec4f" | "vec2i" | "vec3i" | "vec4i" | "vec2u" | "vec3u" | "vec4u" | "vec2h" | "vec3h" | "vec4h" => name.clone(),
+        "ptr" => {
+            p.need("<")?
+            let space = p.address_space()?
+            p.need(",")?
+            let inner = p.ty()?
+            let writable = p.access(space)?
+            p.need(">")?
+            pointer_type(inner,writable)
+        },
+        "texture_storage_1d" | "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
+            p.need("<")?
+            let _ = p.name()?
+            p.need(",")?
+            match p.name()? { "read" | "write" | "read_write" => (), _ => fail p.tokens[p.at-1].error("invalid access mode") }
+            p.need(">")?
+            name.clone()
+        },
+        _ if template_type(name) => {
+            p.need("<")?
+            let inner = p.ty()?
+            if name == "array" && p.eat(",") {
+                let count = p.array_count()?
+                inner = "$inner,$count"
+            }
+            p.need(">")?
+            if name.starts_with("mat") && inner != "f32" && inner != "f16" { fail token.error("invalid matrix element type") }
+            if name.starts_with("vec") || name.starts_with("mat") {
+                let suffix = element_suffix(inner,token)?
+                "$name$suffix"
+            } else { "$name<$inner>" }
+        },
+        _ if matrix(name) => name.clone(),
+        _ => p.named_type(token)?,
+    }
+    p.depth -= 1
+    t
+}
+
+fn Shader.function(mut p: Shader, id: u64, move attrs: Attributes) -> str fails { Diagnostic } {
+    let sig = Signature { id, attrs }
+    let name = p.identifier()?
+    p.need("(")?
+    while !p.eat(")") {
+        let _ = p.attrs()?
+        let arg = p.identifier()?
+        p.need(":")?
+        let t = p.ty()?
+        for param in sig.params { if param.0 == arg { fail p.bad("duplicate parameter") } }
+        sig.params.push((arg,t))
+        if !p.eat(",") { p.need(")")?; break }
+    }
+    if p.eat("->") { sig.output = p.attrs()?; sig.result = p.ty()? }
+    sig.body = p.at
+    p.functions.insert(name.clone(),move sig)
+    // Defer bodies until calls to later declarations have a complete signature.
+    p.need("{")?
+    let braces = 1u64
+    while braces > 0 {
+        if p.eat("{") { braces += 1 }
+        else if p.eat("}") { braces -= 1 }
+        else if p.peek().is_empty() { fail p.bad("expected '}'") }
+        else { p.at += 1 }
+    }
+    name
+}
+fn Shader.body(mut p: Shader, sig: Signature) fails { Diagnostic } {
+    let mark = p.variables.len()
+    for param in sig.params { p.variables.push((param.0.clone(),param.1.clone(),false)) }
+    p.at = sig.body
+    p.result = sig.result.clone()
+    p.stage = sig.attrs.stage
+    if sig.attrs.workgroup && p.stage != .Some(.Compute) { fail p.bad("workgroup size requires compute") }
+    let fields = p.fields.get_cloned(p.result)
+    if p.stage == .Some(.Vertex) {
+        let position = sig.output.position && !sig.output.location && p.result == "vec4f"
+        if fields is .Some(items) {
+            for item in items {
+                if !item.attrs.builtin && !item.attrs.location { fail p.bad("invalid vertex output field") }
+                if item.attrs.position {
+                    if position || item.ty != "vec4f" || item.attrs.location { fail p.bad("invalid position field") }
+                    position = true
+                }
+            }
+        }
+        if !position { fail p.bad("vertex output requires @builtin(position) vec4<f32>") }
+    }
+    if p.stage == .Some(.Fragment) && p.result != "void" {
+        if fields is .Some(items) {
+            for item in items {
+                if !fragment_output(item.attrs,item.ty) { fail p.bad("invalid fragment output field") }
+            }
+        } else if !fragment_output(sig.output,p.result) { fail p.bad("invalid fragment output") }
+    }
+    if p.stage == .Some(.Compute) && (!sig.attrs.workgroup || p.result != "void") {
+        fail p.bad("compute requires @workgroup_size and void return")
+    }
+    p.scope = mark
+    let flow = p.block(.Function)?
+    if p.result != "void" && flow != RETURNS { fail p.tokens[p.at-1].error("missing return value") }
+    p.variables.truncate(mark)
+}
+fn fragment_output(a: Attributes, t: str) -> bool {
+    if a.position { return false }
+    if a.depth_output { return !a.location && t == "f32" }
+    if a.mask_output { return !a.location && t == "u32" }
+    return a.location && (t == "f32" || t == "f16" || t == "u32" || t == "i32" || vector(t) && !t.ends_with("b"))
+}
+
+pub fn validate(source: str) -> Vec<Diagnostic> {
+    match try check(source) {
+        .Ok(_) => [],
+        .Err(d) => [move d],
+    }
+}
+
+pub fn check(source: str) fails { Diagnostic } {
+    let p = Shader { tokens: tokenize(source)? }
+    // WGSL permits references to later module declarations.
+    for i in 0..p.tokens.len()-1 {
+        let name = p.tokens[i+1].text
+        match p.tokens[i].text {
+            "struct" => p.types.insert(name.clone(),name.clone()),
+            "alias" if i+2 < p.tokens.len() => p.aliases.insert(name.clone(),i+2),
+            _ => (),
+        }
+    }
+    let declared = std.BTreeSet.new<str>()
+    let functions = Vec.new<str>()
+    while !p.peek().is_empty() {
+        if p.eat(";") { continue }
+        let attrs = p.attrs()?
+        if (attrs.stage.is_some() || attrs.workgroup) && p.peek() != "fn" { fail p.bad("expected entry point function") }
+        let keyword = p.peek()
+        if keyword == "struct" || keyword == "fn" || keyword == "alias" {
+            let next = p.tokens[p.at+1]
+            if !declared.insert(next.text.clone()) { fail next.error("duplicate module declaration") }
+        }
+        if p.eat("fn") {
+            functions.push(p.function(functions.len(),move attrs)?)
+        } else if p.eat("struct") {
+            let name = p.identifier()?
+            p.need("{")?
+            let fields = Vec.new<Field>()
+            while !p.eat("}") {
+                let field = p.attrs()?
+                let key = p.identifier()?
+                for item in fields { if item.name == key { fail p.bad("duplicate field") } }
+                p.need(":")?
+                let ty = p.ty()?
+                fields.push(Field { name:key, ty, attrs:field })
+                if !p.eat(",") { p.need("}")?; break }
+            }
+            if fields.is_empty() { fail p.bad("empty struct") }
+            p.fields.insert(name,move fields)
+        } else if p.eat("alias") {
+            let name = p.identifier()?
+            p.need("=")?
+            let t = p.ty()?
+            p.types.insert(name,t)
+            p.need(";")?
+        } else if p.eat("enable") || p.eat("requires") {
+            let _ = p.name()?
+            while p.eat(",") { let _ = p.name()? }
+            p.need(";")?
+        } else if p.eat("const_assert") {
+            p.condition()?
+            p.need(";")?
+        } else if p.eat("diagnostic") {
+            p.diagnostic_control()?
+            p.need(";")?
+        } else if p.peek() == "let" || p.peek() == "var" || p.peek() == "const" || p.peek() == "override" {
+            p.declare()?
+            let name = p.variables[p.variables.len()-1].0
+            if !declared.insert(name.clone()) { fail p.bad("duplicate module declaration") }
+            p.need(";")?
+        } else { fail p.bad("expected module declaration") }
+    }
+    if functions.is_empty() { fail shader_error(1,1,"missing WGSL function") }
+    for name in functions {
+        let sig = p.functions.get_cloned(name) ?? fail p.bad("unknown function $name")
+        p.calls.push([])
+        p.body(sig)?
+    }
+    p.check_cycles()?
+}
+
+// Each edge holds the callee index and call-site token. Use an explicit
+// DFS stack so long, acyclic helper chains do not consume the host stack.
+fn Shader.check_cycles(p: Shader) fails { Diagnostic } {
+    let state = Vec.filled(p.calls.len(),0u8)
+    let stack = Vec.new<(u64,u64)>()
+    for start in 0..p.calls.len() {
+        if state[start] != 0 { continue }
+        stack.push((start,0))
+        while stack.try_pop() is .Some(frame) {
+            let node = frame.0
+            if frame.1 == p.calls[node].len() { state[node] = 2; continue }
+            state[node] = 1
+            stack.push((node,frame.1+1))
+            let edge = p.calls[node][frame.1]
+            if state[edge.0] == 1 { fail p.tokens[edge.1].error("recursive function call") }
+            if state[edge.0] == 0 { stack.push((edge.0,0)) }
+        }
+    }
+}

@@ -13,7 +13,7 @@ This file is the primary entry point for AI coding agents working **with** or **
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 19 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 20 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | `examples/` | `examples/host_smoke` (pure-Blood `sgl.host` + `sgl.r3d` app), `examples/velox` (native + Wasm/WebGPU demo), and `examples/thalassa` |
@@ -105,8 +105,9 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `bcdec` | `pkg/bcdec` | [README](pkg/bcdec/README.md) | — | None | Pure Blood BC1–BC7 block decoder |
 | `font` | `pkg/font` | [README](pkg/font/README.md) | — | None | Pure Blood TrueType outline parser & glyph rasterizer |
 | `mikktspace` | `pkg/mikktspace` | [README](pkg/mikktspace/README.md) | — | None | Pure Blood MikkTSpace tangent generator |
+| `wgsl` | `pkg/wgsl` | [README](pkg/wgsl/README.md) | — | None | Pure Blood headless WGSL diagnostics |
 
-Note the exact package names in `package.blood`: standalone libraries are named `fidelity`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` (without a `sgl.` prefix).
+Note the exact package names in `package.blood`: standalone libraries are named `fidelity`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`, and `wgsl` (without a `sgl.` prefix).
 
 ---
 

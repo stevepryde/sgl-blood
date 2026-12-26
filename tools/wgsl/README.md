@@ -63,3 +63,16 @@ status identifies a typed error. Strings carry a u32 byte count followed
 by UTF-8. The [encoder](src/r3d/mod.rs) and Blood decoder define the
 field order. The validator adapts SGL’s `sgl-3d/src/shading/shader`
 and `content/shader.rs` under the repository’s dual license.
+
+To bound parser stack usage, both `sgl_validate` and `sgl_wgsl_diagnose` reject
+nesting over 128 levels or more than 256 operator symbols between statement
+or block boundaries. Comments are ignored. The standalone diagnostic points
+to the first symbol over the limit.
+
+## Standalone diagnostics
+
+`sgl_wgsl_diagnose(wgsl, len, out, out_cap)` checks UTF-8 WGSL with Naga's
+default capabilities and no SGL style restrictions. It returns zero on success.
+On failure it writes a UTF-8 prefix of `line\tcolumn\tmessage` (1-based, no
+NUL) and returns the full byte count. Retry with that capacity if truncated.
+Null output or zero capacity returns 1 on failure.
