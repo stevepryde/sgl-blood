@@ -103,6 +103,9 @@ from synchronous creation, separately.
 - `pipeline_ex` accepts one to four triples of format code, blend mode and
   channel mask. Blend 0 replaces, 1 uses source alpha and preserves destination
   alpha, 2 adds, and 3 uses premultiplied source-over for color and alpha.
+  Mode 12 uses the same color blend and attenuates destination alpha by
+  `1 - source alpha` without adding source alpha. This lets a flat sprite
+  cover light layers while fading the normal-map weight behind it.
   Mask bits 1, 2, 4 and 8 select red, green, blue and alpha. Zero writes all.
   Fragment overrides are UTF-8 `NAME=number` lines, up to 32 entries with
   at most 63 bytes per numeric value. Use 0 or 1 for booleans and an empty

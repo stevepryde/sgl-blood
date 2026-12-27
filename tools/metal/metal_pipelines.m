@@ -434,7 +434,8 @@ static void target(MTLRenderPipelineColorAttachmentDescriptor *a, uint32_t forma
                                          {one, one, one, zero},
                                          {constant, MTLBlendFactorOneMinusBlendColor, zero, one},
                                          {zero, alpha, zero, alpha},
-                                         {constant, zero, MTLBlendFactorBlendAlpha, zero}};
+                                         {constant, zero, MTLBlendFactorBlendAlpha, zero},
+                                         {one, inv, zero, inv}};
     const MTLBlendFactor *f = factors[blend - 1];
     a.blendingEnabled = YES;
     a.sourceRGBBlendFactor = f[0];
@@ -502,7 +503,8 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
             return 0;
         for (size_t i = 0; i < tn; i += 3) {
             uint32_t f = targets[i], blend = targets[i + 1], mask = targets[i + 2];
-            if (f > 21 || f == 6 || blend > (extended ? 11 : 3) || mask > 15 ||
+            bool validBlend = extended ? blend <= 11 : (blend <= 3 || blend == 12);
+            if (f > 21 || f == 6 || !validBlend || mask > 15 ||
                 (!f && (!extended || blend || mask)))
                 return 0;
             if (f)
@@ -582,7 +584,7 @@ uint64_t sgl_pipeline(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, con
                       const uint8_t *fs, size_t fn, uint32_t format, uint32_t samples, uint32_t depth,
                       uint32_t blend, const uint8_t *name, size_t len, const uint32_t *attrs, size_t an) {
     uint32_t targets[] = {format, blend, 0};
-    if (len && !name)
+    if (blend > 3 || (len && !name))
         return 0;
     NSString *defs = len ? [utf8(name, len) stringByAppendingString:@"=1"] : @"";
     return sgl_pipeline_ex(d, shader, l0, l1, vs, vn, fs, fn, targets, 3, samples, depth,

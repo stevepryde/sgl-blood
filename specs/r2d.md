@@ -36,7 +36,9 @@ World and screen channels sort independently and stably by depth. World units,
 camera rotation and zoom affect the world channel. Screen coordinates are UI
 points. Clip rectangles scale to target pixels, round outward and clamp to the
 target. Empty clips and missing textures contribute no instances. Adjacent
-instances share a draw when their page and scissor agree. Shapes and opaque
+instances share a draw when their page and scissor agree. Lit world batches
+also split when switching between flat and normal-mapped sprites. A mapped
+sprite with a flat underlay needs two records, reserved together. Shapes and opaque
 white single-texel fills can adopt a neighboring page. Mapped and underlay
 sprites still need their own page. The instance stream uses 144-byte records
 and stops at the device buffer limit. Draw statistics describe the last preparation.
@@ -57,6 +59,10 @@ requested UI scale, which has a minimum of 0.25. Non-finite scale changes are ig
   modulation are supplied in the chosen lighting space.
 - The first lit frame allocates albedo, normal, mask and light accumulation
   targets. The world pass clears and writes all three scene attachments.
+  Mask RGB stores source-over coverage for light layers 1, 2 and 4.
+  Mask alpha stores normal-map coverage. All sprites attenuate the layers
+  and map weight behind them by their opacity, including shapes and underlays.
+  Only normal-mapped sprites add new map weight.
   Visible lights add to RGBA16Float. The composite multiplies albedo by the
   sum of modulation and accumulated light, encoding linear results once.
   A nonempty screen channel loads the composite and draws unlit.

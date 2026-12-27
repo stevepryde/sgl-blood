@@ -3,6 +3,7 @@
 #pragma once
 #include "driver.h"
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,16 +55,24 @@ static inline int valid_layouts(const uint64_t *l, size_t n) {
     for (size_t i = 0; i < n; ++i) if (!l[i]) return 0;
     return 1;
 }
+static inline int valid_targets(const uint32_t *t, size_t nt, bool is_3d) {
+    if ((!t && nt) || (!is_3d && !nt) || nt % 3 || nt > (is_3d ? 24u : 12u)) return 0;
+    for (size_t i = 0; i < nt; i += 3) {
+        uint32_t format = t[i], blend = t[i+1], mask = t[i+2];
+        if ((!format && (!is_3d || blend || mask)) || format == 6 || format > 21 || mask > 15) return 0;
+        if (is_3d ? blend > 11 : (blend > 3 && blend != 12)) return 0;
+    }
+    return 1;
+}
 static inline int valid_pipeline(size_t vs, size_t fs, const uint32_t *t, size_t nt,
-                                 const uint32_t *s, size_t ns, const uint32_t *a, size_t na) {
-    if ((!t && nt) || !s || (!a && na) || !vs || vs > 256 || fs > 256 || nt > 24 || nt % 3 || (nt && !fs) ||
+                                 const uint32_t *s, size_t ns, const uint32_t *a, size_t na, bool is_3d) {
+    if (!s || (!a && na) || !vs || vs > 256 || fs > 256 || (nt && !fs) ||
         ns != 10 || na % 6 || na > MAX_ATTRIBUTES * 6) return 0;
     if ((s[0] != 1 && s[0] != 4) || s[1] > 1 || s[2] > 2 || s[3] > 3 ||
         (s[4] && s[4] != 6 && s[4] != 22 && s[4] != 23) || s[5] > 1 || s[6] > 6 ||
         (s[8] & 0x7f800000) == 0x7f800000 || s[9] > 3 || (s[9] && s[4] < 22) ||
         (!nt && !s[4]) || ((!s[4] || s[4] == 22) && (s[5] || s[6] || s[7] || s[8]))) return 0;
-    for (size_t i = 0; i < nt; i += 3)
-        if ((!t[i] && (t[i+1] || t[i+2])) || t[i] == 6 || t[i] > 21 || t[i+1] > 11 || t[i+2] > 15) return 0;
+    if (!valid_targets(t, nt, is_3d)) return 0;
     static const uint32_t sizes[] = {0,8,12,16,8,4,4};
     for (size_t i = 0; i < na; i += 6) {
         uint32_t slot = a[i], stride = a[i+1], off = a[i+4], fmt = a[i+5];

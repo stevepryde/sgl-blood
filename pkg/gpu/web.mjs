@@ -60,6 +60,7 @@ const blends = [
   { color: {srcFactor:"constant",dstFactor:"one-minus-constant"}, alpha:{srcFactor:"zero",dstFactor:"one"} },
   { color: {srcFactor:"zero",dstFactor:"src-alpha"}, alpha:{srcFactor:"zero",dstFactor:"src-alpha"} },
   { color: {srcFactor:"constant",dstFactor:"zero"}, alpha:{srcFactor:"constant",dstFactor:"zero"} },
+  { color: over, alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha" } },
 ];
 
 // Fetch only the packages used by this host. Presets share their larger
@@ -496,8 +497,9 @@ export function webGPU(memory, shaders = new Map()) {
       const data = words(targetPtr, n);
       const targets = [];
       for (let i = 0; i < n; i += 3) {
-        if (!formats[data[i]] || data[i + 1] > 3 || data[i + 2] > 15) return 0n;
-        targets.push({ format: formats[data[i]], blend: blends[data[i + 1]], writeMask: data[i + 2] || 15 });
+        const blend = data[i + 1];
+        if (!formats[data[i]] || (blend > 3 && blend !== 12) || data[i + 2] > 15) return 0n;
+        targets.push({ format: formats[data[i]], blend: blends[blend], writeMask: data[i + 2] || 15 });
       }
       const constants = parseOverrides(overrides, length);
       if (!constants) return 0n;

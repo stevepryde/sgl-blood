@@ -141,7 +141,7 @@ struct Scene
 // Shapes and underlays contribute a flat +Z normal and no normal-map weight.
 Scene flat_scene(float4 rgba, float3 layers)
 {
-    return { rgba, float4(0.5, 0.5, 1.0, 1.0) * rgba.a, float4(layers * rgba.a, 0.0) };
+    return { rgba, float4(0.5, 0.5, 1.0, 1.0) * rgba.a, float4(layers, 1.0) * rgba.a };
 }
 
 [shader("fragment")]
@@ -159,6 +159,8 @@ Scene fs_scene(Varyings v)
     float3 mapped = float3(turned, n.z) * 0.5 + 0.5;
     float3 enc = lerp(float3(0.5, 0.5, 1.0), mapped, v.misc.w);
     Scene below = flat_scene((1.0 - albedo.a) * underlay(v, uv), v.misc.rgb);
+    // Source alpha drives layer occlusion even for flat sprites. Only the
+    // normal-mapped pipeline adds it to the destination normal-map weight.
     return { albedo + below.albedo, float4(enc * albedo.a, albedo.a) + below.normal,
-             v.misc * albedo.a + below.mask };
+             float4(v.misc.rgb, 1.0) * albedo.a + below.mask };
 }

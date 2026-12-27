@@ -52,7 +52,7 @@ priv fn Page.release(p: Page) needs { sgl.gpu.Driver } {
 
 @derive(Copy)
 priv struct Batch {
-    first: u32, count: u32 = 1, page: u64, free: bool, clip: [u32;4]
+    first: u32, count: u32 = 1, page: u64, free: bool, mapped: bool, clip: [u32;4]
 }
 priv struct Channel { camera: u64, group: u64, batches: Vec<Batch> = [], count: u32 = 0 }
 priv fn Channel.new(device: u64, layout: u64) -> Channel needs { sgl.gpu.Driver } fails { RenderError } {
@@ -66,7 +66,7 @@ priv fn Channel.release(c: Channel) needs { sgl.gpu.Driver } {
 }
 pub linear struct SpritePass {
     priv device: u64, priv space: LightingSpace, priv max_dim: u32
-    priv scene: u64, priv screen: u64, priv overlay: u64, priv layout: u64, priv sampler: u64
+    priv scene: u64, priv mapped_scene: u64, priv screen: u64, priv overlay: u64, priv layout: u64, priv sampler: u64
     priv filter: SpriteFilter = .Nearest, priv flat: GpuImage
     priv quad: u64, priv instances: u64 = 0, priv capacity: u64 = 0, priv limit: u64
     priv target_w: u32 = 1, priv target_h: u32 = 1
@@ -104,9 +104,17 @@ fn SpritePass.try_new_for_scene(device: u64, queue: u64, space: LightingSpace, s
     errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
     let shader = gpu_handle(sgl.gpu.Driver.shader(device,sgl.gpu.shader_asset("r2d_sprite")))?
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    // Mask RGB uses source-over in both pipelines. Flat sprites attenuate
+    // destination alpha (map weight) without adding their own coverage to it.
+    let targets: [u32;9] = [format_code(albedo_format(space,scene_format)),3,0,
+        format_code(NORMAL_FORMAT),3,0, format_code(MASK_FORMAT),12,0]
     let scene = gpu_handle(sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_scene",
-        [format_code(albedo_format(space,scene_format)),3,0, format_code(NORMAL_FORMAT),3,0, format_code(MASK_FORMAT),3,0],1,0,"",SPRITE_ATTRS))?
+        targets,1,0,"",SPRITE_ATTRS))?
     errdefer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,scene)
+    targets[7] = 3
+    let mapped_scene = gpu_handle(sgl.gpu.Driver.pipeline_ex(device,shader,cameras,layout,"vs_main","fs_scene",
+        targets,1,0,"",SPRITE_ATTRS))?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,mapped_scene)
     let screen = screen_pipeline(device,shader,cameras,layout,space,screen_format)?
     errdefer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,screen)
     let overlay = if surface_format == screen_format { screen } else {
@@ -123,7 +131,7 @@ fn SpritePass.try_new_for_scene(device: u64, queue: u64, space: LightingSpace, s
     let flat = GpuImage.sampled(device,1,1,NORMAL_FORMAT)?
     errdefer flat.release()
     sgl.gpu.Driver.write_texture(queue,flat.texture,0,0,0,1,1,4,[128,128,255,255])
-    SpritePass { device, space, max_dim: sgl.gpu.Driver.limit(device,0).to_u32(), scene, screen, overlay, layout,
+    SpritePass { device, space, max_dim: sgl.gpu.Driver.limit(device,0).to_u32(), scene, mapped_scene, screen, overlay, layout,
         sampler: gpu_handle(sgl.gpu.Driver.sampler_filter(device,0,0,0,1))?, flat, quad,
         channels: [move world_channel,move screen_channel],
         limit: std.num.min(sgl.gpu.Driver.limit(device,1)/INSTANCE_BYTES,std.u32.MAX.to_u64()) }
@@ -135,6 +143,7 @@ pub fn SpritePass.release(move s: SpritePass) needs { sgl.gpu.Driver } {
     sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler)
     sgl.gpu.Driver.release(sgl.gpu.LAYOUT,s.layout)
     sgl.gpu.Driver.release(sgl.gpu.PIPELINE,s.scene)
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,s.mapped_scene)
     if s.overlay != s.screen { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,s.overlay) }
     sgl.gpu.Driver.release(sgl.gpu.PIPELINE,s.screen)
     sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.quad)
@@ -395,21 +404,21 @@ priv fn instance(inst: SpriteInstance, p: Placement, page: Page, units: WorldUni
         shape, border_color: border, normal_axes: if shape[0] > 0.0 { [0.0;4] } else { [right.x,right.y,up.x,up.y] }
     })
 }
-priv fn Channel.add(mut c: Channel, first: u32, page: u64, free: bool, clip: [u32;4]) {
+priv fn Channel.add(mut c: Channel, first: u32, page: u64, free: bool, mapped: bool, clip: [u32;4]) {
     c.count += 1
     if !c.batches.is_empty() {
         let i = c.batches.len()-1
         let last = c.batches[i]
-        if last.clip == clip && (free || last.free || last.page == page) {
+        if last.mapped == mapped && last.clip == clip && (free || last.free || last.page == page) {
             if !free { c.batches[i].page = page; c.batches[i].free = false }
             c.batches[i].count += 1
             return
         }
     }
-    c.batches.push(Batch { first,page,free,clip })
+    c.batches.push(Batch { first,page,free,mapped,clip })
 }
 priv fn SpritePass.convert(mut s: SpritePass, channel: u64, sprites: [SpriteInstance], units: WorldUnits,
-                           target: (u32,u32), scale: f32) {
+                           target: (u32,u32), scale: f32, lit: bool) {
     let (w,h) = target
     for inst in sprites {
         let first = s.rows.len()/9
@@ -424,8 +433,23 @@ priv fn SpritePass.convert(mut s: SpritePass, channel: u64, sprites: [SpriteInst
         }
         let .Some(raw) = instance(inst,p,s.pages[p.page],units) else { continue }
         let free = raw.shape[0] > 0.0 || raw.shape[0] == MODE_SOLID
+        let mapped = lit && raw.misc[3] != 0.0
+        // A mapped sprite can carry a flat underlay. Draw that underlay in
+        // the flat batch first, reserving both records or neither.
+        if mapped && raw.shape[0] == MODE_UNDERLAY {
+            if first+1 >= s.limit { break }
+            let alpha = raw.color[3]
+            raw.color[3] = 0.0
+            raw.misc[3] = 0.0
+            raw.append(mut s.rows)
+            s.channels[channel].add(first.to_u32(),p.page,false,false,clip)
+            first += 1
+            raw.color[3] = alpha
+            raw.misc[3] = 1.0
+            raw.shape[0] = 0.0
+        }
         raw.append(mut s.rows)
-        s.channels[channel].add(first.to_u32(),p.page,free,clip)
+        s.channels[channel].add(first.to_u32(),p.page,free,mapped,clip)
     }
 }
 pub fn SpritePass.prepare(mut s: SpritePass, queue: u64, list: DrawList, world: Option<Camera>, screen: math.Mat4,
@@ -433,16 +457,16 @@ pub fn SpritePass.prepare(mut s: SpritePass, queue: u64, list: DrawList, world: 
     s.try_prepare(queue,list,world,screen,target,scale) ?? return
 }
 fn SpritePass.try_prepare(mut s: SpritePass, queue: u64, list: DrawList, world: Option<Camera>, screen: math.Mat4,
-                          target: (u32,u32), scale: f32) needs { sgl.gpu.Driver } fails { RenderError } {
+                          target: (u32,u32), scale: f32, lit: bool = true) needs { sgl.gpu.Driver } fails { RenderError } {
     s.target_w = target.0
     s.target_h = target.1
     s.rows.clear()
     for i in 0..2 { s.channels[i].batches.clear(); s.channels[i].count = 0 }
     if world is .Some(camera) {
-        s.convert(0,list.world,camera.units(),target,scale)
+        s.convert(0,list.world,camera.units(),target,scale,lit)
         if s.channels[0].count > 0 { sgl.gpu.Driver.write_rows(queue,s.channels[0].camera,matrix_rows(camera.view_proj())) }
     }
-    s.convert(1,list.screen,WorldUnits {},target,scale)
+    s.convert(1,list.screen,WorldUnits {},target,scale,false)
     if s.channels[1].count > 0 { sgl.gpu.Driver.write_rows(queue,s.channels[1].camera,matrix_rows(screen)) }
     if s.rows.is_empty() { return }
     let count = s.rows.len()/9
@@ -464,13 +488,18 @@ pub fn SpritePass.draw_stats(s: SpritePass) -> SpriteDrawStats {
 }
 priv fn SpritePass.draw_channel(s: SpritePass, pass: u64, channel: u64, pipeline: u64) needs { sgl.gpu.Driver } {
     if s.channels[channel].count == 0 { return }
-    sgl.gpu.Driver.set_pipeline(pass,pipeline)
-    sgl.gpu.Driver.set_group(pass,0,s.channels[channel].group)
+    let active = 0u64
     sgl.gpu.Driver.vertex(pass,0,s.quad)
     sgl.gpu.Driver.vertex(pass,1,s.instances)
     let full: [u32;4] = [0,0,s.target_w,s.target_h]
     let last_clip = full
     for b in s.channels[channel].batches {
+        let next = if b.mapped { s.mapped_scene } else { pipeline }
+        if active != next {
+            sgl.gpu.Driver.set_pipeline(pass,next)
+            sgl.gpu.Driver.set_group(pass,0,s.channels[channel].group)
+            active = next
+        }
         sgl.gpu.Driver.set_group(pass,1,s.pages[b.page].group)
         sgl.gpu.Driver.set_scissor(pass,b.clip[0],b.clip[1],b.clip[2],b.clip[3])
         sgl.gpu.Driver.draw(pass,0,6,b.count,b.first)

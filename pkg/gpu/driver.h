@@ -44,7 +44,8 @@ SglHandle sgl_begin(SglHandle encoder, SglHandle color, SglHandle depth, SglHand
 void sgl_write_texture(SglHandle queue, SglHandle texture, uint32_t x, uint32_t y, uint32_t layer,
     uint32_t w, uint32_t h, uint32_t bytes_per_row, const uint8_t *data, size_t length);
 SglHandle sgl_sampler_filter(SglHandle device, uint32_t linear, uint32_t compare, uint32_t repeat, uint32_t anisotropy);
-// 1..4 triples: format, blend (also 3 premultiplied), RGBA bitmask (0 = all).
+// 1..4 triples: format, blend, RGBA bitmask (0 = all). Also allows blend 3
+// (premultiplied source-over) and 12 (same RGB, alpha = dst.a * (1 - src.a)).
 // Fragment overrides are newline-separated NAME=number pairs (0/1 for booleans).
 SglHandle sgl_pipeline_ex(SglHandle device, SglHandle shader, SglHandle layout0, SglHandle layout1,
     const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,

@@ -421,7 +421,7 @@ uint64_t sgl_pipeline(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, con
                       const uint8_t *fs, size_t nf, uint32_t format, uint32_t samples, uint32_t depth,
                       uint32_t blend, const uint8_t *name, size_t name_len, const uint32_t *attrs, size_t n) {
     (void)d; (void)shader; (void)l0; (void)l1; (void)format; (void)samples; (void)depth;
-    if ((!vs && nv) || (!fs && nf) || (!name && name_len) || (!attrs && n)) return 0;
+    if (blend > 3 || (!vs && nv) || (!fs && nf) || (!name && name_len) || (!attrs && n)) return 0;
     uint64_t id = create(8);
     logbook.objects[id].blend = blend;
     return id;
@@ -431,7 +431,8 @@ uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, 
                          uint32_t depth, const uint8_t *overrides, size_t length, const uint32_t *attrs, size_t n) {
     if (fail_creation()) return 0;
     (void)d; (void)shader; (void)l0; (void)l1; (void)samples; (void)depth;
-    if ((!vs && nv) || (!fs && nf) || !targets || words < 3 || (!overrides && length) || (!attrs && n)) return 0;
+    if ((!vs && nv) || (!fs && nf) || !valid_targets(targets, words, false) ||
+        (!overrides && length) || (!attrs && n)) return 0;
     uint64_t id = create(8);
     logbook.objects[id].format = targets[0];
     logbook.objects[id].blend = targets[1];
@@ -820,7 +821,7 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
     Override entries[32];
     size_t count;
     if ((!vs && vs_len) || (!fs && fs_len) || !valid_layouts(layouts,layouts_len) ||
-        !valid_pipeline(vs_len,fs_len,targets,targets_len,state,state_len,attribs,attribs_len) ||
+        !valid_pipeline(vs_len,fs_len,targets,targets_len,state,state_len,attribs,attribs_len,true) ||
         !strict_overrides(overrides,overrides_len,entries,&count)) return 0;
     live(shader,5);
     for (size_t i=0; i<layouts_len; ++i) live(layouts[i],6);

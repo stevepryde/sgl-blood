@@ -192,11 +192,12 @@ static VkPipelineColorBlendAttachmentState blend_state(uint32_t blend, uint32_t 
             s.alphaBlendOp = VK_BLEND_OP_ADD;
             break;
         case 3: // premultiplied
+        case 12: // premultiplied RGB, attenuate destination alpha only
             s.blendEnable = VK_TRUE;
             s.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
             s.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             s.colorBlendOp = VK_BLEND_OP_ADD;
-            s.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            s.srcAlphaBlendFactor = blend == 12 ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
             s.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             s.alphaBlendOp = VK_BLEND_OP_ADD;
             break;
@@ -285,14 +286,15 @@ static void destroy_render_pipeline(void *p) {
     if (rp->layout) d->vk.DestroyPipelineLayout(d->device, rp->layout, NULL);
 }
 
-uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
-                         const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
-                         const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len,
-                         const uint8_t *ov, size_t ov_len, const uint32_t *attribs, size_t attribs_len) {
+static uint64_t render_pipeline(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
+                                const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                                const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len,
+                                const uint8_t *ov, size_t ov_len, const uint32_t *attribs, size_t attribs_len,
+                                bool is_3d) {
     SglVkDevice *d = VK_OBJ(SglVkDevice, device);
     SglVkShader *sh = VK_OBJ(SglVkShader, shader);
     if (!d || !sh || !valid_layouts(layouts, layouts_len) ||
-        !valid_pipeline(vs_len, fs_len, targets, targets_len, state, state_len, attribs, attribs_len))
+        !valid_pipeline(vs_len, fs_len, targets, targets_len, state, state_len, attribs, attribs_len, is_3d))
         return 0;
 
     char vs_name[260], fs_name[260];
@@ -425,7 +427,7 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         uint32_t bl = targets[i * 3 + 1];
         uint32_t mask = targets[i * 3 + 2];
         color_fmts[i] = fmt ? sgl_vk_format(fmt) : VK_FORMAT_UNDEFINED;
-        blends[i] = blend_state(bl, mask);
+        blends[i] = blend_state(bl, !is_3d && !mask ? 15u : mask);
     }
     if (!color_count && d->pad_depth_only) {
         color_count = 1;
@@ -501,21 +503,22 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
     return VK_HANDLE(rp);
 }
 
+uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
+                         const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                         const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len,
+                         const uint8_t *ov, size_t ov_len, const uint32_t *attribs, size_t attribs_len) {
+    return render_pipeline(device, shader, layouts, layouts_len, vs, vs_len, fs, fs_len, targets, targets_len,
+                           state, state_len, ov, ov_len, attribs, attribs_len, true);
+}
+
 uint64_t sgl_pipeline_ex(uint64_t d, uint64_t sh, uint64_t l0, uint64_t l1,
                          const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
                          const uint32_t *targets, size_t tw, uint32_t samples, uint32_t depth,
                          const uint8_t *ov, size_t ov_len, const uint32_t *attribs, size_t count) {
-    if (tw % 3 || tw > 12) return 0;
     uint64_t ls[2];
     size_t lc = 0;
     if (l0) ls[lc++] = l0;
     if (l1) ls[lc++] = l1;
-    uint32_t t3d[12];
-    for (size_t i = 0; i < tw; i += 3) {
-        t3d[i] = targets[i];
-        t3d[i + 1] = targets[i + 1];
-        t3d[i + 2] = targets[i + 2] ? targets[i + 2] : 15u;
-    }
     float slope = depth == 3 ? 1.2f : 0.0f;
     uint32_t slope_u = 0;
     memcpy(&slope_u, &slope, sizeof(slope_u));
@@ -524,13 +527,15 @@ uint64_t sgl_pipeline_ex(uint64_t d, uint64_t sh, uint64_t l0, uint64_t l1,
         depth ? 6u : 0u, depth >= 2 ? 1u : 0u, depth ? 1u : 0u,
         depth == 3 ? 1u : 0u, slope_u, 0,
     };
-    return sgl_pipeline_3d(d, sh, ls, lc, vs, vs_len, fs, fs_len, t3d, tw, state, 10, ov, ov_len, attribs, count);
+    return render_pipeline(d, sh, ls, lc, vs, vs_len, fs, fs_len, targets, tw, state, 10, ov, ov_len,
+                           attribs, count, false);
 }
 
 uint64_t sgl_pipeline(uint64_t d, uint64_t sh, uint64_t l0, uint64_t l1,
                       const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
                       uint32_t format, uint32_t samples, uint32_t depth, uint32_t blend,
                       const uint8_t *override_name, size_t name_len, const uint32_t *attribs, size_t count) {
+    if (blend > 3) return 0;
     uint32_t target[3] = {format, blend, 15u};
     char ov[260];
     size_t ov_len = 0;
