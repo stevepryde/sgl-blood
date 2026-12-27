@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #define DEFERRED_GI
+#define WORLD_TRACE
+[[vk::constant_id(207)]] const bool ray_textures_enabled = true;
 #define INSTANCE_SIZE_INDEX 3
 #include "Trace.slang"
 #include "Depth.slang"

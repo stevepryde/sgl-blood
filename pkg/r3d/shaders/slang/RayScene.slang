@@ -222,6 +222,10 @@ float4 scene_sample_level(uint texels,uint2 size,uint format,float2 uv,uint stat
 // to the chain the sample's use has (`SCENE_IMAGE_COLOR_CHAIN` for colour,
 // else `SCENE_IMAGE_DATA_CHAIN`); an image without one has level 0 alone.
 float4 scene_sample_texture(uint image_word,float2 uv,uint state,bool srgb,float footprint) {
+#ifdef WORLD_TRACE
+ // The traversal's alpha test also samples the base map.
+ if (!ray_textures_enabled) { return float4(1.); }
+#endif
  if (image_word==0u) {
   return float4(1.);
  }

@@ -493,7 +493,7 @@ def ray_overrides(module, flags):
             light_cookies_enabled clearcoat_enabled sheens_enabled films_enabled decals_enabled
             instance_emission_enabled world_reach_all normal_maps_enabled bump_maps_enabled
             anisotropy_enabled occlusion_specular_maps_enabled diffuse_transmission_enabled
-            local_lights_enabled ray_toon_enabled deferred_gi_enabled soft_shadows_enabled
+            local_lights_enabled ray_toon_enabled ray_textures_enabled deferred_gi_enabled soft_shadows_enabled
         """.split())
     if module == "TracedShadowsTrace":
         return local | trace | {"trace_directional_only"}

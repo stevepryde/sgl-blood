@@ -196,6 +196,7 @@ RaySurfaceMaps ray_fetch_surface_maps(SceneHit hit,SceneMaterial material,RayCon
   float4(1.),float4(1.),float4(1.),float4(1.),float4(1.),float4(1.),float4(1.),
   float4(1.),float4(1.),float4(1.),float4(1.),float4(1.),float4(1.),false,false,
  );
+ if (!ray_textures_enabled) { return outValue; }
  let maps=material.values.maps;
  var pending=0u;
  if (need_base_emission) {
