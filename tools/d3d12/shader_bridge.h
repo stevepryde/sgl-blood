@@ -4,6 +4,7 @@
 
 #ifdef __cplusplus
 #include <string>
+#include <vector>
 
 // SGL bind groups occupy spaces 0..3. SPIRV-Cross uses b0 in a private
 // space for the draw offsets or compute grid absent from Shader Model 6.6.
@@ -13,8 +14,10 @@ struct SglD3dRayLayout {
     uint32_t maps, samplers;
 };
 
+// For a graphics pair, lower the fragment stage first and share its input
+// locations with the vertex stage. Standalone stages need no linkage.
 bool sgl_spv_to_hlsl(const SglSpvResult &spv, const SglD3dRayLayout *layouts, size_t layout_count,
-                     std::string &source, bool &uses_builtins);
+                     std::string &source, bool &uses_builtins, std::vector<uint32_t> *fragment_inputs = nullptr);
 
 extern "C" {
 #endif

@@ -7,7 +7,8 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
                                   const uint64_t *layouts, size_t layout_count,
                                   const uint8_t *entry, size_t entry_len,
                                   const uint8_t *ov, size_t ov_len,
-                                  std::vector<uint8_t> &out_dxil, bool &uses_builtins) {
+                                  std::vector<uint8_t> &out_dxil, bool &uses_builtins,
+                                  std::vector<uint32_t> *fragment_inputs = nullptr) {
     if (!sh || !entry || !entry_len || std::memchr(entry, 0, entry_len) ||
         (ov_len && (!ov || std::memchr(ov, 0, ov_len)))) return false;
     std::string entry_str(reinterpret_cast<const char *>(entry), entry_len);
@@ -36,7 +37,7 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
                 arrays[group] = {layout->entries[0].array_count, layout->entries[1].array_count};
         }
         bool auxiliary = false;
-        bool ok = sgl_spv_to_hlsl(spv, arrays, layout_count, hlsl, auxiliary);
+        bool ok = sgl_spv_to_hlsl(spv, arrays, layout_count, hlsl, auxiliary, fragment_inputs);
         sgl_spv_free(&spv);
         if (!ok) {
             sgl_d3d_fail(d, "SPIR-V -> HLSL failed");
@@ -278,9 +279,12 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
         return 0;
 
     std::vector<uint8_t> vs_dxil, fs_dxil;
+    std::vector<uint32_t> fragment_inputs;
     bool uses_builtins = false;
-    if (!compile_stage_to_dxil(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_dxil, uses_builtins)) return 0;
-    if (fs_len && !compile_stage_to_dxil(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_dxil, uses_builtins)) return 0;
+    if (fs_len && !compile_stage_to_dxil(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len,
+                                         fs_dxil, uses_builtins, &fragment_inputs)) return 0;
+    if (!compile_stage_to_dxil(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len,
+                               vs_dxil, uses_builtins, fs_len ? &fragment_inputs : nullptr)) return 0;
 
     std::vector<SglD3dRootBinding> root_map;
     ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, attribs_len > 0, uses_builtins ? 2 : 0, root_map);
@@ -344,9 +348,14 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
     }
 
     ID3D12PipelineState *pso = nullptr;
-    if (FAILED(d->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)))) {
+    HRESULT hr = d->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+    if (FAILED(hr)) {
         rs->Release();
-        return sgl_d3d_fail(d, "CreateGraphicsPipelineState failed");
+        char message[640];
+        std::snprintf(message, sizeof(message), "CreateGraphicsPipelineState failed (VS %.*s, PS %.*s, 0x%08lx)",
+                      static_cast<int>(vs_len), reinterpret_cast<const char *>(vs),
+                      fs_len ? static_cast<int>(fs_len) : 4, fs_len ? reinterpret_cast<const char *>(fs) : "none", hr);
+        return sgl_d3d_fail(d, message);
     }
 
     auto *rp = new SglD3dRenderPipeline();

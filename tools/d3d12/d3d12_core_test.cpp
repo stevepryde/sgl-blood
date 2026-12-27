@@ -100,13 +100,18 @@ static void test_render_hlsl() {
 }
 
 static void test_slang_draw_offsets() {
+    // As in the fullscreen passes, the PS reads position but skips a VS
+    // varying. The unused uint3 must not shift SV_Position into another register.
     static const char slang[] =
         "//sgl:slang\n"
-        "struct V { float4 position : SV_Position; nointerpolation uint2 ids : TEXCOORD0; };\n"
+        "struct V { float4 position : SV_Position; nointerpolation uint2 ids : TEXCOORD0;\n"
+        "  nointerpolation uint3 extra : TEXCOORD1; };\n"
         "[shader(\"vertex\")] V vs(float2 p : TEXCOORD0, uint v : SV_VulkanVertexID, uint i : SV_VulkanInstanceID) {\n"
-        "  V result = {float4(p, 0, 1), uint2(v / 3u, i)}; return result;\n"
+        "  V result = {float4(p, 0, 1), uint2(v / 3u, i), uint3(v, i, v)}; return result;\n"
         "}\n"
-        "[shader(\"fragment\")] uint2 fs(V input) : SV_Target0 { return input.ids; }\n";
+        "[shader(\"fragment\")] uint2 fs(float4 position : SV_Position, nointerpolation uint2 ids : TEXCOORD0) : SV_Target0 {\n"
+        "  return ids | uint2(0, uint(position.x) << 8);\n"
+        "}\n";
     uint64_t shader = sgl_shader(device, STR(slang));
     const uint32_t attr[] = {0, 8, 0, 0, 0, 1};
     uint64_t pipe = sgl_pipeline(device, shader, 0, 0, STR("vs"), STR("fs"), 20, 1, 0, 0,
@@ -114,7 +119,8 @@ static void test_slang_draw_offsets() {
     assert(pipe);
     sgl_release(5, shader);
 
-    // Each full-screen triangle reports its vertex stream position and instance.
+    // Each triangle reports its vertex stream position and instance, with
+    // the pixel column in the next byte above the instance.
     const float positions[] = {-1,-1, 3,-1, -1,3, -1,-1, 3,-1, -1,3, -1,-1, 3,-1, -1,3};
     const uint32_t indices[] = {0, 1, 2, 9, 10, 11};
     const uint32_t args[] = {0, 3,1,0,4, 3,1,3,7, 3,1,3,uint32_t(-3),9};
@@ -154,7 +160,7 @@ static void test_slang_draw_offsets() {
     assert(sgl_host_encoder_submit(host, enc));
     uint32_t pixels[8];
     assert(sgl_host_read_buffer(host, rb, sizeof(pixels), reinterpret_cast<uint8_t *>(pixels), sizeof(pixels)));
-    const uint32_t expected[] = {2,0, 1,7, 2,9, 1,5};
+    const uint32_t expected[] = {2,0, 1,0x107, 2,0x209, 1,0x305};
     assert(!std::memcmp(pixels, expected, sizeof(expected)));
     sgl_release(1, rb);
     puts("PASS D3D12 Slang direct and indirect vertex and instance offsets");

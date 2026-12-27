@@ -3,17 +3,39 @@
 #include "shader_bridge.h"
 #include <spirv_hlsl.hpp>
 #include <spirv_parser.hpp>
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
 
 bool sgl_spv_to_hlsl(const SglSpvResult &spv, const SglD3dRayLayout *layouts, size_t layout_count,
-                     std::string &source, bool &uses_builtins) {
+                     std::string &source, bool &uses_builtins, std::vector<uint32_t> *fragment_inputs) {
     using namespace spirv_cross;
     try {
         Parser parser(spv.spv_words, spv.spv_len);
         parser.parse();
         auto &ir = parser.get_parsed_ir();
+        // SPIRV-Cross emits varyings in location order before SV_Position.
+        // DXC packs each stage independently, so an extra VS output can shift
+        // later registers. Keep writes to unused varyings private to the VS.
+        if (fragment_inputs) {
+            const auto &entry = ir.entry_points.at(ir.default_entry_point);
+            for (auto id : entry.interface_variables) {
+                if (!ir.has_decoration(id, DecorationLocation)) continue;
+                auto &var = ir.get<SPIRVariable>(id);
+                uint32_t location = ir.get_decoration(id, DecorationLocation);
+                if (entry.model == ExecutionModelFragment && var.storage == StorageClassInput)
+                    fragment_inputs->push_back(location);
+                if (entry.model == ExecutionModelVertex && var.storage == StorageClassOutput &&
+                    std::find(fragment_inputs->begin(), fragment_inputs->end(), location) == fragment_inputs->end()) {
+                    var.storage = StorageClassPrivate;
+                    // HLSL globals cannot carry interpolation qualifiers.
+                    for (auto flag : {DecorationLocation, DecorationComponent, DecorationFlat,
+                                      DecorationNoPerspective, DecorationCentroid, DecorationSample})
+                        ir.unset_decoration(id, flag);
+                }
+            }
+        }
         // Slang retains the source struct's name even with -obfuscate.
         // DXC already supplies RayDesc for the generated TraceRayInline call.
         ir.for_each_typed_id<SPIRType>([&](ID id, const SPIRType &type) {
