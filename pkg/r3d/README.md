@@ -319,6 +319,14 @@ The solver adapts [Godot Engine code](LICENSE-godot.txt).
 
 ## Motion matching and actions
 
+The [offline compiler](../../scripts/motion_compiler/README.md) converts
+local GLB or BVH clips into a locomotion database and actions. The
+[playback example](../../examples/motion_playback/main.blood) loads them
+without a GPU. Use `MotionDatabase.from_bytes(bytes,joints.len())?` for
+SGMM locomotion and `MotionTake.from_bytes(bytes,joints.len())?` for each
+SGMT action. Pass a loaded action to `actor.play(take)?`. Bind both files
+to the joint order used at compile time.
+
 Use a fixed 60 Hz clock. A `MotionRoot` gives world position in metres and
 yaw in radians about +Y, with zero facing +Z. Bind distinct rig nodes in
 database order, hips first. Supply left then right `MotionFoot` bindings.
