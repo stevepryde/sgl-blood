@@ -69,11 +69,18 @@ absolute f64 positions.
   before consumers and skips unreachable ones. Use `view.stats()` for
   order, history, active AA, cascades and camera geometry counters.
 - `renderer.compile(mut scene,encoder,mut views)?` creates pipelines
-  synchronously. Use a separate encoder and discard it. Compilation
-  covers shared stages, reachable cameras, visible mirrors and presentation.
+  synchronously. Run it once during loading with the populated scene,
+  camera, settings and output format you intend to draw. As in
+  [host_smoke](../../examples/host_smoke/main.blood), use a separate
+  encoder and drop it even on error. The first frame reuses the warmed
+  pipelines for shared stages, reachable cameras, visible mirrors and presentation.
   Probe baking, live refresh and prefiltering compile on first use.
   Planning preserves submitted history, GI and any paced refresh in progress.
   View and renderer errors use `SceneError`.
+- For known geometry variants, add each `PipelineKey` to a `CompilePlan`.
+  Call `renderer.compile_step(scene,mut plan,2)?` between frames until it
+  returns `.Ready`. This example allows two cache misses per call. Cache
+  hits are free. No encoder is needed. Rebuild keys for replaced shaders.
 - Register planar receivers on the scene. The renderer records clipped
   mirror views automatically. `planar_reflections()` reports the last
   submitted pictures.

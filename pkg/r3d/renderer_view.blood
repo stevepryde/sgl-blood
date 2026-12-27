@@ -87,6 +87,9 @@ fn View.select_scene(mut v: View, scene: u64) needs { sgl.gpu.Driver } {
     if v.cache_scene != scene && v.cache_scene != 0 {
         v.raster.forget_scene()
         v.reflections.forget_inputs()
+        // A warmed view has no submitted scene to roll back to. Its trace
+        // pipelines still reference the previous scene's binding layouts.
+        if v.scene_key == 0 && v.reflections.world.take() is .Some(w) { WorldReflections.release(move w) }
         v.effect.release()
         v.outline.settle(false)
     }
@@ -109,13 +112,11 @@ pub fn View.reset_history(mut v: View) needs { sgl.gpu.Driver } {
 // Lighting and reflections cache views of the fog volume and raster targets.
 // Keep the first allocation on a successful compile. Actual replacements
 // still roll back, and no history or capture sample is submitted here.
-fn View.keep_initial_targets(mut v: View) needs { sgl.gpu.Driver } {
-    // Captures use full resolution even if the view was created with FSR.
-    if v.scene_key != 0 { return }
-    let .Some(change) = v.raster.resized else { return }
+fn RasterStages.keep_initial_targets(mut raster: RasterStages) needs { sgl.gpu.Driver } {
+    let .Some(change) = raster.resized else { return }
     if change.0.depth.view_id != 0 { return }
-    if v.raster.resized.take() is .Some(initial) { initial.1.finish() }
-    if v.raster.fog.old.take() is .Some(empty) { empty.release() }
+    if raster.resized.take() is .Some(initial) { initial.1.finish() }
+    if raster.fog.old.take() is .Some(empty) { empty.release() }
 }
 fn View.can_keep_hdr_bindings(v: View) -> bool {
     if v.effect.effect.is_none() || v.requested != v.sizes { return false }
@@ -126,8 +127,11 @@ fn View.can_keep_hdr_bindings(v: View) -> bool {
 fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) needs { sgl.gpu.Driver } {
     let submitted = outcome != .Discard
     let commit = outcome == .Commit
+    // On the first compile there is no submitted history to replace.
+    // Keep the pipelines, but settle their jitter and history as discarded.
+    let initial = compiled && v.scene_key == 0
     let keep_hdr = compiled && v.can_keep_hdr_bindings()
-    if keep_hdr && std.mem.replace(mut v.aa.previous,.None) is .Some(empty) { TemporalState.release(move empty) }
+    if (initial || keep_hdr) && std.mem.replace(mut v.aa.previous,.None) is .Some(old) { TemporalState.release(move old) }
     if v.attempted.take() is .Some(attempt) && commit { v.last = .Some(attempt); v.raster.targets.finish_depth() }
     if commit {
         v.scene_key = v.cache_scene
@@ -139,7 +143,9 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
     v.pending_wet = false
     let i = 0u64
     while i < v.mirrors.len() {
+        let warmed = initial && v.mirrors[i].used
         if v.mirrors[i].used {
+            if warmed { v.mirrors[i].picture.raster.keep_initial_targets() }
             v.mirrors[i].picture.settle(outcome)
             v.mirrors[i].used = false
             if commit {
@@ -148,7 +154,7 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
             }
         } else if commit { v.mirrors[i].idle += 1 }
         let obsolete = commit && v.mirrors[i].scene != v.scene_key
-        if obsolete || v.mirrors[i].idle >= 120 || (!submitted && v.mirrors[i].submitted.is_none()) {
+        if obsolete || v.mirrors[i].idle >= 120 || (!submitted && !warmed && v.mirrors[i].submitted.is_none()) {
             v.mirrors[i].picture.release()
             if (try v.mirrors.swap_remove(i)) is .Err(_) { break }
         } else { i += 1 }
@@ -156,7 +162,7 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
     v.history.settle(commit)
     v.raster.settle_sample(outcome)
     v.aa.settle(commit)
-    v.reflections.settle_sample(outcome)
+    v.reflections.settle_sample(outcome,initial)
     if v.crystal.take() is .Some(c) {
         c.settle(commit)
         if !submitted { c.forget_inputs() }

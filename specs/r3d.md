@@ -119,8 +119,16 @@ the frame count. A warp's end names a frame in the take.
    calls and compile on first use. Planning another scene preserves the
    current scene’s submitted GI atlas and partially refreshed cube.
    Discard that encoder. The pass preserves submitted history and queued
-   transient content. `Compilation.pipelines` counts cached geometry
-   pipelines. `CompilePlan.step` supports budgeted geometry jobs.
+   transient content. Initial warmup keeps the pipelines used for temporal
+   upscaling, reflections and visible mirrors without committing a sample
+   or publishing a mirror. `Compilation.pipelines` counts cached geometry
+   pipelines.
+6. `Renderer.compile_step` runs a `CompilePlan` against the renderer's
+   geometry cache outside a frame. The scene must use the renderer's device
+   and queue. Each step spends at most its budget in pipeline misses.
+   Switching renderers or scenes rechecks completed slots against the new
+   cache. Stale shader revisions cannot count as ready. A failed slot stays
+   pending. Call `CompilePlan.step` directly for a standalone cache.
 
 ## View dependencies and passes
 

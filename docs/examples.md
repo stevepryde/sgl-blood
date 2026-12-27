@@ -46,7 +46,10 @@ You can combine them. Validation requires the Direct3D 12 debug layer
 from the Windows Graphics Tools optional feature.
 
 On any desktop, pass `--window` to `host_smoke` for an interactive window
-or `--window-frames 5` to exit after five presented frames.
+or `--window-frames 5` to exit after five presented frames. The headless
+run accepts `--hw` to request hardware ray tracing and MetalFX.
+`host_smoke` compiles the scene's pipelines before starting GPU timing or
+acquiring the first drawable. It discards the warmup encoder without submitting it.
 
 ---
 

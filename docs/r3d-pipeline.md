@@ -394,8 +394,9 @@ to that cache. Record their use before replacing or releasing them.
   layout, shadow mode and feature switches. `GeometryPipelines.get`
   compiles misses. Call `retain` after shader removal or specialization
   changes to discard stale revisions and keep the two latest feature sets.
-  A `CompilePlan` warms the same cache. Each `step` spends its budget
-  on misses and leaves a failed slot pending for retry.
+  Use `renderer.compile_step(scene,mut plan,budget)?` to warm the renderer's
+  geometry cache or `plan.step` for a standalone cache. Each step spends
+  its budget on misses and leaves a failed slot pending for retry.
 - `PostFx.prepare` supplies camera jitter. Pass the resulting history to
   `begin` with the planar coverage view when running Crystal SSR. The
   compute pass packs receiver and opaque lobes for `sgl.post_fx`.
