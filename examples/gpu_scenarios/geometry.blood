@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn diffuse(rgb: [f32;3] = [0.5;3]) -> sgl.r3d.SurfaceMaterial {
+    let m = sgl.r3d.SurfaceMaterial.default()
+    m.base = [rgb[0],rgb[1],rgb[2],1.0]
+    m.metallic = 0.0
+    m.specular = 0.0
+    move m
+}
+
+fn emitter(rgb: [f32;3]) -> sgl.r3d.SurfaceMaterial {
+    let m = diffuse([0.0;3])
+    m.emission = rgb
+    move m
+}
+
+fn material(mut scene: sgl.r3d.Scene, m: sgl.r3d.SurfaceMaterial) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    scene.add_material(sgl.r3d.AssetMaterial.default(), m, [])?
+}
+
+// Two half-axes describe the plane and its orientation, including skewed cards.
+fn quad(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, center: math.Vec3, u: math.Vec3, v: math.Vec3,
+    skinned: bool = false) -> sgl.r3d.InstanceId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let normal = u.cross(v).normalize_or_zero()
+    let tangent = u.normalize_or_zero()
+    let vertices = Vec.new<sgl.r3d.Vertex>()
+    for uv in [[0.0f32,0.0], [1.0,0.0], [1.0,1.0], [0.0,1.0]] {
+        let p = center.add(u.scale(2.0*uv[0]-1.0)).add(v.scale(2.0*uv[1]-1.0))
+        vertices.push(sgl.r3d.Vertex {
+            position: [p.x,p.y,p.z], normal: [normal.x,normal.y,normal.z],
+            tangent: [tangent.x,tangent.y,tangent.z,1.0], uv, uv1: [0.0;2], color: [1.0;4]
+        })
+    }
+    let deformation = sgl.r3d.MeshDeformation.default()
+    if skinned {
+        deformation.influences = Vec.filled(4, sgl.r3d.Influence {joints: [0,1,0,0], weights: [0.25,0.75,0.0,0.0]})
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(sgl.r3d.ModelMesh { vertices: move vertices, indices: [0,1,2,0,2,3], material: mat,
+        deformation: move deformation })
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    scene.add_instance(sgl.r3d.InstanceState.new(model), if skinned { .Moving } else { .Static })?
+}
+
+fn wall(mut scene: sgl.r3d.Scene, m: sgl.r3d.SurfaceMaterial, z: f32 = -4.0) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let id = material(mut scene, m)?
+    let _ = quad(mut scene, id, math.Vec3.Z.scale(z), math.Vec3.X.scale(10.0), math.Vec3.Y.scale(10.0))?
+    id
+}
+
+fn occlusion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.occlusion_culling = true
+    let front = material(mut scene, emitter([0.0,1.0,0.0]))?
+    let id = quad(mut scene, front, math.Vec3.Z.scale(-2.0), math.Vec3.X, math.Vec3.Y)?
+    let _ = wall(mut scene, emitter([1.0,0.0,0.0]), -6.0)?
+    r.draw(mut scene, .Depth)?
+    if !within("front depth (m)", r.depths[64*128+64], 1.99, 2.01) ||
+        !within("rear depth (m)", r.depths[64*128+16], 5.99, 6.01) { return false }
+    r.draw(mut scene)?
+    if !within("foreground green", r.mean(64,64,1), 0.98, 1.02) { return false }
+    scene.remove_instance(id)?
+    r.draw(mut scene)?
+    within("revealed red", r.mean(64,64), 0.98, 1.02) && within("stale green", r.mean(64,64,1), 0.0, 0.01)
+}
+
+fn skin(mut r: Rig, mut scene: sgl.r3d.Scene, motion: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene, emitter([1.0,0.0,0.0]))?
+    let id = quad(mut scene, mat, math.Vec3.Z.scale(-4.0), math.Vec3.X.scale(0.4), math.Vec3.Y, true)?
+    r.draw(mut scene)?
+    if !within("bind pose", r.mean(64,64), 0.98, 1.02) { return false }
+    if motion {
+        scene.set_instance_deformation(id, [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.NEG_X)], [])?
+        r.draw(mut scene, .Cancel)?
+    }
+    // Joint 1 carries three quarters of the mass. Its 2 m step shifts the card by 24 pixels.
+    let step = math.Mat4.from_translation(math.Vec3.X.scale(2.0))
+    scene.set_instance_deformation(id, [math.Mat4.IDENTITY, step], [])?
+    if motion {
+        r.draw(mut scene, .Motion)?
+        return within("UV motion from the submitted pose", r.mean(88,64), 0.185, 0.19)
+    }
+    r.draw(mut scene)?
+    within("weighted pose", r.mean(88,64), 0.98, 1.02) &&
+        within("vacated bind pose", r.mean(64,64), 0.0, 0.01) &&
+        within("outside weighted edge", r.mean(97,64,0,1), 0.0, 0.01)
+}
+
+const COLOR_SHADER: str = r#"
+struct ShaderParams { tint: vec4f }
+fn material_vertex(v: MaterialVertex, ctx: VertexContext, p: ShaderParams) -> MaterialVertex {
+    var out = v;
+    out.custom.x = v.uv.x;
+    return out;
+}
+fn material_surface(s: MaterialSurface, ctx: SurfaceContext, p: ShaderParams) -> MaterialSurface {
+    var out = s;
+    out.emission = select(p.tint.rgb, p.tint.bgr, ctx.custom.x > 0.5);
+    return out;
+}
+"#
+
+fn custom(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let shader = scene.add_shader(COLOR_SHADER, [])?
+    let m = diffuse()
+    m.shader = .Some(sgl.r3d.MaterialShader {shader, displacement_bound: 0.0})
+    let id = wall(mut scene, m)?
+    let bytes = Vec.new<u8>()
+    for value in [1.0f32,0.0,0.0,1.0] { bytes.push_u32_le(value.to_bits()) }
+    scene.set_shader_parameters(id, bytes)?
+    r.draw(mut scene)?
+    within("left red", r.mean(32,64), 0.98, 1.02) && within("left blue", r.mean(32,64,2), 0.0, 0.01) &&
+        within("right blue", r.mean(96,64,2), 0.98, 1.02) && within("right red", r.mean(96,64), 0.0, 0.01)
+}
