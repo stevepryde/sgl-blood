@@ -16,7 +16,6 @@ rendering error or pixel mismatch fails the run.
 ### macOS and Linux
 
 [`scripts/sgl-cc`](../scripts/sgl-cc) selects Metal 3 on macOS and Vulkan 1.3 on Linux.
-For the Rust backend, prefix the build commands with `SGL_BACKEND=wgpu`.
 
 ```sh
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
@@ -68,8 +67,7 @@ out/motion_playback
 
 ## Velox Interactive Ocean Window (macOS)
 
-Use the [macOS build tools](getting-started.md#3-native-gpu-builds). [`scripts/build`](../scripts/build)
-selects Metal by default on macOS. Set `SGL_BACKEND=wgpu` to link [`tools/wgpu`](../tools/wgpu/README.md).
+Use the [macOS build tools](getting-started.md#3-native-gpu-builds) to build the Metal app.
 
 ```sh
 scripts/build window
@@ -96,8 +94,10 @@ out/velox out/card.rgba out/sky.rgba
 
 The offscreen example checks a red panel, a warmed frame, and the sky after moving the panel. Output file paths are optional; each output is tightly packed 256×192 RGBA8 with no row padding.
 
-This C host uses `scripts/build native`, which selects Metal by default on macOS and Rust `wgpu 30` elsewhere.
-Use the [native 3D examples](#native-3d-examples) for direct Vulkan or Direct3D 12.
+This C host uses [`scripts/sgl-cc`](../scripts/sgl-cc) to link Metal on macOS, Vulkan on Linux
+and Direct3D 12 on Windows with MinGW. Use the [GNU translator archive](../tools/wgsl/README.md#direct-native-backends)
+for MinGW and put the Windows SDK's `dxcompiler.dll` and `dxil.dll` on `PATH` for Direct3D 12.
+For Vulkan on Windows, use `SGL_BACKEND=vulkan scripts/build native`.
 
 ---
 

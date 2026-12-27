@@ -3,7 +3,7 @@
 AMD FidelityFX Super Resolution 3.1.4 temporal upscaling for Blood. The package
 uses FP32 compute shaders and the Core WebGPU resource set through
 [sgl.gpu](../gpu/README.md). Direct Metal uses embedded MSL 3.1.
-WebGPU, wgpu and the mock use embedded WGSL. Frame generation is outside this
+WebGPU and the mock use embedded WGSL. Frame generation is outside this
 package.
 
 Add `Dep { name: "fidelity", allow_ffi: true }` to the consumer. Request

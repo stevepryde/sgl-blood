@@ -46,7 +46,7 @@ typedef struct {
     uint32_t _pad;
 } SglHostFrameResult;
 
-// GPU + surface FFI shared by tools/metal, tools/vulkan, tools/d3d12 and tools/wgpu.
+// GPU + surface FFI shared by tools/metal, tools/vulkan and tools/d3d12.
 uint64_t sgl_host_gpu_open_headless(void);
 uint64_t sgl_host_gpu_open_metal_layer(void *metal_layer);
 uint64_t sgl_host_gpu_open_xlib(void *display, uint64_t window);

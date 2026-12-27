@@ -22,7 +22,7 @@ cargo build --manifest-path tools/wgsl/Cargo.toml --target-dir out/cargo --relea
 Copy `out/cargo/release/libsgl_wgsl.a` to the consumer machine. Set
 `SGL_WGSL_LIB` to its absolute path before using [sgl-cc](../../scripts/sgl-cc),
 the direct backend build scripts, or [scripts/build](../../scripts/build)
-with Metal.
+for native targets.
 
 ```sh
 export SGL_WGSL_LIB="$PWD/.local/libsgl_wgsl.a"
@@ -35,8 +35,7 @@ Copy `out/cargo/x86_64-pc-windows-msvc/release/sgl_wgsl.lib` and set
 [`tools/d3d12/build.ps1`](../d3d12/build.ps1). For MinGW, use
 `--target x86_64-pc-windows-gnu` and the resulting `libsgl_wgsl.a`.
 
-Unset `SGL_WGSL_LIB` to resume automatic builds. The optional Rust
-`wgpu` backend builds its own copy with Cargo.
+Unset `SGL_WGSL_LIB` to resume automatic builds.
 
 ## Browser
 

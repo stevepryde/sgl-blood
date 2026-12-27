@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Pull-based macOS AppKit + CAMetalLayer + WGPUSurface host for Blood games.
+// Pull-based macOS AppKit + CAMetalLayer host for Blood games.
 // Blood's main() drives the loop; no [NSApp run] callback inversion required.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>

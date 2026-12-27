@@ -4,6 +4,10 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+if ($env:SGL_BACKEND -and $env:SGL_BACKEND -ne 'd3d12') {
+    throw "Unsupported SGL_BACKEND=$env:SGL_BACKEND for MSVC. Use d3d12."
+}
+
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -31,8 +35,8 @@ $objects = foreach ($name in $sources) {
     $obj
 }
 
-# sgl.host already compiles window_win32.c and requests sgl_wgpu.lib.
-lib.exe /nologo "/out:$out\sgl_wgpu.lib" @objects $wgsl
+# sgl.host already compiles window_win32.c and requests sgl_native.lib.
+lib.exe /nologo "/out:$out\sgl_native.lib" @objects $wgsl
 $env:LIB = "$out;$env:LIB"
 # dxc_bridge dynamically loads both dxcompiler.dll and dxil.dll.
 $sdk = Join-Path $env:WindowsSdkDir bin $env:WindowsSDKVersion x64

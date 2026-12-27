@@ -125,7 +125,7 @@ and the [Wobble FX](LICENSE-wobble-fx.txt) and
 ### Hardware ray queries
 
 Set `Settings.hardware_ray_tracing` to `true` on a native host that
-supports ray queries (Metal, Vulkan, Direct3D 12 or wgpu).
+supports ray queries (Metal, Vulkan or Direct3D 12).
 World reflections and direct GI visibility use the scene TLAS when available.
 Set `ray_traced_shadows` to `true` to trace the shadow mask as well.
 The renderer builds acceleration structures after deformation. If recording

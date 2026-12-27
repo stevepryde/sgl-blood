@@ -303,7 +303,7 @@ Set `SceneOptions.ray_data` and `PreparedModelOptions.ray_data` to
 `.Disabled` together to omit ray images, ray records and BVHs. Raster
 pulling still uses the shared geometry buffer.
 
-Native wgpu 30 hosts can opt into [hardware ray queries](../pkg/r3d/README.md#hardware-ray-queries).
+Native hosts with compatible adapters can opt into [hardware ray queries](../pkg/r3d/README.md#hardware-ray-queries).
 Rigid instances share a BLAS per model. Skinned, morphed and displaced
 instances rebuild individual BLASes from their current positions. The
 TLAS uses the stable object index as its custom index. Its mask distinguishes

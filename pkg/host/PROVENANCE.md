@@ -1,12 +1,10 @@
 # Provenance
 
-`sgl.host` provides a pure macOS AppKit/Metal window bridge (`window_macos.m`)
-and links via `scripts/sgl-cc` against either:
+`sgl.host` provides AppKit, X11 and Win32 window bridges. The native
+implementations of the `sgl_*` and `sgl_host_*` C ABI are
+[Metal 3 and MetalFX](../../tools/metal/) on macOS,
+[Vulkan 1.3](../../tools/vulkan/) on Linux and Windows, and
+[Direct3D 12](../../tools/d3d12/) on Windows.
 
-- [`tools/metal`](../../tools/metal/) (`libsgl_metal.a` + `libsgl_wgsl.a`,
-  default on macOS) — direct Objective-C Metal 3 + MetalFX + Slang/WGSL shader
-  bridge implementing the `sgl_*` and `sgl_host_*` C ABI; or
-- [`tools/wgpu`](../../tools/wgpu/) (`libsgl_wgpu.a`, used on non-macOS or when
-  `SGL_BACKEND=wgpu` is set on macOS) — wraps `wgpu` 30 (`gfx-rs/wgpu`,
-  dual-licensed MIT OR Apache-2.0) and `objc2-metal` / `objc2-metal-fx` (MIT)
-  behind the same `sgl_*` and `sgl_host_*` C ABI.
+The former Rust backend wrapped `wgpu` 30 (`gfx-rs/wgpu`, dual-licensed
+MIT OR Apache-2.0) and `objc2-metal` / `objc2-metal-fx` (MIT).

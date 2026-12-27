@@ -31,7 +31,6 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
          │ tools/metal (Metal 3)  │ web.mjs (WebGPU)   │
          │ tools/vulkan (1.3)     │ + sgl_wgsl.wasm    │
          │ tools/d3d12 (D3D12)    │   for custom WGSL  │
-         │ tools/wgpu  (wgpu 30)  │                    │
          │ + tools/wgsl (Naga 30) │                    │
          ├────────────────────────┴────────────────────┤
          │    sgl.gpu_mock (recording host, tests)     │
@@ -64,7 +63,7 @@ Every rendering package follows the same explicit ownership boundary:
 
 The [offline shader build](r3d-examples.md#change-a-built-in-shader) generates
 MSL 3.1 for Metal and WGSL for the other backends from Slang sources.
-WebGPU and `wgpu` consume WGSL directly. Vulkan translates it to SPIR-V,
+WebGPU consumes WGSL directly. Vulkan translates it to SPIR-V,
 and Direct3D 12 translates it to HLSL and compiles it with DXC.
 
 Custom Velox styles and `sgl.r3d` shaders go through [`tools/wgsl`](../tools/wgsl/README.md)
@@ -95,8 +94,8 @@ or [WebGPU examples](examples.md#browser-webgpu).
 | Input (`sgl.input`) | GameController & CoreHaptics | evdev on Linux, XInput on Windows | Gamepad API (`pkg/input/web.mjs`) |
 | Capture (`sgl.capture`) | FFmpeg (`libx264`) | FFmpeg (`libx264`) | Config/types portable; encoding is native-only |
 
-The [native shell wrapper](../scripts/sgl-cc) can also select `SGL_BACKEND=wgpu`
-on desktop or `SGL_BACKEND=vulkan` on Windows with MinGW.
+The [native shell wrapper](../scripts/sgl-cc) also supports
+`SGL_BACKEND=vulkan` on Windows with MinGW.
 
 Hardware ray queries depend on the native backend and adapter. When enabled,
 `sgl.r3d` builds acceleration structures after deformation. Its portable BVH

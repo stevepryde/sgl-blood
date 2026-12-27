@@ -19,8 +19,7 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
   [Metal](../../tools/metal/) on macOS, [Vulkan](../../tools/vulkan/) on
   Linux and [Direct3D 12](../../tools/d3d12/) on Windows. These backends
   link a [WGSL translator](../../tools/wgsl/README.md) built locally or
-  supplied as a matching static archive. The optional
-  [wgpu backend](../../tools/wgpu/README.md) includes it in the same library.
+  supplied as a matching static archive.
   Query adapter limits before opting into ray queries, binding arrays,
   subgroups or MetalFX.
 - Browser hosts create one [webGPU](web.mjs) bridge per Wasm instance.

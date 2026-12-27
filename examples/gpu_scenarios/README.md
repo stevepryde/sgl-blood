@@ -8,7 +8,6 @@ BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/g
 SGL_PIPELINE_CACHE=off out/gpu_scenarios
 ```
 
-Set `SGL_BACKEND=wgpu` on the build command to exercise the fallback backend.
 For Windows D3D12 run these commands in the same PowerShell session.
 
 ```powershell

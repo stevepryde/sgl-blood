@@ -21,7 +21,7 @@ Pure Blood packages and tests backed by `sgl.gpu_mock` need no Cargo.
 The native GPU build scripts use Rust and Cargo to build [`tools/wgsl`](../tools/wgsl/README.md).
 For Metal, Vulkan or Direct3D 12 you can instead set `SGL_WGSL_LIB` to the absolute path of a
 [prebuilt archive](../tools/wgsl/README.md#direct-native-backends) matching your SGL revision, OS, CPU and ABI.
-The Rust `wgpu` backend and browser builds still use Cargo.
+Browser builds still use Cargo.
 
 ### 3. Native GPU Builds
 
@@ -35,8 +35,7 @@ Choose the row for your [`sgl.host`](../pkg/host/README.md) executable.
 
 On macOS and Linux, set `BLOOD_CC="$PWD/scripts/sgl-cc"` on the native build command.
 The [shell wrapper](../scripts/sgl-cc) also supports MinGW on Windows with Direct3D 12
-or `SGL_BACKEND=vulkan`. Set `SGL_BACKEND=wgpu` with the wrapper to select
-[Rust wgpu 30](../tools/wgpu/README.md).
+or `SGL_BACKEND=vulkan`.
 
 For native Windows Blood, leave `BLOOD_CC` unset and run
 [`tools/d3d12/build.ps1`](../tools/d3d12/build.ps1) in the same PowerShell session

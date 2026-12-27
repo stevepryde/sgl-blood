@@ -11,8 +11,8 @@ for `sgl.audio` and `sgl.input`.
 > Native Windows Blood uses [Direct3D 12](#windows-x64-with-direct3d-12).
 > The `scripts/sgl-cc` shell wrapper defaults to [Metal 3](../../tools/metal/)
 > on macOS and [Vulkan 1.3](../../tools/vulkan/) on Linux. It also supports
-> Direct3D 12 and `SGL_BACKEND=vulkan` with MinGW, and `SGL_BACKEND=wgpu`
-> for the Rust `wgpu 30` fallback. All implement the same `sgl_*` / `sgl_host_*` C ABI.
+> Direct3D 12 and `SGL_BACKEND=vulkan` with MinGW on Windows. All backends
+> implement the same `sgl_*` / `sgl_host_*` C ABI.
 
 ## Quickstart (Pure Blood `main`)
 
@@ -63,10 +63,8 @@ Focus loss and close also restore the cursor. Regaining focus requires a new req
 Use `sgl.host.Gpu.open_headless()` for offline captures, benchmarks, and CI
 renders without opening a window:
 
-- Enables all optional `sgl.r3d`, `fidelity`, and `post_fx` device features
-  supported by the adapter and requests full adapter limits.
-- Installs `deviceLost` and `uncapturedError` callbacks on a per-host atomic
-  flag (never panicking on normal `Destroyed` teardown).
+- Query device limits for optional features such as hardware ray tracing.
+- Check `Gpu.has_error()` for errors reported by the backend.
 - `encoder_submit` reports whether submission took place independently
   of post-submit GPU health errors so `sgl.r3d` frame settlement stays exact.
 - Includes a 4-slot async `TimingRing` (`init_timings`, `poll_timings`,
@@ -94,7 +92,7 @@ blood build host_smoke.main --release -o out\host_smoke.exe
 ```
 
 [`build.ps1`](../../tools/d3d12/build.ps1) loads the x64 developer environment,
-builds the Direct3D 12 backend and WGSL translator into `sgl_wgpu.lib`, and
+builds the Direct3D 12 backend and WGSL translator into `sgl_native.lib`, and
 adds the library to `LIB` and the SDK's DXC tools to `PATH`. For a game in
 another checkout, run the script by path, then build your game's entry point
 with `blood build`. Leave `BLOOD_CC` unset. When distributing the executable,
@@ -115,8 +113,7 @@ BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build my_game.main --release -o out/m
 
 On macOS, `scripts/sgl-cc` defaults to Direct Metal (`libsgl_metal.a` and
 `libsgl_wgsl.a`). The build expects the Slang SDK in `$SGL_BLOOD/.local/slang`
-or `$SGL_SLANG_ROOT`. Set `SGL_BACKEND=wgpu` to use the Rust wgpu backend
-(`libsgl_wgpu.a`) instead.
+or `$SGL_SLANG_ROOT`.
 
 Run the event tests with `BLOOD_CC="$PWD/scripts/sgl-cc" blood test sgl.host`
 from the repository root to link the selected native backend.

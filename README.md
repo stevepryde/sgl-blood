@@ -13,7 +13,7 @@
 SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, or custom scripting language. Your game imports only the packages it needs and retains full ownership of its window or canvas, main loop, device setup, and GPU submission.
 
 - **Composable packages** — pick anything from deterministic fixed-step simulation and 2D/3D physics to a full PBR retained 3D renderer or standalone format parsers.
-- **Native and browser targets** — [`sgl.gpu`](pkg/gpu/README.md) exposes one driver interface for Metal 3, Vulkan 1.3, Direct3D 12, Rust `wgpu 30` and browser WebGPU.
+- **Native and browser targets** — [`sgl.gpu`](pkg/gpu/README.md) exposes one driver interface for Metal 3, Vulkan 1.3, Direct3D 12 and browser WebGPU.
 - **Explicit contracts** — every major subsystem ships with a concise behavioral specification in [`specs/`](specs/README.md) covering ownership, determinism, wire formats, and resource lifetimes.
 - **Self-contained workspace** — builds independently with Blood `0.0.25`; no Rust SGL checkout is required.
 
@@ -70,7 +70,6 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 | `sgl-metal` | [`tools/metal`](tools/metal/) | Direct Objective-C Metal 3 backend (default on macOS) with offline Slang MSL 3.1 shaders, HW RT, bindless ray maps & MetalFX |
 | `sgl-vulkan` | [`tools/vulkan`](tools/vulkan/) | Direct Vulkan 1.3 backend for Linux (default) and Windows (MinGW) |
 | `sgl-d3d12` | [`tools/d3d12`](tools/d3d12/) | Direct3D 12 backend for Windows with [x64 MSVC setup](tools/d3d12/build.ps1) |
-| `sgl-wgpu` | [`tools/wgpu`](tools/wgpu/README.md) | Rust `wgpu 30` fallback selected with `SGL_BACKEND=wgpu` in `scripts/sgl-cc` |
 | `sgl-wgsl` | [`tools/wgsl`](tools/wgsl/README.md) | Rust/Naga WGSL validation and translation, with a prebuilt library option for direct native builds |
 
 ---

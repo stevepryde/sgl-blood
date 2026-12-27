@@ -2,8 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Handles are opaque native backend handles (tools/metal or tools/wgpu) on
-// 64-bit hosts and table indices on WebGPU. Zero means absent. Release created handles once.
+// Handles are opaque on 64-bit native hosts and table indices on WebGPU.
+// Zero means absent. Release created handles once.
 typedef uint64_t SglHandle;
 // Format codes: 1 RGBA8, 2 RGBA8 sRGB, 3 BGRA8, 4 BGRA8 sRGB, 5 RGBA16Float, 6 Depth32Float,
 // 7 R8Unorm, 8 RG8Uint, 9 R16Float, 10 R32Float, 11 RG16Float, 12 RG32Float,

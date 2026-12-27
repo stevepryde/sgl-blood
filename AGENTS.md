@@ -19,9 +19,8 @@ This file is the primary entry point for AI coding agents working **with** or **
 | [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
 | `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with offline Slang MSL 3.1 shaders, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
 | `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`) + Naga WGSL→SPIR-V, dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
-| `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_wgpu.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Naga WGSL→HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
+| `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Naga WGSL→HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
 | `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for custom game WGSL validation and WGSL→MSL/SPIR-V/HLSL translation |
-| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) selected with `SGL_BACKEND=wgpu` in `scripts/sgl-cc` |
 | `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), `test-web.py`, [motion compiler](scripts/motion_compiler/README.md) |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
@@ -49,15 +48,14 @@ Use the relevant commands for your platform. Direct backends build the WGSL tran
 tools/metal/build.sh && out/sgl-metal/shader_bridge_test && out/sgl-metal/metal_core_test && out/sgl-metal/metal_accel_test
 # Linux
 tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulkan_accel_test
-# Rust WGSL validator and optional wgpu backend
+# Rust WGSL validator
 export CARGO_TARGET_DIR="$PWD/out/cargo"
 cargo test --manifest-path tools/wgsl/Cargo.toml --locked
-cargo test --manifest-path tools/wgpu/Cargo.toml -- --nocapture
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
 ```
 
-For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands. Prefix a build with `SGL_BACKEND=wgpu` to select the Rust backend.
+For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands.
 
 ```sh
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
@@ -90,7 +88,7 @@ blood show sgl.r3d.Scene        # Definition inspection
 ```
 
 For Velox, Thalassa and both browser examples, see [setup](docs/getting-started.md).
-The Velox C host uses Metal by default on macOS and `wgpu` elsewhere.
+The Velox C host uses `scripts/sgl-cc` for Metal on macOS, Vulkan on Linux and Direct3D 12 or Vulkan on Windows with MinGW.
 
 ```sh
 scripts/build native        # Offscreen readback binary -> out/velox
@@ -115,9 +113,9 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (native) | macOS GameController/CoreHaptics, Linux `evdev`+`FF_RUMBLE`, Windows XInput + browser JS bridge |
 | `sgl.audio` | `pkg/audio` | [README](pkg/audio/README.md) | [audio.md](specs/audio.md) | `allow_ffi: true` (native) | Headless/offline need no FFI; macOS AudioToolbox, Linux PulseAudio/PipeWire+ALSA, Windows WASAPI + Web Audio |
 | `sgl.capture` | `pkg/capture` | [README](pkg/capture/README.md) | [capture.md](specs/capture.md) | `caps: [.Fs, .Process]` | Native FFmpeg (`libx264`) on `PATH`; types are Wasm-portable |
-| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; Direct Metal (`tools/metal`), Direct Vulkan 1.3 (`tools/vulkan`), Direct D3D12 (`tools/d3d12`), Rust `wgpu 30` (`tools/wgpu`) & browser WebGPU (`web.mjs`) backends |
+| `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; Direct Metal (`tools/metal`), Direct Vulkan 1.3 (`tools/vulkan`), Direct D3D12 (`tools/d3d12`) & browser WebGPU (`web.mjs`) backends |
 | `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Self-contained, dynamically sized headless recording mock for GPU tests |
-| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS/Linux/Windows native window + headless GPU (`tools/metal` on macOS, `tools/vulkan` on Linux & Windows, `tools/d3d12` on Windows, `tools/wgpu` via `SGL_BACKEND=wgpu`), MetalFX, capture & 4-slot timing host |
+| `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS/Linux/Windows native window + headless GPU (`tools/metal` on macOS, `tools/vulkan` on Linux & Windows, `tools/d3d12` on Windows), MetalFX, capture & 4-slot timing host |
 | `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
 | `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |
@@ -148,7 +146,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
    - `make_*` is treated as a constructor naming convention by Blood 0.0.25 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
-6. **Shader validation.** Built-in shaders compile offline via Slang to MSL 3.1 (Direct Metal) and WGSL (WebGPU, `wgpu` and translation to SPIR-V or HLSL). Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `tools/metal/`, `tools/vulkan/`, `tools/d3d12/`, `tools/wgpu/src/`, `pkg/gpu/web.mjs`, `pkg/gpu_mock/record.c`, `tools/wgsl/src/`, and Blood callers.
+6. **Shader validation.** Built-in shaders compile offline via Slang to MSL 3.1 (Direct Metal) and WGSL (WebGPU and translation to SPIR-V or HLSL). Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `tools/metal/`, `tools/vulkan/`, `tools/d3d12/`, `pkg/gpu/web.mjs`, `pkg/gpu_mock/record.c`, `tools/wgsl/src/`, and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path.
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. In `sgl.r3d`, use `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 
