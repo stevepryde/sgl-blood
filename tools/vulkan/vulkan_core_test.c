@@ -56,6 +56,30 @@ static void test_ordering(void) {
     puts("PASS queued writes ordering across two frames");
 }
 
+static void test_texture_self_copy(void) {
+    const uint8_t pixel[] = {15, 37, 62, 91};
+    uint64_t array = sgl_texture_ex(device, 2, 2, 2, 2, 1, 1, 7);
+    uint64_t volume = sgl_texture_3d(device, 1, 1, 2, 1, 1, 3);
+    uint64_t dst = sgl_buffer(device, 512, Readback);
+    assert(array && volume && dst);
+    sgl_write_texture(queue, array, 0, 0, 0, 1, 1, 4, pixel, sizeof(pixel));
+    uint64_t enc = sgl_host_encoder_new(host);
+    sgl_copy_texture(enc, array, 0, 0, array, 0, 1, 1, 1, 1);
+    sgl_copy_texture(enc, array, 0, 1, array, 1, 0, 1, 1, 1);
+    sgl_copy_texture_to_buffer(enc, array, 1, 0, 0, 0, 1, 1, dst, 0, 256, 1);
+    sgl_copy_texture(enc, array, 1, 0, volume, 0, 0, 1, 1, 1);
+    sgl_copy_texture(enc, volume, 0, 0, volume, 0, 1, 1, 1, 1);
+    sgl_copy_texture_to_buffer(enc, volume, 0, 1, 0, 0, 1, 1, dst, 256, 256, 1);
+    assert(sgl_host_encoder_submit(host, enc));
+    uint8_t out[512];
+    assert(sgl_host_read_buffer(host, dst, sizeof(out), out, sizeof(out)));
+    assert(!memcmp(out, pixel, sizeof(pixel)) && !memcmp(out + 256, pixel, sizeof(pixel)));
+    sgl_release(1, dst);
+    sgl_release(4, volume);
+    sgl_release(4, array);
+    puts("PASS same-image copies between layers, mips and depth slices");
+}
+
 static void test_render_and_winding(void) {
     // Fullscreen CCW triangle in NDC Y-up; back-face culling must keep it visible!
     static const char wgsl[] =
@@ -127,16 +151,33 @@ static void test_render_and_winding(void) {
 }
 
 static void test_compute_and_timings(void) {
+    // Both arrays cross workgroup and storage layouts. Each of four bins
+    // receives two invocations, and the workgroup sums start at zero.
     static const char wgsl[] =
-        "@group(0) @binding(0) var<storage, read_write> data: array<u32, 8>;\n"
-        "@compute @workgroup_size(8) fn cs(@builtin(global_invocation_id) id: vec3u) {\n"
-        "  data[id.x] = (id.x + 1u) * 11u;\n"
+        "struct Bucket { sum: u32, id: u32 }\n"
+        "struct Output { counts: array<atomic<u32>, 4>, bins: array<Bucket, 4> }\n"
+        "@group(0) @binding(0) var<storage, read_write> data: Output;\n"
+        "var<workgroup> sums: array<atomic<u32>, 4>;\n"
+        "var<workgroup> bins: array<Bucket, 4>;\n"
+        "@compute @workgroup_size(8) fn cs(@builtin(local_invocation_index) i: u32) {\n"
+        "  atomicAdd(&sums[i % 4u], i);\n"
+        "  atomicAdd(&data.counts[i % 4u], 1u);\n"
+        "  workgroupBarrier();\n"
+        "  if (i < 4u) {\n"
+        "    var bin: Bucket;\n"
+        "    bin.id = i;\n"
+        "    bin.sum = atomicLoad(&sums[i]);\n"
+        "    bins[i] = bin;\n"
+        "  }\n"
+        "  workgroupBarrier();\n"
+        "  if (i == 0u) { data.bins = bins; }\n"
         "}\n";
+    const uint32_t expected[] = {2, 2, 2, 2, 4, 0, 6, 1, 8, 2, 10, 3};
     uint64_t shader = sgl_shader(device, STR(wgsl));
     uint32_t lwords[] = {0, 4, 8, 0};
     uint64_t layout = sgl_layout_ex(device, lwords, COUNT(lwords));
-    uint64_t buf = sgl_buffer(device, 32, Storage | CopySrc);
-    uint64_t gwords[] = {0, 1, buf, 0, 32};
+    uint64_t buf = sgl_buffer(device, sizeof(expected), Storage | CopySrc | CopyDst);
+    uint64_t gwords[] = {0, 1, buf, 0, sizeof(expected)};
     uint64_t group = sgl_group_ex(device, layout, gwords, COUNT(gwords));
     uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), NULL, 0);
     assert(pipe);
@@ -147,24 +188,26 @@ static void test_compute_and_timings(void) {
     if (timed) qpool = sgl_host_timing_acquire(host, &qslot);
 
     uint64_t enc = sgl_host_encoder_new(host);
-    uint64_t cp = sgl_begin_compute(enc, qpool, timed ? 0 : UINT32_MAX, timed ? 1 : UINT32_MAX);
+    sgl_clear_buffer(enc, buf, 0, sizeof(expected));
+    // Leave the first timestamp pair unused, as when an optional stage is skipped.
+    uint64_t cp = sgl_begin_compute(enc, qpool, timed ? 2 : UINT32_MAX, timed ? 3 : UINT32_MAX);
     assert(cp);
     sgl_set_compute_pipeline(cp, pipe);
     sgl_set_compute_group(cp, 0, group);
     sgl_dispatch(cp, 1, 1, 1);
     sgl_end_compute(cp);
     assert(sgl_host_encoder_submit(host, enc));
-    if (timed) sgl_host_timing_mark_submitted(host, qslot, 2);
+    if (timed) sgl_host_timing_mark_submitted(host, qslot, 4);
 
-    uint32_t out[8] = {0};
+    uint32_t out[COUNT(expected)] = {0};
     assert(sgl_host_read_buffer(host, buf, sizeof(out), (uint8_t *)out, sizeof(out)));
-    for (uint32_t i = 0; i < 8; ++i) assert(out[i] == (i + 1u) * 11u);
+    assert(!memcmp(out, expected, sizeof(out)));
 
     if (timed) {
         uint32_t rslot = 99;
-        uint64_t ticks[2] = {0, 0};
-        uint32_t got = sgl_host_timing_read(host, &rslot, ticks, 2);
-        assert(got == 2 && rslot == qslot && ticks[1] >= ticks[0]);
+        uint64_t ticks[4] = {99, 99, 0, 0};
+        uint32_t got = sgl_host_timing_read(host, &rslot, ticks, COUNT(ticks));
+        assert(got == 4 && rslot == qslot && !ticks[0] && !ticks[1] && ticks[3] >= ticks[2] && ticks[3]);
     }
 
     sgl_release(9, pipe);
@@ -173,6 +216,37 @@ static void test_compute_and_timings(void) {
     sgl_release(6, layout);
     sgl_release(5, shader);
     puts("PASS compute dispatch + GPU timestamp ring");
+}
+
+static void test_rolling_timings(void) {
+    if (!sgl_host_gpu_has_timestamps(host)) return;
+    assert(sgl_host_timing_init(host, 2));
+    uint64_t buf = sgl_buffer(device, 4, CopyDst);
+    assert(buf);
+    // Keep one timing unread across a full wrap of the ring. Completed commands
+    // and uploads must release the buffer even while their timestamps are pending.
+    for (uint32_t i = 0; i < SGL_HOST_TIMING_SLOTS * 2; ++i) {
+        uint32_t slot;
+        uint64_t pool = sgl_host_timing_acquire(host, &slot);
+        assert(pool);
+        sgl_write(queue, buf, (const uint8_t *)&i, sizeof(i));
+        uint64_t enc = sgl_host_encoder_new(host);
+        sgl_clear_buffer(enc, buf, 0, 4);
+        sgl_end_compute(sgl_begin_compute(enc, pool, 0, 1));
+        assert(sgl_host_encoder_submit_tracked(host, enc));
+        sgl_host_timing_mark_submitted(host, slot, 2);
+        sgl_host_gpu_poll(host, 1);
+        assert(atomic_load(&VK_OBJ(SglVkBuffer, buf)->hdr.refs) == 1);
+        if (i) {
+            uint64_t ticks[2];
+            assert(sgl_host_timing_read(host, NULL, ticks, COUNT(ticks)) == 2);
+            assert(ticks[1] && ticks[1] >= ticks[0]);
+        }
+    }
+    uint64_t ticks[2];
+    assert(sgl_host_timing_read(host, NULL, ticks, COUNT(ticks)) == 2);
+    sgl_release(1, buf);
+    puts("PASS completed references released with unread GPU timestamps");
 }
 
 static void test_embedded_slang_spv(void) {
@@ -266,9 +340,11 @@ int main(void) {
 
     test_headless_frames();
     test_ordering();
+    test_texture_self_copy();
     test_render_and_winding();
     test_diagnostic_readback(host, device, queue);
     test_compute_and_timings();
+    test_rolling_timings();
     test_embedded_slang_spv();
     test_slang_runtime();
 

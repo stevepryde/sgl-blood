@@ -6,7 +6,9 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ValidationFlags, Validator},
 };
+use spirv::{Op, StorageClass};
 use std::{
+    collections::HashMap,
     ffi::{CString, c_char, c_void},
     ptr, slice, str,
 };
@@ -77,11 +79,97 @@ fn parse_overrides(text: &str) -> Result<PipelineConstants, String> {
     Ok(values)
 }
 
+// Naga 30 always decorates arrays and structs for buffer layout (wgpu#7696).
+// Vulkan forbids those decorations on Workgroup memory, even in SPIR-V 1.4.
+// Clone only the affected types, since a buffer may use the same WGSL type.
+fn workgroup_type(
+    id: u32,
+    composites: &HashMap<u32, &[u32]>,
+    copies: &mut HashMap<u32, u32>,
+    out: &mut Vec<u32>,
+) -> u32 {
+    if let Some(&copy) = copies.get(&id) {
+        return copy;
+    }
+    let Some(&declaration) = composites.get(&id) else {
+        return id;
+    };
+    let mut copy = declaration.to_vec();
+    // OpTypeArray ends with a length ID, OpTypeStruct has only member types.
+    let end = if copy[0] as u16 == Op::TypeArray as u16 {
+        3
+    } else {
+        copy.len()
+    };
+    for ty in &mut copy[2..end] {
+        *ty = workgroup_type(*ty, composites, copies, out);
+    }
+    copy[1] = out[3]; // SPIR-V header ID bound
+    out[3] += 1;
+    copies.insert(id, copy[1]);
+    out.extend_from_slice(&copy);
+    copy[1]
+}
+
+// This sees only the SPIR-V emitted by naga below. Keep value types intact
+// across aggregate loads and stores, including Naga's zero initialization.
+fn separate_workgroup_layout(words: &[u32]) -> Vec<u32> {
+    const COPY: u32 = (4 << 16) | Op::CopyLogical as u32;
+    let mut composites = HashMap::new();
+    let mut copies = HashMap::new();
+    let mut pointee = HashMap::new();
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    let mut rest = &words[5..];
+    while !rest.is_empty() {
+        let inst;
+        (inst, rest) = rest.split_at((rest[0] >> 16) as usize);
+        match Op::from_u32(inst[0] & 0xffff) {
+            Some(Op::TypeArray | Op::TypeStruct) => {
+                composites.insert(inst[1], inst);
+            }
+            Some(Op::TypePointer) if inst[2] == StorageClass::Workgroup as u32 => {
+                let ty = workgroup_type(inst[3], &composites, &mut copies, &mut out);
+                if ty != inst[3] {
+                    pointee.insert(inst[1], ty);
+                    out.extend([inst[0], inst[1], inst[2], ty]);
+                    continue;
+                }
+            }
+            Some(Op::Variable | Op::AccessChain | Op::FunctionParameter) => {
+                if let Some(&ty) = pointee.get(&inst[1]) {
+                    pointee.insert(inst[2], ty);
+                }
+            }
+            Some(Op::Load) if pointee.contains_key(&inst[3]) => {
+                let temp = out[3];
+                out[3] += 1;
+                out.extend([inst[0], pointee[&inst[3]], temp]);
+                out.extend_from_slice(&inst[3..]);
+                out.extend([COPY, inst[1], inst[2], temp]);
+                continue;
+            }
+            Some(Op::Store) if pointee.contains_key(&inst[1]) => {
+                let temp = out[3];
+                out[3] += 1;
+                out.extend([COPY, pointee[&inst[1]], temp, inst[2]]);
+                out.extend([inst[0], inst[1], temp]);
+                out.extend_from_slice(&inst[3..]);
+                continue;
+            }
+            _ => {}
+        }
+        out.extend_from_slice(inst);
+    }
+    out
+}
+
 fn translate(
     source: &str,
     stage: u32,
     entry: &str,
     overrides: &str,
+    arrays: Option<&[[u32; 3]]>,
 ) -> Result<SglSpvResult, String> {
     let shader_stage = match stage {
         1 => ShaderStage::Vertex,
@@ -118,16 +206,66 @@ fn translate(
         [0; 3]
     };
 
+    // Naga uses the declared size when clamping a fixed array index. Replacing
+    // that size with a shorter layout would leave the original clamp in place.
+    // Specialize only unsized arrays, after resolving overrides for this entry.
+    let mut binding_map = spv::BindingMap::default();
+    for (handle, var) in module.global_variables.iter() {
+        let naga::TypeInner::BindingArray { size, .. } = module.types[var.ty].inner else {
+            continue;
+        };
+        let Some(arrays) = arrays else { continue };
+        if info.get_entry_point(0)[handle].is_empty() {
+            continue;
+        }
+        let Some(key) = var.binding else { continue };
+        let Some(&[group, binding, count]) = arrays
+            .iter()
+            .find(|a| a[0] == key.group && a[1] == key.binding)
+        else {
+            return Err(format!(
+                "missing layout for binding array at group {} binding {}",
+                key.group, key.binding
+            ));
+        };
+        if count == 0 || matches!(size, naga::ArraySize::Constant(n) if n.get() > count) {
+            return Err(format!(
+                "binding array at group {group} binding {binding} exceeds layout count {count}"
+            ));
+        }
+        if size == naga::ArraySize::Dynamic {
+            binding_map.insert(
+                key,
+                spv::BindingInfo {
+                    descriptor_set: group,
+                    binding,
+                    binding_array_size: Some(count),
+                },
+            );
+        }
+    }
+
     // Vulkan 1.3 with negative-height viewport matches WebGPU/Metal/D3D12 NDC Y-up directly,
     // so leave ADJUST_COORDINATE_SPACE unset (consistent with Slang SPIR-V output).
     let options = spv::Options {
-        lang_version: (1, 5),
+        // Naga 30 emits Offset and ArrayStride even on Function and Private
+        // types. Vulkan permits those decorations through SPIR-V 1.4.
+        lang_version: (1, 4),
         flags: spv::WriterFlags::LABEL_VARYINGS | spv::WriterFlags::CLAMP_FRAG_DEPTH,
+        binding_map,
         bounds_check_policies: BoundsCheckPolicies {
-            index: BoundsCheckPolicy::ReadZeroSkipWrite,
-            buffer: BoundsCheckPolicy::ReadZeroSkipWrite,
+            // Like wgpu's Vulkan backend, clamp indices in the shader. Naga
+            // cannot emit conditional accesses for atomic read-modify-write.
+            index: BoundsCheckPolicy::Restrict,
+            buffer: BoundsCheckPolicy::Restrict,
             image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
-            binding_array: BoundsCheckPolicy::Unchecked,
+            // The original standalone ABI has no layout to use for a dynamic
+            // array clamp. The Vulkan driver always supplies the actual layout.
+            binding_array: if arrays.is_some() {
+                BoundsCheckPolicy::Restrict
+            } else {
+                BoundsCheckPolicy::Unchecked
+            },
         },
         zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::Polyfill,
         ..Default::default()
@@ -141,6 +279,17 @@ fn translate(
     if words.is_empty() {
         return Err("empty SPIR-V output".into());
     }
+    let words = if module.global_variables.iter().any(|(_, var)| {
+        var.space == naga::AddressSpace::WorkGroup
+            && matches!(
+                module.types[var.ty].inner,
+                naga::TypeInner::Array { .. } | naga::TypeInner::Struct { .. }
+            )
+    }) {
+        separate_workgroup_layout(&words)
+    } else {
+        words
+    };
     let byte_len = words
         .len()
         .checked_mul(size_of::<u32>())
@@ -189,6 +338,37 @@ pub unsafe extern "C" fn sgl_wgsl_to_spv(
     overrides_len: usize,
     out: *mut SglSpvResult,
 ) -> u32 {
+    unsafe {
+        sgl_wgsl_to_spv_with_layout(
+            source,
+            len,
+            stage,
+            entry,
+            entry_len,
+            overrides,
+            overrides_len,
+            ptr::null(),
+            0,
+            out,
+        )
+    }
+}
+
+/// # Safety
+/// As for `sgl_wgsl_to_spv`. Each layout entry is a readable triple of u32s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sgl_wgsl_to_spv_with_layout(
+    source: *const u8,
+    len: usize,
+    stage: u32,
+    entry: *const u8,
+    entry_len: usize,
+    overrides: *const u8,
+    overrides_len: usize,
+    arrays: *const [u32; 3],
+    array_count: usize,
+    out: *mut SglSpvResult,
+) -> u32 {
     if out.is_null() {
         return 0;
     }
@@ -199,6 +379,11 @@ pub unsafe extern "C" fn sgl_wgsl_to_spv(
             stage,
             text(entry, entry_len)?,
             text(overrides, overrides_len)?,
+            if arrays.is_null() && array_count == 0 {
+                None
+            } else {
+                Some(input(arrays, array_count)?)
+            },
         )
     })
     .unwrap_or_else(|_| Err("Naga SPIR-V translation panicked".into()));
@@ -217,6 +402,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixed_binding_arrays_cannot_shrink_below_shader_accesses() {
+        let shader = "
+            enable wgpu_binding_array;
+            @group(0) @binding(0) var maps: binding_array<texture_2d<f32>, 8>;
+            @fragment fn fs() -> @location(0) vec4f {
+                return textureLoad(maps[5], vec2i(0), 0);
+            }
+        ";
+        let mut valid = translate(shader, 2, "fs", "", Some(&[[0, 0, 8]])).unwrap();
+        unsafe { sgl_spv_free(&mut valid) };
+        assert!(translate(shader, 2, "fs", "", Some(&[[0, 0, 2]])).is_err());
+        let unused = shader.replace("textureLoad(maps[5], vec2i(0), 0)", "vec4f(0)");
+        let mut valid = translate(&unused, 2, "fs", "", Some(&[[0, 0, 2]])).unwrap();
+        unsafe { sgl_spv_free(&mut valid) };
+    }
+
+    #[test]
     fn translates_graphics_and_compute_to_spirv() {
         let shader = "
             override gain: f32 = 1.0;
@@ -226,12 +428,12 @@ mod tests {
             }
             @fragment fn fs() -> @location(0) vec4f { return color * gain; }
         ";
-        let mut vs = translate(shader, 1, "vs", "").unwrap();
+        let mut vs = translate(shader, 1, "vs", "", Some(&[])).unwrap();
         assert!(vs.spv_len > 5);
         unsafe { assert_eq!(*vs.spv_words, 0x07230203) };
         unsafe { sgl_spv_free(&mut vs) };
 
-        let mut fs = translate(shader, 2, "fs", "gain=0.5").unwrap();
+        let mut fs = translate(shader, 2, "fs", "gain=0.5", Some(&[])).unwrap();
         assert!(fs.spv_len > 5);
         unsafe { sgl_spv_free(&mut fs) };
     }
@@ -252,9 +454,24 @@ mod tests {
                 out_buf[id.x] = textureSampleLevel(maps[id.x], filters[0], vec2f(0.5), 0.0);
             }
         ";
-        let mut cs = translate(shader, 4, "cs", "").unwrap();
+        let mut cs = translate(shader, 4, "cs", "", Some(&[[1, 0, 4], [1, 1, 1]])).unwrap();
         assert_eq!(cs.workgroup_size, [4, 1, 1]);
         assert!(cs.spv_len > 5);
         unsafe { sgl_spv_free(&mut cs) };
+        let mut standalone = SglSpvResult::default();
+        unsafe {
+            let ok = sgl_wgsl_to_spv(
+                shader.as_ptr(),
+                shader.len(),
+                4,
+                b"cs".as_ptr(),
+                2,
+                ptr::null(),
+                0,
+                &mut standalone,
+            );
+            sgl_spv_free(&mut standalone);
+            assert_eq!(ok, 1);
+        }
     }
 }

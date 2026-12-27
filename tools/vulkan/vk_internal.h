@@ -139,9 +139,10 @@ typedef struct SglVkApi {
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
     PFN_vkEnumerateInstanceVersion EnumerateInstanceVersion;
     PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
-    PFN_vkEnumerateInstanceLayerProperties EnumerateInstanceLayerProperties;
     PFN_vkCreateInstance CreateInstance;
     PFN_vkDestroyInstance DestroyInstance;
+    PFN_vkCreateDebugUtilsMessengerEXT CreateDebugUtilsMessengerEXT;
+    PFN_vkDestroyDebugUtilsMessengerEXT DestroyDebugUtilsMessengerEXT;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
@@ -278,6 +279,7 @@ struct SglVkDevice {
     SglVkApi vk;
     void *loader_lib;
     VkInstance instance;
+    VkDebugUtilsMessengerEXT debug_messenger;
     VkPhysicalDevice phys;
     VkDevice device;
     uint32_t queue_family;
@@ -330,25 +332,30 @@ struct SglVkQueue {
     size_t upload_ref_cap;
     SglVkRetired *retired_head;
     SglVkRetired *retired_tail;
-    VkFence last_fence;
+    // Retire in submission order so consumers can outlive the Vulkan fences.
+    uint64_t submitted, completed;
     _Atomic uint32_t in_flight;
 };
 
 typedef struct SglVkTimingSlot {
     VkQueryPool pool;
-    VkFence submitted_fence;
+    uint64_t submission;
     uint32_t count;
 } SglVkTimingSlot;
 
 typedef struct SglVkSwapImage {
     SglVkTexture *tex;
     SglVkView *view;
+    VkSemaphore render_done; // Indexed by the acquired swapchain image.
+    VkSemaphore img_avail;   // Indexed independently by the rotating acquire slot.
+    uint64_t acquire_submission;
 } SglVkSwapImage;
 
 struct SglVkHost {
     SglVkDevice *dev;
     SglVkQueue *queue;
     SglVkTimingSlot ring[SGL_HOST_TIMING_SLOTS];
+    uint64_t (*timing_results)[2]; // timestamp and Vulkan availability bit
     uint32_t timing_first, timing_busy, timing_capacity;
     // WSI swapchain
     VkSurfaceKHR surface;
@@ -358,9 +365,9 @@ struct SglVkHost {
     SglVkSwapImage *swap_images;
     uint32_t swap_count;
     uint32_t swap_index;
-    VkSemaphore img_avail;
-    VkSemaphore render_done;
-    bool surface_configured;
+    uint32_t acquire_slot;
+    VkResult present_result;
+    bool image_acquired;
     bool frame_active;
     uint64_t frame_encoder;
 };
@@ -384,7 +391,7 @@ struct SglVkTexture {
     VkImageAspectFlags full_aspect;
     bool is_3d;
     bool owned_image;
-    VkImageLayout layout;
+    VkImageLayout layout; // Stable layout between operations on owned textures.
 };
 
 struct SglVkView {
@@ -436,10 +443,6 @@ struct SglVkGroup {
     VkDescriptorSet set;
     SglVkObj **refs;
     size_t ref_count;
-    // Textures bound in this group for automatic layout transition before draw/dispatch.
-    SglVkTexture **textures;
-    VkImageLayout *tex_layouts;
-    size_t tex_count;
     SglVkTlas *tlas;
 };
 
@@ -447,6 +450,7 @@ struct SglVkRenderPipeline {
     SglVkObj hdr;
     VkPipelineLayout layout;
     VkPipeline pipeline;
+    uint32_t group_count;
     uint32_t color_count;
     bool has_depth;
     bool has_stencil;
@@ -459,6 +463,7 @@ struct SglVkComputePipeline {
     SglVkObj hdr;
     VkPipelineLayout layout;
     VkPipeline pipeline;
+    uint32_t group_count;
 };
 
 typedef struct SglVkPass {
@@ -472,6 +477,9 @@ typedef struct SglVkPass {
     uint32_t dyn_offsets[VK_MAX_GROUPS][VK_MAX_ENTRIES];
     uint32_t dyn_counts[VK_MAX_GROUPS];
     uint8_t dirty_groups;
+    SglVkView *attachments[VK_MAX_COLORS * 2 + 1];
+    VkImageLayout attachment_layouts[VK_MAX_COLORS * 2 + 1];
+    uint32_t attachment_count;
     VkQueryPool query_pool;
     uint32_t query_end;
 } SglVkPass;
@@ -531,9 +539,10 @@ uint32_t sgl_vk_format_bytes(uint32_t code);
 VkCompareOp sgl_vk_compare(uint32_t code);
 bool sgl_vk_ensure_scratch(SglVkDevice *dev, uint64_t size);
 void sgl_vk_encoder_ref(SglVkEncoder *enc, void *obj);
-void sgl_vk_queue_ref_upload(SglVkQueue *q, void *obj);
+bool sgl_vk_begin_upload(SglVkQueue *q);
 void sgl_vk_queue_reclaim(SglVkQueue *q);
 void sgl_vk_queue_flush_uploads(SglVkQueue *q);
-void sgl_vk_transition_image(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture *tex, VkImageLayout dst_layout);
+void sgl_vk_transition_image(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture *tex,
+                             VkImageLayout src, VkImageLayout dst);
 void sgl_vk_memory_barrier(SglVkDevice *dev, VkCommandBuffer cmd);
 uint64_t sgl_vk_rt_limits(SglVkDevice *dev, uint32_t which);

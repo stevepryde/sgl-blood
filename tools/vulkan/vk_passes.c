@@ -31,26 +31,21 @@ void sgl_vk_memory_barrier(SglVkDevice *dev, VkCommandBuffer cmd) {
     dev->vk.CmdPipelineBarrier2(cmd, &dep);
 }
 
-void sgl_vk_transition_image(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture *tex, VkImageLayout dst_layout) {
-    if (!dev || !cmd || !tex || tex->layout == dst_layout) return;
+static void transition_range(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture *tex,
+                             VkImageLayout src, VkImageLayout dst, VkImageSubresourceRange range) {
+    // Equal layouts still synchronize accesses, e.g. a copy within a GENERAL mip.
     VkImageMemoryBarrier2 b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        .oldLayout = tex->layout,
-        .newLayout = dst_layout,
+        .oldLayout = src,
+        .newLayout = dst,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = tex->image,
-        .subresourceRange = {
-            .aspectMask = tex->full_aspect,
-            .baseMipLevel = 0,
-            .levelCount = tex->mips,
-            .baseArrayLayer = 0,
-            .layerCount = tex->layers,
-        },
+        .subresourceRange = range,
     };
     VkDependencyInfo dep = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -58,18 +53,12 @@ void sgl_vk_transition_image(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture
         .pImageMemoryBarriers = &b,
     };
     dev->vk.CmdPipelineBarrier2(cmd, &dep);
-    tex->layout = dst_layout;
 }
 
-static VkImageLayout resting_layout(SglVkTexture *tex) {
-    if (!tex || !tex->owned_image) return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    if (tex->usage & 4u) {
-        return (tex->full_aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
-            ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-    if (tex->usage & 8u) return VK_IMAGE_LAYOUT_GENERAL;
-    return tex->layout;
+void sgl_vk_transition_image(SglVkDevice *dev, VkCommandBuffer cmd, SglVkTexture *tex,
+                             VkImageLayout src, VkImageLayout dst) {
+    transition_range(dev, cmd, tex, src, dst,
+                     (VkImageSubresourceRange){tex->full_aspect, 0, tex->mips, 0, tex->layers});
 }
 
 void sgl_copy_buffer(uint64_t enc_h, uint64_t src_h, uint64_t src_off, uint64_t dst_h, uint64_t dst_off, uint64_t size) {
@@ -104,8 +93,8 @@ void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
     SglVkTexture *src = VK_OBJ(SglVkTexture, src_h);
     SglVkTexture *dst = VK_OBJ(SglVkTexture, dst_h);
     if (!enc || !src || !dst || !w || !h || !layers) return;
-    sgl_vk_transition_image(enc->dev, enc->cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    sgl_vk_transition_image(enc->dev, enc->cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    bool same_mip = src == dst && sm == dm;
+    if (same_mip && (sl < dl ? dl - sl : sl - dl) < layers) return;
     VkImageCopy region = {
         .srcSubresource = {src->full_aspect, sm, src->is_3d ? 0 : sl, src->is_3d ? 1 : layers},
         .srcOffset = {0, 0, src->is_3d ? (int32_t)sl : 0},
@@ -113,10 +102,19 @@ void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
         .dstOffset = {0, 0, dst->is_3d ? (int32_t)dl : 0},
         .extent = {w, h, (src->is_3d || dst->is_3d) ? layers : 1},
     };
-    enc->dev->vk.CmdCopyImage(enc->cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    sgl_vk_transition_image(enc->dev, enc->cmd, src, resting_layout(src));
-    sgl_vk_transition_image(enc->dev, enc->cmd, dst, resting_layout(dst));
+    VkImageSubresourceRange from = {src->full_aspect, sm, 1, region.srcSubresource.baseArrayLayer,
+                                    region.srcSubresource.layerCount};
+    VkImageSubresourceRange to = {dst->full_aspect, dm, 1, region.dstSubresource.baseArrayLayer,
+                                  region.dstSubresource.layerCount};
+    // Depth slices of one 3D mip share a single Vulkan subresource and layout.
+    bool shared = same_mip && src->is_3d;
+    VkImageLayout read = shared ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageLayout write = shared ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    transition_range(enc->dev, enc->cmd, src, src->layout, read, from);
+    if (!shared) transition_range(enc->dev, enc->cmd, dst, dst->layout, write, to);
+    enc->dev->vk.CmdCopyImage(enc->cmd, src->image, read, dst->image, write, 1, &region);
+    transition_range(enc->dev, enc->cmd, src, read, src->layout, from);
+    if (!shared) transition_range(enc->dev, enc->cmd, dst, write, dst->layout, to);
     sgl_vk_encoder_ref(enc, src);
     sgl_vk_encoder_ref(enc, dst);
 }
@@ -139,7 +137,7 @@ void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint32_t mip, ui
     uint32_t ch = h < (mh - y) ? h : (mh - y);
     uint32_t bpp = sgl_vk_format_bytes(t->format);
     uint32_t row_texels = (pitch / bpp) * block;
-    sgl_vk_transition_image(enc->dev, enc->cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    sgl_vk_transition_image(enc->dev, enc->cmd, t, t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy region = {
         .bufferOffset = offset,
         .bufferRowLength = row_texels,
@@ -155,7 +153,7 @@ void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint32_t mip, ui
     };
     enc->dev->vk.CmdCopyImageToBuffer(enc->cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                       b->buffer, 1, &region);
-    sgl_vk_transition_image(enc->dev, enc->cmd, t, resting_layout(t));
+    sgl_vk_transition_image(enc->dev, enc->cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->layout);
     sgl_vk_memory_barrier(enc->dev, enc->cmd);
     sgl_vk_encoder_ref(enc, t);
     sgl_vk_encoder_ref(enc, b);
@@ -168,9 +166,21 @@ static void write_timestamp(SglVkDevice *d, VkCommandBuffer cmd, VkQueryPool poo
     d->vk.CmdWriteTimestamp2(cmd, stage, pool, idx);
 }
 
-// Keep track of attachments rendered in the current pass so sgl_end transitions them back to resting layout.
-static SglVkTexture *g_pass_attachments[VK_MAX_COLORS * 2 + 1];
-static uint32_t g_pass_att_count;
+// Bloom samples one mip while rendering another. Transition only the view's
+// subresources and restore them before the next pass on this encoder.
+static void transition_view(SglVkEncoder *enc, SglVkView *v, VkImageLayout src, VkImageLayout dst) {
+    VkImageSubresourceRange range = {v->texture->full_aspect, v->base_mip, v->mips, v->base_layer, v->layers};
+    transition_range(enc->dev, enc->cmd, v->texture, src, dst, range);
+}
+
+static void attach(SglVkEncoder *enc, SglVkView *v, VkImageLayout layout) {
+    sgl_vk_encoder_ref(enc, v);
+    if (!v->texture->owned_image || v->texture->layout == layout) return;
+    transition_view(enc, v, v->texture->layout, layout);
+    uint32_t i = enc->pass.attachment_count++;
+    enc->pass.attachments[i] = v;
+    enc->pass.attachment_layouts[i] = layout;
+}
 
 uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
                              const uint64_t *resolves, size_t rn,
@@ -185,7 +195,7 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
 
     VkRenderingAttachmentInfo colors[VK_MAX_COLORS];
     uint32_t pw = 0, ph = 0;
-    g_pass_att_count = 0;
+    enc->pass = (SglVkPass){.enc = enc};
 
     for (size_t i = 0; i < n; ++i) {
         colors[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -196,9 +206,7 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
             pw = v->texture->width >> v->base_mip; if (!pw) pw = 1;
             ph = v->texture->height >> v->base_mip; if (!ph) ph = 1;
         }
-        sgl_vk_transition_image(enc->dev, enc->cmd, v->texture, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        sgl_vk_encoder_ref(enc, v);
-        g_pass_attachments[g_pass_att_count++] = v->texture;
+        attach(enc, v, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         colors[i].imageView = v->view;
         colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -212,9 +220,7 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
         if (rn && resolves[i]) {
             SglVkView *rv = VK_OBJ(SglVkView, resolves[i]);
             if (rv) {
-                sgl_vk_transition_image(enc->dev, enc->cmd, rv->texture, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                sgl_vk_encoder_ref(enc, rv);
-                g_pass_attachments[g_pass_att_count++] = rv->texture;
+                attach(enc, rv, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 colors[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
                 colors[i].resolveImageView = rv->view;
                 colors[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -237,9 +243,7 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
         VkImageLayout dlay = (d_ro && s_ro)
             ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        sgl_vk_transition_image(enc->dev, enc->cmd, dv->texture, dlay);
-        sgl_vk_encoder_ref(enc, dv);
-        g_pass_attachments[g_pass_att_count++] = dv->texture;
+        attach(enc, dv, dlay);
 
         if (dv->vk_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
             has_depth = true;
@@ -280,15 +284,11 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
     enc->dev->vk.CmdSetViewport(enc->cmd, 0, 1, &vp);
     enc->dev->vk.CmdSetScissor(enc->cmd, 0, 1, &sc);
 
-    enc->pass = (SglVkPass){
-        .enc = enc,
-        .is_compute = false,
-        .active = true,
-        .width = pw,
-        .height = ph,
-        .query_pool = qpool,
-        .query_end = end,
-    };
+    enc->pass.active = true;
+    enc->pass.width = pw;
+    enc->pass.height = ph;
+    enc->pass.query_pool = qpool;
+    enc->pass.query_end = end;
     return VK_HANDLE(&enc->pass);
 }
 
@@ -368,13 +368,11 @@ static void flush_groups(SglVkPass *pass) {
                                            : (pass->rpipe ? pass->rpipe->layout : VK_NULL_HANDLE);
     if (!pl || !pass->dirty_groups) return;
     VkPipelineBindPoint bp = pass->is_compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
-    for (uint32_t s = 0; s < VK_MAX_GROUPS; ++s) {
+    // A pipeline switch can leave groups cached above the new layout's last set.
+    uint32_t count = pass->is_compute ? pass->cpipe->group_count : pass->rpipe->group_count;
+    for (uint32_t s = 0; s < count; ++s) {
         if (!(pass->dirty_groups & (1u << s)) || !pass->groups[s]) continue;
         SglVkGroup *g = pass->groups[s];
-        if (pass->is_compute) {
-            for (size_t i = 0; i < g->tex_count; ++i)
-                sgl_vk_transition_image(pass->enc->dev, pass->enc->cmd, g->textures[i], g->tex_layouts[i]);
-        }
         pass->enc->dev->vk.CmdBindDescriptorSets(
             pass->enc->cmd, bp, pl, s, 1, &g->set, pass->dyn_counts[s],
             pass->dyn_counts[s] ? pass->dyn_offsets[s] : NULL);
@@ -460,11 +458,10 @@ void sgl_end(uint64_t p) {
     SglVkEncoder *enc = pass->enc;
     enc->dev->vk.CmdEndRendering(enc->cmd);
     write_timestamp(enc->dev, enc->cmd, pass->query_pool, pass->query_end, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
-    for (uint32_t i = 0; i < g_pass_att_count; ++i) {
-        if (g_pass_attachments[i] && g_pass_attachments[i]->owned_image)
-            sgl_vk_transition_image(enc->dev, enc->cmd, g_pass_attachments[i], resting_layout(g_pass_attachments[i]));
+    for (uint32_t i = 0; i < pass->attachment_count; ++i) {
+        SglVkView *v = pass->attachments[i];
+        transition_view(enc, v, pass->attachment_layouts[i], v->texture->layout);
     }
-    g_pass_att_count = 0;
     sgl_vk_memory_barrier(enc->dev, enc->cmd);
     pass->active = false;
 }
@@ -522,13 +519,6 @@ void sgl_end_compute(uint64_t p) {
     if (!pass || !pass->active || !pass->is_compute) return;
     SglVkEncoder *enc = pass->enc;
     write_timestamp(enc->dev, enc->cmd, pass->query_pool, pass->query_end, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
-    // Transition any storage textures touched in compute back to resting layout if sampled.
-    for (uint32_t s = 0; s < VK_MAX_GROUPS; ++s) {
-        SglVkGroup *g = pass->groups[s];
-        if (!g) continue;
-        for (size_t i = 0; i < g->tex_count; ++i)
-            sgl_vk_transition_image(enc->dev, enc->cmd, g->textures[i], resting_layout(g->textures[i]));
-    }
     sgl_vk_memory_barrier(enc->dev, enc->cmd);
     pass->active = false;
 }

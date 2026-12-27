@@ -66,8 +66,6 @@ static void destroy_ray_group(void *p) {
     if (g->pool) d->vk.DestroyDescriptorPool(d->device, g->pool, NULL);
     for (size_t i = 0; i < g->ref_count; ++i) sgl_vk_release_obj(g->refs[i]);
     free(g->refs);
-    free(g->textures);
-    free(g->tex_layouts);
     if (g->layout) sgl_vk_release_obj(g->layout);
 }
 
@@ -113,9 +111,7 @@ uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const uint64_t *vi
     VkDescriptorImageInfo *vinfos = calloc(views_len, sizeof(*vinfos));
     VkDescriptorImageInfo sinfos[VK_MAP_SAMPLERS];
     g->refs = calloc(views_len + samplers_len, sizeof(*g->refs));
-    g->textures = calloc(views_len, sizeof(*g->textures));
-    g->tex_layouts = calloc(views_len, sizeof(*g->tex_layouts));
-    if (!vinfos || !g->refs || !g->textures || !g->tex_layouts) {
+    if (!vinfos || !g->refs) {
         free(vinfos);
         sgl_vk_release_obj(g);
         return 0;
@@ -124,12 +120,9 @@ uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const uint64_t *vi
     for (size_t i = 0; i < views_len; ++i) {
         SglVkView *v = VK_OBJ(SglVkView, views[i]);
         if (!v) { free(vinfos); sgl_vk_release_obj(g); return 0; }
-        vinfos[i] = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        vinfos[i] = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = v->texture->layout};
         sgl_vk_retain_obj(v);
         g->refs[g->ref_count++] = &v->hdr;
-        g->textures[g->tex_count] = v->texture;
-        g->tex_layouts[g->tex_count] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        g->tex_count++;
     }
     for (size_t i = 0; i < samplers_len; ++i) {
         SglVkSampler *s = VK_OBJ(SglVkSampler, samplers[i]);

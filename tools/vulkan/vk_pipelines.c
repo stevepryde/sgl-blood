@@ -86,6 +86,7 @@ static bool extract_embedded_spv(const uint8_t *src, size_t len, const char *ent
 }
 
 static VkShaderModule compile_stage(SglVkDevice *d, SglVkShader *shader, uint32_t stage,
+                                    const uint64_t *layouts, size_t layout_count,
                                     const uint8_t *entry, size_t entry_len,
                                     const uint8_t *ov, size_t ov_len,
                                     char *out_entry, size_t out_entry_cap) {
@@ -126,7 +127,22 @@ static VkShaderModule compile_stage(SglVkDevice *d, SglVkShader *shader, uint32_
         sgl_spv_free(&res);
     } else {
         SglSpvResult res = {0};
-        if (!sgl_wgsl_to_spv(shader->source, shader->length, stage, entry, entry_len, ov, ov_len, &res)) {
+        // Ray maps declare unsized WGSL binding arrays, but the descriptor
+        // layout provides the actual bounds for this pipeline.
+        uint32_t arrays[VK_MAX_GROUPS * VK_MAX_ENTRIES][3];
+        size_t array_count = 0;
+        for (uint32_t set = 0; set < layout_count; ++set) {
+            SglVkLayout *layout = VK_OBJ(SglVkLayout, layouts[set]);
+            for (uint32_t i = 0; i < layout->count; ++i) {
+                const SglVkEntry *e = &layout->entries[i];
+                arrays[array_count][0] = set;
+                arrays[array_count][1] = e->binding;
+                arrays[array_count][2] = e->array_count;
+                ++array_count;
+            }
+        }
+        if (!sgl_wgsl_to_spv_with_layout(shader->source, shader->length, stage, entry, entry_len, ov, ov_len,
+                                         arrays, array_count, &res)) {
             fprintf(stderr, "sgl.vulkan wgsl error: %s\n", res.error ? res.error : "unknown");
             sgl_spv_free(&res);
             sgl_vk_fail(d, "WGSL -> SPIR-V failed");
@@ -318,11 +334,11 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         return 0;
 
     char vs_name[260], fs_name[260];
-    VkShaderModule vs_mod = compile_stage(d, sh, 1, vs, vs_len, ov, ov_len, vs_name, sizeof(vs_name));
+    VkShaderModule vs_mod = compile_stage(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_name, sizeof(vs_name));
     if (!vs_mod) return 0;
     VkShaderModule fs_mod = VK_NULL_HANDLE;
     if (fs_len) {
-        fs_mod = compile_stage(d, sh, 2, fs, fs_len, ov, ov_len, fs_name, sizeof(fs_name));
+        fs_mod = compile_stage(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_name, sizeof(fs_name));
         if (!fs_mod) {
             d->vk.DestroyShaderModule(d->device, vs_mod, NULL);
             return 0;
@@ -508,6 +524,7 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
     sgl_vk_obj_init(&rp->hdr, 8, d, destroy_render_pipeline);
     rp->layout = pl;
     rp->pipeline = pipe;
+    rp->group_count = (uint32_t)layouts_len;
     rp->color_count = color_count;
     rp->has_depth = depth_fmt != VK_FORMAT_UNDEFINED;
     rp->has_stencil = stencil_fmt != VK_FORMAT_UNDEFINED;
@@ -575,7 +592,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     if (!d || !sh || !valid_layouts(layouts, layouts_len) || !entry || !entry_len) return 0;
 
     char cs_name[260];
-    VkShaderModule mod = compile_stage(d, sh, 4, entry, entry_len, ov, ov_len, cs_name, sizeof(cs_name));
+    VkShaderModule mod = compile_stage(d, sh, 4, layouts, layouts_len, entry, entry_len, ov, ov_len, cs_name, sizeof(cs_name));
     if (!mod) return 0;
     VkPipelineLayout pl = create_pipeline_layout(d, layouts, layouts_len);
     if (!pl) {
@@ -610,6 +627,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     sgl_vk_obj_init(&cp->hdr, 9, d, destroy_compute_pipeline);
     cp->layout = pl;
     cp->pipeline = pipe;
+    cp->group_count = (uint32_t)layouts_len;
     return VK_HANDLE(cp);
 }
 

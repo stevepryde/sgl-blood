@@ -20,10 +20,15 @@ static bool has_ext(const VkExtensionProperties *exts, uint32_t count, const cha
     return false;
 }
 
-static bool has_layer(const VkLayerProperties *layers, uint32_t count, const char *name) {
-    for (uint32_t i = 0; i < count; ++i)
-        if (!strcmp(layers[i].layerName, name)) return true;
-    return false;
+static VKAPI_ATTR VkBool32 VKAPI_CALL validation_message(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
+    (void)type;
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+        sgl_vk_fail(user, data->pMessage);
+    else
+        fprintf(stderr, "sgl.vulkan warning: %s\n", data->pMessage);
+    return VK_FALSE;
 }
 
 static bool load_vulkan_loader(SglVkDevice *dev) {
@@ -44,7 +49,6 @@ static bool load_vulkan_loader(SglVkDevice *dev) {
 #define GLOAD(name) dev->vk.name = (PFN_vk##name)dev->vk.GetInstanceProcAddr(NULL, "vk" #name)
     GLOAD(EnumerateInstanceVersion);
     GLOAD(EnumerateInstanceExtensionProperties);
-    GLOAD(EnumerateInstanceLayerProperties);
     GLOAD(CreateInstance);
 #undef GLOAD
     return dev->vk.CreateInstance != NULL;
@@ -54,6 +58,8 @@ static void load_instance_procs(SglVkDevice *dev) {
 #define ILOAD(name) dev->vk.name = (PFN_vk##name)dev->vk.GetInstanceProcAddr(dev->instance, "vk" #name)
     ILOAD(GetDeviceProcAddr);
     ILOAD(DestroyInstance);
+    ILOAD(CreateDebugUtilsMessengerEXT);
+    ILOAD(DestroyDebugUtilsMessengerEXT);
     ILOAD(EnumeratePhysicalDevices);
     ILOAD(GetPhysicalDeviceProperties);
     ILOAD(GetPhysicalDeviceProperties2);
@@ -304,20 +310,20 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
     }
     free(inst_exts);
 
-    const char *layers[2];
-    uint32_t layer_count = 0;
     const char *val = getenv("SGL_VK_VALIDATION");
-    if (val && strcmp(val, "1") == 0) {
-        uint32_t lc = 0;
-        dev->vk.EnumerateInstanceLayerProperties(&lc, NULL);
-        VkLayerProperties *lp = lc ? calloc(lc, sizeof(*lp)) : NULL;
-        if (lp) {
-            dev->vk.EnumerateInstanceLayerProperties(&lc, lp);
-            if (has_layer(lp, lc, "VK_LAYER_KHRONOS_validation"))
-                layers[layer_count++] = "VK_LAYER_KHRONOS_validation";
-            free(lp);
-        }
-    }
+    bool validate = val && !strcmp(val, "1");
+    const char *layer = "VK_LAYER_KHRONOS_validation";
+    if (validate) req_inst_exts[req_inst_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    VkDebugUtilsMessengerCreateInfoEXT debug = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+        .pfnUserCallback = validation_message,
+        .pUserData = dev,
+    };
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -326,14 +332,24 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
     };
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pNext = validate ? &debug : NULL,
         .pApplicationInfo = &app,
-        .enabledLayerCount = layer_count,
-        .ppEnabledLayerNames = layers,
+        .enabledLayerCount = validate ? 1 : 0,
+        .ppEnabledLayerNames = validate ? &layer : NULL,
         .enabledExtensionCount = req_inst_count,
         .ppEnabledExtensionNames = req_inst_exts,
     };
-    if (dev->vk.CreateInstance(&ici, NULL, &dev->instance) != VK_SUCCESS) goto fail;
+    VkResult result = dev->vk.CreateInstance(&ici, NULL, &dev->instance);
+    if (result != VK_SUCCESS) {
+        if (validate) fprintf(stderr, "sgl.vulkan: vkCreateInstance with %s failed (%d)\n", layer, result);
+        goto fail;
+    }
     load_instance_procs(dev);
+    if (validate && (!dev->vk.CreateDebugUtilsMessengerEXT || !dev->vk.DestroyDebugUtilsMessengerEXT ||
+        dev->vk.CreateDebugUtilsMessengerEXT(dev->instance, &debug, NULL, &dev->debug_messenger) != VK_SUCCESS)) {
+        sgl_vk_fail(dev, "could not install Vulkan validation callback");
+        goto fail;
+    }
 
     if (surface_kind == 1 && dev->vk.CreateXlibSurfaceKHR) {
         SglVkXlibSurfaceCreateInfoKHR sci = {
@@ -549,6 +565,7 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &en_f11,
         .features = {
+            .robustBufferAccess = f2.features.robustBufferAccess,
             .independentBlend = f2.features.independentBlend,
             .multiDrawIndirect = f2.features.multiDrawIndirect,
             .depthClamp = f2.features.depthClamp,
@@ -592,12 +609,6 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
     };
     if (dev->vk.CreateCommandPool(dev->device, &cpci, NULL, &q->cmd_pool) != VK_SUCCESS) goto fail;
 
-    if (host->surface) {
-        VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        if (dev->vk.CreateSemaphore(dev->device, &sci, NULL, &host->img_avail) != VK_SUCCESS ||
-            dev->vk.CreateSemaphore(dev->device, &sci, NULL, &host->render_done) != VK_SUCCESS) goto fail;
-    }
-
     open_pipeline_cache(dev);
     return host;
 
@@ -616,9 +627,13 @@ static void destroy_swapchain(SglVkHost *host) {
     if (!host || !host->dev) return;
     SglVkDevice *dev = host->dev;
     if (host->swap_images) {
+        sgl_vk_queue_reclaim(host->queue);
         for (uint32_t i = 0; i < host->swap_count; ++i) {
-            if (host->swap_images[i].view) sgl_vk_release_obj(host->swap_images[i].view);
-            if (host->swap_images[i].tex) sgl_vk_release_obj(host->swap_images[i].tex);
+            SglVkSwapImage *img = &host->swap_images[i];
+            sgl_vk_release_obj(img->view);
+            sgl_vk_release_obj(img->tex);
+            if (img->img_avail) dev->vk.DestroySemaphore(dev->device, img->img_avail, NULL);
+            if (img->render_done) dev->vk.DestroySemaphore(dev->device, img->render_done, NULL);
         }
         free(host->swap_images);
         host->swap_images = NULL;
@@ -628,23 +643,34 @@ static void destroy_swapchain(SglVkHost *host) {
         dev->vk.DestroySwapchainKHR(dev->device, host->swapchain, NULL);
         host->swapchain = VK_NULL_HANDLE;
     }
-    host->surface_configured = false;
+    host->acquire_slot = 0;
+    host->image_acquired = false;
+    host->present_result = VK_SUCCESS;
 }
 
 void sgl_vk_queue_reclaim(SglVkQueue *q) {
     SglVkDevice *dev = q->dev;
+    bool lost = false;
     while (q->retired_head) {
         SglVkRetired *r = q->retired_head;
-        if (dev->vk.GetFenceStatus(dev->device, r->fence) != VK_SUCCESS) break;
+        if (!lost) {
+            VkResult status = dev->vk.GetFenceStatus(dev->device, r->fence);
+            if (status == VK_NOT_READY) break;
+            if (status != VK_SUCCESS) {
+                sgl_vk_fail(dev, "vkGetFenceStatus failed");
+                // Device loss ends all in-flight uses. Other failures do not
+                // establish completion, so leave the submission on the queue.
+                if (status != VK_ERROR_DEVICE_LOST) break;
+                lost = true;
+            }
+        }
         q->retired_head = r->next;
         if (!q->retired_head) q->retired_tail = NULL;
-        if (q->last_fence == r->fence) q->last_fence = VK_NULL_HANDLE;
+        q->completed++;
         if (r->tracked) atomic_fetch_sub(&q->in_flight, 1);
         for (size_t i = 0; i < r->ref_count; ++i) sgl_vk_release_obj(r->refs[i]);
         free(r->refs);
         if (r->cmd) dev->vk.FreeCommandBuffers(dev->device, q->cmd_pool, 1, &r->cmd);
-        // Keep fence if a timing slot still references it? Wait: timing slots wait/check status before reclaim;
-        // we clear matching fences on pages below.
         for (SglVkUploadPage *p = q->pages; p; p = p->next)
             if (p->owner_fence == r->fence) p->owner_fence = VK_NULL_HANDLE;
         dev->vk.DestroyFence(dev->device, r->fence, NULL);
@@ -666,8 +692,6 @@ void sgl_host_gpu_close(uint64_t h) {
             if (host->ring[i].pool) dev->vk.DestroyQueryPool(dev->device, host->ring[i].pool, NULL);
         }
         destroy_swapchain(host);
-        if (host->img_avail) dev->vk.DestroySemaphore(dev->device, host->img_avail, NULL);
-        if (host->render_done) dev->vk.DestroySemaphore(dev->device, host->render_done, NULL);
         if (dev->accel_scratch) dev->vk.DestroyBuffer(dev->device, dev->accel_scratch, NULL);
         if (dev->accel_scratch_mem) dev->vk.FreeMemory(dev->device, dev->accel_scratch_mem, NULL);
         for (SglVkUploadPage *p = q->pages; p;) {
@@ -689,12 +713,15 @@ void sgl_host_gpu_close(uint64_t h) {
     if (dev && dev->instance) {
         if (host->surface && dev->vk.DestroySurfaceKHR)
             dev->vk.DestroySurfaceKHR(dev->instance, host->surface, NULL);
+        if (dev->debug_messenger)
+            dev->vk.DestroyDebugUtilsMessengerEXT(dev->instance, dev->debug_messenger, NULL);
         dev->vk.DestroyInstance(dev->instance, NULL);
     }
     if (dev) {
         sgl_mutex_destroy(&dev->lock);
         free(dev);
     }
+    free(host->timing_results);
     free(q);
     free(host);
 }
@@ -726,9 +753,17 @@ uint64_t sgl_host_now_ns(void) {
 static VkFence submit_cmd(SglVkQueue *q, VkCommandBuffer cmd, SglVkObj **refs, size_t ref_count,
                           VkSemaphore wait_sem, VkSemaphore sig_sem, bool tracked) {
     SglVkDevice *dev = q->dev;
+    sgl_vk_queue_reclaim(q);
+    if (atomic_load(&dev->failed)) return VK_NULL_HANDLE;
+    SglVkRetired *ret = calloc(1, sizeof(*ret));
+    if (!ret) {
+        sgl_vk_fail(dev, "submission allocation failed");
+        return VK_NULL_HANDLE;
+    }
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
     if (dev->vk.CreateFence(dev->device, &fci, NULL, &fence) != VK_SUCCESS) {
+        free(ret);
         sgl_vk_fail(dev, "fence creation failed");
         return VK_NULL_HANDLE;
     }
@@ -743,25 +778,22 @@ static VkFence submit_cmd(SglVkQueue *q, VkCommandBuffer cmd, SglVkObj **refs, s
         .signalSemaphoreCount = sig_sem ? 1u : 0u,
         .pSignalSemaphores = sig_sem ? &sig_sem : NULL,
     };
-    if (tracked) atomic_fetch_add(&q->in_flight, 1);
     if (dev->vk.QueueSubmit(q->queue, 1, &si, fence) != VK_SUCCESS) {
-        if (tracked) atomic_fetch_sub(&q->in_flight, 1);
+        free(ret);
         dev->vk.DestroyFence(dev->device, fence, NULL);
         sgl_vk_fail(dev, "vkQueueSubmit failed");
         return VK_NULL_HANDLE;
     }
-    SglVkRetired *ret = calloc(1, sizeof(*ret));
-    if (ret) {
-        ret->fence = fence;
-        ret->cmd = cmd;
-        ret->refs = refs;
-        ret->ref_count = ref_count;
-        ret->tracked = tracked;
-        if (q->retired_tail) q->retired_tail->next = ret;
-        else q->retired_head = ret;
-        q->retired_tail = ret;
-    }
-    q->last_fence = fence;
+    if (tracked) atomic_fetch_add(&q->in_flight, 1);
+    ret->fence = fence;
+    ret->cmd = cmd;
+    ret->refs = refs;
+    ret->ref_count = ref_count;
+    ret->tracked = tracked;
+    if (q->retired_tail) q->retired_tail->next = ret;
+    else q->retired_head = ret;
+    q->retired_tail = ret;
+    q->submitted++;
     return fence;
 }
 
@@ -769,9 +801,6 @@ void sgl_vk_queue_flush_uploads(SglVkQueue *q) {
     if (!q || !q->upload_cmd) return;
     SglVkDevice *dev = q->dev;
     sgl_vk_memory_barrier(dev, q->upload_cmd);
-    if (dev->vk.EndCommandBuffer(q->upload_cmd) != VK_SUCCESS) {
-        sgl_vk_fail(dev, "upload EndCommandBuffer failed");
-    }
     VkCommandBuffer cmd = q->upload_cmd;
     SglVkObj **refs = q->upload_refs;
     size_t ref_count = q->upload_ref_count;
@@ -779,11 +808,18 @@ void sgl_vk_queue_flush_uploads(SglVkQueue *q) {
     q->upload_refs = NULL;
     q->upload_ref_count = 0;
     q->upload_ref_cap = 0;
-    VkFence f = submit_cmd(q, cmd, refs, ref_count, VK_NULL_HANDLE, VK_NULL_HANDLE, false);
-    if (f) {
-        for (SglVkUploadPage *p = q->pages; p; p = p->next)
-            if (p->owner_fence == (VkFence)(uintptr_t)1) p->owner_fence = f;
+    VkFence f = VK_NULL_HANDLE;
+    if (dev->vk.EndCommandBuffer(cmd) != VK_SUCCESS)
+        sgl_vk_fail(dev, "upload EndCommandBuffer failed");
+    else
+        f = submit_cmd(q, cmd, refs, ref_count, VK_NULL_HANDLE, VK_NULL_HANDLE, false);
+    if (!f) {
+        dev->vk.FreeCommandBuffers(dev->device, q->cmd_pool, 1, &cmd);
+        for (size_t i = 0; i < ref_count; ++i) sgl_vk_release_obj(refs[i]);
+        free(refs);
     }
+    for (SglVkUploadPage *p = q->pages; p; p = p->next)
+        if (p->owner_fence == (VkFence)(uintptr_t)1) p->owner_fence = f;
     q->current_page = NULL;
 }
 
@@ -793,20 +829,10 @@ void sgl_host_gpu_poll(uint64_t h, int32_t wait) {
     SglVkQueue *q = host->queue;
     if (wait) {
         sgl_vk_queue_flush_uploads(q);
-        host->dev->vk.QueueWaitIdle(q->queue);
+        if (host->dev->vk.QueueWaitIdle(q->queue) != VK_SUCCESS)
+            sgl_vk_fail(host->dev, "vkQueueWaitIdle failed");
     }
-    // Never destroy fences still referenced by pending timing slots.
-    if (host->timing_busy == 0) {
-        sgl_vk_queue_reclaim(q);
-    } else if (wait) {
-        // Reclaim only retired entries once their timing slot is drained, or decrement tracked in_flight cleanly.
-        for (SglVkRetired *r = q->retired_head; r; r = r->next) {
-            if (r->tracked && host->dev->vk.GetFenceStatus(host->dev->device, r->fence) == VK_SUCCESS) {
-                r->tracked = false;
-                atomic_fetch_sub(&q->in_flight, 1);
-            }
-        }
-    }
+    sgl_vk_queue_reclaim(q);
 }
 
 uint64_t sgl_host_encoder_new(uint64_t h) {
@@ -862,16 +888,12 @@ static int32_t submit_encoder(uint64_t h, uint64_t e, VkSemaphore wait_sem, VkSe
         sgl_host_encoder_drop(e);
         return 0;
     }
-    VkFence f = submit_cmd(host->queue, enc->cmd, enc->refs, enc->ref_count, wait_sem, sig_sem, tracked);
-    if (!f) {
-        enc->dev->vk.FreeCommandBuffers(enc->dev->device, host->queue->cmd_pool, 1, &enc->cmd);
-        for (size_t i = 0; i < enc->ref_count; ++i) sgl_vk_release_obj(enc->refs[i]);
-        free(enc->refs);
-        free(enc);
+    if (sgl_host_gpu_error(h) ||
+        !submit_cmd(host->queue, enc->cmd, enc->refs, enc->ref_count, wait_sem, sig_sem, tracked)) {
+        sgl_host_encoder_drop(e);
         return 0;
     }
     free(enc);
-    if (host->timing_busy == 0) sgl_vk_queue_reclaim(host->queue);
     return 1;
 }
 
@@ -895,12 +917,7 @@ uint32_t sgl_host_queue_track(uint64_t h) {
 uint32_t sgl_host_queue_in_flight(uint64_t h) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
     if (!host) return 0;
-    for (SglVkRetired *r = host->queue->retired_head; r; r = r->next) {
-        if (r->tracked && host->dev->vk.GetFenceStatus(host->dev->device, r->fence) == VK_SUCCESS) {
-            r->tracked = false;
-            atomic_fetch_sub(&host->queue->in_flight, 1);
-        }
-    }
+    sgl_vk_queue_reclaim(host->queue);
     return atomic_load(&host->queue->in_flight);
 }
 
@@ -934,6 +951,12 @@ int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
     if (!host || !cap || !host->dev->has_timestamps) return 0;
     SglVkDevice *dev = host->dev;
+    if (host->timing_capacity) sgl_host_gpu_poll(h, 1);
+    host->timing_first = host->timing_busy = 0;
+    host->timing_capacity = 0;
+    free(host->timing_results);
+    host->timing_results = calloc(cap, sizeof(*host->timing_results));
+    if (!host->timing_results) return 0;
     for (int i = 0; i < SGL_HOST_TIMING_SLOTS; ++i) {
         if (host->ring[i].pool) dev->vk.DestroyQueryPool(dev->device, host->ring[i].pool, NULL);
         host->ring[i] = (SglVkTimingSlot){0};
@@ -947,27 +970,33 @@ int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
             return 0;
         }
     }
-    host->timing_first = host->timing_busy = 0;
     host->timing_capacity = cap;
     return 1;
 }
 
-int32_t sgl_host_timing_poll(uint64_t h) { return !sgl_host_gpu_error(h); }
+int32_t sgl_host_timing_poll(uint64_t h) {
+    sgl_host_gpu_poll(h, 0);
+    return !sgl_host_gpu_error(h);
+}
 
 uint64_t sgl_host_timing_acquire(uint64_t h, uint32_t *out_slot) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
     if (!host || !host->timing_capacity || host->timing_busy == SGL_HOST_TIMING_SLOTS) return 0;
     uint32_t idx = (host->timing_first + host->timing_busy) % SGL_HOST_TIMING_SLOTS;
+    // Optional passes may reserve timestamp pairs without recording a pass.
+    // Reset every slot before the user's command buffer, including those gaps.
+    if (!sgl_vk_begin_upload(host->queue)) return 0;
+    host->dev->vk.CmdResetQueryPool(host->queue->upload_cmd, host->ring[idx].pool, 0, host->timing_capacity);
     if (out_slot) *out_slot = idx;
     return (uint64_t)(uintptr_t)host->ring[idx].pool;
 }
 
 void sgl_host_timing_mark_submitted(uint64_t h, uint32_t slot, uint32_t count) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
-    uint32_t next = 0;
-    if (!sgl_host_timing_acquire(h, &next) || slot != next || !count ||
-        count > host->timing_capacity || !host->queue->last_fence) return;
-    host->ring[slot].submitted_fence = host->queue->last_fence;
+    if (!host || host->timing_busy == SGL_HOST_TIMING_SLOTS ||
+        slot != (host->timing_first + host->timing_busy) % SGL_HOST_TIMING_SLOTS || !count ||
+        count > host->timing_capacity || !host->queue->submitted) return;
+    host->ring[slot].submission = host->queue->submitted;
     host->ring[slot].count = count;
     host->timing_busy++;
 }
@@ -976,24 +1005,23 @@ uint32_t sgl_host_timing_read(uint64_t h, uint32_t *out_slot, uint64_t *ticks, s
     SglVkHost *host = VK_OBJ(SglVkHost, h);
     if (!host || !host->timing_busy) return 0;
     SglVkTimingSlot *slot = &host->ring[host->timing_first];
-    if (!slot->submitted_fence ||
-        host->dev->vk.GetFenceStatus(host->dev->device, slot->submitted_fence) != VK_SUCCESS)
-        return 0;
+    sgl_vk_queue_reclaim(host->queue);
+    if (slot->submission > host->queue->completed) return 0;
     uint32_t idx = host->timing_first;
     uint32_t n = slot->count;
     host->timing_busy--;
     host->timing_first = (idx + 1) % SGL_HOST_TIMING_SLOTS;
-    slot->submitted_fence = VK_NULL_HANDLE;
     if (out_slot) *out_slot = idx;
-    if (!ticks || max_ticks < n) {
-        if (host->timing_busy == 0) sgl_vk_queue_reclaim(host->queue);
-        return 0;
-    }
+    if (!ticks || max_ticks < n) return 0;
     VkResult vr = host->dev->vk.GetQueryPoolResults(
-        host->dev->device, slot->pool, 0, n, n * sizeof(uint64_t), ticks, sizeof(uint64_t),
-        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    if (host->timing_busy == 0) sgl_vk_queue_reclaim(host->queue);
-    return vr == VK_SUCCESS ? n : 0;
+        host->dev->device, slot->pool, 0, n, n * sizeof(*host->timing_results),
+        host->timing_results, sizeof(*host->timing_results),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (vr != VK_SUCCESS && vr != VK_NOT_READY) return 0;
+    // The fence has signalled. An unavailable timestamp belongs to a skipped pass.
+    for (uint32_t i = 0; i < n; ++i)
+        ticks[i] = host->timing_results[i][1] ? host->timing_results[i][0] : 0;
+    return n;
 }
 
 uint32_t sgl_host_timing_busy(uint64_t h) { return h ? VK_OBJ(SglVkHost, h)->timing_busy : 0; }
@@ -1008,7 +1036,7 @@ static void destroy_swap_view(void *p) {
 
 int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t height, uint32_t fmt) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
-    if (!host || !host->surface || !w || !height || !host->dev->vk.CreateSwapchainKHR) return 0;
+    if (!host || host->frame_active || !host->surface || !w || !height || !host->dev->vk.CreateSwapchainKHR) return 0;
     SglVkDevice *dev = host->dev;
     dev->vk.DeviceWaitIdle(dev->device);
     destroy_swapchain(host);
@@ -1074,7 +1102,13 @@ int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t height, uint
     host->swap_fmt_code = fmt;
     host->swap_vk_fmt = chosen.format;
 
+    VkSemaphoreCreateInfo sem = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < n; ++i) {
+        SglVkSwapImage *img = &host->swap_images[i];
+        if (dev->vk.CreateSemaphore(dev->device, &sem, NULL, &img->img_avail) != VK_SUCCESS ||
+            dev->vk.CreateSemaphore(dev->device, &sem, NULL, &img->render_done) != VK_SUCCESS) {
+            free(imgs); destroy_swapchain(host); return 0;
+        }
         SglVkTexture *t = calloc(1, sizeof(*t));
         SglVkView *v = calloc(1, sizeof(*v));
         if (!t || !v) { free(t); free(v); free(imgs); destroy_swapchain(host); return 0; }
@@ -1107,11 +1141,10 @@ int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t height, uint
         v->format = fmt;
         v->vk_format = chosen.format;
         v->vk_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        host->swap_images[i].tex = t;
-        host->swap_images[i].view = v;
+        img->tex = t;
+        img->view = v;
     }
     free(imgs);
-    host->surface_configured = true;
     return 1;
 }
 
@@ -1149,22 +1182,34 @@ int32_t sgl_host_surface_recreate_win32(uint64_t h, void *hinst, void *hwnd) { r
 
 int32_t sgl_host_surface_begin_frame(uint64_t h, uint64_t *out_enc, uint64_t *out_view) {
     SglVkHost *host = VK_OBJ(SglVkHost, h);
-    if (!host || sgl_host_gpu_error(h) || !host->surface_configured || host->frame_active) return -1;
-    uint32_t idx = 0;
-    VkResult vr = host->dev->vk.AcquireNextImageKHR(
-        host->dev->device, host->swapchain, 100000000ULL, host->img_avail, VK_NULL_HANDLE, &idx);
-    if (vr == VK_TIMEOUT || vr == VK_NOT_READY) return 0;
-    if (vr == VK_ERROR_OUT_OF_DATE_KHR) return 2;
-    if (vr == VK_ERROR_SURFACE_LOST_KHR) return 3;
-    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) return -1;
+    if (!host || sgl_host_gpu_error(h) || !host->swapchain || host->frame_active) return -1;
+    if (host->present_result == VK_ERROR_OUT_OF_DATE_KHR) return 2;
+    if (host->present_result == VK_ERROR_SURFACE_LOST_KHR) return 3;
+    if (host->present_result < 0) return -1;
+    // A dropped encoder never consumes the acquisition. Retry on that image.
+    if (!host->image_acquired) {
+        SglVkSwapImage *slot = &host->swap_images[host->acquire_slot];
+        sgl_vk_queue_reclaim(host->queue);
+        if (sgl_host_gpu_error(h)) return -1;
+        if (slot->acquire_submission > host->queue->completed) return 0;
+        VkResult vr = host->dev->vk.AcquireNextImageKHR(
+            host->dev->device, host->swapchain, 100000000ULL, slot->img_avail, VK_NULL_HANDLE, &host->swap_index);
+        if (vr == VK_TIMEOUT || vr == VK_NOT_READY) return 0;
+        if (vr == VK_ERROR_OUT_OF_DATE_KHR) return 2;
+        if (vr == VK_ERROR_SURFACE_LOST_KHR) return 3;
+        if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) return -1;
+        host->image_acquired = true;
+    }
 
     uint64_t enc = sgl_host_encoder_new(h);
     if (!enc) return -1;
-    host->swap_index = idx;
+    SglVkSwapImage *img = &host->swap_images[host->swap_index];
+    sgl_vk_transition_image(host->dev, VK_OBJ(SglVkEncoder, enc)->cmd, img->tex, img->tex->layout,
+                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     host->frame_active = true;
     host->frame_encoder = enc;
     if (out_enc) *out_enc = enc;
-    if (out_view) *out_view = VK_HANDLE(host->swap_images[idx].view);
+    if (out_view) *out_view = VK_HANDLE(img->view);
     return 1;
 }
 
@@ -1174,21 +1219,28 @@ void sgl_host_surface_end_frame(uint64_t h, int32_t present, uint32_t *submitted
     if (host && host->frame_active) {
         if (present) {
             SglVkEncoder *enc = VK_OBJ(SglVkEncoder, host->frame_encoder);
-            sgl_vk_transition_image(host->dev, enc->cmd, host->swap_images[host->swap_index].tex,
+            SglVkSwapImage *img = &host->swap_images[host->swap_index];
+            SglVkSwapImage *slot = &host->swap_images[host->acquire_slot];
+            sgl_vk_transition_image(host->dev, enc->cmd, img->tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-            sent = submit_encoder(h, host->frame_encoder, host->img_avail, host->render_done, false) != 0;
+            // Waiting for this image's acquisition also retires its previous present wait.
+            sent = submit_encoder(h, host->frame_encoder, slot->img_avail, img->render_done, false) != 0;
             if (sent) {
+                slot->acquire_submission = host->queue->submitted;
+                host->acquire_slot = (host->acquire_slot + 1) % host->swap_count;
+                host->image_acquired = false;
+                img->tex->layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
                 VkPresentInfoKHR pi = {
                     .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                     .waitSemaphoreCount = 1,
-                    .pWaitSemaphores = &host->render_done,
+                    .pWaitSemaphores = &img->render_done,
                     .swapchainCount = 1,
                     .pSwapchains = &host->swapchain,
                     .pImageIndices = &host->swap_index,
                 };
                 VkResult vr = host->dev->vk.QueuePresentKHR(host->queue->queue, &pi);
                 shown = (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR);
-                if (vr == VK_ERROR_OUT_OF_DATE_KHR) host->surface_configured = false;
+                host->present_result = vr;
             }
         } else {
             sgl_host_encoder_drop(host->frame_encoder);

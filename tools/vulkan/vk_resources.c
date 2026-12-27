@@ -169,20 +169,23 @@ uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
     return VK_HANDLE(b);
 }
 
-void sgl_vk_queue_ref_upload(SglVkQueue *q, void *obj) {
-    if (!q || !obj) return;
+static bool retain_upload(SglVkQueue *q, void *obj) {
     if (q->upload_ref_count == q->upload_ref_cap) {
         size_t ncap = q->upload_ref_cap ? q->upload_ref_cap * 2 : 32;
         SglVkObj **nr = realloc(q->upload_refs, ncap * sizeof(*nr));
-        if (!nr) return;
+        if (!nr) {
+            sgl_vk_fail(q->dev, "upload resource retention failed");
+            return false;
+        }
         q->upload_refs = nr;
         q->upload_ref_cap = ncap;
     }
     sgl_vk_retain_obj(obj);
     q->upload_refs[q->upload_ref_count++] = (SglVkObj *)obj;
+    return true;
 }
 
-static uint8_t *stage_upload(SglVkQueue *q, uint64_t bytes, VkBuffer *out_buf, uint64_t *out_off) {
+bool sgl_vk_begin_upload(SglVkQueue *q) {
     SglVkDevice *d = q->dev;
     if (!q->upload_cmd) {
         VkCommandBufferAllocateInfo ai = {
@@ -193,7 +196,7 @@ static uint8_t *stage_upload(SglVkQueue *q, uint64_t bytes, VkBuffer *out_buf, u
         };
         if (d->vk.AllocateCommandBuffers(d->device, &ai, &q->upload_cmd) != VK_SUCCESS) {
             sgl_vk_fail(d, "upload command buffer alloc failed");
-            return NULL;
+            return false;
         }
         VkCommandBufferBeginInfo bi = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -202,9 +205,16 @@ static uint8_t *stage_upload(SglVkQueue *q, uint64_t bytes, VkBuffer *out_buf, u
         if (d->vk.BeginCommandBuffer(q->upload_cmd, &bi) != VK_SUCCESS) {
             d->vk.FreeCommandBuffers(d->device, q->cmd_pool, 1, &q->upload_cmd);
             q->upload_cmd = VK_NULL_HANDLE;
-            return NULL;
+            sgl_vk_fail(d, "upload command buffer begin failed");
+            return false;
         }
     }
+    return true;
+}
+
+static uint8_t *stage_upload(SglVkQueue *q, uint64_t bytes, VkBuffer *out_buf, uint64_t *out_off) {
+    SglVkDevice *d = q->dev;
+    if (!sgl_vk_begin_upload(q)) return NULL;
     SglVkUploadPage *p = q->current_page;
     if (!p || bytes > p->capacity - p->used) {
         p = NULL;
@@ -271,11 +281,10 @@ void sgl_write_offset(uint64_t queue, uint64_t buffer, uint64_t offset, const ui
     VkBuffer src_buf = VK_NULL_HANDLE;
     uint64_t src_off = 0;
     uint8_t *dst_ptr = stage_upload(q, len, &src_buf, &src_off);
-    if (!dst_ptr) return;
+    if (!dst_ptr || !retain_upload(q, dst)) return;
     memcpy(dst_ptr, data, len);
     VkBufferCopy region = {.srcOffset = src_off, .dstOffset = offset, .size = len};
     q->dev->vk.CmdCopyBuffer(q->upload_cmd, src_buf, dst->buffer, 1, &region);
-    sgl_vk_queue_ref_upload(q, dst);
 }
 
 void sgl_write(uint64_t q, uint64_t b, const uint8_t *data, size_t len) { sgl_write_offset(q, b, 0, data, len); }
@@ -330,7 +339,6 @@ static uint64_t create_texture(uint64_t device, uint32_t w, uint32_t h, uint32_t
     t->full_aspect = sgl_vk_format_aspect(fmt);
     t->is_3d = is_3d;
     t->owned_image = true;
-    t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -365,6 +373,20 @@ static uint64_t create_texture(uint64_t device, uint32_t w, uint32_t h, uint32_t
         free(t);
         return sgl_vk_fail(dev, "image memory allocation failed");
     }
+    // A pass may sample an image before it has ever been written. Establish
+    // its descriptor layout on the queue, independently of droppable encoders.
+    // Storage and sampled views of different mips can be bound together.
+    if (usage & 8u) t->layout = VK_IMAGE_LAYOUT_GENERAL;
+    else if (usage & 4u) t->layout = (t->full_aspect != VK_IMAGE_ASPECT_COLOR_BIT && (usage & 16u))
+        ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    else if (usage & 16u) t->layout = t->full_aspect == VK_IMAGE_ASPECT_COLOR_BIT
+        ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    else t->layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (!sgl_vk_begin_upload(dev->queue) || !retain_upload(dev->queue, t)) {
+        sgl_vk_release_obj(t);
+        return 0;
+    }
+    sgl_vk_transition_image(dev, dev->queue->upload_cmd, t, VK_IMAGE_LAYOUT_UNDEFINED, t->layout);
     return VK_HANDLE(t);
 }
 
@@ -407,7 +429,7 @@ void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t x, uint32_t
     VkBuffer src_buf = VK_NULL_HANDLE;
     uint64_t src_off = 0;
     uint8_t *dst_ptr = stage_upload(q, total_bytes, &src_buf, &src_off);
-    if (!dst_ptr) return;
+    if (!dst_ptr || !retain_upload(q, t)) return;
 
     uint32_t src_rows = rows ? rows : col_blocks;
     for (uint32_t zi = 0; zi < d; ++zi) {
@@ -418,7 +440,7 @@ void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t x, uint32_t
         }
     }
 
-    sgl_vk_transition_image(q->dev, q->upload_cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    sgl_vk_transition_image(q->dev, q->upload_cmd, t, t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy region = {
         .bufferOffset = src_off,
         .bufferRowLength = row_blocks * block,
@@ -434,12 +456,7 @@ void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t x, uint32_t
     };
     q->dev->vk.CmdCopyBufferToImage(q->upload_cmd, src_buf, t->image,
                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    VkImageLayout after = (t->usage & 4u) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        : (t->usage & 8u) ? VK_IMAGE_LAYOUT_GENERAL
-                                          : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    if (after != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-        sgl_vk_transition_image(q->dev, q->upload_cmd, t, after);
-    sgl_vk_queue_ref_upload(q, t);
+    sgl_vk_transition_image(q->dev, q->upload_cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->layout);
 }
 
 void sgl_write_texture(uint64_t q, uint64_t tex, uint32_t x, uint32_t y, uint32_t layer,
@@ -694,8 +711,6 @@ static void destroy_group(void *p) {
     if (g->pool) d->vk.DestroyDescriptorPool(d->device, g->pool, NULL);
     for (size_t i = 0; i < g->ref_count; ++i) sgl_vk_release_obj(g->refs[i]);
     free(g->refs);
-    free(g->textures);
-    free(g->tex_layouts);
     if (g->layout) sgl_vk_release_obj(g->layout);
 }
 
@@ -747,8 +762,7 @@ uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, s
 
     if (count) {
         g->refs = calloc(count, sizeof(*g->refs));
-        g->textures = calloc(count, sizeof(*g->textures));
-        g->tex_layouts = calloc(count, sizeof(*g->tex_layouts));
+        if (!g->refs) { sgl_vk_release_obj(g); return 0; }
     }
 
     VkWriteDescriptorSet writes[VK_MAX_ENTRIES];
@@ -796,18 +810,10 @@ uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, s
         } else if (kind == 3) {
             SglVkView *v = VK_OBJ(SglVkView, handle);
             if (!v) { sgl_vk_release_obj(g); return 0; }
-            VkImageLayout lay = e->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                ? VK_IMAGE_LAYOUT_GENERAL
-                : (v->vk_aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                   ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                   : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            img_infos[i] = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = lay};
+            img_infos[i] = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = v->texture->layout};
             writes[i].pImageInfo = &img_infos[i];
             sgl_vk_retain_obj(v);
             g->refs[g->ref_count++] = &v->hdr;
-            g->textures[g->tex_count] = v->texture;
-            g->tex_layouts[g->tex_count] = lay;
-            g->tex_count++;
         } else if (kind == 4) {
             SglVkTlas *t = VK_OBJ(SglVkTlas, handle);
             if (!t || !t->accel) { sgl_vk_release_obj(g); return 0; }
