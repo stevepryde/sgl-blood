@@ -15,7 +15,11 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
     // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
     switch (which) {
         case 0:
-            return [d->metal supportsFamily:MTLGPUFamilyApple10] ? 32768 : 16384;
+#if defined(__MAC_26_0)
+            if ([d->metal supportsFamily:MTLGPUFamilyApple10])
+                return 32768;
+#endif
+            return 16384;
         case 1:
             return d->metal.maxBufferLength;
         case 2:

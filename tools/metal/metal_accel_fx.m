@@ -242,10 +242,12 @@ static MTLAccelerationStructureUsage usage(uint32_t flags) {
     // Flag 0x8 requests ray-hit vertex return, unsupported by this adapter.
     if (flags & 4)
         value |= MTLAccelerationStructureUsagePreferFastBuild;
+#if defined(__MAC_26_0)
     else if (flags & 2) {
         if (@available(macOS 26.0, *))
             value |= MTLAccelerationStructureUsagePreferFastIntersection;
     }
+#endif
     return value;
 }
 
