@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A 24 mm sensor, 0.25 rad vertical field of view and focus at 4 m.
+// Thin-lens image distance is f*z/(z-f). The circle on the sensor
+// shrinks from the aperture by the fractional image-plane mismatch.
+priv fn post_radius(depth: f32, aperture: f32, height: u32) -> f32 {
+    let f = 0.012f32/std.f32.tan(0.125)
+    let sensor = f*4.0/(4.0-f)
+    let image_plane = f*depth/(depth-f)
+    let radius = 0.5*f/aperture*(1.0-sensor/image_plane).abs()
+    radius*height.to_f32()/0.024
+}
+
+priv fn post_lens(depth: f32, aperture: f32) -> sgl.r3d.FrameInput {
+    let input = camera(math.Vec3.Z.scale(depth-4.0))
+    input.camera.projection = sgl.r3d.perspective(0.25,1.0,NEAR)
+    input.depth_of_field = sgl.r3d.DepthOfFieldParameters {focus_distance:4.0,f_number:aperture,sensor_height:0.024}
+    move input
+}
+
+priv fn post_half(mut scene: sgl.r3d.Scene, value: f32, depth: f32, left: bool)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,emitter([value;3]))?
+    let center = math.Vec3.new(if left {-4.0} else {4.0},0.0,-depth)
+    let _ = quad(mut scene,mat,center,math.Vec3.X.scale(4.0),math.Vec3.Y.scale(4.0))?
+}
+
+// The derivative of a blurred unit step is the line spread. Its
+// variance is R²/4 for a uniform disc, plus the pixel box's 1/12 px².
+// Preserve the first moment as well: a translated blur is still wrong.
+priv fn post_spread(p: Rig) -> f32 needs { std.sys.Stdio } {
+    let half = p.sample_size[0].to_u64()/2
+    let sum = 0.0f64
+    let first = 0.0f64
+    let second = 0.0f64
+    for y in half/2..half+half/2 {
+        for x in half-40..half+40 {
+            let v = p.pixel(x,y)
+            if !(v >= 0.0 && v <= 1.001 && v == p.pixel(x,y,1) && v == p.pixel(x,y,2)) {
+                std.sys.Stdio.eprintln("Expected a neutral edge at ${x},${y}, got red ${v}")
+                return std.f32.NAN
+            }
+            let delta = (v-p.pixel(x+1,y)).to_f64()
+            let distance = x.to_f64()+1.0-half.to_f64()
+            sum += delta
+            first += delta*distance
+            second += delta*distance*distance
+        }
+    }
+    let mean = first/sum
+    if !within("blurred step contrast",(sum/half.to_f64()).to_f32(),0.997,1.003) ||
+        !within("blur centroid (px)",mean.to_f32(),-0.5,0.5) { return std.f32.NAN }
+    2.0*std.f64.sqrt(second/sum-mean*mean-1.0/12.0).to_f32()
+}
+
+priv fn post_edge(mut r: Rig, mut scene: sgl.r3d.Scene, depth: f32, aperture: f32,
+    level: sgl.r3d.DepthOfField = .Medium, cut: bool = false) -> f32
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.depth_of_field = level
+    r.views[0].input = post_lens(depth,aperture)
+    r.views[0].input.camera_cut = cut
+    r.draw(mut scene,.DepthOfField)?
+    let measured = post_spread(r)
+    let expected = post_radius(depth,aperture,r.target.size[1])
+    // Jimenez's n rings have 8k taps at radius k/n plus one centre,
+    // yielding line variance (n+1)^2/(1+4n(n+1)) times R². Add
+    // 1/144 for the 8 prefilter taps at R/8, and up to 1.5 px²
+    // from three bilinear tents. Allow 2% for approximate tap placement.
+    let variance = if level == .Low {0.366944f32} else if level == .High {0.315586f32} else {0.333475f32}
+    let high = if expected < 6.0 {0.366944f32} else {variance}
+    let lo = 0.98*2.0*std.f32.sqrt(variance)*expected
+    let hi = 1.02*2.0*std.f32.sqrt(high*expected*expected+1.5)
+    if !within("disc radius (px)",measured,lo,hi) {
+        std.sys.Stdio.eprintln("Lens at ${depth} m f/${aperture} on ${r.target.size[1]} rows predicts ${expected} px before sampling")
+        return std.f32.NAN
+    }
+    measured
+}
+
+fn post_focus(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([192;2])?
+    post_half(mut scene,1.0,4.0,true)?
+    post_half(mut scene,0.0,4.0,false)?
+    r.views[0].settings.depth_of_field = .High
+    r.views[0].input = post_lens(4.0,1.0)
+    let focused = CaptureSet.new([.Antialiased,.DepthOfField])
+    focused.draw(mut r,mut scene)?
+    for y in 0..192 {
+        for x in 0..192 {
+            let expected = if x < 96 {1.0f32} else {0.0f32}
+            for c in 0..3 {
+                if focused.planes[0].pixel(x,y,c) != expected || focused.planes[1].pixel(x,y,c) != expected {
+                    std.sys.Stdio.eprintln("In-focus step changed at ${x},${y} channel ${c}, expected ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    let near = post_edge(mut r,mut scene,4.0/3.0,1.0)?
+    let large_reference = r.raw.clone()
+    let middle = post_edge(mut r,mut scene,2.0,1.0)?
+    let normal = r.raw.clone()
+    let rear = post_edge(mut r,mut scene,8.0,1.0)?
+    let far = post_edge(mut r,mut scene,16.0,1.0)?
+    let stopped = post_edge(mut r,mut scene,2.0,2.0)?
+    if !within("nearer blur ratio",near/middle,1.6,2.2) ||
+        !within("farther blur ratio",far/rear,1.2,1.8) ||
+        !within("aperture blur ratio",middle/stopped,1.6,2.2) { return false }
+    // A cut has no effect on the lens. It must apply the new f-number
+    // on this frame, even though the preceding frame was stopped down.
+    let cut = post_edge(mut r,mut scene,2.0,1.0,.Medium,true)?
+    if !cut.is_finite() || r.raw != normal {
+        std.sys.Stdio.eprintln("Camera cut changed the f/1 edge")
+        return false
+    }
+    let low = post_edge(mut r,mut scene,2.0,1.0,.Low)?
+    let high = post_edge(mut r,mut scene,2.0,1.0,.High)?
+    if !(low > middle && middle > high) {
+        std.sys.Stdio.eprintln("Expected decreasing spread with more rings, got ${low}, ${middle}, ${high}")
+        return false
+    }
+    let broad = post_edge(mut r,mut scene,0.95,1.0)?
+    if !within("30 px disc versus three-ring spread",broad/post_radius(0.95,1.0,192),1.132,1.179) { return false }
+    r.resize([96;2])?
+    let small = post_edge(mut r,mut scene,4.0/3.0,1.0)?
+    if !within("blur after halving image height",near/small,1.6,2.2) { return false }
+
+    // Same scene, two sizes and two apertures in a single submission.
+    // Both widths have unpadded rows, so compare to the single-view
+    // controls byte for byte to expose shared uniforms and stale tiles.
+    if !post_edge(mut r,mut scene,4.0/3.0,2.0)?.is_finite() { return false }
+    let small_reference = r.raw.clone()
+    let target = display_target(r.gpu.device,[192;2])?
+    defer release_target(target)
+    let settings = r.views[0].settings
+    let second = sgl.r3d.View.new(r.renderer,r.gpu,target.format,target.size,1.0,settings)?
+    r.views.push(sgl.r3d.ViewFrame.new(move second,post_lens(4.0/3.0,1.0),settings,.External(sgl.r3d.PostOutput.texture(target))))
+    defer {
+        if (try r.views.pop()) is .Ok(frame) { sgl.r3d.ViewFrame.release(move frame) }
+    }
+    let pair = CaptureSet.new([.DepthOfField,.DepthOfField])
+    pair.planes[1].view_index = 1
+    pair.draw(mut r,mut scene)?
+    if pair.planes[0].raw != small_reference || pair.planes[1].raw != large_reference {
+        std.sys.Stdio.eprintln("Simultaneous lenses differ from independent frames")
+        return false
+    }
+    true
+}
+
+// An in-focus foreground stops light from the far gather. Outside its
+// two-pixel resampling fringe the step should have full contrast.
+fn post_sharp_subject(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([192;2])?
+    r.views[0].input = post_lens(4.0,1.0)
+    r.views[0].settings.depth_of_field = .Medium
+    post_half(mut scene,0.0,4.0,true)?
+    let _ = wall(mut scene,emitter([1.0;3]),-16.0)?
+    r.draw(mut scene,.DepthOfField)?
+    for y in 48..144 {
+        for d in 2..40 {
+            for c in 0..3 {
+                if !within("in-focus silhouette",r.pixel(95-d,y,c),0.0,0.02) ||
+                    !within("background beyond silhouette",r.pixel(96+d,y,c),0.97,1.001) { return false }
+            }
+        }
+    }
+    true
+}
+
+// A blurred near card covers the sharp background by a circular segment:
+// ~20% at half a radius, zero beyond a full radius. Give the weighted
+// gather 10 percentage points at half radius and 3 px of resampling.
+fn post_silhouette(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([192;2])?
+    r.views[0].input = post_lens(4.0,1.0)
+    r.views[0].settings.depth_of_field = .Medium
+    r.views[0].settings.fsr_quality = .Quality
+    post_half(mut scene,0.0,2.0,true)?
+    let _ = wall(mut scene,emitter([1.0;3]))?
+    let reach = post_radius(2.0,1.0,192)
+    let beyond = std.f32.ceil(reach+3.0).to_u64()
+    let pair = CaptureSet.new([.DepthOfField,.ToneMapped])
+    for aa in [sgl.r3d.Antialiasing.Off,.Smaa,.Taa,.Fsr3,.MetalFx] {
+        if !post_supported(r,aa) { continue }
+        r.views[0].settings.antialiasing = aa
+        let temporal = aa is .Taa | .Fsr3 | .MetalFx
+        if temporal { for _ in 0..16 { r.draw(mut scene,.Warmup)? } }
+        // Exercise both TAA history slots.
+        for _ in 0..(if aa == .Taa {2u64} else {1u64}) {
+            pair.draw(mut r,mut scene)?
+            if !post_mode(r,aa) { return false }
+            if (aa == .Fsr3 || aa == .MetalFx) && r.views[0].view.render_size()[0] >= 192 {
+                std.sys.Stdio.eprintln("Expected lower-resolution depth with upscaling")
+                return false
+            }
+            for y in [64u64,96,128] {
+                for c in 0..3 {
+                    for d in 0..40 {
+                        let sample = pair.planes[0].pixel(96+d,y,c)
+                        if d.to_f32()+0.5 <= reach/2.0 {
+                            if !within("background under near blur",sample,0.0,0.90) {
+                                std.sys.Stdio.eprintln("${post_method(aa)} offset ${d} row ${y}")
+                                return false
+                            }
+                        } else if d >= beyond {
+                            if !within("background outside near blur",sample,0.97,1.03) {
+                                std.sys.Stdio.eprintln("${post_method(aa)} offset ${d} row ${y}")
+                                return false
+                            }
+                        }
+                    }
+                    let edge = pair.planes[1].pixel(96,y,c)
+                    let bright = pair.planes[1].pixel(96+beyond,y,c)
+                    if !within("displayed silhouette / clear background",edge/bright,0.0,0.95) { return false }
+                }
+            }
+        }
+    }
+    true
+}

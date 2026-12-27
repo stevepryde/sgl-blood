@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A constant PMREM makes environment energy independent of direction and mip.
+priv fn reflection_sky(mut scene: sgl.r3d.Scene, rgba: [u16;4] = [0x3c00;4]) -> sgl.r3d.FrameEnvironment
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let sky = Vec.new<u8>()
+    for _ in 0..384*512 { for v in rgba { sky.push_u16_le(v) } }
+    let id = scene.add_environment(sgl.r3d.EnvironmentMap {
+        panorama:image.Image {w:1,h:1,pixels:[255u8,255,255,255]},
+        filtered:sgl.r3d.PmremAtlas {width:384,height:512,rgba16:move sky}
+    })?
+    .Map(id)
+}
+
+priv fn reflection_primary(channel: u64) -> sgl.r3d.SpecularProbeRadiance {
+    let pixels = Vec.filled(5461*6*4,0u16)
+    for i in 0..5461*6 {
+        pixels[i*4+channel] = 0x3c00
+        pixels[i*4+3] = 0x3c00
+    }
+    sgl.r3d.SpecularProbeRadiance {face_size:64,texels:.Rgba16Float(move pixels)}
+}
+
+priv fn reflection_sample(mut r: Rig, mut scene: sgl.r3d.Scene, label: str,
+    lo: [f32;3], hi: [f32;3], reset: bool = true) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    if reset { r.views[0].view.reset_history() }
+    r.draw(mut scene)?
+    let stats = scene.ray_tracing_stats()
+    let hw = r.views[0].settings.hardware_ray_tracing
+    if r.views[0].settings.screen_space_reflections != .Off && r.views[0].settings.world_space_reflections != .Off &&
+        (stats.left_out != 0 || (stats.hardware > 0) != hw) {
+        std.sys.Stdio.eprintln("${label} hardware requested ${hw}, hardware ${stats.hardware}, portable ${stats.portable}, excluded ${stats.left_out}")
+        return false
+    }
+    // The card spans [50,78] on each axis. This patch is wholly
+    // inside one triangle. Shared-edge hits have their own fixture.
+    for c in 0..3 {
+        if !within("${label} channel ${c}",r.mean(70,60,c),lo[c],hi[c]) { return false }
+    }
+    true
+}
+
+fn reflection_shared_edge(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // The triangles of a square share the diagonal x=y in this view.
+    // A crack in the portable intersection test lets the environment
+    // show through a solid card. Compare both sides and the edge.
+    let _ = wall(mut scene,mirror())?
+    let card = material(mut scene,emitter([0.0,1.0,0.0]))?
+    let _ = quad(mut scene,card,math.Vec3.Z,math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(2.0),false,.Moving)?
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .Moving
+    r.draw(mut scene)?
+    for y in 60..68 {
+        for x in y-1..y+2 {
+            if !within("green emitter at ${x},${y}",r.pixel(x,y,1),0.99,1.01) { return false }
+        }
+    }
+    true
+}
+
+priv fn reflection_moving(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Mirror at -4, moving card at +1. Only a secondary ray can see the
+    // green card. A static red blocker occludes it but cannot contribute
+    // red itself under Moving. Moving the blocker behind restores green.
+    let _ = wall(mut scene, mirror())?
+    let card = material(mut scene, emitter([0.0,1.0,0.0]))?
+    let item = quad(mut scene,card,math.Vec3.Z,math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(2.0),false,.Moving)?
+    let state = sgl.r3d.InstanceState.new(scene.instance(item)?.model)
+    let red = material(mut scene, emitter([1.0,0.0,0.0]))?
+    let stop = quad(mut scene,red,math.Vec3.Z.scale(0.5),math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(2.0))?
+    let blocker_state = sgl.r3d.InstanceState.new(scene.instance(stop)?.model)
+    r.views[0].settings.hardware_ray_tracing = hardware
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .Moving
+    let black = [0.0f32;3]
+    let dark = [0.01f32;3]
+    let green = [0.0f32,0.9,0.0]
+    let green_max = [0.01f32,1.01,0.01]
+    if !reflection_sample(mut r,mut scene,"blocked moving object",black,dark)? { return false }
+    r.views[0].settings.world_space_reflections = .All
+    if !reflection_sample(mut r,mut scene,"closest static hit",[0.9,0.0,0.0],[1.01,0.01,0.01])? { return false }
+    // SSR off also disables world tracing, including the direct path.
+    r.views[0].settings.screen_space_reflections = .Off
+    if !reflection_sample(mut r,mut scene,"screen and world disabled",black,dark,false)? { return false }
+    r.views[0].settings.screen_space_reflections = .Full
+    blocker_state.pose = math.Mat4.from_translation(math.Vec3.Z)
+    scene.set_instance(stop,blocker_state)?
+    r.views[0].settings.world_space_reflections = .Moving
+    if !reflection_sample(mut r,mut scene,"blocker behind moving object",green,green_max)? { return false }
+    scene.remove_instance(stop)?
+    state.pose = math.Mat4.from_translation(math.Vec3.X.scale(8.0))
+    scene.set_instance(item,state)?
+    if !reflection_sample(mut r,mut scene,"outside reflected patch",black,dark)? { return false }
+    r.views[0].settings.world_space_reflections = .Off
+    state.pose = math.Mat4.IDENTITY
+    scene.set_instance(item,state)?
+    if !reflection_sample(mut r,mut scene,"screen alone",black,dark,false)? { return false }
+    r.views[0].settings.world_space_reflections = .Moving
+    if !reflection_sample(mut r,mut scene,"first frame with new pose",green,green_max,false)? { return false }
+
+    // Force a second level in each top-level tree without changing
+    // what's in the mirror. Removing all extras returns to leaf traversal.
+    let extra = Vec.new<sgl.r3d.InstanceId>()
+    for mobility in [sgl.r3d.Mobility.Moving,.Static] {
+        state.model = if mobility == .Static {blocker_state.model} else {state.model}
+        for i in 0..8 {
+            state.pose = math.Mat4.from_translation(math.Vec3.X.scale(20.0+6.0*i.to_f32()))
+            extra.push(scene.add_instance(state,mobility)?)
+        }
+        if !reflection_sample(mut r,mut scene,"interior traversal",green,green_max)? { return false }
+    }
+    for id in extra { scene.remove_instance(id)? }
+    if !reflection_sample(mut r,mut scene,"after removing branches",green,green_max)? { return false }
+
+    // Multiple faces in one model require a lower-level traversal too.
+    scene.remove_instance(item)?
+    let faces = Vec.new<sgl.r3d.ModelMesh>()
+    for i in 0..9 {
+        faces.push(quad_mesh(card,math.Vec3.new(6.0*i.to_f32(),0.0,1.0),math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(2.0)))
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move faces)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Moving)?
+    if !reflection_sample(mut r,mut scene,"multi-face model",green,green_max)? { return false }
+
+    // A diffuse-only lamp cannot light a metal mirror. Two directional
+    // lights aimed away from the mirror exercise both light slots.
+    scene.set_material(card,sgl.r3d.AssetMaterial.default(),diffuse([1.0;3]),[])?
+    if !reflection_sample(mut r,mut scene,"no incident light",black,dark)? { return false }
+    let lamp = sgl.r3d.Light.default()
+    lamp.position = math.Vec3.ZERO
+    lamp.intensity = 20.0
+    lamp.range = 4.0
+    lamp.specular = 0.0
+    lamp.color = [0.0,0.0,1.0]
+    let light = scene.add_light(lamp)?
+    if !reflection_sample(mut r,mut scene,"point-lit moving hit",[0.0,0.0,0.5],[0.01,0.01,6.4])? { return false }
+    scene.remove_light(light)?
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.Z
+    sun.color = [1.0,0.0,0.0]
+    r.views[0].input.directional_lights[1] = .Some(sun)
+    if !reflection_sample(mut r,mut scene,"second sun",[0.9,0.0,0.0],[1.01,0.01,0.01])? { return false }
+    sun.color = [0.0,1.0,0.0]
+    r.views[0].input.directional_lights = [.Some(sun),.None]
+    if !reflection_sample(mut r,mut scene,"first sun",green,green_max)? { return false }
+    r.views[0].input.directional_lights = [.None,.None]
+    if !reflection_sample(mut r,mut scene,"removed suns",black,dark)? { return false }
+
+    // An off-axis red emitter is invisible both directly and in the
+    // mirror. It can reach this diffuse hit only through bounced light.
+    let glow = material(mut scene,emitter([6.0,0.0,0.0]))?
+    let source = quad(mut scene,glow,math.Vec3.new(3.8,0.0,-2.0),math.Vec3.X.scale(1.25),math.Vec3.Y.scale(2.0))?
+    r.views[0].settings.dynamic_gi = .Medium
+    if !reflection_sample(mut r,mut scene,"bounced red light",[0.01,0.0,0.0],[6.0,0.01,0.01])? { return false }
+    r.views[0].settings.dynamic_gi = .Off
+    if !reflection_sample(mut r,mut scene,"bounce disabled",black,dark)? { return false }
+    scene.remove_instance(source)?
+
+    // The mirror is outside both probe volumes. The asymmetric grid
+    // deliberately puts the card in different cells on all three axes.
+    scene.set_material(card,sgl.r3d.AssetMaterial.default(),mirror(),[])?
+    r.views[0].input.environment = reflection_sky(mut scene,[0,0x3c00,0,0x3c00])?
+    if !reflection_sample(mut r,mut scene,"sky at hit",green,green_max)? { return false }
+    let volume = sgl.r3d.SpecularProbeBox {min:math.Vec3.ONE.scale(-3.5),max:math.Vec3.ONE.scale(3.5)}
+    let near = sgl.r3d.BakedSpecularProbe {center:math.Vec3.ZERO,world_to_local:math.Mat4.IDENTITY,
+        influence:volume,blend:math.Vec3.ONE,proxy:.None,radiance:reflection_primary(2)}
+    let _ = scene.set_baked_specular_probes([near.clone()])?
+    r.views[0].settings.world_space_reflections = .Off
+    if !reflection_sample(mut r,mut scene,"probe excludes mirror",green,green_max)? { return false }
+    r.views[0].settings.world_space_reflections = .Moving
+    let blue = [0.0f32,0.0,0.9]
+    let blue_max = [0.01f32,0.01,1.01]
+    if !reflection_sample(mut r,mut scene,"baked probe",blue,blue_max)? { return false }
+    let original_blue = r.mean(70,60,2)
+    let far = sgl.r3d.BakedSpecularProbe {center:math.Vec3.new(-205.0,105.0,-90.0),world_to_local:math.Mat4.IDENTITY,
+        influence:sgl.r3d.SpecularProbeBox {min:math.Vec3.new(-210.0,100.0,-95.0),max:math.Vec3.new(-200.0,110.0,-85.0)},
+        blend:math.Vec3.ZERO,proxy:.None,radiance:reflection_primary(0)}
+    let _ = scene.set_baked_specular_probes([near,far])?
+    if !reflection_sample(mut r,mut scene,"after adding distant probe",blue,blue_max)? { return false }
+    if !within("changed by distant probe",r.mean(70,60,2)-original_blue,0.0,0.0) { return false }
+    let _ = scene.set_baked_specular_probes([])?
+    if !reflection_sample(mut r,mut scene,"baked probe removed",green,green_max)? { return false }
+    let live = scene.add_live_specular_probe(sgl.r3d.LiveSpecularProbe {center:math.Vec3.ZERO,
+        world_to_local:math.Mat4.IDENTITY,influence:volume,blend:math.Vec3.ONE,proxy:.None,face_size:64,hidden_groups:0})?
+    scene.publish_live_probe(live,reflection_primary(2))?
+    if !reflection_sample(mut r,mut scene,"published live probe",blue,blue_max)? { return false }
+    scene.remove_live_specular_probe(live)?
+    reflection_sample(mut r,mut scene,"removed live probe",green,green_max)?
+}
+
+fn reflection_portable(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    reflection_moving(mut r,mut scene,false)?
+}
+
+fn reflection_hardware(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    reflection_moving(mut r,mut scene,true)?
+}
+
+fn reflection_direct(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Only the camera sees a capture-hidden source. Under All, a blended
+    // receiver needs screen hits, while opaque mirrors take direct rays.
+    let floor = material(mut scene,mirror())?
+    let center = math.Vec3.new(0.0,-1.5,-5.0)
+    let u = math.Vec3.X.scale(8.0)
+    let v = math.Vec3.NEG_Z.scale(6.0)
+    let mirror_id = quad(mut scene,floor,center,u,v)?
+    let base = sgl.r3d.InstanceState.new(scene.instance(mirror_id)?.model)
+    let m = mirror()
+    m.alpha = .Blend {receives_screen_space_reflections:true, keeps_specular:true}
+    let water = material(mut scene,m)?
+    let receiver = quad(mut scene,water,center.add(math.Vec3.Y.scale(0.01)),u,v,false,.Moving)?
+    let state = sgl.r3d.InstanceState.new(scene.instance(receiver)?.model)
+    let card = material(mut scene,emitter([4.0,0.0,0.0]))?
+    let panel = quad(mut scene,card,math.Vec3.new(0.0,-0.6,-6.0),math.Vec3.X.scale(1.5),math.Vec3.Y.scale(0.9),false,.Moving)?
+    let light = sgl.r3d.InstanceState.new(scene.instance(panel)?.model)
+    r.views[0].settings.hardware_ray_tracing = true
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .All
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        r.views[0].settings.reflection_method = method
+        // With the last ray-visible surface removed, the opaque mirror
+        // needs screen hits too. Restoring it must immediately resume direct rays.
+        for (capture,blend,trace_floor) in [(true,false,true),(false,false,true),(false,true,true),
+            (false,false,true),(false,false,false),(false,false,true)] {
+            light.capture_visible = capture
+            state.visible = blend
+            state.capture_visible = trace_floor
+            base.capture_visible = trace_floor
+            scene.set_instance(mirror_id,base)?
+            scene.set_instance(panel,light)?
+            scene.set_instance(receiver,state)?
+            if capture { r.views[0].view.reset_history() }
+            if blend { for _ in 0..5 { r.draw(mut scene,.Warmup)? } }
+            r.draw(mut scene)?
+            let hardware = scene.ray_tracing_stats().hardware
+            if (hardware != 0) != trace_floor {
+                std.sys.Stdio.eprintln("Hardware covered ${hardware} instances with floor capture ${trace_floor}")
+                return false
+            }
+            let reflected = r.mean(64,89)
+            if !within("visible emitter",r.mean(64,70),3.9,4.01) { return false }
+            if capture || blend || !trace_floor {
+                if !within("emitter image blended ${blend} hardware ${hardware}",reflected,2.0,4.01) { return false }
+            } else if !within("camera-only emitter in opaque mirror",reflected,0.0,0.2) { return false }
+            if capture {
+                // Pitch 45 degrees down. The top of the card is
+                // now off screen. Its virtual centre at y=-2.4 projects to row 36.
+                r.views[0].input.camera.view = math.Mat4.look_to_rh(math.Vec3.ZERO,
+                    math.Vec3.new(0.0,-1.0,-1.0).normalize_or_zero(),math.Vec3.Y)
+                r.draw(mut scene)?
+                if !within("partly visible source",r.mean(64,36),reflected-0.01,reflected+0.01) { return false }
+                r.views[0].input.camera.view = math.Mat4.IDENTITY
+            }
+        }
+    }
+    true
+}

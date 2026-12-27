@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// At Quality a whole 3x3 footprint can land on the three bright ribs or in
+// the spaces between them. The wall is less than 4 mm behind the ribs.
+fn accuracy_ribs(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let l = AccuracyLens {size:[24,18],aa}
+    l.setup(mut r)?
+    let tops = [6.203125f32,7.875,9.6484375]
+    let width = 45.0f32/64.0
+    let bright = 0.375f32
+    let dark = 1.0f32/4096.0
+    let wall_z = 4.0f32+4.0/1024.0
+    let wall_id = material(mut scene,accuracy_unlit(dark))?
+    let rib_id = material(mut scene,accuracy_unlit(bright))?
+    let _ = l.layer(mut scene,wall_id,[[-4.0,28.0,-4.0,22.0]],wall_z)?
+    let boxes = Vec.new<[f32;4]>()
+    let area = [0.0f32;18]
+    for top in tops {
+        boxes.push([-4.0,28.0,top,top+width])
+        for y in 0..18 { area[y] += aa_overlap(top-y.to_f32(),width) }
+    }
+    let ribs = l.layer(mut scene,rib_id,boxes)?
+    let a = CaptureSet.new([.Composite,.Depth,.Antialiased])
+    if aa == .Taa { a.planes.push(CapturePlane {sample:.Display}) }
+    let period = l.cycle()
+    let off = 8*period
+    let contrast = aa_bounded(bright)-aa_bounded(dark)
+    let errors = Vec.filled(24*18*3,AaIntegral {})
+    let missed = [false;18]
+    let previous = [0.0f32;1296]
+    let display = AaDisplay {}
+    let signal = 0.0f64
+    for t in 0..off+6 {
+        if t == off {
+            let state = sgl.r3d.InstanceState.new(scene.instance(ribs)?.model)
+            state.visible = false
+            scene.set_instance(ribs,state)?
+        }
+        l.capture(mut a,mut r,mut scene,t)?
+        let src = a.planes[0]
+        let j = l.jitter(t)[1]
+        let lit = [false;18]
+        for y in 0..src.size[1].to_u64() {
+            let v = (y.to_f32()+0.5-j)*l.scale()
+            for top in tops {
+                if t < off && v >= top && v < top+width { lit[y] = true }
+            }
+            for x in 0..src.size[0].to_u64() {
+                if !accuracy_rgb(src,t,x,y,if lit[y] {bright} else {dark}) ||
+                    !accuracy_depth(a.planes[1],t,x,y,if lit[y] {4.0} else {wall_z}) { return false }
+            }
+        }
+        if aa == .Taa {
+            if t == 0 { display.reset(a.planes[3],period) }
+            if t >= off-2*period-1 && t < off &&
+                !display.record(a.planes[3],l,t+2*period+1-off) { return false }
+        }
+        for y in 0..18 {
+            let support = lit[y] || (y > 0 && lit[y-1]) || (y < 17 && lit[y+1])
+            for x in 0..24 {
+                for c in 0..3 {
+                    let i = (y*24+x)*3+c
+                    let v = a.planes[2].pixel(x,y,c)
+                    let b = aa_bounded(v)
+                    let value = (b-aa_bounded(dark))/contrast
+                    if !v.is_finite() || v < 0.0 || (aa == .Taa && (v < dark || v > bright)) {
+                        std.sys.Stdio.eprintln("Rib radiance ${v} tick ${t} at ${x},${y},${c}")
+                        return false
+                    }
+                    if t >= off {
+                        if !accuracy_value("rib departure",t,x,y,c,b,aa_bounded(dark),2.0*AA_HALF*aa_bounded(dark)) { return false }
+                        if aa == .Taa && !accuracy_value("vacated wall",t,x,y,c,v,dark) { return false }
+                        continue
+                    }
+                    if aa == .Taa && t >= off-2*period && std.f32.abs(b-previous[i]) >= contrast/8.0 {
+                        std.sys.Stdio.eprintln("Rib pulse tick ${t} at ${x},${y},${c} from ${previous[i]} to ${b}")
+                        return false
+                    }
+                    previous[i] = b
+                    if t < off-period { continue }
+                    if aa == .Fsr3 {
+                        signal += value.to_f64()
+                        continue
+                    }
+                    if !support {
+                        missed[y] = true
+                        if !accuracy_value("rib miss",t,x,y,c,v,dark) { return false }
+                    } else if lit[y] && value <= 0.0 {
+                        std.sys.Stdio.eprintln("Rib erased tick ${t} at ${x},${y},${c}")
+                        return false
+                    }
+                    errors[i].add(value,if lit[y] {1.0} else {0.0},area[y])
+                }
+            }
+        }
+    }
+    if aa == .Fsr3 {
+        // Sub-Nyquist ribs must retain over half a display pixel of signal
+        // on average over a full cycle (three ribs span 135/64 px).
+        let mean = signal/(24.0*3.0*period.to_f64())
+        if mean > 0.5 { return true }
+        std.sys.Stdio.eprintln("FSR mean rib width ${mean} px, expected over 0.5")
+        return false
+    }
+    for i in 0..errors.len() {
+        let y = i/(24*3)
+        let q = errors[i]
+        let erased = period.to_f32()*aa_square(area[y])
+        let limit = if missed[y] {std.num.max(q.point,erased)} else {q.point}
+        if (q.point == 0.0 && q.filtered != 0.0) || (q.point > 0.0 && q.filtered >= limit) {
+            std.sys.Stdio.eprintln("Rib error at ${i/3%24},${y},${i%3} got ${q.filtered}, raw ${q.point}, erased ${erased}")
+            return false
+        }
+    }
+    true
+}
+
+fn accuracy_ribs_taa(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    accuracy_ribs(mut r,mut scene,.Taa)?
+}
+
+fn accuracy_ribs_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    accuracy_ribs(mut r,mut scene,.Fsr3)?
+}

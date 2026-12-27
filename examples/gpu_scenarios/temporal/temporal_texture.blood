@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn temporal_texture(mut scene: sgl.r3d.Scene, source: sgl.r3d.Image, values: sgl.r3d.SurfaceMaterial)
+    -> sgl.r3d.MaterialId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let texture = scene.add_texture(source)?
+    let authored = sgl.r3d.AssetMaterial.default()
+    authored.base_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    scene.add_material(authored,values,[texture])?
+}
+
+// Repeated red detail in 32x32 patches. On one row green and blue both
+// vary between patches. On the other blue fixes the HDR peak, making the
+// red estimate independent of the constant green value.
+fn temporal_noise() -> sgl.r3d.Image {
+    let pixels = Vec.new<u8>()
+    let flat = [0u8,128,255,0]
+    for y in 0..64 {
+        for x in 0..128 {
+            let hash = ((x%32)*73856093 ^ (y%32)*19349663)*2654435761
+            let red = 40+((hash >> 24) & 255)%181
+            let g = flat[x/32]
+            pixels.push(red.to_u8())
+            pixels.push(g)
+            pixels.push(if y < 32 { 255 } else { g })
+            pixels.push(255)
+        }
+    }
+    .Rgba8(image.Image {w:128,h:64,pixels:move pixels})
+}
+
+fn temporal_rgb(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = temporal_texture(mut scene,temporal_noise(),temporal_unlit(1.0))?
+    let _ = quad(mut scene,mat,math.Vec3.Z.scale(-4.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(2.0))?
+    r.views[0].settings.antialiasing = .Taa
+    let a = CaptureSet.new([.Composite,.Antialiased])
+    let sums = Vec.filled(128*64,[0.0f64;2])
+    for tick in 0..33 {
+        a.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != .Taa { fail .InvalidFrame }
+        let src = a.planes[0]
+        let out = a.planes[1]
+        let filtered = [0.0f64;6]
+        let single = [0.0f64;6]
+        for y in 35..93 {
+            if y >= 61 && y < 67 { continue }
+            for x in 3..93 {
+                if x%32 < 3 || x%32 >= 29 { continue }
+                let lane = ((y-32)/32)*3+x/32
+                let index = (y-32)*128+x
+                let red = src.pixel(x,y)
+                let value = out.pixel(x,y)
+                let green = src.pixel(x,y,1)
+                let blue = src.pixel(x,y,2)
+                if out.pixel(x,y,1) != green || out.pixel(x,y,2) != blue ||
+                    (tick == 0 && value != red) || (y >= 67 && value != out.pixel(x%32,y)) {
+                    std.sys.Stdio.eprintln("constant-channel interference at (${x},${y}) tick ${tick}")
+                    return false
+                }
+                let lo = red
+                let hi = red
+                for j in y-1..y+2 {
+                    for i in x-1..x+2 {
+                        lo = std.num.min(lo,src.pixel(i,j))
+                        hi = std.num.max(hi,src.pixel(i,j))
+                    }
+                }
+                if !(value >= lo && value <= hi) {
+                    std.sys.Stdio.eprintln("red ${value} outside local range ${lo} to ${hi} at (${x},${y}) tick ${tick}")
+                    return false
+                }
+                let weight = 1.0/(1.0+std.num.max(red,std.num.max(green,blue)).to_f64())
+                sums[index][0] += red.to_f64()*weight
+                sums[index][1] += weight
+                let mean = sums[index][0]/sums[index][1]
+                let f = value.to_f64()-mean
+                let p = red.to_f64()-mean
+                filtered[lane] += f*f
+                single[lane] += p*p
+            }
+        }
+        if tick >= 16 {
+            for k in 0..6 {
+                if !(filtered[k] < single[k]) {
+                    std.sys.Stdio.eprintln("HDR patch ${k} tick ${tick} squared error ${filtered[k]} vs unfiltered ${single[k]}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn temporal_sky(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].input.backdrop = .Color([0.0625;3])
+    temporal_warm(mut r,mut scene,28)?
+    for i in 0..3 {
+        if i != 0 { r.views[0].input.camera = temporal_camera(math.Vec3.X.scale(0.5*i.to_f32())) }
+        if i == 2 { temporal_warm(mut r,mut scene,6)? }
+        let grey = if i == 1 { 0.5f32 } else { 0.125f32 }
+        r.views[0].input.backdrop = .Color([grey;3])
+        temporal_draw(mut r,mut scene)?
+        for y in 0..128 {
+            for x in 0..128 {
+                if !temporal_patch(r,x,y,[grey;3],0) { return false }
+            }
+        }
+    }
+    let mat = temporal_texture(mut scene,temporal_noise(),temporal_unlit(1.0))?
+    let _ = quad(mut scene,mat,math.Vec3.Z.scale(-4.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(2.0))?
+    r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+    r.views[0].input.backdrop = .Environment {yaw:0.0,brightness:1.0}
+    let sky = sgl.r3d.Sky.default()
+    sky.aerial_perspective = 0.0
+    r.views[0].input.environment = .Sky(move sky)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.new(-0.75,-0.25,1.0).normalize_or_zero()
+    let control = CaptureSet.new([.Antialiased])
+    let after = CaptureSet.new([.Composite,.Antialiased])
+    temporal_draw(mut r,mut scene,.Warmup)?
+    for changed in [false,true] {
+        r.views[0].view.reset_history()
+        r.views[0].input.directional_lights[0] = .Some(sun)
+        temporal_warm(mut r,mut scene,17)?
+        if !changed {
+            control.draw(mut r,mut scene)?
+            if r.views[0].view.stats().antialiasing != .Taa { fail .InvalidFrame }
+            continue
+        }
+        sun.direction.x = -sun.direction.x
+        r.views[0].input.directional_lights[0] = .Some(sun)
+        after.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != .Taa { fail .InvalidFrame }
+    }
+    let contrast = 0.0f32
+    for y in 0..92 {
+        if y >= 28 && y < 36 { continue }
+        for x in 4..124 {
+            for c in 0..3 {
+                let prev = control.planes[0].pixel(x,y,c)
+                let src = after.planes[0].pixel(x,y,c)
+                let v = after.planes[1].pixel(x,y,c)
+                if y < 28 { contrast = std.num.max(contrast,std.f32.abs(src-prev)) }
+                if !v.is_finite() || v != if y < 28 { src } else { prev } {
+                    std.sys.Stdio.eprintln("sun change selected wrong history at (${x},${y}), source ${src} output ${v} control ${prev}")
+                    return false
+                }
+            }
+        }
+    }
+    if !(contrast > 1.0/1024.0) { std.sys.Stdio.eprintln("sun turn left the sky unchanged"); return false }
+    true
+}
+
+// BC7 mode 5, equal endpoints and opaque alpha. G, R, B turn on at
+// successive mips 2, 3 and 4, making 1+R+G+B the continuous mip level.
+fn temporal_lod_ramp() -> sgl.r3d.Image {
+    let levels = Vec.new<Vec<u8>>()
+    for level in 0..10 {
+        let low = 32u64
+        if level >= 2 { low |= 16383u64 << 22 }
+        if level >= 3 { low |= 16383u64 << 8 }
+        if level >= 4 { low |= 16383u64 << 36 }
+        low |= 16383u64 << 50
+        let blocks = std.num.max(1u64,128u64 >> level)
+        let bytes = Vec.new<u8>()
+        for _ in 0..blocks*blocks {
+            bytes.push_u64_le(low)
+            bytes.push_u64_le(3)
+        }
+        levels.push(move bytes)
+    }
+    .Compressed(sgl.r3d.CompressedImage {format:.Bc7,width:512,height:512,levels:move levels})
+}
+
+fn temporal_fsr_mips(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let compressed = sgl.gpu.Driver.limit(r.gpu.device,10) != 0
+    let mat = if compressed { temporal_texture(mut scene,temporal_lod_ramp(),temporal_unlit(1.0))? }
+        else {
+            std.sys.Stdio.eprintln("FSR scale only, BC7 mip ramp unavailable on this adapter")
+            material(mut scene,temporal_unlit(0.5))?
+        }
+    let extent = std.f32.sqrt(2.0)
+    let _ = quad(mut scene,mat,math.Vec3.Z.scale(-4.0),math.Vec3.X.scale(extent),math.Vec3.Y.scale(extent))?
+    r.views[0].settings.antialiasing = .Fsr3
+    r.views[0].settings.anisotropic_filtering = .Off
+    for (quality,side) in TEMPORAL_SIZES {
+        r.views[0].settings.fsr_quality = quality
+        temporal_draw(mut r,mut scene,.Composite)?
+        if r.sample_size != [side;2] { fail .InvalidFrame }
+        // At display size 512/(32*sqrt(2)) = 2^3.5 texels per
+        // pixel. AMD bias cancels the smaller input and removes one mip.
+        let mid = side.to_u64()/2
+        if !compressed {
+            if !temporal_patch(r,mid,mid,[0.5;3]) { return false }
+            continue
+        }
+        for y in mid-4..mid+4 {
+            for x in mid-4..mid+4 {
+                let lod = 1.0+r.pixel(x,y)+r.pixel(x,y,1)+r.pixel(x,y,2)
+                if !(std.f32.abs(lod-2.5) <= 1.0/16.0+3.0/1024.0) {
+                    std.sys.Stdio.eprintln("FSR input ${side}, measured mip ${lod} at (${x},${y}) expected 2.5")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

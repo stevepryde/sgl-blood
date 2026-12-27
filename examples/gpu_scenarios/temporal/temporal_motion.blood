@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn temporal_camera(eye: math.Vec3, yaw: f32 = 0.0) -> sgl.r3d.Camera {
+    let c = camera(eye).camera
+    c.view = math.Mat4.from_quat(math.Quat.from_rotation_y(-yaw)).mul(c.view)
+    c
+}
+
+fn temporal_pose(mut scene: sgl.r3d.Scene, id: sgl.r3d.InstanceId, pose: math.Mat4)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let state = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+    state.pose = pose
+    scene.set_instance(id,state)?
+}
+
+// Intersect the current ray with the plane and transport its point back
+// to the first camera (identity) in object space. The sky has no depth.
+fn temporal_vector(x: f32, y: f32, depth: f32, relative: math.Vec3, turn: f32) -> [f32;3] {
+    let nx = (x-64.0)/64.0
+    let ny = (64.0-y)/64.0
+    let dx = std.f32.cos(turn)*nx-std.f32.sin(turn)
+    let dz = std.f32.cos(turn)+std.f32.sin(turn)*nx
+    if depth == 0.0 { return [64.0*(nx-dx/dz),64.0*(ny/dz-ny),0.0] }
+    let now = (depth+relative.z)/dz
+    [64.0*(nx-(relative.x+now*dx)/depth),64.0*((relative.y+now*ny)/depth-ny),depth-now]
+}
+
+fn temporal_vectors(r: Rig, eye: math.Vec3, object: math.Vec3, yaw: f32, sky_turn: f32) -> bool
+    needs { std.sys.Stdio } {
+    // Three rectangles inset from every possible jittered silhouette.
+    for y in 3..125 {
+        for x in 3..125 {
+            let depth = if x < 14 && y < 14 { 0.0f32 }
+                else if x >= 46 && x < 82 && y >= 46 && y < 82 { 4.0 }
+                else if x >= 24 && x < 104 && y >= 23 && y < 34 { 8.0 }
+                else { continue }
+            let relative = if depth == 4.0 { eye.sub(object) } else { eye }
+            let angle = if depth == 0.0 { yaw-sky_turn } else { yaw }
+            let truth = temporal_vector(x.to_f32()+0.5,y.to_f32()+0.5,depth,relative,angle)
+            let spread = [0.0f32;3]
+            // Allow any jitter site in the pixel, plus one half-float step.
+            for i in 0..4 {
+                let corner = temporal_vector((x+i%2).to_f32(),(y+i/2).to_f32(),depth,relative,angle)
+                for c in 0..3 { spread[c] = std.num.max(spread[c],std.f32.abs(corner[c]-truth[c])) }
+            }
+            for c in 0..3 {
+                let value = r.pixel(x,y,c)*if c == 2 { 1.0 } else { 128.0 }
+                let bound = spread[c]+std.f32.abs(truth[c])/1024.0+if c == 2 { 0.0001 } else { 0.002 }
+                if !(std.f32.abs(value-truth[c]) <= bound) {
+                    std.sys.Stdio.eprintln("motion at (${x},${y}) component ${c} measured ${value}, expected ${truth[c]} +/- ${bound}")
+                    return false
+                }
+            }
+            if r.pixel(x,y,3) != if depth == 0.0 { 0.0 } else { 1.0 } {
+                std.sys.Stdio.eprintln("wrong motion depth validity at (${x},${y})")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn temporal_motion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = .Taa
+    let back = material(mut scene,emitter([0.125;3]))?
+    let _ = quad(mut scene,back,math.Vec3.Z.scale(-8.0),math.Vec3.X.scale(6.0),math.Vec3.Y.scale(6.0))?
+    let front = material(mut scene,emitter([0.5;3]))?
+    let shape = temporal_model(mut scene,front,24.0,24.0)?
+    let id = temporal_add(mut scene,shape,math.Mat4.from_translation(math.Vec3.Z.scale(-4.0)))?
+    let zero = math.Vec3.ZERO
+    // Camera pan, dolly, yaw, independent translation, follow, panorama
+    // yaw, matching camera yaw, and yaw history across cuts and colour changes.
+    for i in 0..10 {
+        let eye = match i {
+            0 => math.Vec3.X.scale(0.37/16.0)
+            1 => math.Vec3.Z.scale(-0.05)
+            5 => math.Vec3.Z.scale(-0.1)
+            _ => zero
+        }
+        let object = match i {
+            3 => math.Vec3.X.scale(0.02)
+            4 => math.Vec3.Z.scale(0.05)
+            5 => eye
+            _ => zero
+        }
+        let turn = if i == 2 || i == 7 { 0.004f32 } else { 0.0f32 }
+        r.views[0].input = camera()
+        r.views[0].input.camera_cut = true
+        if i >= 6 && i != 9 { r.views[0].input.backdrop = .Environment { yaw:0.3, brightness:1.0 } }
+        temporal_pose(mut scene,id,math.Mat4.from_translation(math.Vec3.Z.scale(-4.0)))?
+        temporal_draw(mut r,mut scene,.Warmup)?
+        r.views[0].input.camera_cut = i == 8
+        r.views[0].input.camera = temporal_camera(eye,turn)
+        if i >= 6 { r.views[0].input.backdrop = .Environment { yaw:0.304, brightness:1.0 } }
+        temporal_pose(mut scene,id,math.Mat4.from_translation(object.add(math.Vec3.Z.scale(-4.0))))?
+        temporal_draw(mut r,mut scene,.Motion)?
+        if !temporal_vectors(r,eye,object,turn,if i == 6 || i == 7 { 0.004 } else { 0.0 }) {
+            std.sys.Stdio.eprintln("motion script ${i}")
+            return false
+        }
+    }
+    true
+}
+
+fn temporal_still(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let front = material(mut scene,emitter([0.5;3]))?
+    let id = quad(mut scene,front,math.Vec3.Z.scale(-4.0),math.Vec3.X.scale(1.5),math.Vec3.new(0.75,2.0,0.0))?
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .NativeAa
+    for eye in [math.Vec3.ZERO,math.Vec3.new(100.0,0.0,0.0),math.Vec3.new(3000.0,1500.0,-4000.0)] {
+        let scale = if eye.z == 0.0 { 1.0f32 } else { 500.0f32 }
+        temporal_pose(mut scene,id,math.Mat4.from_scale_rotation_translation(math.Vec3.ONE.scale(scale),math.Quat.IDENTITY,eye))?
+        r.views[0].input = camera(eye)
+        r.views[0].view.reset_history()
+        temporal_draw(mut r,mut scene,.Warmup)?
+        let previous = Vec.filled(128*64,0.0f32)
+        let changes = 0u64
+        let ticks = if eye.x != 0.0 { 3u64 } else if aa == .Taa { 16 } else { 8 }
+        for tick in 0..ticks {
+            temporal_draw(mut r,mut scene,.Motion)?
+            for y in 0..128 {
+                for x in 0..128 {
+                    for c in 0..3 {
+                        if r.pixel(x,y,c) != 0.0 {
+                            std.sys.Stdio.eprintln("nonzero still motion at (${x},${y}) tick ${tick}, distance scale ${scale}")
+                            return false
+                        }
+                    }
+                    if y < 32 || y >= 96 { continue }
+                    // Valid depth is the jittered silhouette. Its edge has
+                    // slope -3/8, so half a pixel spans at most 11/16 in X.
+                    let d = std.f32.abs(x.to_f32()-63.5+(y.to_f32()-63.5)*0.375)
+                    let mask = r.pixel(x,y,3)
+                    if !((mask == 1.0 && d <= 24.6875) || (mask == 0.0 && d >= 23.3125)) {
+                        std.sys.Stdio.eprintln("jitter left pixel (${x},${y}) at tick ${tick}")
+                        return false
+                    }
+                    let index = (y-32)*128+x
+                    if tick > 0 && previous[index] != mask { changes += 1 }
+                    previous[index] = mask
+                }
+            }
+        }
+        if changes == 0 { std.sys.Stdio.eprintln("silhouette never jittered"); return false }
+    }
+    scene.remove_instance(id)?
+    true
+}
+
+fn temporal_jitter(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    if !temporal_still(mut r,mut scene,.Taa)? { return false }
+    r.views[0].input = camera()
+    let mat = material(mut scene,emitter([0.5;3]))?
+    let _ = quad(mut scene,mat,math.Vec3.Z.scale(-4.0),math.Vec3.new(10.0,0.0,-1.0),math.Vec3.Y.scale(10.0))?
+    r.views[0].view.reset_history()
+    temporal_draw(mut r,mut scene,.Depth)?
+    if !(r.depths[0] > 3.5 && r.depths[0] < 3.8 && r.depths[127] > 4.2 && r.depths[127] < 4.5) {
+        std.sys.Stdio.eprintln("oblique wall did not span the view at the expected depths")
+        return false
+    }
+    for tick in 0..16 {
+        temporal_draw(mut r,mut scene,.Motion)?
+        for y in 0..128 {
+            for x in 0..128 {
+                for c in 0..3 {
+                    if r.pixel(x,y,c) != 0.0 {
+                        std.sys.Stdio.eprintln("still oblique wall motion at (${x},${y}) tick ${tick}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn temporal_fsr_jitter(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    temporal_still(mut r,mut scene,.Fsr3)?
+}

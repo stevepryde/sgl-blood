@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn scatter_at(x: f32, z: f32 = -4.0) -> sgl.r3d.ScatterInstance {
+    sgl.r3d.ScatterInstance.new(math.Mat4.from_translation(math.Vec3.new(x,0.0,z)))
+}
+
+fn scatter_card(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId) -> sgl.r3d.ModelId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(quad_mesh(mat,math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y))
+    scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+}
+
+// Compare the complete foreground and background. Duplicate draws at the
+// same depth are invisible here and are measured separately with GPU stats.
+fn scatter_square(r: Rig, left: u64, side: u64, depth: f32 = 4.0) -> bool needs { std.sys.Stdio } {
+    let top = (128-side)/2
+    for y in 0..128 {
+        for x in 0..128 {
+            let z = r.depths[y*128+x]
+            if x >= left && x < left+side && y >= top && y < top+side {
+                if !within("foreground depth",z,depth-0.001,depth+0.001) {
+                    std.sys.Stdio.eprintln("Missing card at (${x}, ${y})")
+                    return false
+                }
+            } else if z != std.f32.INFINITY {
+                std.sys.Stdio.eprintln("Unexpected depth ${z} at (${x}, ${y})")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn scatter_retained(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene, emitter([1.0,0.0,0.0]))?
+    let model = scatter_card(mut scene,mat)?
+    let batch = scene.add_scatter(model,[scatter_at(-1.5)])?
+    let bad = scatter_at(0.0)
+    bad.shader_data[2] = std.f32.NAN
+    let blend = diffuse()
+    blend.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+    if !((try scene.set_scatter(batch,[])) is .Err(.InvalidScatter)) ||
+        !((try scene.set_scatter(batch,[scatter_at(1.5),bad])) is .Err(.InvalidScatter)) ||
+        !((try scene.set_material(mat,sgl.r3d.AssetMaterial.default(),blend,[])) is .Err(.InvalidScatter)) ||
+        !((try scene.remove_model(model)) is .Err(.ModelInUse)) {
+        std.sys.Stdio.eprintln("Live scatter batch accepted an incompatible edit or lost its model")
+        return false
+    }
+    r.draw(mut scene)?
+    if !within("preserved red",r.mean(40,64),1.0,1.0) || !within("uncommitted replacement",r.mean(88,64),0.0,0.0) { return false }
+    scene.set_scatter(batch,[scatter_at(1.5)])?
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,72,32) { return false }
+    scene.remove_scatter(batch)?
+    let next = scene.add_scatter(model,[scatter_at(0.0)])?
+    if !((try scene.remove_scatter(batch)) is .Err(.UnknownScatter)) { return false }
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,48,32) { return false }
+    scene.remove_scatter(next)?
+    scene.remove_model(model)?
+    scene.remove_material(mat)?
+    r.draw(mut scene,.Depth)?
+    scatter_square(r,0,0)
+}
+
+fn scatter_stats(mut r: Rig, mut scene: sgl.r3d.Scene, instances: u64, triangles: u64) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let stats = sgl.r3d.StatisticsReadback {}
+    defer stats.release()
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+    defer {
+        let empty = std.mem.replace(mut r.views,move frames)
+        sgl.r3d.release_views(move empty)
+    }
+    if (try r.renderer.render(mut scene,enc,mut frames)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail err
+    }
+    if (try frames[0].view.copy_geometry_stats(mut stats,enc)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        r.renderer.discard_frame(mut scene,mut frames)
+        fail err
+    }
+    if !r.host.encoder_submit(enc) {
+        r.renderer.discard_frame(mut scene,mut frames)
+        fail .InvalidFrame
+    }
+    if !r.renderer.finish_frame(mut scene,mut frames) { fail .InvalidFrame }
+    let length = sgl.r3d.CullStatistics.BYTE_SIZE+stats.scatter_bytes
+    let bytes = Vec.filled(length,0u8)
+    if !r.host.read_buffer(stats.staging.buffer,length,mut bytes) || r.host.has_error() { fail .InvalidFrame }
+    stats.finish(bytes,true)?
+    let .Some(result) = stats.latest else { fail .InvalidFrame }
+    let (actual,drawn) = result.static_instances
+    if actual == instances && drawn == triangles { return true }
+    std.sys.Stdio.eprintln("GPU drew ${actual} placements and ${drawn} triangles, expected ${instances} and ${triangles}")
+    false
+}
+
+fn scatter_lod(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,emitter([1.0;3]))?
+    let card = quad_mesh(mat,math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y)
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(card.clone())
+    let incomplete = quad_mesh(mat,math.Vec3.ZERO,math.Vec3.X.scale(2.0),math.Vec3.Y.scale(2.0))
+    incomplete.indices.truncate(2)
+    meshes.push(move incomplete)
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let low_meshes = Vec.new<sgl.r3d.ModelMesh>()
+    card.indices.truncate(3)
+    low_meshes.push(move card)
+    let low = scene.add_model(sgl.r3d.PreparedModel.new(move low_meshes)?)?
+    let _ = scene.add_scatter(model,[scatter_at(0.0)])?
+    let m = emitter([1.0;3])
+    m.visibility_group = 2
+    scene.set_material(mat,sgl.r3d.AssetMaterial.default(),m,[])?
+    r.views[0].input.visibility_mask = 2
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,48,32) { return false }
+    // The two trailing indices never form a triangle. The replacement
+    // misses the upper left, while both levels cover the lower right.
+    for error in [2.0f32,0.0] {
+        scene.set_mesh_lods(model,0,[sgl.r3d.MeshLod {model:low,mesh:0,max_error:error}])?
+        let triangles = if error > 0.0 { 2u64 } else { 1u64 }
+        if !scatter_stats(mut r,mut scene,1,triangles)? { return false }
+        r.draw(mut scene)?
+        let upper = if triangles == 2 { 1.0f32 } else { 0.0 }
+        if !within("LOD upper left",r.mean(56,56),upper,upper) ||
+            !within("LOD lower right",r.mean(72,72),1.0,1.0) { return false }
+    }
+    r.views[0].input.visibility_mask = 1
+    if !scatter_stats(mut r,mut scene,0,0)? { return false }
+    r.draw(mut scene,.Depth)?
+    scatter_square(r,0,0)
+}
+
+fn scatter_motion_at(r: Rig, x: u64, y: u64, dx: f32, dy: f32) -> bool needs { std.sys.Stdio } {
+    // Half precision velocity error is under 0.02 px for steps below 16 px.
+    let w = r.sample_size[0].to_f32()
+    within("horizontal motion (px)",r.pixel(x,y)*w,dx-0.02,dx+0.02) &&
+        within("vertical motion (px)",r.pixel(x,y,1)*w,dy-0.02,dy+0.02) &&
+        within("motion coverage",r.pixel(x,y,3),1.0,1.0)
+}
+
+fn scatter_rebase(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,emitter([1.0;3]))?
+    let model = scatter_card(mut scene,mat)?
+    let _ = scene.add_scatter(model,[scatter_at(1.0),scatter_at(100000000.0)])?
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,64,32) { return false }
+    scene.move_origin([12.0,-8.0,4.0])?
+    let eye = math.Vec3.new(-12.0,8.0,-4.0)
+    r.views[0].input = camera(eye.add(math.Vec3.Z))
+    r.draw(mut scene,.Cancel)?
+    r.views[0].input = camera(eye)
+    r.draw(mut scene,.Motion)?
+    if !scatter_motion_at(r,80,64,0.0,0.0) { return false }
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,64,32) { return false }
+    // One metre closer, position relative to the optical centre expands
+    // by 4/3. The same surface point previously lay at 3/4 this radius.
+    r.views[0].input = camera(eye.sub(math.Vec3.Z))
+    r.draw(mut scene,.Motion)?
+    if !scatter_motion_at(r,84,68,20.5/4.0,4.5/4.0) { return false }
+    r.views[0].input = camera(eye)
+    r.views[0].input.camera_cut = true
+    r.draw(mut scene,.Motion)?
+    if !scatter_motion_at(r,80,64,0.0,0.0) { return false }
+    true
+}
+
+fn scatter_caustics(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,diffuse([1.0;3]))?
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(quad_mesh(mat,math.Vec3.ZERO,math.Vec3.X,math.Vec3.NEG_Z))
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_scatter(model,[scatter_at(0.0,0.0)])?
+    let eye = math.Vec3.Y.scale(2.0)
+    r.views[0].input = camera(eye)
+    r.views[0].input.camera.view = math.Mat4.look_to_rh(eye,math.Vec3.NEG_Y,math.Vec3.NEG_Z)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.NEG_Y
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    let origin = math.Vec3.new(-4.0,2.0,-4.0)
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {origin,resolution:8,extent:8.0},[])?
+    scene.set_water_caustics(.Some(sgl.r3d.WaterCaustics {field,receiver:mat,origin,extent:8.0,
+        depths:[1.0,2.001],attenuation_distance:2.0,attenuation_color:[0.5,1.0,1.0]}))?
+    r.views[0].settings.water_caustics = .High
+    r.draw(mut scene)?
+    // Two metres of flat water equal one attenuation length.
+    let green = r.mean(64,64,1)
+    within("transmitted red / green",r.mean(64,64)/green,0.495,0.505) &&
+        within("unattenuated blue / green",r.mean(64,64,2)/green,0.995,1.005)
+}
+
+fn scatter_rays(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.hardware_ray_tracing = hardware
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .All
+    let m = mirror()
+    m.roughness = 0.045
+    let receiver = material(mut scene,m)?
+    let panel = scatter_card(mut scene,receiver)?
+    let _ = scene.add_scatter(panel,[scatter_at(0.0)])?
+    let red = material(mut scene,emitter([4.0,0.0,0.0]))?
+    let _ = quad(mut scene,red,math.Vec3.Z.scale(3.0),math.Vec3.X.scale(6.0),math.Vec3.NEG_Y.scale(6.0))?
+    let white = emitter([1.0;3])
+    white.double_sided = true
+    let front = material(mut scene,white)?
+    let blocker_model = scatter_card(mut scene,front)?
+    let _ = scene.add_scatter(blocker_model,[scatter_at(0.0,1.0)])?
+    r.draw(mut scene)?
+    // The scatter receiver can see the red panel behind the eye. The nearer
+    // white scatter surface is raster-only and must not intercept the ray.
+    let stats = scene.ray_tracing_stats()
+    if hardware && stats.hardware != 1 {
+        std.sys.Stdio.eprintln("Expected one ordinary TLAS instance, saw ${stats.hardware}")
+        return false
+    }
+    for y in 0..128 { for x in 0..128 { for c in 0..4 {
+        if !r.pixel(x,y,c).is_finite() { return false }
+    }}}
+    within("ordinary panel in scatter mirror",r.mean(64,64),2.0,4.01) &&
+        within("scatter ray exclusion",r.mean(64,64,1),0.0,0.01) &&
+        within("scatter ray exclusion",r.mean(64,64,2),0.0,0.01)
+}
+
+fn scatter_portable(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    scatter_rays(mut r,mut scene,false)?
+}
+
+fn scatter_hardware(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    scatter_rays(mut r,mut scene,true)?
+}

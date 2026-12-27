@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// The only light is a 6 m panel behind the eye. At the mirror's virtual
+// image distance of 5 m, u=6/32 and 10/32 project to columns 40 and 49.
+// Column 81 sees a diffuse wall at z=-2, lit only by indirect light.
+priv fn ray_room(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool, gi: bool, reflections: bool,
+    roughness: f32 = 0.045) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if reflections { ray_trace_mirror(mut r,hardware) }
+    r.views[0].settings.hardware_ray_tracing = hardware
+    if gi { r.views[0].settings.dynamic_gi = .High }
+    let polished = mirror()
+    polished.roughness = roughness
+    let metal = material(mut scene,polished)?
+    let matte = material(mut scene,diffuse())?
+    let u = math.Vec3.X.scale(1.5)
+    let v = math.Vec3.Y.scale(3.0)
+    let _ = quad(mut scene,metal,math.Vec3.new(-1.5,0.0,-2.0),u,v)?
+    let _ = quad(mut scene,matte,math.Vec3.new(1.5,0.0,-2.0),u,v)?
+}
+
+priv fn ray_panel(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, repeat: f32 = 1.0, y: f32 = 0.0, half_height: f32 = 3.0)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = quad_mesh(mat,math.Vec3.new(0.0,y,1.0),math.Vec3.X.scale(3.0),math.Vec3.NEG_Y.scale(half_height))
+    for v in mut mesh.vertices { v.uv = [v.uv[0]*repeat,v.uv[1]*repeat] }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(move mesh)
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+}
+
+priv fn ray_bake(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, size: [u32;2] = [8;2])
+    -> sgl.r3d.RayEmissionId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let id = scene.add_ray_emission_shader(rays_field(),size)?
+    scene.set_procedural_ray_emission(mat,.Some(id))?
+    id
+}
+
+priv fn ray_color(mut scene: sgl.r3d.Scene, bake: sgl.r3d.RayEmissionId, color: [f32;3],
+    stripe: [f32;4] = [1.0,0.0,1.0,100.0]) fails { sgl.r3d.SceneError } {
+    let bytes = Vec.new<u8>()
+    for value in color { bytes.push_u32_le(value.to_bits()) }
+    bytes.push_u32_le(0)
+    for value in stripe { bytes.push_u32_le(value.to_bits()) }
+    scene.set_ray_emission_parameters(bake,bytes)?
+}
+
+priv fn ray_stripes(mut scene: sgl.r3d.Scene, alpha: bool) -> sgl.r3d.TextureId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let pixels = Vec.new<u8>()
+    for _ in 0..32 {
+        for x in 0..32 {
+            let red = x >= 4 && x < 8
+            let blue = x >= 8 && x < 12
+            pixels.push(if red || alpha { 255 } else { 0 })
+            pixels.push(if alpha { 255 } else { 0 })
+            pixels.push(if blue || alpha { 255 } else { 0 })
+            pixels.push(if alpha && !red { 32 } else { 255 })
+        }
+    }
+    scene.add_texture(.Rgba8(image.Image {w:32,h:32,pixels:move pixels}))?
+}
+
+priv fn ray_channels(r: Rig, x: u64, channel: u64, low: f32, high: f32) -> bool needs { std.sys.Stdio } {
+    for c in 0..3 {
+        let value = r.mean(x,64,c,if x == 81 { 5u64 } else { 1u64 })
+        if c == channel {
+            if !within("ray brightness at ${x} channel ${c}",value,low,high) { return false }
+        } else if !within("stale radiance at ${x} channel ${c}",value,0.0,0.01) { return false }
+    }
+    true
+}
+
+priv fn stripe_compare(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool, gi: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,hardware,gi,!gi)?
+    let src = sgl.r3d.AssetMaterial.default()
+    src.emissive_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    let map = ray_stripes(mut scene,false)?
+    let panel = emitter([8.0,0.0,0.0])
+    let mat = scene.add_material(src,panel,[map])?
+    ray_panel(mut scene,mat)?
+    let id = ray_bake(mut scene,mat,[32;2])?
+    let values = [0.0f32;2]
+    for baked in [true,false] {
+        if !baked {
+            scene.set_procedural_ray_emission(mat,.None)?
+            scene.remove_ray_emission_shader(id)?
+        }
+        for phase in 0..2 {
+            r.views[0].input.elapsed_seconds = 0.0
+            let channel = 2*phase
+            let color = [0.0f32;3]
+            color[channel] = 8.0
+            if baked {
+                ray_color(mut scene,id,color,[1.0,(phase+1).to_f32()/8.0,0.125,100.0])?
+                r.draw(mut scene,.Cancel)?
+            } else if phase == 1 {
+                panel.emission = color
+                scene.set_material(mat,src,panel,[map])?
+            }
+            // A first-frame GI edit and a history-free mirror must both
+            // follow the overwrite immediately, even after cancellation.
+            r.draw(mut scene)?
+            if !ray_trace_mode(scene,hardware,3) { return false }
+            let x = if gi { 81u64 } else { 40+9*phase }
+            let radius = if gi { 5u64 } else { 1u64 }
+            if !ray_channels(r,x,channel,if gi { 0.01f32 } else { 5.0 },8.1) { return false }
+            if !gi && !ray_channels(r,49-9*phase,channel,0.0,0.1) { return false }
+            if baked { values[phase] = r.mean(x,64,channel,radius) }
+            else if !within("baked versus mapped stripe",values[phase]/r.mean(x,64,channel,radius),0.88,1.12) { return false }
+        }
+    }
+    true
+}
+
+fn rays_stripe_mirror(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    stripe_compare(mut r,mut scene,false,false)?
+}
+fn rays_stripe_gi(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    stripe_compare(mut r,mut scene,false,true)?
+}
+fn rays_hardware_stripe_mirror(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    stripe_compare(mut r,mut scene,true,false)?
+}
+fn rays_hardware_stripe_gi(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    stripe_compare(mut r,mut scene,true,true)?
+}
+
+// A single blended card has an opaque core and a translucent fringe.
+// Both see the same emission bake. Only the core clears the ray cutoff.
+priv fn ray_blend(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,hardware,true,true)?
+    let src = sgl.r3d.AssetMaterial.default()
+    src.base_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    src.casts_directional_shadow = false
+    let mask = ray_stripes(mut scene,true)?
+    let m = emitter([0.0;3])
+    m.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+    let mat = scene.add_material(src,m,[mask])?
+    ray_panel(mut scene,mat)?
+    let bake = ray_bake(mut scene,mat,[32,9])?
+    ray_color(mut scene,bake,[8.0,0.0,0.0],[1.0,0.0,0.5,2.0])?
+    r.draw(mut scene)?
+    if !ray_channels(r,40,0,0.0,0.1) || !ray_channels(r,81,0,0.0,0.01) { return false }
+    m.ray_alpha_cutoff = .Some(0.5)
+    scene.set_material(mat,src,m,[mask])?
+    r.views[0].input.elapsed_seconds = 0.0
+    r.draw(mut scene,.Cancel)?
+    for (t,c) in [(0.0f64,0u64),(2.0,2),(2.0,1)] {
+        if c == 1 { ray_color(mut scene,bake,[0.0,8.0,0.0],[1.0,0.0,0.5,2.0])? }
+        r.views[0].input.elapsed_seconds = t
+        r.draw(mut scene)?
+        let count = if hardware && sgl.gpu.Driver.limit(r.gpu.device,23) == 0 { 2u32 } else { 3u32 }
+        if !ray_trace_mode(scene,hardware,count) || !ray_channels(r,40,c,5.0,8.1) ||
+            !ray_channels(r,49,c,0.0,0.1) || !ray_channels(r,81,c,0.01,8.1) { return false }
+    }
+    scene.set_procedural_ray_emission(mat,.None)?
+    scene.remove_ray_emission_shader(bake)?
+    true
+}
+
+fn rays_blend(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_blend(mut r,mut scene,false)?
+}
+fn rays_hardware_blend(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_blend(mut r,mut scene,true)?
+}
+
+// A hot texel occupying 1/period of each repeat contributes peak/period.
+// At these repeats, even the single-row sources minify by a full period.
+// With and without cuts, compare the moving impulses to a solid
+// emitter so the mirror's BRDF and roughness cannot bias the result.
+fn rays_veins(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,false,false,true,0.15)?
+    // Three 2 m bands centered at y=2,0,-2 share the same cut and
+    // accumulation sequence. Each projects to about 26 pixels in height.
+    let sizes = [[127u32,127],[128,1],[512,1]]
+    let periods = [127u32,16,64]
+    let repeats = [256.0f32,16.0,16.0]
+    let radiance = [4.0f32,3.0,5.0]
+    let mats = Vec.new<sgl.r3d.MaterialId>()
+    let bakes = Vec.new<sgl.r3d.RayEmissionId>()
+    for k in 0..3 {
+        let mat = material(mut scene,emitter([radiance[k];3]))?
+        mats.push(mat)
+        ray_panel(mut scene,mat,repeats[k],2.0-2.0*k.to_f32(),1.0)?
+    }
+    let control = [[0.0f32;3];32]
+    for i in 0..32 {
+        r.views[0].input.camera_cut = i < 16
+        r.draw(mut scene)?
+        for k in 0..3 {
+            control[i][k] = r.mean(40,38+26*k)
+            if !within("solid reflection",control[i][k],0.5*radiance[k],1.01*radiance[k]) { return false }
+        }
+    }
+    for k in 0..3 {
+        scene.set_material(mats[k],sgl.r3d.AssetMaterial.default(),emitter([0.0;3]),[])?
+        bakes.push(ray_bake(mut scene,mats[k],sizes[k])?)
+    }
+    for start in [0u64,16] {
+        let ratios = [[0.0f32;16];3]
+        for i in 0..16 {
+            for k in 0..3 {
+                let period = periods[k]
+                let width = 1.0f32/period.to_f32()
+                let offset = ((7*i.to_u32())%period).to_f32()*width
+                ray_color(mut scene,bakes[k],[radiance[k]*period.to_f32();3],[sizes[k][0].to_f32()*width,offset,width,100.0])?
+            }
+            r.views[0].input.camera_cut = start == 0
+            r.draw(mut scene)?
+            for k in 0..3 {
+                ratios[k][i] = r.mean(40,38+26*k)/control[start+i][k]
+                if !within("vein of period ${periods[k]} at frame ${start+i}",ratios[k][i],0.98,1.02) { return false }
+            }
+        }
+        for row in ratios {
+            let avg = 0.0f32
+            let variance = 0.0f32
+            for ratio in row { avg += ratio/16.0 }
+            for ratio in row { variance += (ratio-avg)*(ratio-avg)/16.0 }
+            if !within("mean vein energy",avg,0.99,1.01) ||
+                !within("vein variance",variance,0.0,0.0001) { return false }
+        }
+    }
+    true
+}
+
+// GI renderer A retains its own atlas while a second renderer consumes
+// the new field in a mirror. Keep the clock fixed to isolate the edit.
+priv fn reflect_alone(mut r: Rig, mut scene: sgl.r3d.Scene, mut renderer: sgl.r3d.Renderer,
+    mut views: Vec<sgl.r3d.ViewFrame>, c: u64) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    std.mem.swap(mut r.renderer,mut renderer)
+    std.mem.swap(mut r.views,mut views)
+    defer {
+        std.mem.swap(mut r.renderer,mut renderer)
+        std.mem.swap(mut r.views,mut views)
+    }
+    ray_trace_mirror(mut r,false)
+    r.views[0].input.elapsed_seconds = 0.0
+    r.draw(mut scene)?
+    ray_channels(r,40,c,5.0,6.1)
+}
+
+fn rays_resume_gi(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,false,true,false)?
+    let src = sgl.r3d.AssetMaterial.default()
+    src.emissive_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    let red = scene.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[255,0,0,255]}))?
+    let mat = scene.add_material(src,emitter([6.0;3]),[red])?
+    ray_panel(mut scene,mat)?
+    let other = sgl.r3d.Renderer.new(r.gpu)?
+    defer sgl.r3d.Renderer.release(move other)
+    let views = Vec.new<sgl.r3d.ViewFrame>()
+    defer sgl.r3d.release_views(move views)
+    let view = sgl.r3d.View.new(other,r.gpu,r.target.format,r.target.size,1.0,defaults())?
+    views.push(sgl.r3d.ViewFrame.new(move view,camera(),defaults(),.External(sgl.r3d.PostOutput.texture(r.target))))
+    for step in 0..3 {
+        let id = ray_bake(mut scene,mat)?
+        ray_color(mut scene,id,[0.0,0.0,6.0])?
+        r.views[0].input.elapsed_seconds = 0.0
+        r.draw(mut scene)?
+        if !ray_channels(r,81,2,0.1,6.1) { return false }
+        if step < 2 {
+            r.views[0].settings.dynamic_gi = .Off
+            if step == 0 { r.draw(mut scene,.Cancel)? } else { r.supersede(mut scene)? }
+            r.views[0].settings.dynamic_gi = .High
+        } else {
+            ray_color(mut scene,id,[0.0,6.0,0.0])?
+            if !reflect_alone(mut r,mut scene,mut other,mut views,1)? { return false }
+            r.views[0].input.elapsed_seconds = 0.0
+            r.draw(mut scene)?
+            if !ray_channels(r,81,1,0.1,6.1) { return false }
+        }
+        scene.set_procedural_ray_emission(mat,.None)?
+        scene.remove_ray_emission_shader(id)?
+        if step == 2 && !reflect_alone(mut r,mut scene,mut other,mut views,0)? { return false }
+        r.views[0].input.elapsed_seconds = 0.0
+        r.draw(mut scene)?
+        if !ray_channels(r,81,0,0.1,6.1) { return false }
+    }
+    true
+}
+
+fn rays_exclusion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,false,true,true)?
+    let panel = emitter([0.0;3])
+    let mat = material(mut scene,panel)?
+    ray_panel(mut scene,mat)?
+    let bake = ray_bake(mut scene,mat)?
+    let hidden = emitter([0.0;3])
+    hidden.visibility_group = 2
+    let masked = material(mut scene,hidden)?
+    let _ = quad(mut scene,masked,math.Vec3.Z.scale(0.75),math.Vec3.X.scale(3.0),math.Vec3.NEG_Y.scale(3.0))?
+    scene.set_procedural_ray_emission(masked,.Some(bake))?
+    ray_color(mut scene,bake,[6.0,0.0,0.0])?
+    r.draw(mut scene)?
+    if !ray_channels(r,40,0,5.0,6.1) || !ray_channels(r,81,0,0.1,6.1) { return false }
+    // The invisible second user of this field must not illuminate the
+    // wall when the first opts out of GI, even as the mirror changes.
+    panel.emits_into_gi = false
+    scene.set_material(mat,sgl.r3d.AssetMaterial.default(),panel,[])?
+    for c in [0u64,2] {
+        if c == 2 { ray_color(mut scene,bake,[0.0,0.0,6.0])? }
+        r.draw(mut scene)?
+        if !ray_channels(r,40,c,5.0,6.1) || !ray_channels(r,81,c,0.0,0.01) { return false }
+    }
+    r.views[0].input.visibility_mask = 2
+    r.draw(mut scene)?
+    if !ray_channels(r,81,2,0.1,6.1) { return false }
+    r.views[0].input.visibility_mask = 0
+    panel.emits_into_gi = true
+    scene.set_material(mat,sgl.r3d.AssetMaterial.default(),panel,[])?
+    r.draw(mut scene)?
+    if !ray_channels(r,81,2,0.1,6.1) { return false }
+    let stopper = diffuse([0.0;3])
+    stopper.double_sided = true
+    let _ = wall(mut scene,stopper,0.5)?
+    r.draw(mut scene)?
+    ray_channels(r,40,2,0.0,0.01) && ray_channels(r,81,2,0.0,0.01)
+}
+
+fn rays_mixed(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_room(mut r,mut scene,false,false,true)?
+    let patch = material(mut scene,emitter([0.0,2.0,0.0]))?
+    let _ = quad(mut scene,patch,math.Vec3.new(0.5,0.0,-1.0),math.Vec3.X.scale(0.4),math.Vec3.Y)?
+    let mat = material(mut scene,emitter([0.0;3]))?
+    ray_panel(mut scene,mat)?
+    let red = ray_bake(mut scene,mat)?
+    let blue = ray_bake(mut scene,mat)?
+    ray_color(mut scene,red,[6.0,0.0,0.0])?
+    ray_color(mut scene,blue,[0.0,0.0,6.0])?
+    let plain = r.add_view(camera(),defaults())?
+    defer r.drop_view(plain)
+    r.views[1].input.camera_cut = true
+    let extra = [CapturePlane {sample:.Composite,view_index:1}]
+    let baseline = Vec.new<u8>()
+    for id in [Option<sgl.r3d.RayEmissionId>.None,.Some(red),.Some(blue),.Some(red),.None] {
+        scene.set_procedural_ray_emission(mat,id)?
+        r.draw_many(mut scene,.Composite,mut extra)?
+        let p = extra[0]
+        if baseline.is_empty() {
+            if !within("plain view patch",color_pixel(p.raw,p.format,p.pitch,81,64,1),1.98,2.02) { return false }
+            baseline = p.raw.clone()
+        } else if std.bytes.cmp(baseline,p.raw) != .Equal {
+            std.sys.Stdio.eprintln("Emission changed the non-tracing view")
+            return false
+        }
+        if id.is_none() {
+            if !ray_channels(r,40,0,0.0,0.01) { return false }
+        } else if !ray_channels(r,40,if id == .Some(red) { 0u64 } else { 2u64 },5.0,6.1) { return false }
+    }
+    true
+}

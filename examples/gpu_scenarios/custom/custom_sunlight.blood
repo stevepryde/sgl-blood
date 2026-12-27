@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn custom_lamp(direction: math.Vec3, lux: f32, rgb: [f32;3] = [1.0;3]) -> sgl.r3d.DirectionalLight {
+    let l = sgl.r3d.DirectionalLight.default()
+    l.direction = direction
+    l.illuminance = lux
+    l.color = rgb
+    l
+}
+
+fn custom_toward(degrees: f32, azimuth: f32 = 0.0) -> math.Vec3 {
+    let e = degrees*0.01745329252
+    let a = azimuth*0.01745329252
+    math.Vec3.new(std.f32.sin(a)*std.f32.cos(e),std.f32.sin(e),-std.f32.cos(a)*std.f32.cos(e))
+}
+
+fn custom_day(mut r: Rig, degrees: f32, lux: f32 = 1.0, azimuth: f32 = 0.0) {
+    r.views[0].input.directional_lights[0] = .Some(custom_lamp(custom_toward(degrees,azimuth).scale(-1.0),lux))
+}
+
+fn custom_look(mut r: Rig, eye: math.Vec3, forward: math.Vec3, fov: f32) {
+    let up = if std.f32.abs(forward.y) > 0.99 {math.Vec3.Z} else {math.Vec3.Y}
+    let aspect = r.target.size[0].to_f32()/r.target.size[1].to_f32()
+    r.views[0].input.camera = sgl.r3d.Camera {eye,view:math.Mat4.look_to_rh(eye,forward.normalize_or_zero(),up),
+        projection:sgl.r3d.perspective(fov,aspect,NEAR)}
+    r.views[0].input.backdrop = .Environment {yaw:0.0,brightness:1.0}
+}
+
+// Integrate Hillaire's published Earth atmosphere by altitude in f64.
+// The path Jacobian is r/sqrt(r²-b²), where b is the ray's impact parameter.
+// At the zenith the exponential columns and triangular ozone have closed forms.
+fn custom_air(height: f32, mu: f32, lux: f32) -> [f32;3] {
+    let h = height.to_f64()
+    let ray = [5.802e-6f64,13.558e-6,33.1e-6]
+    let ozone = [0.650e-6f64,1.881e-6,0.085e-6]
+    let columns = [8000.0*std.f64.exp(-h/8000.0),1200.0*std.f64.exp(-h/1200.0),15000.0]
+    if mu < 1.0 {
+        let b2 = (6360000.0+h)*(6360000.0+h)*(1.0-mu.to_f64()*mu.to_f64())
+        columns = [0.0;3]
+        // A 5 m slab is less than 1/200 of the shortest density scale.
+        for i in 0..20000 {
+            let y = h+(i.to_f64()+0.5)*5.0
+            if y > 100000.0 { break }
+            let radius = 6360000.0+y
+            let path = 5.0*radius/std.f64.sqrt(radius*radius-b2)
+            columns[0] += path*std.f64.exp(-y/8000.0)
+            columns[1] += path*std.f64.exp(-y/1200.0)
+            columns[2] += path*std.num.max(0.0,1.0-std.f64.abs(y-25000.0)/15000.0)
+        }
+    }
+    let out = [0.0f32;3]
+    for c in 0..3 {
+        out[c] = lux*std.f64.exp(-(ray[c]*columns[0]+4.44e-6*columns[1]+ozone[c]*columns[2])).to_f32()
+    }
+    out
+}
+
+fn custom_sun_pixels(p: CapturePlane, dir: [f32;3], rgb: [f32;3]) -> bool needs { std.sys.Stdio } {
+    for x in [32u64,96] {
+        for c in 0..3 {
+            let color = p.pixel(x,96,c)
+            let d = 2.0*p.pixel(x,32,c)-1.0
+            if !within("primary direction at ${x} channel ${c}",d,dir[c]-0.002,dir[c]+0.002) ||
+                !within("primary illuminance at ${x} channel ${c}",color,rgb[c]*0.985,rgb[c]*1.015) { return false }
+        }
+    }
+    true
+}
+
+fn custom_primary(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let other = r.add_view(camera(),defaults())?
+    defer r.drop_view(other)
+    let shader = scene.add_shader(custom_sun(),[])?
+    let effect = scene.add_hdr_effect(custom_effect(),[])?
+    for side in [-1.0f32,1.0] {
+        let mat = custom_material(shader)
+        if side > 0.0 {mat.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}}
+        let id = material(mut scene,mat)?
+        scene.set_shader_parameters(id,custom_bytes([0.0,0.0,0.0,64.0]))?
+        let _ = quad(mut scene,id,math.Vec3.new(4.0*side,0.0,-2.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(8.0))?
+    }
+    let read = CaptureSet.new([.Composite,.HdrEffect,.Composite,.HdrEffect])
+    for i in 2..4 { read.planes[i].view_index = 1 }
+    for i in 0..2 { custom_apply(mut r.views[i].input,effect,[64.0,0.0,0.0,6.0]) }
+    let first = custom_lamp(math.Vec3.new(3.0,-4.0,0.0),4.0,[0.25,0.5,0.75])
+    let other_sun = custom_lamp(math.Vec3.new(0.0,-3.0,4.0),2.0)
+    let black = first
+    black.color = [0.0;3]
+    let off = first
+    off.illuminance = 0.0
+    let bright = other_sun
+    bright.illuminance = 100.0
+    let shadow = other_sun
+    shadow.shadow = .Some(sgl.r3d.DirectionalShadow {distance:10.0,cascades:1})
+    let missing = Option<sgl.r3d.DirectionalLight>.None
+    let active = Option.Some(first)
+    let second = Option.Some(other_sun)
+    let away = [-0.6f32,0.8,0.0]
+    let rgb = [1.0f32,2.0,3.0]
+    let zero = [0.0f32;3]
+    // The second view is deliberately different even on the first frame.
+    r.views[1].input.directional_lights[0] = second
+    for (a,b,d,col) in [(missing,missing,zero,zero),(.Some(custom_lamp(math.Vec3.ZERO,4.0)),missing,zero,zero),
+        (.Some(off),missing,zero,zero),(missing,active,away,rgb),(active,second,away,rgb),
+        (active,.Some(bright),away,rgb),(active,.Some(shadow),away,rgb),(.Some(black),second,away,zero)] {
+        r.views[0].input.directional_lights = [a,b]
+        read.draw(mut r,mut scene)?
+        for i in 0..2 {
+            if !custom_sun_pixels(read.planes[i],d,col) ||
+                !custom_sun_pixels(read.planes[i+2],[0.0,0.6,-0.8],[2.0;3]) { return false }
+        }
+    }
+    let sky = sgl.r3d.Sky.default()
+    sky.aerial_perspective = 0.0
+    r.views[0].input.environment = .Sky(move sky)
+    r.views[0].input.camera = camera(math.Vec3.Y.scale(2.0)).camera
+    r.views[0].input.directional_lights[1] = .None
+    for degrees in [90.0f32,5.0,-2.0] {
+        custom_day(mut r,degrees,10.0)
+        let v = custom_toward(degrees)
+        let col = if degrees < 0.0 {zero} else {custom_air(2.0,v.y,10.0)}
+        let dir = if degrees < 0.0 {zero} else {[v.x,v.y,v.z]}
+        read.draw(mut r,mut scene)?
+        for i in 0..2 {
+            if !custom_sun_pixels(read.planes[i],dir,col) { return false }
+            if degrees > 0.0 {
+                // Opposing red and blue errors can pass the per-channel
+                // tolerance but give a visible hue shift at low elevations.
+                let ratio = read.planes[i].pixel(32,96)/read.planes[i].pixel(32,96,2)
+                let expected = col[0]/col[2]
+                if !within("solar red to blue ratio",ratio,0.985*expected,1.015*expected) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn custom_disc_light(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([33;2])?
+    r.views[0].input.environment = .Sky(sgl.r3d.Sky.default())
+    custom_look(mut r,math.Vec3.Y,math.Vec3.Y,0.02)
+    custom_day(mut r,90.0)
+    r.draw(mut scene)?
+    // Disc radius is 7.6 pixels with this lens. Remove the surrounding
+    // atmospheric radiance before comparing with lux/solid angle.
+    let transmitted = custom_air(1.0,1.0,1.0)
+    let angle = 0.53f32*0.01745329252
+    let area = 3.14159265*angle*angle/4.0
+    for c in 0..3 {
+        let sky = r.pixel(28,16,c)
+        for x in [10u64,16,22] {
+            let ratio = (r.pixel(x,16,c)-sky)*area/transmitted[c]
+            if !within("zenith disc relative to column",ratio,0.99,1.01) { return false }
+        }
+        if !within("outside disc",r.pixel(25,16,c)*area/transmitted[c],0.0,0.01) { return false }
+    }
+    true
+}
+
+fn custom_direct(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([17;2])?
+    r.views[0].input.environment = .Sky(sgl.r3d.Sky.default())
+    r.views[0].input.diffuse_environment.intensity = 0.0
+    r.views[0].input.reflection_environment.intensity = 0.0
+    let mat = material(mut scene,diffuse([1.0;3]))?
+    let center = math.Vec3.Y.scale(10.0)
+    let base = [0.0f32;3]
+    for degrees in [90.0f32,20.0] {
+        let normal = custom_toward(degrees)
+        let eye = center.add(normal.scale(2.0))
+        let id = quad(mut scene,mat,center,math.Vec3.X,normal.cross(math.Vec3.X))?
+        custom_day(mut r,degrees)
+        custom_look(mut r,eye,normal.scale(-1.0),0.3)
+        r.draw(mut scene)?
+        let trans = custom_air(eye.y,normal.y,1.0)
+        for c in 0..3 {
+            let v = r.pixel(8,8,c)/trans[c]
+            if degrees == 90.0 { base[c] = v }
+            else if !within("direct lighting ratio after atmospheric correction",v/base[c],0.99,1.01) {return false}
+        }
+        scene.remove_instance(id)?
+    }
+    true
+}

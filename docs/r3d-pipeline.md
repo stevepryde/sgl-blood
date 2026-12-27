@@ -42,8 +42,9 @@ Vertex buffers use their attribute offsets and strides, including the
 rectangle, a compressed quaternion frame and sRGB color in seven words.
 
 [Layout tests](../pkg/r3d/shading_layout_tests.blood) exercise field offsets against
-Naga and Rust layouts. [Program tests](../pkg/r3d/shading_tests.blood) use digests of
-upstream debug-build WGSL, where the Rust embed macro retains comments.
+Naga and Rust layouts. [Program tests](../pkg/r3d/shading_tests.blood) compare
+digests of complete WGSL programs from the Rust debug build. The reference
+PBR shader includes the same normal-map roughness correction as SGL for Blood.
 
 ---
 

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Compare every RGB sample, ignoring row padding and the unrelated alpha
+// payload. A cancelled pan must leave even subpixel edges unchanged.
+priv fn reflection_rgb(r: Rig) -> Vec<f32> {
+    let rgb = Vec.new<f32>()
+    for y in 0..r.sample_size[1].to_u64() {
+        for x in 0..r.sample_size[0].to_u64() {
+            for c in 0..3 { rgb.push(r.pixel(x,y,c)) }
+        }
+    }
+    move rgb
+}
+
+priv fn reflection_delta(r: Rig, expected: [f32], floor_only: bool = false) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    for y in 0..r.sample_size[1].to_u64() {
+        for x in 0..r.sample_size[0].to_u64() {
+            for c in 0..3 {
+                if i >= expected.len() { return std.f32.NAN }
+                let d = std.f32.abs(r.pixel(x,y,c)-expected[i])
+                if !d.is_finite() { return std.f32.NAN }
+                if !floor_only || 3*y >= 2*r.sample_size[1].to_u64() { worst = std.f32.max(worst,d) }
+                i += 1
+            }
+        }
+    }
+    if i == expected.len() { worst } else { std.f32.NAN }
+}
+
+priv fn reflection_pan(mut r: Rig, mut scene: sgl.r3d.Scene, id: sgl.r3d.InstanceId, world: bool, index: u64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let x = 0.035*index.to_f32()
+    r.views[0].input.camera = camera(math.Vec3.X.scale(x)).camera
+    if world {
+        let state = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+        state.pose = math.Mat4.from_translation(math.Vec3.X.scale(2.0*x))
+        scene.set_instance(id,state)?
+    }
+}
+
+priv fn reflection_has_hardware(r: Rig, scene: sgl.r3d.Scene) -> bool needs { sgl.gpu.Driver } {
+    sgl.r3d.EffectiveConfig.for_scene(sgl.r3d.Settings {hardware_ray_tracing:true,..defaults()},
+        r.views[0].input,scene,sgl.r3d.ViewCapabilities {}).hardware_ray_tracing
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReflectionTrial { Reference, Compile, Cancel, Supersede, Half, Edits, Hardware }
+
+priv fn reflection_replay(mut r: Rig, mut scene: sgl.r3d.Scene, world: bool, id: sgl.r3d.InstanceId) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let frames = Vec.new<Vec<f32>>()
+    let reach = r.views[0].settings.world_space_reflections
+    let hw = reflection_has_hardware(r,scene)
+    // Compare both history slots and their first reuse. A superseded frame
+    // writes to the GPU. A cancelled half-resolution trace replaces targets.
+    for trial in [ReflectionTrial.Reference,.Compile,.Cancel,.Supersede,.Half,.Edits,.Hardware] {
+        if world && trial is .Compile | .Half | .Edits { continue }
+        if !hw && trial == .Hardware { continue }
+        r.views[0].view.reset_history()
+        for i in 0..8 {
+            reflection_pan(mut r,mut scene,id,world,i)?
+            if i == 5 && trial == .Compile {
+                // A planned cut records index zero but must not restart the next real frame.
+                r.views[0].input.camera_cut = true
+                let enc = r.host.encoder_new()
+                if enc == 0 { fail .GpuAllocation }
+                defer sgl.host.Gpu.encoder_drop(enc)
+                let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+                defer sgl.r3d.release_views(std.mem.replace(mut r.views,move frames))
+                let _ = r.renderer.compile(mut scene,enc,mut frames)?
+                frames[0].input.camera_cut = false
+            }
+            if i == 5 && trial is .Cancel | .Supersede | .Half | .Hardware {
+                r.views[0].input.camera = camera(math.Vec3.X).camera
+                if trial == .Hardware {
+                    r.views[0].settings.hardware_ray_tracing = true
+                    r.views[0].settings.world_space_reflections = .All
+                } else if world { r.views[0].settings.world_space_reflections = .Moving }
+                else if trial == .Half { r.views[0].settings.screen_space_reflections = .Half }
+                if trial == .Supersede { r.supersede(mut scene)? }
+                else { r.draw(mut scene,.Cancel)? }
+                r.views[0].settings.screen_space_reflections = .Full
+                r.views[0].settings.world_space_reflections = reach
+                r.views[0].settings.hardware_ray_tracing = false
+                reflection_pan(mut r,mut scene,id,world,i)?
+            }
+            if trial == .Edits && i == 5 {
+                let model = scene.instance(id)?.model
+                scene.set_mesh_lods(model,0,[])?
+            }
+            if trial == .Edits && i == 6 {
+                let lamp = sgl.r3d.Light.default()
+                lamp.intensity = 0.0
+                lamp.casts_shadow = true
+                let _ = scene.add_light(lamp)?
+            }
+            if i < 5 { r.draw(mut scene,.Warmup)?; continue }
+            r.draw(mut scene)?
+            if trial == .Reference { frames.push(reflection_rgb(r)) }
+            else if !within("replayed frame ${i} trial ${trial}",reflection_delta(r,frames[i-5]),0.0,0.0) { return false }
+        }
+    }
+    // A real cut has to differ from a continuing run, or those comparisons
+    // would not detect accidental resets.
+    r.views[0].input.camera_cut = true
+    r.draw(mut scene)?
+    r.views[0].input.camera_cut = false
+    if !within("history contribution at moving edge",reflection_delta(r,frames[2],!world),0.01,4.01) { return false }
+
+    let cut = reflection_rgb(r)
+    r.views[0].view.reset_history()
+    r.draw(mut scene)?
+    if !within("camera cut compared with fresh history",reflection_delta(r,cut),0.0,0.001) { return false }
+
+    // A previously disabled effect must start at the same point as one
+    // started after a cut. Screen jitter advances with the *view*, so
+    // compare identical render indices in the two histories.
+    let late = Vec.new<f32>()
+    for enabled in [false,true] {
+        r.views[0].view.reset_history()
+        for i in 0..6 {
+            reflection_pan(mut r,mut scene,id,world,i)?
+            r.views[0].settings.screen_space_reflections = if i == 5 || (enabled && i < 3) { .Full } else { .Off }
+            r.draw(mut scene,if i == 5 { .Composite } else { .Warmup })?
+        }
+        if !enabled { late = reflection_rgb(r) }
+        else if !within("history after re-enabling",reflection_delta(r,late),0.0,0.001) { return false }
+    }
+
+    if !within("steady compared with restart",reflection_delta(r,frames[0],!world),0.01,4.01) { return false }
+
+    // Replay a new effect's first three frames after each kind of resize.
+    // Half resolution truncates both 192 and 193 to the same 96 texels.
+    let fresh = Vec.new<Vec<f32>>()
+    for pass in 0..3 {
+        r.views[0].settings.scene_resolution = if pass == 2 { .Half } else { .Full }
+        if pass > 0 {
+            r.resize(if pass == 1 {[112,112]} else {[192,192]})?
+            r.draw(mut scene,.Warmup)?
+            r.draw(mut scene,.Warmup)?
+        }
+        r.resize(if pass == 2 {[193,193]} else {[96,96]})?
+        if pass == 0 {
+            let view = sgl.r3d.View.new(r.renderer,r.gpu,r.target.format,r.target.size,1.0,r.views[0].settings)?
+            let old = std.mem.replace(mut r.views[0].view,move view)
+            sgl.r3d.View.release(move old)
+        }
+        for i in 0..3 {
+            reflection_pan(mut r,mut scene,id,world,i)?
+            r.draw(mut scene)?
+            if pass == 0 { fresh.push(reflection_rgb(r)) }
+            else if !within("resize ${pass} frame ${i}",reflection_delta(r,fresh[i]),0.0,0.001) { return false }
+        }
+    }
+    true
+}
+
+fn reflection_screen_history(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let floor = material(mut scene,mirror())?
+    let _ = quad(mut scene,floor,math.Vec3.new(0.0,-1.5,-5.0),math.Vec3.X.scale(8.0),math.Vec3.NEG_Z.scale(6.0))?
+    let light = material(mut scene,emitter([4.0,1.0,0.0]))?
+    let id = quad(mut scene,light,math.Vec3.Z.scale(-6.0),math.Vec3.X.scale(1.5),math.Vec3.Y)?
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        r.views[0].settings.scene_resolution = .Full
+        r.views[0].settings.antialiasing = .Taa
+        r.views[0].settings.reflection_method = method
+        r.views[0].settings.screen_space_reflections = .Full
+        r.resize([80,80])?
+        if !reflection_replay(mut r,mut scene,false,id)? {
+            std.sys.Stdio.eprintln(if method == .Crystal { "Crystal history" } else { "Velvet history" })
+            return false
+        }
+    }
+    true
+}
+
+fn reflection_world_history(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let glossy = mirror()
+    glossy.roughness = 0.14
+    let _ = wall(mut scene,glossy)?
+    let card = material(mut scene,emitter([4.0,0.0,0.0]))?
+    let id = quad(mut scene,card,math.Vec3.Z,math.Vec3.X.scale(1.8),math.Vec3.NEG_Y.scale(2.0),false,.Moving)?
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .All
+    r.resize([80,80])?
+    if !reflection_replay(mut r,mut scene,true,id)? { return false }
+    // Mode changes cannot inherit a previous source's sample sequence.
+    // A cut at this exact pose provides the independent reset reference.
+    let hw = reflection_has_hardware(r,scene)
+    for (enabled,mode) in [(false,sgl.r3d.WorldSpaceReflections.Moving),(false,.All),(hw,.All),
+        (hw,.Moving),(false,.Moving),(false,.All),(hw,.All),(false,.All)] {
+        if mode == r.views[0].settings.world_space_reflections && enabled == r.views[0].settings.hardware_ray_tracing { continue }
+        for _ in 0..4 { r.draw(mut scene,.Warmup)? }
+        r.views[0].settings.hardware_ray_tracing = enabled
+        r.views[0].settings.world_space_reflections = mode
+        r.draw(mut scene)?
+        if (scene.ray_tracing_stats().hardware > 0) != enabled {
+            std.sys.Stdio.eprintln("World mode transition did not use requested hardware ${enabled}")
+            return false
+        }
+        let switched = reflection_rgb(r)
+        r.views[0].view.reset_history()
+        r.draw(mut scene)?
+        if !within("world mode change hardware ${enabled}",reflection_delta(r,switched),0.0,0.001) { return false }
+    }
+    r.views[0].settings.world_space_reflections = .Off
+    r.draw(mut scene,.Warmup)?
+    r.views[0].settings.world_space_reflections = .All
+    r.draw(mut scene)?
+    let restarted = reflection_rgb(r)
+    r.views[0].view.reset_history()
+    r.draw(mut scene)?
+    within("world restart",reflection_delta(r,restarted),0.0,0.001)
+}

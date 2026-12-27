@@ -8,9 +8,10 @@ Outputs go into the git-ignored `out/` directory.
 ## Native 3D examples
 
 Start with [host_smoke](../examples/host_smoke/main.blood) to render a scene, read back pixels
-and report GPU timing when available. Then run [20 GPU scenarios](r3d-examples.md)
-for lighting, shadows, reflections, water, skinning, motion, custom Slang and antialiasing.
-Only unsupported FSR 3 and MetalFX cases can skip. A missing device, unexpected fallback,
+and report GPU timing when available. Then run the [full GPU suite](../examples/gpu_scenarios/README.md)
+or append `--smoke` for the Linux and Windows CI selection. See the
+[R3D guide](r3d-examples.md) for individual lighting, reflection, motion and shader examples.
+Only unsupported FSR 3, MetalFX and hardware ray query cases can skip. A missing device, unexpected fallback,
 rendering error or pixel mismatch fails the run.
 
 ### macOS and Linux

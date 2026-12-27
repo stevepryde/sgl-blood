@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn reflection_tilt(mut scene: sgl.r3d.Scene) -> sgl.r3d.TextureId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    scene.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:[218,128,218,255]}))?
+}
+
+fn reflection_coated(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // A rough base tilted 45 degrees sideways cannot supply a sharp
+    // image. The coat's geometric normal still reflects the light.
+    let tilted = reflection_tilt(mut scene)?
+    let asset = sgl.r3d.AssetMaterial.default()
+    asset.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    let m = mirror()
+    m.roughness = 0.9
+    m.base = [0.9,0.9,0.9,1.0]
+    m.clearcoat = 1.0
+    m.coat_roughness = 0.05
+    let floor = scene.add_material(asset,m,[tilted])?
+    reflection_stage(mut r,mut scene,floor)?
+    let panel = reflection_panel(mut scene,40.0)?
+    let state = sgl.r3d.InstanceState.new(scene.instance(panel)?.model)
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        r.views[0].settings.reflection_method = method
+        for resolution in [sgl.r3d.ScreenSpaceReflections.Full,.Half] {
+            r.views[0].settings.screen_space_reflections = resolution
+            state.visible = false
+            scene.set_instance(panel,state)?
+            reflection_settle(mut r,mut scene)?
+            let base = r.mean(240,195)
+            state.visible = true
+            scene.set_instance(panel,state)?
+            reflection_settle(mut r,mut scene)?
+            // N.V = 1.8/sqrt(8²+1.8²). Schlick predicts 12.75 for
+            // dielectric and 37.16 for metal. The panel contribution
+            // must be closer to dielectric, with black sky outside.
+            if !within("dielectric coat",r.mean(240,195)-base,2.0,24.95) ||
+                !within("outside coat image",r.mean(240,261),0.0,0.2) { return false }
+        }
+    }
+    true
+}
+
+fn reflection_lobes(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // +X is red, +Y green at every mip. Looking down, the side-facing
+    // base and the upward-facing coat must both contribute.
+    let texels = Vec.new<u16>()
+    for mip in 0..7 {
+        for face in 0..6 {
+            let side = 64u64>>mip
+            for _ in 0..side*side {
+                texels.push(if face == 0 {0x4400} else {0})
+                texels.push(if face == 2 {0x4400} else {0})
+                texels.push(0)
+                texels.push(0x3c00)
+            }
+        }
+    }
+    let probe = sgl.r3d.BakedSpecularProbe {center:math.Vec3.ZERO,world_to_local:math.Mat4.IDENTITY,
+        influence:sgl.r3d.SpecularProbeBox {min:math.Vec3.ONE.scale(-30.0),max:math.Vec3.ONE.scale(30.0)},
+        blend:math.Vec3.ZERO,proxy:.None,radiance:sgl.r3d.SpecularProbeRadiance {face_size:64,texels:.Rgba16Float(move texels)}}
+    let _ = scene.set_baked_specular_probes([probe])?
+    let tilted = reflection_tilt(mut scene)?
+    let floor = material(mut scene,mirror())?
+    reflection_floor(mut scene,floor)?
+    let eye = math.Vec3.Y.scale(4.0)
+    r.views[0].input.camera.eye = eye
+    r.views[0].input.camera.view = math.Mat4.look_to_rh(eye,math.Vec3.NEG_Y,math.Vec3.Z)
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        r.views[0].settings.reflection_method = method
+        for resolution in [sgl.r3d.ScreenSpaceReflections.Off,.Full,.Half] {
+            if resolution == .Off && method == .Velvet { continue }
+            r.views[0].settings.screen_space_reflections = resolution
+            let bare = 0.0f32
+            for (mapped,coat) in [(false,true),(true,false),(true,true)] {
+                let asset = sgl.r3d.AssetMaterial.default()
+                if mapped { asset.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0)) }
+                let m = mirror()
+                m.base = [0.9,0.9,0.9,1.0]
+                m.roughness = 0.05
+                m.clearcoat = if coat {1.0} else {0.0}
+                m.coat_roughness = 0.05
+                scene.set_material(floor,asset,m,[tilted])?
+                reflection_settle(mut r,mut scene,1)?
+                let red = r.mean(64,64)
+                let green = r.mean(64,64,1)
+                if !mapped {
+                    if !within("flat specular red",red,0.0,0.01) || !within("flat specular green",green,3.0,4.01) { return false }
+                } else if !coat {
+                    bare = red
+                    if !within("tilted base red",red,3.0,4.01) || !within("tilted base green",green,0.0,0.01) { return false }
+                } else if !within("attenuated base",red,3.0,bare-0.01) ||
+                    !within("coat Fresnel",green,0.1,0.25) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn reflection_normals(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Four-pixel cells sample a sphere of authored directions. Both
+    // lobes must survive signed octahedral storage. A binary16 step of
+    // 2^-11 per component permits sqrt(18)/2048 < 0.12° chord error.
+    let mat = material(mut scene,mirror())?
+    let normals = Vec.new<math.Vec3>()
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    for i in 0..1024 {
+        let z = 1.0-(i.to_f32()+0.5)/512.0
+        let a = 2.3999631*i.to_f32()
+        let radius = std.f32.sqrt(1.0-z*z)
+        let n = math.Vec3.new(radius*std.f32.cos(a),radius*std.f32.sin(a),z).normalize_or_zero()
+        normals.push(n)
+        let x = ((i%32).to_f32()+0.5)/16.0-1.0
+        let y = ((i/32).to_f32()+0.5)/16.0-1.0
+        let q = quad_mesh(mat,math.Vec3.new(x,y,0.5),math.Vec3.X.scale(0.03125),math.Vec3.Y.scale(0.03125))
+        for v in mut q.vertices {
+            v.normal = [n.x,n.y,n.z]
+            v.tangent = [0.0;4]
+        }
+        meshes.push(move q)
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    r.views[0].input.camera.eye = math.Vec3.Z
+    r.views[0].input.camera.projection = math.Mat4.IDENTITY
+    r.draw(mut scene,.Normal)?
+    for i in 0..normals.len() {
+        let x = (i%32)*4+2
+        let y = 125-(i/32)*4
+        for c in [0u64,2] {
+            let decoded = sgl.r3d.octahedral_decode([r.pixel(x,y,c),r.pixel(x,y,c+1)])
+            let error = decoded.distance(normals[i])
+            if !(error < 0.0020944) {
+                std.sys.Stdio.eprintln("Authored direction ${i}, channel pair ${c}, chord error ${error}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn reflection_bake(mut r: Rig, mut scene: sgl.r3d.Scene, mask: u32) -> f32
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let capture = sgl.r3d.LiveSpecularProbe {center:math.Vec3.ZERO,world_to_local:math.Mat4.IDENTITY,
+        influence:sgl.r3d.SpecularProbeBox {min:math.Vec3.ONE.scale(-8.0),max:math.Vec3.ONE.scale(8.0)},
+        blend:math.Vec3.ZERO,proxy:.None,face_size:64,hidden_groups:0}
+    let buffer = sgl.gpu.Driver.buffer(r.gpu.device,256,9)
+    if buffer == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.BUFFER,buffer)
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+    defer {
+        let empty = std.mem.replace(mut r.views,move frames)
+        sgl.r3d.release_views(move empty)
+    }
+    frames[0].input.visibility_mask = mask
+    if (try r.renderer.render(mut scene,enc,mut frames)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail err
+    }
+    let probe = r.renderer.bake_probe(scene,enc,frames[0].input,frames[0].settings,capture) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        r.renderer.discard_frame(mut scene,mut frames)
+        fail .InvalidFrame
+    }
+    defer probe.release()
+    // Centre of -Z, face 4 at mip zero.
+    sgl.gpu.Driver.copy_texture_to_buffer(enc,probe.filtered,0,4,32,32,1,1,buffer,0,256,1)
+    if !r.host.encoder_submit(enc) {
+        r.renderer.discard_frame(mut scene,mut frames)
+        fail .InvalidFrame
+    }
+    if !r.renderer.finish_frame(mut scene,mut frames) { fail .InvalidFrame }
+    let raw = Vec.filled(256,0u8)
+    if !r.host.read_buffer(buffer,256,mut raw) || r.host.has_error() { fail .InvalidFrame }
+    sgl.r3d.f16_to_f32(std.bytes.load_u16_le(raw,0))
+}
+
+fn reflection_capture(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let m = emitter([4.0,0.0,0.0])
+    m.visibility_group = 2
+    let _ = wall(mut scene,m)?
+    let selected = reflection_bake(mut r,mut scene,2)?
+    let excluded = reflection_bake(mut r,mut scene,0)?
+    within("selected probe face",selected,2.0,4.01) && within("excluded probe face",excluded,0.0,0.1)
+}

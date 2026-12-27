@@ -72,7 +72,10 @@ blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe
 .\out\gpu_scenarios.exe
 ```
 
-The [20 GPU scenarios](docs/r3d-examples.md) skip only unsupported FSR 3 and MetalFX cases.
+The [GPU suite](examples/gpu_scenarios/README.md) runs every case by default.
+Use `--smoke` for the software GPU checks in CI, `--list` to see case IDs and
+`--filter post_wetness` to isolate a regression. Only unsupported FSR 3,
+MetalFX and hardware ray query cases can skip.
 `SGL_D3D12_WARP=1` forces software rendering. [Validation](docs/examples.md#native-3d-examples)
 requires the Khronos layer and debug utils for `SGL_VK_VALIDATION=1` or Windows Graphics Tools for `SGL_D3D12_VALIDATION=1`.
 

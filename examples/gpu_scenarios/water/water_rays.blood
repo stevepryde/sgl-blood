@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+@derive(Copy)
+enum WaterShape { Tilt(f32), Ripple, Fold, Crossed }
+
+fn water_crossing(x: f32, z: f32) -> [f32;4] {
+    let k = std.f32.PI/4.0
+    let (sx,cx) = std.f32.sin_cos(2.0*k*x)
+    let (sz,cz) = std.f32.sin_cos(3.0*k*z)
+    [0.17*sx*sz,-0.34*k*cx*sz,-0.51*k*sx*cz,0.0]
+}
+
+// Supply known heights and signed gradients directly to the projection
+// stage. A paused field keeps its published GPU surface across draws.
+// No solver steps or CPU probes participate in these optical fixtures.
+fn water_source(mut scene: sgl.r3d.Scene, id: sgl.r3d.WaterBodyId, shape: WaterShape)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let buffer = scene.water_body(id)?.wave_buffer()
+    if buffer == 0 { fail .GpuAllocation }
+    let n = scene.water_body(id)?.basin.resolution.to_u64()
+    let rows = Vec.with_capacity<[f32;4]>(n*n)
+    for row in 0..n {
+        let z = (row.to_f32()+0.5)*8.0/n.to_f32()
+        for col in 0..n {
+            let x = (col.to_f32()+0.5)*8.0/n.to_f32()
+            let k = std.f32.PI*0.5
+            rows.push(match shape {
+                .Tilt(slope) => [(x-4.0)*slope,-slope,0.0,0.0]
+                .Ripple => [0.24*std.f32.cos(k*x),0.24*k*std.f32.sin(k*x),0.0,0.0]
+                .Fold => [-0.24*std.f32.cos(3.0*k*x),-0.72*k*std.f32.sin(3.0*k*x),0.0,0.0]
+                .Crossed => water_crossing(x,z)
+            })
+        }
+    }
+    sgl.gpu.Driver.write_rows(scene.gpu.queue,buffer,rows)
+    scene.shader_resource_written(scene.water_surface_input(id)?)?
+}
+
+// Divide out the measured dry response to remove view-dependent BRDF.
+// Confirm the duplicate blue signal before averaging across columns.
+fn water_profile(mut r: Rig, mut scene: sgl.r3d.Scene) -> Vec<f32>
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.water_caustics = .High
+    r.draw(mut scene)?
+    let profile = Vec.with_capacity<f32>(192)
+    for x in 0..192 {
+        let base = r.pixel(x,96,1)
+        let wet = r.pixel(x,96)
+        let value = wet/base
+        if !(base > 0.0 && value >= 0.0 && value <= 8.01 && wet == r.pixel(x,96,2)) {
+            std.sys.Stdio.eprintln("invalid caustic at column ${x}, ${wet} over ${base}")
+            fail .InvalidFrame
+        }
+        profile.push(value)
+    }
+    move profile
+}
+
+fn water_average(values: [f32]) -> f32 {
+    let sum = 0.0f32
+    for v in values { sum += v }
+    sum/values.len.to_f32()
+}
+
+// Refract in the plane of incidence using angles measured from the
+// downward normal. The GPU traces refracted vectors in three dimensions.
+fn water_tangent(slope: f32) -> f32 {
+    let tilt = std.f32.atan2(slope,1.0)
+    std.f32.tan(tilt-std.f32.asin(std.f32.sin(tilt)/1.33))
+}
+
+fn water_tilt(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let config = water_receiver(mut r,mut scene,192)?
+    r.resize([192;2])?
+    r.draw(mut scene,.Warmup)?
+    water_source(mut scene,config.field,.Tilt(0.23))?
+    r.views[0].input = water_reference_beam(1.5,math.Vec3.NEG_Y)
+    let normal = water_profile(mut r,mut scene)?
+    // The low end, 1.08 m above the card, refracts right. The extra
+    // horizontal area per metre of slope dilutes the incident energy.
+    let tangent = water_tangent(0.23)
+    let edge = for i in 0..192 { if normal[i] > 0.5 { break i } } else { 192u64 }
+    let offset = 1.08*tangent
+    let expected = water_transmission()/(1.0+0.23*tangent)
+    if !within("tilted footprint",edge.to_f32()/24.0,offset-1.0/24.0,offset+1.0/24.0) ||
+        !within("tilted illumination",water_average(normal[16..176]),expected-0.004,expected+0.004) { return false }
+
+    // At 45 degrees a -1:2 slope intercepts only half the horizontal
+    // flux. Account for the oblique Fresnel loss and the exit area.
+    config.field = scene.add_water_field(sgl.r3d.WaterBasin {extent:8.0,resolution:192,displacement_bound:2.0},[])?
+    config.origin.y = 3.0
+    config.depths = [2.1,3.001]
+    scene.set_water_caustics(.Some(config.clone()))?
+    r.views[0].input = water_reference_beam(1.5,math.Vec3.new(1.0,-1.0,0.0))
+    r.draw(mut scene,.Warmup)?
+    water_source(mut scene,config.field,.Tilt(-0.5))?
+    let oblique = water_profile(mut r,mut scene)?
+    let tilt = std.f32.atan2(-0.5,1.0)
+    let incidence = std.f32.PI/4.0-tilt
+    let exit = tilt+std.f32.asin(std.f32.sin(incidence)/1.33)
+    let q = 1.0-std.f32.cos(incidence)
+    let flux = 0.5*water_transmission()*(1.0-q*q*q*q*q)/(1.0-0.5*std.f32.tan(exit))
+    within("oblique illumination",water_average(oblique[60..180]),flux-0.004,flux+0.004)
+}
+
+fn water_ripple(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let config = water_receiver(mut r,mut scene,256)?
+    r.resize([192;2])?
+    r.draw(mut scene,.Warmup)?
+    water_source(mut scene,config.field,.Ripple)?
+    // Brute-force ray density over two sinusoidal periods. The reference
+    // has no GPU raster, interpolation, depth slices or splat weights.
+    let bins = [0.0f32;32]
+    for i in 0..100000 {
+        let x = (i.to_f32()+0.5)*8.0/100000.0
+        let angle = x*std.f32.PI/2.0
+        let slope = -0.12*std.f32.PI*std.f32.sin(angle)
+        let hit = x+(2.0+0.24*std.f32.cos(angle))*water_tangent(slope)
+        if hit >= 0.0 && hit < 8.0 { bins[(hit*4.0).to_u64()] += 32.0/100000.0 }
+    }
+    for height in [5.0f32,1.5] {
+        r.views[0].input = water_reference_beam(height,math.Vec3.NEG_Y)
+        let p = water_profile(mut r,mut scene)?
+        let flux = water_average(p)
+        if !within("ripple total flux",flux,0.97,0.99) { return false }
+        for i in 0..32 {
+            let density = water_average(p[6*i..6*i+6])/flux
+            if !(std.f32.abs(density-bins[i]) < 0.04) {
+                std.sys.Stdio.eprintln("eye ${height}, ray bin ${i}, ${density} vs ${bins[i]}")
+                return false
+            }
+        }
+    }
+    let original = r.raw.clone()
+    r.views[0].input = water_reference_beam(1.5,math.Vec3.new(1.0,-1.0,0.0))
+    r.supersede(mut scene)?
+    r.views[0].input = water_reference_beam(1.5,math.Vec3.NEG_Y)
+    r.draw(mut scene)?
+    if original != r.raw { std.sys.Stdio.eprintln("canceled sun changed caustic"); return false }
+    // A blocker behind the submerged eye affects only the centre of the
+    // projected light. Preserve an exposed patch of the same floor.
+    r.views[0].input = water_light_view(1.5,math.Vec3.NEG_Y)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.NEG_Y
+    sun.shadow = .Some(sgl.r3d.DirectionalShadow {distance:12.0,cascades:2})
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    r.draw(mut scene)?
+    let crest = r.pixel(96,96)
+    let margin = r.pixel(160,96)
+    let _ = water_plane(mut scene,config.receiver,2.5,1.0)?
+    r.draw(mut scene)?
+    if !(crest > 1.1 && r.pixel(96,96) < 0.01 && margin > 0.0 && r.pixel(160,96) == margin) {
+        std.sys.Stdio.eprintln("crest shadow, ${crest} to ${r.pixel(96,96)}, margin ${margin} to ${r.pixel(160,96)}")
+        return false
+    }
+    true
+}
+
+fn water_folds(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let config = water_receiver(mut r,mut scene,256)?
+    r.resize([192;2])?
+    r.draw(mut scene,.Warmup)?
+    water_source(mut scene,config.field,.Fold)?
+    for sun in [math.Vec3.NEG_Y,math.Vec3.new(1.0,-0.01,0.0)] {
+        r.views[0].input = water_reference_beam(1.5,sun)
+        let p = water_profile(mut r,mut scene)?
+        let peak = 0.0f32
+        for value in p { peak = std.num.max(peak,value) }
+        // At normal incidence the basin contains even the crossing rays.
+        // At grazing incidence light can escape but cannot gain energy.
+        let flux = water_average(p)
+        if !within("fold flux",flux,if sun.x == 0.0 {0.9} else {0.05},1.002) ||
+            (sun.x == 0.0 && !within("fold peak",peak,2.0,8.01)) { return false }
+    }
+    config.ior = 1.0
+    scene.set_water_caustics(.Some(move config))?
+    r.views[0].input = water_light_view(1.5,math.Vec3.new(1.0,-1.0,0.0))
+    r.views[0].settings.water_caustics = .Off
+    r.draw(mut scene)?
+    let clear = r.raw.clone()
+    r.views[0].settings.water_caustics = .High
+    r.draw(mut scene)?
+    if clear != r.raw || !(r.pixel(96,96) > 0.0) {
+        std.sys.Stdio.eprintln("lossless index-matched water changed the oblique beam")
+        return false
+    }
+    true
+}
+
+fn water_crossed(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let config = water_receiver(mut r,mut scene,256)?
+    r.resize([192;2])?
+    let sun = math.Vec3.new(0.55,-1.0,0.35).normalize_or_zero()
+    r.views[0].input = water_light_view(1.5,sun)
+    r.draw(mut scene)?
+    let dry = r.raw.clone()
+    water_source(mut scene,config.field,.Crossed)?
+    r.views[0].settings.water_caustics = .High
+    r.draw(mut scene)?
+    let truth = [0.0f32;144]
+    let actual = [0.0f32;144]
+    for row in 0..1024 {
+        let z = (row.to_f32()+0.5)/128.0
+        for col in 0..1024 {
+            let x = (col.to_f32()+0.5)/128.0
+            let v = water_crossing(x,z)
+            let down = math.Vec3.new(-v[1],-1.0,-v[2]).normalize_or_zero()
+            let cosine = sun.dot(down)
+            let tangent = sun.sub(down.scale(cosine)).normalize_or_zero()
+            let angle = std.f32.asin(std.f32.sin(std.f32.acos(cosine))/1.33)
+            let ray = down.scale(std.f32.cos(angle)).add(tangent.scale(std.f32.sin(angle)))
+            let hit = math.Vec3.new(x,2.0+v[0],z).add(ray.scale((2.0+v[0])/(-ray.y)))
+            if hit.x < 0.0 || hit.x >= 8.0 || hit.z < 0.0 || hit.z >= 8.0 { continue }
+            // Project the two patch tangents along the beam. Their cross
+            // product measures the area feeding this ray on the floor.
+            let dx = math.Vec3.new(1.0,-v[1],0.0).add(sun.scale(v[1]/sun.y))
+            let dz = math.Vec3.new(0.0,-v[2],1.0).add(sun.scale(v[2]/sun.y))
+            let q = 1.0-cosine
+            let energy = dx.cross(dz).length()*water_transmission()*(1.0-q*q*q*q*q)
+            truth[(1.5*hit.z).to_u64()*12+(1.5*hit.x).to_u64()] += energy*(144.0/1048576.0)
+        }
+    }
+    for y in 0..192 {
+        for x in 0..192 {
+            let base = color_pixel(dry,r.sample_format,r.pitch,x,y,0)
+            let ratio = r.pixel(x,y)/base
+            if !(base > 0.0 && ratio >= 0.0 && ratio <= 8.01) { fail .InvalidFrame }
+            actual[(y/16)*12+x/16] += ratio/256.0
+        }
+    }
+    for i in 0..144 {
+        if !(std.f32.abs(actual[i]-truth[i]) < 0.04) {
+            std.sys.Stdio.eprintln("crossed wave bin ${i}, ratio ${actual[i]} vs ${truth[i]}")
+            return false
+        }
+    }
+    let flux = water_average(truth)
+    within("crossed-wave flux",water_average(actual),flux-0.003,std.num.min(1.0f32,flux+0.003))
+}

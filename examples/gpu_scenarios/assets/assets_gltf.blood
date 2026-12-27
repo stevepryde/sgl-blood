@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A single-sided strip facing +Z, followed by each scene's extra accessors.
+// All authored transforms, material bindings and light placements go through GLB import.
+fn gltf_square(json: str, extra: [f32] = [], options: sgl.r3d.LoadOptions = sgl.r3d.LoadOptions {})
+    -> sgl.r3d.Asset needs { std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let bytes: Vec<u8> = b"glTF"
+    bytes.push_u32_le(2)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(0)
+    bytes.push_bytes(b"JSON")
+    bytes.push_str(json)
+    for _ in 0..(4-bytes.len()%4)%4 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(48+4*extra.len().to_u32())
+    bytes.push_u32_le(0x004e4942)
+    for f in [-1.0f32,-1.0,0.0, 1.0,-1.0,0.0, -1.0,1.0,0.0, 1.0,1.0,0.0] {
+        bytes.push_u32_le(f.to_bits())
+    }
+    for f in extra { bytes.push_u32_le(f.to_bits()) }
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    match try sgl.r3d.load_slice_with_options(bytes,options) {
+        .Ok(asset) => move asset
+        .Err(err) => {
+            std.sys.Stdio.eprintln("GLB import failed with ${err}")
+            fail .InvalidFrame
+        }
+    }
+}
+
+fn assets_lights(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Parent T R_y(90°) S places two copies of the same lamp. The sun's
+    // inverse turn makes it shine along -Z despite the nonuniform scale.
+    let a = gltf_square(r#"{
+        "asset":{"version":"2.0"},"buffers":[{"byteLength":48}],
+        "bufferViews":[{"buffer":0,"byteLength":48}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]}],
+        "materials":[{"pbrMetallicRoughness":{"metallicFactor":0}}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"mode":5,"material":0}]}],
+        "extensionsUsed":["KHR_lights_punctual"],"extensionsRequired":["KHR_lights_punctual"],
+        "extensions":{"KHR_lights_punctual":{"lights":[
+            {"type":"point","intensity":40},{"type":"directional","intensity":10},
+            {"type":"spot","intensity":40,"spot":{"innerConeAngle":0.2,"outerConeAngle":0.6}},
+            {"type":"point","intensity":40,"range":1.5}]}},
+        "scenes":[{"nodes":[0,1,5,6,7,8]}],"nodes":[
+            {"mesh":0,"translation":[0,0,-4],"scale":[5,5,1]},
+            {"translation":[0.03125,1.53125,-1],"rotation":[0,0.70710678,0,0.70710678],"scale":[2,1,3],"children":[2,3,4]},
+            {"translation":[0.5,0,-0.5],"extensions":{"KHR_lights_punctual":{"light":0}}},
+            {"translation":[0.5,0,0.5],"extensions":{"KHR_lights_punctual":{"light":0}}},
+            {"rotation":[0,-0.70710678,0,0.70710678],"extensions":{"KHR_lights_punctual":{"light":1}}},
+            {"translation":[-1.46875,-1.46875,-2],"rotation":[0.04997917,0,0,0.99875026],"extensions":{"KHR_lights_punctual":{"light":2}}},
+            {"translation":[0.03125,-1.46875,-2],"rotation":[0.19866933,0,0,0.98006658],"extensions":{"KHR_lights_punctual":{"light":2}}},
+            {"translation":[1.53125,-1.46875,-2],"rotation":[0.34289781,0,0,0.93937271],"extensions":{"KHR_lights_punctual":{"light":2}}},
+            {"translation":[0.03125,1.53125,-2],"extensions":{"KHR_lights_punctual":{"light":3}}}
+        ]
+    }"#)?
+    let ids = scene.add_asset(a)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(ids.model),.Static)?
+    let lamps = Vec.new<sgl.r3d.PlacedLight>()
+    for p in a.lights.placements { lamps.push(a.lights.definitions[p.light].place(p.transform)) }
+    if lamps.len() != 7 {
+        std.sys.Stdio.eprintln("Expected seven light placements, found ${lamps.len()}")
+        return false
+    }
+    let .Directional(sun) = lamps[2] else {
+        std.sys.Stdio.eprintln("Third light placement was not the sun")
+        return false
+    }
+    r.views[0].input.camera_cut = true
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    r.draw(mut scene)?
+    r.views[0].input.directional_lights[0] = .None
+    // At each pixel the lamp is 2 m out along the normal. At 40 cd this
+    // gives the sun's 10 lux, independent of the BRDF. The spots tilt
+    // 0.1, 0.4 and 0.7 rad. KHR_lights_punctual squares the cosine ramp.
+    let t = (std.f32.cos(0.4)-std.f32.cos(0.6))/(std.f32.cos(0.2)-std.f32.cos(0.6))
+    let points = [(0u64,40u64,39u64,1.0f32),(1,88,39,1.0),(3,40,87,1.0),(4,64,87,t*t),(5,88,87,0.0),(6,64,39,0.0)]
+    let reference = Vec.new<[f32;3]>()
+    for (_,x,y,_) in points { reference.push([r.pixel(x,y),r.pixel(x,y,1),r.pixel(x,y,2)]) }
+    for i in 0..points.len() {
+        let (index,x,y,gain) = points[i]
+        let .Local(lamp) = lamps[index] else {
+            std.sys.Stdio.eprintln("Expected a local light at placement ${index}")
+            return false
+        }
+        let id = scene.add_light(lamp)?
+        r.draw(mut scene)?
+        scene.remove_light(id)?
+        for c in 0..3 {
+            if !(reference[i][c].is_finite() && reference[i][c] > 0.0) {
+                std.sys.Stdio.eprintln("Expected a lit sun reference at ${x},${y} channel ${c}")
+                return false
+            }
+            // Two binary16 stores. Beyond a cone or range the wall is black.
+            let expected = gain*reference[i][c]
+            if !within("lamp ${index} channel ${c}", r.pixel(x,y,c),
+                expected-expected/512.0, expected+expected/512.0) { return false }
+        }
+    }
+    true
+}
+
+fn assets_uv(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // UV0 is constant. In glTF's +V down coordinates a counterclockwise
+    // quarter turn after doubling U gives (v,-2u), then add the offset
+    // and wrap. See KhronosGroup/glTF#1563 for the sign in the spec example.
+    let image_data = image.Image { w: 2, h: 2, pixels: [
+        255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255
+    ] }
+    let a = gltf_square(r#"{
+        "asset":{"version":"2.0"},"buffers":[{"byteLength":112}],
+        "bufferViews":[{"buffer":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":64}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+          {"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"},
+          {"bufferView":1,"byteOffset":32,"componentType":5126,"count":4,"type":"VEC2"}],
+        "extensionsUsed":["KHR_texture_transform","KHR_materials_unlit"],
+        "materials":[{"extensions":{"KHR_materials_unlit":{}},"pbrMetallicRoughness":{
+          "baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{
+            "texCoord":1,"scale":[2,1],"rotation":1.570796327,"offset":[1,0.25]}}}}}],
+        "samplers":[{"magFilter":9728,"minFilter":9728}],"images":[{"uri":"quad.png"}],
+        "textures":[{"source":0,"sampler":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"mode":5,"material":0}]}],
+        "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"translation":[0,0,-4],"scale":[4,4,1]}]
+    }"#, [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0, 0.0,1.0,1.0,1.0,0.0,0.0,1.0,0.0],
+        sgl.r3d.LoadOptions {images:[.Supplied(.Rgba8(move image_data))]})?
+    let ids = scene.add_asset(a)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(ids.model),.Static)?
+    r.draw(mut scene)?
+    for x in [8u64,32,64,96,120] {
+        let lower = x == 32 || x == 96
+        for y in [32u64,96] {
+            let rgb = if y == 96 {
+                if lower { [1.0f32;3] } else { [0.0f32,1.0,0.0] }
+            } else if lower { [0.0f32,0.0,1.0] } else { [1.0f32,0.0,0.0] }
+            for c in 0..3 {
+                if !within("transformed texel (${x},${y}) channel ${c}",r.pixel(x,y,c),rgb[c],rgb[c]) { return false }
+            }
+        }
+    }
+    true
+}

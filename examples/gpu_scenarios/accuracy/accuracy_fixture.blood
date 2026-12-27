@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Same one-radian lens for both methods. Geometry and coverage are specified
+// in display pixels. Raster positions below are in the smaller render grid.
+const AA_DARK: f32 = 0.015625
+const AA_LIGHT: f32 = 4.0
+const AA_HALF: f32 = 1.0 / 1024.0
+const AA_EPS: f32 = 1.0 / 8388608.0
+
+@derive(Copy)
+struct AccuracyLens { size: [u32;2], aa: sgl.r3d.Antialiasing = .Taa }
+
+fn AccuracyLens.cycle(l: AccuracyLens) -> u64 { if l.aa == .Taa { 16 } else { 18 } }
+fn AccuracyLens.scale(l: AccuracyLens) -> f32 { if l.aa == .Taa { 1.0 } else { 1.5 } }
+fn AccuracyLens.metres(l: AccuracyLens, z: f32) -> f32 {
+    2.0 * z * std.f32.tan(0.5) / l.size[1].to_f32()
+}
+
+fn AccuracyLens.setup(l: AccuracyLens, mut r: Rig, sky: f32 = AA_DARK)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = l.aa
+    r.views[0].settings.fsr_quality = .Quality
+    r.resize(l.size)?
+    r.views[0].input.camera.projection = sgl.r3d.perspective(1.0, l.size[0].to_f32()/l.size[1].to_f32(), NEAR)
+    r.views[0].input.backdrop = .Color([sky;3])
+    r.views[0].view.reset_history()
+}
+
+fn AccuracyLens.capture(l: AccuracyLens, mut a: CaptureSet, mut r: Rig, mut scene: sgl.r3d.Scene, tick: u64)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    a.draw(mut r, mut scene)?
+    if r.views[0].view.stats().antialiasing != l.aa {
+        std.sys.Stdio.eprintln("tick ${tick} selected AA method fell back")
+        fail .InvalidFrame
+    }
+    let render = if l.aa == .Taa {l.size} else {[l.size[0]*2/3, l.size[1]*2/3]}
+    for p in a.planes {
+        let size = match p.sample {
+            .Display | .Antialiased => l.size
+            .Exposure => [1u32;2]
+            _ => render
+        }
+        if p.size != size {
+            std.sys.Stdio.eprintln("tick ${tick} target ${p.size[0]}x${p.size[1]}, expected ${size[0]}x${size[1]}")
+            fail .InvalidFrame
+        }
+    }
+}
+
+// 16 centred Sobol strata in binary index order with projection Y inverted.
+// Quality uses the first 18 Halton (2,3) points in screen coordinates.
+// Neither reference queries the renderer's phase, dimensions or history.
+fn AccuracyLens.jitter(l: AccuracyLens, tick: u64) -> [f32;2] {
+    if l.aa == .Taa {
+        if tick == 0 { return [0.0;2] }
+        let net: [[u8;2];16] = [
+            [0,0],[8,8],[4,12],[12,4],[2,10],[10,2],[6,6],[14,14],
+            [1,15],[9,7],[5,3],[13,11],[3,5],[11,13],[7,9],[15,1]
+        ]
+        let p = net[tick%16]
+        return [(p[0].to_f32()-7.5)/16.0, (7.5-p[1].to_f32())/16.0]
+    }
+    let halton: [[u8;2];18] = [
+        [16,9],[8,18],[24,3],[4,12],[20,21],[12,6],[28,15],[2,24],[18,1],
+        [10,10],[26,19],[6,4],[22,13],[14,22],[30,7],[1,16],[17,25],[9,2]
+    ]
+    let p = halton[tick%18]
+    [p[0].to_f32()/32.0-0.5, p[1].to_f32()/27.0-0.5]
+}
+
+fn accuracy_unlit(value: f32, opacity: Option<f32> = .None) -> sgl.r3d.SurfaceMaterial {
+    let m = diffuse([value;3])
+    m.unlit = true
+    if opacity is .Some(alpha) {
+        m.alpha = .Blend {receives_screen_space_reflections:false, keeps_specular:false}
+        m.base[3] = alpha
+    }
+    move m
+}
+
+// One mesh per independently edited layer. Each box is [left,right,top,bottom]
+// in display pixels, optionally sheared to expose subpixel diagonal edges.
+fn AccuracyLens.layer(l: AccuracyLens, mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId,
+    boxes: [[f32;4]], z: f32 = 4.0, slope: f32 = 0.0, morph: f32 = 0.0, moving: bool = false)
+    -> sgl.r3d.InstanceId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let px = l.metres(z)
+    let vertices = Vec.new<sgl.r3d.Vertex>()
+    let indices = Vec.new<u32>()
+    for b in boxes {
+        let base = vertices.len().to_u32()
+        for i in [0u32,1,2,0,2,3] { indices.push(base+i) }
+        for p in [[b[0],b[3]], [b[1],b[3]], [b[1],b[2]], [b[0],b[2]]] {
+            let x = p[0] + slope*p[1] - l.size[0].to_f32()*0.5
+            let y = l.size[1].to_f32()*0.5 - p[1]
+            vertices.push(sgl.r3d.Vertex {position:[x*px,y*px,-z], normal:[0.0,0.0,1.0],
+                tangent:[1.0,0.0,0.0,1.0], uv:[0.0;2], uv1:[0.0;2], color:[1.0;4]})
+        }
+    }
+    let deformation = sgl.r3d.MeshDeformation.default()
+    if morph != 0.0 {
+        let delta = sgl.r3d.MorphDelta {position:[morph*px,0.0,0.0], normal:[0.0;3], tangent:[0.0;3]}
+        deformation.morph_targets.push(sgl.r3d.MorphTarget {weight:0, deltas:Vec.filled(vertices.len(), delta)})
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(sgl.r3d.ModelMesh {vertices:move vertices, indices:move indices, material:mat, deformation:move deformation})
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    scene.add_instance(sgl.r3d.InstanceState.new(model), if moving || morph != 0.0 { .Moving } else { .Static })?
+}
+
+fn accuracy_shift(mut scene: sgl.r3d.Scene, id: sgl.r3d.InstanceId, dx: f32)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let state = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+    state.pose = math.Mat4.from_translation(math.Vec3.X.scale(dx))
+    scene.set_instance(id,state)?
+}
+
+fn aa_bounded(v: f32) -> f32 { v/(1.0+v) }
+fn aa_square(v: f32) -> f32 { v*v }
+fn aa_overlap(start: f32, width: f32) -> f32 {
+    std.num.max(0.0f32, std.num.min(1.0f32,start+width)-std.num.max(0.0f32,start))
+}
+
+fn accuracy_value(label: str, tick: u64, x: u64, y: u64, c: u64, got: f32, expected: f32, tolerance: f32 = 0.0)
+    -> bool needs { std.sys.Stdio } {
+    if std.f32.abs(got-expected) <= tolerance { return true }
+    std.sys.Stdio.eprintln("${label} tick ${tick} at (${x},${y},${c}) got ${got}, expected ${expected} +/- ${tolerance}")
+    false
+}
+
+fn accuracy_rgb(p: CapturePlane, tick: u64, x: u64, y: u64, expected: f32) -> bool needs { std.sys.Stdio } {
+    for c in 0..3 {
+        if !accuracy_value("raster",tick,x,y,c,p.pixel(x,y,c),expected) { return false }
+    }
+    true
+}
+
+fn accuracy_depth(p: CapturePlane, tick: u64, x: u64, y: u64, distance: f32) -> bool needs { std.sys.Stdio } {
+    let z = if distance == 0.0 { 0.0f32 } else { NEAR/distance }
+    // Flat planes have constant clip W. Budget four f32 operations through raster.
+    accuracy_value("reverse depth",tick,x,y,0,p.z(x,y),z,4.0*AA_EPS*z)
+}
+
+fn accuracy_velocity(p: CapturePlane, tick: u64, x: u64, y: u64, du: f32, valid: f32 = 1.0)
+    -> bool needs { std.sys.Stdio } {
+    // Half storage plus two FP32 projections. At rest jitter cancels exactly.
+    let budget = if du == 0.0 { 0.0f32 } else { std.f32.abs(du)*AA_HALF + 8.0*AA_EPS }
+    accuracy_value("motion U",tick,x,y,0,p.pixel(x,y,0),du,budget) &&
+        accuracy_value("motion V",tick,x,y,1,p.pixel(x,y,1),0.0) &&
+        accuracy_value("motion Z",tick,x,y,2,p.pixel(x,y,2),0.0) &&
+        accuracy_value("motion validity",tick,x,y,3,p.pixel(x,y,3),valid)
+}

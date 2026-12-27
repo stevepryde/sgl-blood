@@ -35,7 +35,7 @@ def archive_name(target, examples):
     if examples:
         files.append(ROOT / "examples/velox/thalassa.slang")
         if target != "web":
-            files.extend(ROOT.glob("examples/gpu_scenarios/*.slang"))
+            files.extend(ROOT.glob("examples/gpu_scenarios/**/*.slang"))
             files.extend(ROOT / "scripts" / file for file in (
                 "r3d_game.py", "r3d_web_shader.py", "r3d_ocean.slang"))
     key = sha256()
@@ -89,13 +89,7 @@ class Pack:
             effect_shaders.build(self)
             velox_shaders.build(self)
             if self.examples and self.target != "web":
-                sys.path.insert(0, str(ROOT))
-                from scripts.r3d_game import compile_shader
-                for name, inputs in (("color_shader", []), ("gauge", ["ocean"])):
-                    file = ROOT / "examples/gpu_scenarios" / (name + ".slang")
-                    asset = compile_shader("material", file.read_text(encoding="utf-8"), inputs,
-                                           slangc=self.slangc)
-                    self.add("scenario_" + name, asset.slang)
+                native_scenarios(self)
         finally:
             if self.metal_tool:
                 self.metal_tool.close()
@@ -117,6 +111,53 @@ class Pack:
             write("index.json", json.dumps(dict(name=path.name, assets=self.assets,
                                            parts=list(self.parts), libraries=libraries)))
         print(f"Packed {len(self.assets)} assets and {len(members)} Metal libraries", file=sys.stderr)
+
+
+def native_scenarios(pack):
+    sys.path.insert(0, str(ROOT))
+    from scripts.r3d_game import compile_shader
+    from slang_source import native_parts
+
+    root = ROOT / "examples/gpu_scenarios"
+    # Resource kinds follow the authored slot order, as for compile-r3d-shader.py.
+    for name, kind, inputs in (
+        ("color_shader", "material", []),
+        ("gauge", "material", ["ocean"]),
+        ("capture/capture_square", "hdr", []),
+        ("custom/custom_cut", "material", ["buffer"]),
+        ("custom/custom_disc", "sky", []),
+        ("custom/custom_effect", "hdr", []),
+        ("custom/custom_height", "material", ["buffer"]),
+        ("custom/custom_mix", "material", []),
+        ("custom/custom_ramp", "material", ["texture2d", "buffer", "buffer"]),
+        ("custom/custom_sample", "hdr", ["texture2d-array", "texture3d", "buffer"]),
+        ("custom/custom_shift", "material", ["buffer"]),
+        ("custom/custom_sun", "material", []),
+        ("custom/custom_vary", "material", ["buffer"]),
+        ("gi/gi_blue", "emission", []),
+        ("planar/planar_wave", "material", ["buffer"]),
+        ("rays/rays_field", "emission", []),
+        ("rays/rays_shift", "material", []),
+        ("scatter/scatter_wind", "material", ["buffer"]),
+        ("submerged/submerged_gauge", "material", ["buffer"]),
+        ("submerged/submerged_lagoon", "material", ["buffer", "ocean", "texture2d"]),
+        ("temporal/temporal_cut", "material", []),
+        ("temporal/temporal_depart", "material", []),
+        ("water/water_displace", "material", ["ocean"]),
+        ("water/water_mode", "material", ["buffer"]),
+        ("water/water_probe", "material", ["buffer", "buffer"]),
+        ("water/water_sea", "material", ["ocean", "buffer"]),
+        ("water/water_shore", "material", ["texture2d"]),
+        ("water/water_spectrum", "material", ["ocean"]),
+        ("water/water_surface", "material", ["buffer"]),
+    ):
+        path = root / (name + ".slang")
+        asset = compile_shader(kind, path.read_text(encoding="utf-8"), inputs, slangc=pack.slangc)
+        pack.add("scenario_" + path.stem, asset.slang)
+
+    parts = native_parts(root / "edges/edges_trace.slang")
+    next(parts)  # TracePaths supplies the device-specific header.
+    pack.add("scenario_edges_trace", parts)
 
 
 def web_files(index, output):

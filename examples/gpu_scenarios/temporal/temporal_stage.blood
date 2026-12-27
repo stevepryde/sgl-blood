@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// At 4 m the camera sees a card and twenty-five strips 0.4 px wide.
+// Reference rays and the centre-sample baseline never read GPU geometry.
+@derive(Copy)
+struct TemporalShot { pan: f32 = 0.0, yaw: f32 = 0.0, approach: f32 = 0.0 }
+
+fn TemporalShot.local(s: TemporalShot, x: f32, y: f32) -> [f32;2] {
+    let u = x/64.0-1.0
+    if s.approach > 0.0 {
+        // The close-up grating is centred and sized for a 50 cm range.
+        let zoom = (0.6-s.approach)/0.5
+        return [94.0+(x-64.0)*zoom,(y-64.0)*zoom]
+    }
+    let ratio = 1.0/(std.f32.cos(s.yaw)+u*std.f32.sin(s.yaw))
+    [64.0+64.0*ratio*(u*std.f32.cos(s.yaw)-std.f32.sin(s.yaw))+s.pan,(y-64.0)*ratio]
+}
+
+fn TemporalShot.ray(s: TemporalShot, x: f32, y: f32) -> f32 {
+    let p = s.local(x,y)
+    if s.approach == 0.0 && std.f32.abs(p[1]) < 24.0 && std.f32.abs(p[0]-32.0+0.31*p[1]) <= 16.0 { return 0.5 }
+    let u = 20.0+std.f32.cos(0.25)*(p[0]-94.0)+std.f32.sin(0.25)*p[1]
+    let v = std.f32.cos(0.25)*p[1]-std.f32.sin(0.25)*(p[0]-94.0)
+    if u < 0.0 || u >= 40.0 || std.f32.abs(v) >= 24.0 { return 0.0625 }
+    if std.f32.abs(u-1.6*std.f32.floor(u/1.6)-0.8) < 0.2 { 0.5 } else { 0.125 }
+}
+
+// Supersample the fixture in bounded colour, as both resolves weight grey
+// observations by 1/(1+radiance). The baseline enlarges a render-size raster.
+fn TemporalShot.reference(s: TemporalShot, x: f32, y: f32) -> f32 {
+    let integral = 0.0f32
+    for j in 0..8 {
+        for i in 0..8 {
+            integral += temporal_sdr(s.ray(x+(i.to_f32()-3.5)/8.0,y+(j.to_f32()-3.5)/8.0))
+        }
+    }
+    integral/(64.0-integral)
+}
+
+priv fn temporal_errors(r: Rig, shot: TemporalShot, settled: bool, still: [f32] = [], report: bool = true) -> bool needs { std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let scale = 128.0f32/r.views[0].view.render_size()[0].to_f32()
+    let taa = r.views[0].settings.antialiasing == .Taa
+    let n = if taa { 16.0f32 } else { std.f32.floor(8.0*scale*scale)/(scale*scale) }
+    let ours = [0.0f32;2]
+    let single = [0.0f32;2]
+    let change = 0.0f32
+    let eps = (if taa { 2.0f32 } else { 4.0f32 })/1024.0
+    let prior = shot
+    prior.approach -= 0.003
+    for row in 0..128 {
+        for col in 0..128 {
+            let x = col.to_f32()+0.5
+            let y = row.to_f32()+0.5
+            let p = shot.local(x,y)
+            let strip = if shot.approach == 0.0 {
+                std.f32.abs(p[0]-94.0+0.25*p[1]) < 10.0 && std.f32.abs(p[1]) < 14.0
+            } else {
+                // At 50 cm a 3 mm step moves the central 16 px by < 0.1 px.
+                (x-64.0)*(x-64.0)+(y-64.0)*(y-64.0) < 256.0
+            }
+            let edge = shot.approach == 0.0 && std.f32.abs(std.f32.abs(p[0]-32.0+0.31*p[1])-16.0) <= 1.0 && std.f32.abs(p[1]) < 22.0
+            for c in 0..3 {
+                let v = r.pixel(col,row,c)
+                if !(v >= 0.0625*(1.0-eps) && v <= 0.5*(1.0+eps)) {
+                    std.sys.Stdio.eprintln("resolve outside fixture range at (${col},${row}) channel ${c} measured ${v}")
+                    fail .InvalidFrame
+                }
+            }
+            if !strip && !edge { continue }
+            let k = if strip { 0u64 } else { 1u64 }
+            let single_ray = shot.ray((std.f32.floor(x/scale)+0.5)*scale,(std.f32.floor(y/scale)+0.5)*scale)
+            let ideal = if strip && still.len() != 0 { still[row*128+col] } else { shot.reference(x,y) }
+            if edge && (ideal < 0.06251 || ideal > 0.49999) { continue }
+            if strip && shot.approach != 0.0 {
+                let d = ideal-prior.reference(x,y)
+                change += d*d
+            }
+            for c in 0..3 {
+                let delta = r.pixel(col,row,c)-ideal
+                ours[k] += delta*delta/3.0
+            }
+            single[k] += (single_ray-ideal)*(single_ray-ideal)
+        }
+    }
+    // A pan or turn judges all moving edges together. During a chase
+    // the stationary-on-screen strips have their own paired still control.
+    let moving = !settled && still.len() == 0 && shot.approach == 0.0
+    if moving {
+        ours[0] += ours[1]
+        single[0] += single[1]
+    }
+    for k in 0..2 {
+        if k == 1 && (moving || shot.approach != 0.0) { break }
+        // N samples reduce squared strip error by N. A single centre sample
+        // has half the random-point variance on an isolated outline.
+        let factor = if k == 0 && (settled || still.len() != 0 || shot.approach != 0.0) { n }
+            else if k == 1 && settled { n/2.0 } else { 1.0 }
+        let drift = if k == 0 { std.f32.sqrt(change) } else { 0.0f32 }
+        let bound = std.f32.sqrt(single[k]/factor)+drift
+        if !(single[k] > 0.0 && std.f32.sqrt(ours[k]) <= bound &&
+                (factor == 1.0 || bound < std.f32.sqrt(single[k]))) {
+            if !report { return false }
+            let label = if moving { "moving edges" } else if k == 1 { "outline" }
+                else if still.len() != 0 { "followed strips" } else { "strips" }
+            std.sys.Stdio.eprintln("${label} at ${scale}x, pan ${shot.pan} yaw ${shot.yaw} approach ${shot.approach} squared error ${ours[k]}, baseline ${single[k]}, required factor ${factor}, drift ${drift}")
+            return false
+        }
+    }
+    true
+}
+
+// The SDK averages over a render-size-dependent jitter period. Judge
+// complete cycles after the hold, with the original 240-frame FSR budget.
+fn temporal_settle(mut r: Rig, mut scene: sgl.r3d.Scene, side: u32) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let taa = r.views[0].settings.antialiasing == .Taa
+    let ratio = 128.0f32/side.to_f32()
+    let phases = if taa { 16u64 } else { (8.0*ratio*ratio).to_u64() }
+    let cycles = if taa { 1u64 } else { 240/phases }
+    temporal_warm(mut r,mut scene,12)?
+    for cycle in 0..cycles {
+        temporal_warm(mut r,mut scene,phases-1)?
+        temporal_draw(mut r,mut scene)?
+        if temporal_errors(r,TemporalShot {},true,[],cycle+1 == cycles)? { return true }
+    }
+    false
+}
+
+fn temporal_stage(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,temporal_unlit(0.5))?
+    let solid = temporal_model(mut scene,mat,16.0,24.0,0.31)?
+    let striped = temporal_grating(mut scene,mat)?
+    let card = temporal_add(mut scene,solid,temporal_place(32.0,64.0))?
+    let bars = temporal_add(mut scene,striped,temporal_place(94.0,64.0))?
+    // The floor starts below the cards, with the same radiance as sky.
+    // A forward chase sweeps it rapidly past both still silhouettes.
+    let road = material(mut scene,temporal_unlit(0.0625))?
+    let floor = quad(mut scene,road,math.Vec3.new(0.0,-1.625,-200.0),math.Vec3.X.scale(400.0),math.Vec3.NEG_Z.scale(400.0))?
+    r.views[0].settings.antialiasing = aa
+    r.views[0].input.backdrop = .Color([0.0625;3])
+    let success = true
+    let still = Vec.filled(128*128,0.0f32)
+    for (quality,side) in TEMPORAL_SIZES {
+        if aa == .Taa && side != 128 { break }
+        r.views[0].settings.fsr_quality = quality
+        r.views[0].view.reset_history()
+        // Integer then fractional motion, turn to centre, stop. Check the
+        // late moving frames and settled estimate independently.
+        for tick in 0..30 {
+            let shot = TemporalShot {}
+            if tick < 10 { shot.pan = tick.to_f32()-5.0 }
+            else if tick < 20 { shot.pan = 4.0-0.37*(tick-9).to_f32() }
+            else { shot.yaw = (tick.to_f32()-30.0)*0.37/64.0 }
+            r.views[0].input.camera = temporal_camera(math.Vec3.X.scale(shot.pan/16.0),shot.yaw)
+            if tick%10 < 8 { temporal_draw(mut r,mut scene,.Warmup)?; continue }
+            temporal_draw(mut r,mut scene)?
+            if !temporal_errors(r,shot,false)? || !temporal_patch(r,64,12,[0.0625;3]) ||
+                !temporal_patch(r,32,64,[0.5;3]) { success = false }
+        }
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        if !temporal_settle(mut r,mut scene,side)? { success = false }
+        for y in 50..78 {
+            for x in 76..112 { still[y*128+x] = r.pixel(x,y) }
+        }
+        // Follow the two objects through slow then fast travel. A reset
+        // each time their pose changes would erase the integrated detail.
+        let z = 0.0f32
+        let ratio = 128.0f32/side.to_f32()
+        let phases = if aa == .Taa { 16u64 } else { (8.0*ratio*ratio).to_u64() }
+        for speed in [0.2f32,1.6] {
+            // Compare at the same jitter phase as the resting estimate.
+            for tick in 0..phases {
+                z -= speed
+                r.views[0].input.camera = temporal_camera(math.Vec3.Z.scale(z))
+                temporal_pose(mut scene,card,temporal_place(32.0,64.0,1.0,z))?
+                temporal_pose(mut scene,bars,temporal_place(94.0,64.0,1.0,z))?
+                if tick+2 == phases {
+                    temporal_draw(mut r,mut scene,.Motion)?
+                    // At y = 0.74 the floor is 1.625/0.48 metres
+                    // away. Its depth delta is exactly the camera step.
+                    let x = side.to_u64()/4
+                    let y = side.to_u64()*74/100
+                    // Bound Y motion using the two extreme jitter sites.
+                    let lo = 2.0*y.to_f32()/side.to_f32()-1.0
+                    let hi = 2.0*(y+1).to_f32()/side.to_f32()-1.0
+                    if !within("chase floor motion",r.pixel(x,y,1),
+                        0.499*lo*speed/(1.625/lo+speed),0.501*hi*speed/(1.625/hi+speed)) ||
+                        !within("chase depth motion",r.pixel(x,y,2),speed*0.998,speed*1.002) ||
+                        !within("followed surface motion",r.pixel(x,side.to_u64()/2),-0.00002,0.00002) { success = false }
+                } else if tick+1 == phases {
+                    temporal_draw(mut r,mut scene)?
+                    if !temporal_errors(r,TemporalShot {},false,still)? { success = false }
+                } else { temporal_draw(mut r,mut scene,.Warmup)? }
+            }
+        }
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        temporal_pose(mut scene,card,temporal_place(32.0,64.0))?
+        temporal_pose(mut scene,bars,temporal_place(94.0,64.0))?
+    }
+    // Start at 60 cm and approach by 3 mm/tick. Below 55 cm, normalized
+    // depth changes by ~0.001 per tick even on almost stationary strips.
+    r.views[0].settings.fsr_quality = .NativeAa
+    r.views[0].view.reset_history()
+    temporal_pose(mut scene,card,temporal_place(-64.0,64.0))?
+    for i in 0..32 {
+        let dz = i.to_f32()*0.003
+        temporal_pose(mut scene,bars,temporal_place(64.0,64.0,0.125,dz-0.1))?
+        if i < 28 { temporal_draw(mut r,mut scene,.Warmup)?; continue }
+        temporal_draw(mut r,mut scene)?
+        if !temporal_errors(r,TemporalShot {approach:dz},false)? { success = false }
+    }
+    // Moving the stage 500 times farther away at the same angular size
+    // stresses depth rejection. Remove the intervening floor first.
+    scene.remove_instance(floor)?
+    r.views[0].view.reset_history()
+    temporal_pose(mut scene,card,temporal_place(32.0,64.0,500.0))?
+    temporal_pose(mut scene,bars,temporal_place(94.0,64.0,500.0))?
+    temporal_settle(mut r,mut scene,128)? && success
+}
+
+fn temporal_taa_stage(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    temporal_stage(mut r,mut scene,.Taa)?
+}
+
+fn temporal_fsr_stage(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    temporal_stage(mut r,mut scene,.Fsr3)?
+}

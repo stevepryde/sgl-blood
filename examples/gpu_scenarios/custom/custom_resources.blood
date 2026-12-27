@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn custom_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for value in values { out.push_u32_le(value.to_bits()) }
+    move out
+}
+
+fn custom_rgb(r: Rig, x: u64, y: u64, expected: [f32;3], tolerance: f32 = 0.0) -> bool needs { std.sys.Stdio } {
+    for c in 0..3 {
+        let value = r.pixel(x,y,c)
+        if !value.is_finite() || std.f32.abs(value-expected[c]) > tolerance {
+            std.sys.Stdio.eprintln("Pixel (${x},${y}) channel ${c} measured ${value}, expected ${expected[c]} +/- ${tolerance}")
+            return false
+        }
+    }
+    true
+}
+
+fn custom_material(shader: sgl.r3d.ShaderId, bound: f32 = 0.0) -> sgl.r3d.SurfaceMaterial {
+    let m = diffuse([0.0;3])
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:bound})
+    move m
+}
+
+// The ID stays live in two different materials. A failed edit must keep both
+// users, an equal-sized one must preserve their data and a resize must zero it.
+fn custom_reload(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let shader = scene.add_shader(custom_sun(),[])?
+    let first = material(mut scene,custom_material(shader))?
+    let second = material(mut scene,custom_material(shader))?
+    let left = quad(mut scene,first,math.Vec3.new(-1.0,0.0,-4.0),math.Vec3.X,math.Vec3.Y)?
+    let _ = quad(mut scene,second,math.Vec3.new(1.0,0.0,-4.0),math.Vec3.X,math.Vec3.Y)?
+    scene.set_shader_parameters(first,custom_bytes([2.0,0.25,0.0,0.0]))?
+    scene.set_shader_parameters(second,custom_bytes([0.5,0.0,1.0,0.0]))?
+    r.draw(mut scene)?
+    if !custom_rgb(r,56,64,[2.0,0.25,0.0]) || !custom_rgb(r,88,64,[0.5,0.0,1.0]) { return false }
+    if !((try scene.replace_shader(shader,custom_effect())) is .Err(.Shader(.Validate {..}))) {
+        std.sys.Stdio.eprintln("Material accepted a postprocess program")
+        return false
+    }
+    r.draw(mut scene)?
+    if !custom_rgb(r,56,64,[2.0,0.25,0.0]) || !custom_rgb(r,88,64,[0.5,0.0,1.0]) { return false }
+    scene.replace_shader(shader,color_shader())?
+    r.draw(mut scene)?
+    if !custom_rgb(r,56,64,[0.0,0.25,2.0]) || !custom_rgb(r,88,64,[1.0,0.0,0.5]) { return false }
+    scene.replace_shader(shader,custom_mix())?
+    if !((try scene.set_shader_parameters(first,[0u8;16])) is .Err(.ShaderParameters {..})) {
+        std.sys.Stdio.eprintln("Obsolete parameter block accepted after shader resize")
+        return false
+    }
+    r.draw(mut scene)?
+    if !custom_rgb(r,56,64,[0.0;3]) || !custom_rgb(r,88,64,[0.0;3]) { return false }
+    // A non-symmetric transform distinguishes row and column addressing.
+    // Write through the public reflected offsets just as the application does.
+    let layout = scene.shader_parameters_layout(shader)?
+    let data = Vec.filled(layout.size.to_u64(),0u8)
+    for field in layout.fields {
+        let values = if field.name == "bias" { custom_bytes([0.25,0.5,0.75,0.0]) }
+            else { custom_bytes([0.0,1.0,0.0,0.0, 0.0,0.0,0.5,0.0, 0.0,0.0,0.0,2.0, 1.0,0.0,0.0,0.0]) }
+        for i in 0..values.len() { data[field.offset.to_u64()+i] = values[i] }
+    }
+    scene.set_instance_shader_data(left,[1.0,2.0,3.0,4.0])?
+    scene.set_shader_parameters(first,data)?
+    r.draw(mut scene)?
+    custom_rgb(r,56,64,[2.25,2.0,8.75]) && custom_rgb(r,88,64,[0.0;3])
+}
+
+fn custom_fields(mut scene: sgl.r3d.Scene, step: f32, x: f32) -> [sgl.r3d.ShaderResourceId;3]
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let ramp = scene.add_shader_texture_r32f([4,1,1],custom_bytes([step,step*2.0,step*3.0,step*4.0]))?
+    let first = scene.add_shader_buffer(custom_bytes([x,0.75,0.0,0.0]))?
+    let second = scene.add_shader_buffer(custom_bytes([0.0,0.0,0.0,0.125]))?
+    [ramp.id,first.id,second.id]
+}
+
+fn custom_layout(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let plain = emitter([0.0,0.0,1.0])
+    let id = wall(mut scene,plain)?
+    let light = sgl.r3d.DirectionalLight.default()
+    light.shadow = .Some(sgl.r3d.DirectionalShadow {distance:12.0,cascades:1})
+    r.views[0].input.directional_lights[0] = .Some(light)
+    r.draw(mut scene)?
+    if !custom_rgb(r,64,64,[0.0,0.0,1.0]) { return false }
+    let a = custom_fields(mut scene,0.125,0.25)?
+    let shader = scene.add_shader(custom_ramp(),a)?
+    // Missing, wrong-kind, and still-live references must fail before GPU
+    // encoding. The next draw proves the valid group survived all three.
+    if !((try scene.add_shader_buffer([0u8;12])) is .Err(.InvalidShaderResource(_))) ||
+        !((try scene.set_shader_resources(shader,[])) is .Err(.ShaderInputCount {..})) ||
+        !((try scene.set_shader_resources(shader,[a[0],a[1],a[0]])) is .Err(.InvalidShaderResource(_))) ||
+        !((try scene.remove_shader_resource(a[0])) is .Err(.ShaderResourceInUse)) ||
+        !((try scene.replace_shader(shader,color_shader())) is .Err(.ShaderInputCount {..})) {
+        std.sys.Stdio.eprintln("Invalid resource edit accepted or misreported")
+        return false
+    }
+    r.draw(mut scene)?
+    if !custom_rgb(r,64,64,[0.0,0.0,1.0]) { return false }
+    let masked = custom_material(shader,1.0)
+    masked.alpha = .Mask {cutoff:0.5}
+    let blended = masked.clone()
+    blended.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+    for m in [masked.clone(),blended,plain] {
+        scene.set_material(id,sgl.r3d.AssetMaterial.default(),m,[])?
+        r.draw(mut scene)?
+        if m.shader.is_some() {
+            if !custom_rgb(r,64,64,[0.25,0.75,0.125],0.001) { return false }
+        } else if !custom_rgb(r,64,64,[0.0,0.0,1.0]) { return false }
+    }
+    scene.set_material(id,sgl.r3d.AssetMaterial.default(),masked,[])?
+    r.views[0].input.camera_cut = true
+    let read = CaptureSet.new([.Motion])
+    r.draw_many(mut scene,.Composite,mut read.planes)?
+    custom_rgb(r,64,64,[0.25,0.75,0.125],0.001) &&
+        within("reactivated card motion",read.planes[0].pixel(64,64),-0.00001,0.00001)
+}
+
+// A lamp at (-3,0,0) projects the cut at z=-3 to twice its offset on
+// the z=-6 wall. Moving the caster half a metre shifts the boundary from
+// x=3 to x=4 there. Bracket the filter by three pixels on each side.
+fn custom_shadow(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = custom_fields(mut scene,0.0,-0.25)?
+    let shader = scene.add_shader(custom_ramp(),a)?
+    let m = custom_material(shader,0.5)
+    m.double_sided = true
+    m.alpha = .Mask {cutoff:0.5}
+    let id = material(mut scene,m)?
+    scene.set_shader_parameters(id,custom_bytes([0.625,0.0,0.0,0.0]))?
+    let _ = quad(mut scene,id,math.Vec3.Z.scale(-3.0),math.Vec3.X,math.Vec3.Y)?
+    let _ = wall(mut scene,diffuse(),-6.0)?
+    let lamp = sgl.r3d.Light.default()
+    lamp.position = math.Vec3.new(-3.0,0.0,0.0)
+    lamp.intensity = 400.0
+    lamp.range = 18.0
+    lamp.shape = .Spot {direction:math.Vec3.new(1.0,0.0,-1.0).normalize_or_zero(),inner_angle:0.2,outer_angle:0.25,radius:0.0}
+    let light = scene.add_light(lamp)?
+    r.views[0].settings.soft_shadows = .Off
+    r.draw(mut scene)?
+    let control = [r.pixel(93,64),r.pixel(99,64),r.pixel(104,64),r.pixel(110,64)]
+    lamp.casts_shadow = true
+    scene.set_light(light,lamp)?
+    for step in 0..2 {
+        if step == 1 {
+            r.draw(mut scene,.Warmup)?
+            scene.write_shader_resource(a[1],custom_bytes([0.25,0.75,0.0,0.0]))?
+        }
+        r.draw(mut scene)?
+        let x = if step == 0 { 96u64 } else { 107u64 }
+        if !within("inside projected shadow",r.pixel(x-3,64)/control[2*step],0.0,0.5) ||
+            !within("outside projected shadow",r.pixel(x+3,64)/control[2*step+1],0.5,1.05) { return false }
+    }
+    true
+}

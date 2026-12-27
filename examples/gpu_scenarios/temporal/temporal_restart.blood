@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn temporal_scene(mut scene: sgl.r3d.Scene)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,temporal_unlit(0.5))?
+    let solid = temporal_model(mut scene,mat,16.0,24.0,0.31)?
+    let bars = temporal_grating(mut scene,mat)?
+    let _ = temporal_add(mut scene,solid,temporal_place(32.0,64.0))?
+    let _ = temporal_add(mut scene,bars,temporal_place(94.0,64.0))?
+}
+
+// Compare only radiance, excluding row padding and implementation-specific
+// confidence in alpha. Also check known interior/exterior on a fresh view.
+fn temporal_match(r: Rig, reference: [u8], what: str) -> bool needs { std.sys.Stdio } {
+    if !temporal_patch(r,32,64,[0.5;3]) || !temporal_patch(r,64,12,[0.0625;3]) { return false }
+    for y in 0..128 {
+        for x in 0..128 {
+            for c in 0..3 {
+                let expected = color_pixel(reference,r.sample_format,r.pitch,x,y,c)
+                let value = r.pixel(x,y,c)
+                if !value.is_finite() || value != expected {
+                    std.sys.Stdio.eprintln("${what} at (${x},${y}) channel ${c} measured ${value}, expected ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn temporal_restarts(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    temporal_scene(mut scene)?
+    r.views[0].input.backdrop = .Color([0.0625;3])
+    r.views[0].settings.fsr_quality = .NativeAa
+    r.views[0].settings.antialiasing = .Off
+    temporal_draw(mut r,mut scene)?
+    let unfiltered = r.raw.clone()
+    r.views[0].settings.antialiasing = aa
+    r.views[0].view.reset_history()
+    temporal_draw(mut r,mut scene)?
+    if aa == .Taa && !temporal_match(r,unfiltered,"TAA reset") { return false }
+    let fresh = r.raw.clone()
+    temporal_draw(mut r,mut scene)?
+    let second = r.raw.clone()
+    temporal_warm(mut r,mut scene,4)?
+    temporal_draw(mut r,mut scene)?
+    let seventh = r.raw.clone()
+
+    // Neither a discarded pan nor a discarded mode switch may advance
+    // jitter, replace colour history or retain the wrong previous camera.
+    r.views[0].view.reset_history()
+    temporal_warm(mut r,mut scene,6)?
+    r.views[0].input.camera = temporal_camera(math.Vec3.Y.scale(0.5))
+    r.draw(mut scene,.Cancel)?
+    r.views[0].settings.antialiasing = .Off
+    r.draw(mut scene,.Cancel)?
+    r.views[0].settings.antialiasing = aa
+    r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+    temporal_draw(mut r,mut scene)?
+    if !temporal_match(r,seventh,"cancelled pan and mode switch") { return false }
+
+    for event in ["camera cut","explicit reset","resize","mode switch","scene switch","origin shift"] {
+        r.views[0].input.camera = temporal_camera(math.Vec3.Y.scale(0.375))
+        temporal_warm(mut r,mut scene,3)?
+        if event == "camera cut" || event == "explicit reset" {
+            if event == "camera cut" { r.views[0].input.camera_cut = true }
+            else { r.views[0].view.reset_history() }
+            r.draw(mut scene,.Cancel)?
+            r.views[0].input.camera_cut = false
+        } else if event == "resize" {
+            r.resize([96,80])?
+            temporal_draw(mut r,mut scene,.Warmup)?
+            r.resize([128;2])?
+        } else if event == "mode switch" {
+            r.views[0].settings.antialiasing = if aa == .Taa { .Smaa } else { .Taa }
+            temporal_draw(mut r,mut scene,.Warmup)?
+            r.views[0].settings.antialiasing = aa
+        } else if event == "scene switch" {
+            let other = sgl.r3d.Scene.new(r.gpu,sgl.r3d.SceneOptions {})?
+            defer { sgl.r3d.Scene.release(move other) }
+            let _ = wall(mut other,temporal_unlit(0.25))?
+            temporal_draw(mut r,mut other)?
+            if !temporal_patch(r,64,64,[0.25;3]) { return false }
+        }
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        if event == "origin shift" {
+            // Blood rebases the previous camera but restarts temporal colour.
+            scene.move_origin([8.0,0.0,-4.0])?
+            r.views[0].input.camera = temporal_camera(math.Vec3.new(-8.0,0.0,4.0))
+        }
+        temporal_draw(mut r,mut scene)?
+        if !temporal_match(r,fresh,event) { return false }
+        if event != "mode switch" && event != "origin shift" {
+            temporal_draw(mut r,mut scene)?
+            if !temporal_match(r,second,event) { return false }
+        }
+    }
+    true
+}
+
+fn temporal_taa_restart(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    temporal_restarts(mut r,mut scene,.Taa)?
+}
+
+fn temporal_fsr_restart(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    if !temporal_restarts(mut r,mut scene,.Fsr3)? { return false }
+    scene.set_render_origin([0.0;3])?
+    r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+    // Same output size, changing input size. Compare each transition with
+    // a fresh resolve at its quality after a different camera history.
+    for (quality,side) in TEMPORAL_SIZES {
+        if side == 128 { r.views[0].settings.fsr_quality = .Quality; temporal_warm(mut r,mut scene,2)? }
+        r.views[0].input.camera = temporal_camera(math.Vec3.X.scale(0.5))
+        temporal_warm(mut r,mut scene,4)?
+        r.views[0].settings.fsr_quality = quality
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        temporal_draw(mut r,mut scene)?
+        let changed = r.raw.clone()
+        r.views[0].view.reset_history()
+        temporal_draw(mut r,mut scene)?
+        if !temporal_match(r,changed,"FSR quality change") { return false }
+        if side == 128 { continue }
+        temporal_draw(mut r,mut scene)?
+        let next = r.raw.clone()
+        r.views[0].input.camera = temporal_camera(math.Vec3.X.scale(0.5))
+        temporal_warm(mut r,mut scene,3)?
+        r.views[0].input.camera_cut = true
+        r.draw(mut scene,.Cancel)?
+        r.views[0].input.camera_cut = false
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        temporal_draw(mut r,mut scene)?
+        if !temporal_match(r,changed,"FSR cut after cancellation") { return false }
+        r.views[0].input.camera = temporal_camera(math.Vec3.X.scale(-0.5))
+        r.draw(mut scene,.Cancel)?
+        r.views[0].input.camera = temporal_camera(math.Vec3.ZERO)
+        temporal_draw(mut r,mut scene)?
+        if !temporal_match(r,next,"FSR retry after cancelled pan") { return false }
+    }
+    true
+}

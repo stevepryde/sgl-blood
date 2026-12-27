@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// The AMD quality modes at 128 square, including the non-integral ratios.
+// Measure the selected render target, since a failed dispatch can leave a
+// perfectly convincing full-size fallback on screen.
+const TEMPORAL_SIZES: [(sgl.r3d.FsrQuality,u32);5] = [
+    (.NativeAa,128),(.Quality,85),(.Balanced,75),(.Performance,64),(.UltraPerformance,42)
+]
+
+fn temporal_draw(mut r: Rig, mut scene: sgl.r3d.Scene, sample: Sample = .Antialiased)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.draw(mut scene,sample)?
+    let requested = r.views[0].settings
+    let v = r.views[0].view.stats()
+    if v.antialiasing != requested.antialiasing {
+        std.sys.Stdio.eprintln("requested antialiasing fell back")
+        fail .InvalidFrame
+    }
+    if requested.antialiasing == .Fsr3 && r.target.size == [128u32;2] {
+        for (quality,side) in TEMPORAL_SIZES {
+            if quality == requested.fsr_quality && r.views[0].view.render_size() != [side;2] {
+                std.sys.Stdio.eprintln("FSR expected ${side} x ${side} input")
+                fail .InvalidFrame
+            }
+        }
+    }
+}
+
+fn temporal_warm(mut r: Rig, mut scene: sgl.r3d.Scene, count: u64)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for _ in 0..count { temporal_draw(mut r,mut scene,.Warmup)? }
+}
+
+fn temporal_unlit(grey: f32) -> sgl.r3d.SurfaceMaterial {
+    let m = diffuse([grey;3])
+    m.unlit = true
+    move m
+}
+
+// Local pixel coordinates at four metres. Merge neighbouring bars in one
+// mesh so they have exactly the same depth, motion and history ownership.
+fn temporal_span(mut mesh: sgl.r3d.ModelMesh, left: f32, right: f32, half_height: f32,
+    value: f32 = 1.0) {
+    let start = mesh.vertices.len().to_u32()
+    for uv in [[0.0f32,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]] {
+        let y = (2.0*uv[1]-1.0)*half_height
+        let x = (if uv[0] == 0.0 { left } else { right })
+        mesh.vertices.push(sgl.r3d.Vertex { position:[x/16.0,y/16.0,0.0],
+            normal:[0.0,0.0,1.0],tangent:[1.0,0.0,0.0,1.0],uv,uv1:[0.0;2],color:[value,value,value,1.0] })
+    }
+    for i in [0u32,1,2,0,2,3] { mesh.indices.push(start+i) }
+}
+
+fn temporal_model(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, half_width: f32,
+    half_height: f32, shear: f32 = 0.0, morph: f32 = 0.0) -> sgl.r3d.ModelId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = quad_mesh(mat,math.Vec3.ZERO,math.Vec3.X.scale(half_width/16.0),
+        math.Vec3.new(shear,1.0,0.0).scale(half_height/16.0))
+    if morph != 0.0 {
+        let delta = sgl.r3d.MorphDelta {position:[morph/16.0,0.0,0.0],normal:[0.0;3],tangent:[0.0;3]}
+        mesh.deformation.morph_targets.push(sgl.r3d.MorphTarget {weight:0,deltas:Vec.filled(4,delta)})
+    }
+    scene.add_model(sgl.r3d.PreparedModel.new([move mesh])?)?
+}
+
+fn temporal_grating(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId) -> sgl.r3d.ModelId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = sgl.r3d.ModelMesh {vertices:[],indices:[],material:mat,deformation:sgl.r3d.MeshDeformation.default()}
+    // As in the temporal reference scene, centre the stripes inside
+    // each period and rotate the complete panel by a quarter radian.
+    for k in 0..25 {
+        let left = k.to_f32()*1.6-20.0
+        temporal_span(mut mesh,left,left+0.6,24.0,0.25)
+        temporal_span(mut mesh,left+0.6,left+1.0,24.0)
+        temporal_span(mut mesh,left+1.0,left+1.6,24.0,0.25)
+    }
+    let roll = math.Quat.from_rotation_z(-0.25)
+    for v in mut mesh.vertices {
+        let pos = roll.mul_vec3(math.Vec3.new(v.position[0],v.position[1],0.0))
+        v.position = [pos.x,pos.y,0.0]
+    }
+    scene.add_model(sgl.r3d.PreparedModel.new([move mesh])?)?
+}
+
+fn temporal_place(x: f32, y: f32, scale: f32 = 1.0, dz: f32 = 0.0) -> math.Mat4 {
+    let pos = math.Vec3.new((x-64.0)/16.0,(64.0-y)/16.0,-4.0).scale(scale)
+    math.Mat4.from_scale_rotation_translation(math.Vec3.ONE.scale(scale),math.Quat.IDENTITY,pos.add(math.Vec3.Z.scale(dz)))
+}
+
+fn temporal_add(mut scene: sgl.r3d.Scene, model: sgl.r3d.ModelId, pose: math.Mat4,
+    mobility: sgl.r3d.Mobility = .Moving) -> sgl.r3d.InstanceId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let state = sgl.r3d.InstanceState.new(model)
+    state.pose = pose
+    scene.add_instance(state,mobility)?
+}
+
+// A constant grey passes through two half stores (TAA) or four (FSR).
+fn temporal_patch(r: Rig, x: u64, y: u64, rgb: [f32;3], radius: u64 = 2) -> bool needs { std.sys.Stdio } {
+    let stores = if r.views[0].settings.antialiasing == .Fsr3 { 4.0f32 } else { 2.0f32 }
+    for row in y-radius..y+radius+1 {
+        for col in x-radius..x+radius+1 {
+            for c in 0..3 {
+                let value = r.pixel(col,row,c)
+                if !(std.f32.abs(value-rgb[c]) <= stores*rgb[c]/1024.0) {
+                    std.sys.Stdio.eprintln("pixel (${col},${row}) component ${c} measured ${value} expected ${rgb[c]}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn temporal_sdr(v: f32) -> f32 { v/(1.0+v) }

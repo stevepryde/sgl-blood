@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn custom_velocity(p: CapturePlane, x: u64, dx: f32, dz: f32 = 0.0) -> bool needs { std.sys.Stdio } {
+    // One binary16 step or less for shifts of up to 1/8 screen.
+    within("horizontal UV motion at ${x}",p.pixel(x,64),dx-0.00007,dx+0.00007) &&
+        within("depth motion",p.pixel(x,64,2),dz-0.001,dz+0.001) &&
+        within("valid motion",p.pixel(x,64,3),1.0,1.0)
+}
+
+// Swapping both a vertex texture and a buffer changes the projection and
+// the shaded colour. Canceling the swap must leave the previous pose intact.
+fn custom_history(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let other = r.add_view(camera(),defaults())?
+    defer r.drop_view(other)
+    let a = custom_fields(mut scene,0.125,-0.25)?
+    let b = custom_fields(mut scene,0.25,0.25)?
+    let shader = scene.add_shader(custom_ramp(),a)?
+    let id = material(mut scene,custom_material(shader,1.0))?
+    let _ = quad(mut scene,id,math.Vec3.Z.scale(-4.0),math.Vec3.X,math.Vec3.Y)?
+    let plain = material(mut scene,emitter([0.0,0.0,1.0]))?
+    let _ = quad(mut scene,plain,math.Vec3.new(2.0,0.0,-4.0),math.Vec3.X.scale(0.5),math.Vec3.Y)?
+    let read = CaptureSet.new([.Composite,.Motion,.Depth,.Composite,.Motion,.Depth])
+    for i in 3..6 { read.planes[i].view_index = 1 }
+    let depth = 3.625f32
+    let x = -0.25f32
+    for step in 0..5 {
+        let old_depth = depth
+        let old_x = x
+        if step == 1 || step == 3 {
+            scene.set_shader_resources(shader,b)?
+            if step == 1 {
+                r.draw(mut scene,.Cancel)?
+                if !((try scene.remove_shader_resource(a[0])) is .Err(.ShaderResourceInUse)) {
+                    std.sys.Stdio.eprintln("Canceled frame retired a submitted vertex input")
+                    return false
+                }
+            } else {
+                // Drop the encoder without settlement. The very next render
+                // supersedes it, rolling back B before the successful retry.
+                let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+                defer {
+                    let empty = std.mem.replace(mut r.views,move frames)
+                    sgl.r3d.release_views(move empty)
+                }
+                let enc = r.host.encoder_new()
+                if enc == 0 { fail .GpuAllocation }
+                defer sgl.host.Gpu.encoder_drop(enc)
+                r.renderer.render(mut scene,enc,mut frames)?
+            }
+            depth = 3.25
+            x = 0.25
+        } else if step == 2 {
+            scene.set_shader_resources(shader,a)?
+            r.views.swap(0,1)
+            depth = 3.625
+            x = -0.25
+        } else if step == 4 {
+            for item in a { scene.remove_shader_resource(item)? }
+            if !((try scene.set_shader_resources(shader,a)) is .Err(.UnknownShaderResource)) {
+                std.sys.Stdio.eprintln("Stale shader input ID survived removal")
+                return false
+            }
+        }
+        read.draw(mut r,mut scene)?
+        // Back-project the centre sample, undo the change in X, reproject
+        // using the previous distance. The lens is 90 degrees across.
+        let previous = (depth/128.0-x+old_x)/(2.0*old_depth)
+        for i in [0u64,3] {
+            let color = read.planes[i]
+            let red = if x < 0.0 { 0.25f32 } else { 0.5f32 }
+            if !within("displaced depth",NEAR/read.planes[i+2].z(64,64),depth-0.001,depth+0.001) ||
+                !within("texture",color.pixel(64,64),red,red) ||
+                !within("buffer",color.pixel(64,64,1),0.75,0.75) ||
+                !within("ordinary material after shader",color.pixel(96,64,2),1.0,1.0) ||
+                !custom_velocity(read.planes[i+1],64,0.5/128.0-previous,old_depth-depth) { return false }
+        }
+    }
+    true
+}
+
+// The newly attached material has no previous shader input even though
+// the adjacent material already uses this shader and has a valid snapshot.
+fn custom_join(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = custom_fields(mut scene,0.125,-0.25)?
+    let b = custom_fields(mut scene,0.125,0.25)?
+    let shader = scene.add_shader(custom_ramp(),a)?
+    let left = material(mut scene,custom_material(shader,1.0))?
+    let right = material(mut scene,diffuse())?
+    let _ = quad(mut scene,left,math.Vec3.new(-1.0,0.0,-4.0),math.Vec3.X.scale(0.7),math.Vec3.Y)?
+    let _ = quad(mut scene,right,math.Vec3.new(1.0,0.0,-4.0),math.Vec3.X.scale(0.7),math.Vec3.Y)?
+    r.draw(mut scene,.Warmup)?
+    scene.set_shader_resources(shader,b)?
+    scene.set_material(right,sgl.r3d.AssetMaterial.default(),custom_material(shader,1.0),[])?
+    r.draw(mut scene,.Cancel)?
+    let read = CaptureSet.new([.Motion])
+    let dx = 0.5f32/(2.0*3.625)
+    read.draw(mut r,mut scene)?
+    if !custom_velocity(read.planes[0],48,dx) || !custom_velocity(read.planes[0],82,0.0) { return false }
+    scene.set_shader_resources(shader,a)?
+    read.draw(mut r,mut scene)?
+    custom_velocity(read.planes[0],48,-dx) && custom_velocity(read.planes[0],82,-dx)
+}
+
+fn custom_marks(p: CapturePlane, x: u64, y: u64, marked: bool) -> bool needs { std.sys.Stdio } {
+    let code = p.code(x,y)
+    if code == (if marked {255u8} else {0u8}) { return true }
+    std.sys.Stdio.eprintln("Composition at (${x},${y}) was ${code}, expected marked=${marked}")
+    false
+}
+
+fn custom_overwrite(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = scene.add_shader_buffer([0u8;16])?.id
+    let b = scene.add_shader_buffer(custom_bytes([-0.25,0.0,0.0,0.0]))?.id
+    let shader = scene.add_shader(custom_shift(),[a])?
+    let id = material(mut scene,custom_material(shader,1.0))?
+    let card = quad(mut scene,id,math.Vec3.Z.scale(-4.0),math.Vec3.X.scale(0.5),math.Vec3.Y)?
+    let plain = material(mut scene,emitter([1.0;3]))?
+    let _ = quad(mut scene,plain,math.Vec3.new(3.0,0.0,-4.0),math.Vec3.X.scale(0.5),math.Vec3.Y)?
+    r.views[0].settings.antialiasing = .Taa
+    for _ in 0..3 { r.draw(mut scene,.Warmup)? }
+    scene.write_shader_resource(a,custom_bytes([0.75,0.0,0.0,0.0]))?
+    r.draw(mut scene,.Cancel)?
+    let read = CaptureSet.new([.TemporalComposition,.Motion])
+    read.draw(mut r,mut scene)?
+    if !custom_marks(read.planes[0],64,64,true) || !custom_marks(read.planes[0],76,64,true) ||
+        !custom_marks(read.planes[0],112,64,false) || !custom_velocity(read.planes[1],76,0.0) { return false }
+    // Submit B, then refill the retired slot and bind A before settlement.
+    // Next motion must use B even though the live shader already points to A.
+    scene.set_shader_resources(shader,[b])?
+    custom_refill(mut r,mut scene,shader,a)?
+    read.draw(mut r,mut scene)?
+    if !custom_velocity(read.planes[1],68,0.0625) || !custom_marks(read.planes[0],68,64,false) { return false }
+
+    // This overwrite coincides with an opaque override and a placement edit.
+    // The displaced centre at x=20 lies outside both the old bound and the
+    // new undisplaced mesh. Neither bound reaches the plain card at x=112.
+    scene.write_shader_resource(a,custom_bytes([-0.75,0.0,0.0,0.0]))?
+    let flash = sgl.r3d.MaterialOverride.default()
+    flash.emissive = [0.5;3]
+    scene.set_world_instance(card,sgl.r3d.WorldPlacement {world:[-2.0,0.0,0.0],material_override:.Some(flash)})?
+    r.draw(mut scene,.Cancel)?
+    r.draw_many(mut scene,.Composite,mut read.planes)?
+    if !custom_marks(read.planes[0],68,64,true) || !custom_marks(read.planes[0],20,64,true) ||
+        !custom_marks(read.planes[0],112,64,false) || !custom_rgb(r,20,64,[0.5;3]) { return false }
+
+    // With the buffer intact no shader edit marks the displaced surface.
+    // Removing the override at x=72 must still mark its visible centre at
+    // x=60, beyond both the old bound (ends at 58) and the base geometry.
+    scene.set_world_instance(card,sgl.r3d.WorldPlacement {world:[0.5,0.0,0.0]})?
+    read.draw(mut r,mut scene)?
+    custom_marks(read.planes[0],20,64,true) && custom_marks(read.planes[0],60,64,true) &&
+        custom_marks(read.planes[0],112,64,false) && custom_velocity(read.planes[1],60,0.0)
+}
+
+fn custom_refill(mut r: Rig, mut scene: sgl.r3d.Scene, shader: sgl.r3d.ShaderId, a: sgl.r3d.ShaderResourceId)
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+    defer {
+        let empty = std.mem.replace(mut r.views,move frames)
+        sgl.r3d.release_views(move empty)
+    }
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    if (try r.renderer.render(mut scene,enc,mut frames)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail err
+    }
+    if !r.host.encoder_submit(enc) {
+        let _ = r.renderer.discard_frame(mut scene,mut frames)
+        fail .InvalidFrame
+    }
+    let refill = try scene.write_shader_resource(a,custom_bytes([0.25,0.0,0.0,0.0]))
+    let bind = try scene.set_shader_resources(shader,[a])
+    if !r.renderer.finish_frame(mut scene,mut frames) { fail .InvalidFrame }
+    if refill is .Err(e) { fail e }
+    if bind is .Err(e) { fail e }
+}
+
+fn custom_cutout(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing, vary: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = scene.add_shader_buffer(custom_bytes([0.75,0.0,0.0,0.0]))?.id
+    let b = scene.add_shader_buffer(custom_bytes([0.25,0.0,if vary {0.0} else {0.5},0.0]))?.id
+    // Keep each shader's dependency independent. A shared shader reading
+    // position would hide missed view-depth or varying invalidation.
+    let shaders = Vec.new<sgl.r3d.ShaderId>()
+    let count = if vary {1u64} else {2u64}
+    for card in 0..count {
+        let x = if vary {0.0f32} else if card == 0 {-1.0f32} else {1.0f32}
+        let asset = if vary { custom_vary() } else if x < 0.0 { custom_height() } else { custom_cut() }
+        let shader = scene.add_shader(asset,[a])?
+        shaders.push(shader)
+        let m = custom_material(shader,if vary {0.0} else {0.5})
+        m.alpha = .Mask {cutoff:0.5}
+        let id = material(mut scene,m)?
+        let half = if vary {2.0f32} else {0.75f32}
+        let _ = quad(mut scene,id,math.Vec3.new(x,0.0,-4.0),math.Vec3.X.scale(half),math.Vec3.Y)?
+    }
+    r.views[0].input.backdrop = .Color([0.125;3])
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .Performance
+    let read = CaptureSet.new([.Composite,.Depth,.TemporalComposition,.Motion,.Antialiased])
+    for _ in 0..4 { r.draw(mut scene,.Warmup)? }
+    read.draw(mut r,mut scene)?
+    if r.views[0].view.stats().antialiasing != aa { fail .InvalidFrame }
+    let scale = if aa == .Fsr3 {2u64} else {1u64}
+    let y = 64u64/scale
+    for x in [48u64,80] {
+        let before = if vary {0.75f32} else {0.0f32}
+        if !within("settled surface",read.planes[4].pixel(x,64),before-0.004,before+0.004) ||
+            !within("settled depth",NEAR/read.planes[1].z(x/scale,y),3.999,4.001) { return false }
+    }
+    for shader in shaders { scene.set_shader_resources(shader,[b])? }
+    read.draw(mut r,mut scene)?
+    for x in [48u64,80] {
+        let cut = (x == 48) == vary
+        let red = if cut {0.125f32} else if vary {0.25f32} else {1.0f32}
+        let depth = if cut {0.0f32} else if vary {NEAR/4.0} else {NEAR/3.5}
+        if !custom_marks(read.planes[2],x/scale,y,true) ||
+            !within("post-edit colour",read.planes[0].pixel(x/scale,y),red-0.001,red+0.001) ||
+            !within("post-edit depth",read.planes[1].z(x/scale,y),depth-0.00001,depth+0.00001) { return false }
+    }
+    if !custom_marks(read.planes[2],if vary {112/scale} else {y},y,false) { return false }
+    if vary {
+        if !within("stationary UV",read.planes[3].pixel(80/scale,y),-0.00001,0.00001) { return false }
+    } else if !within("depth motion",read.planes[3].pixel(48,y,2),0.499,0.501) { return false }
+    if aa == .Fsr3 { for _ in 0..3 { r.draw(mut scene,.Warmup)? } }
+    read.draw(mut r,mut scene)?
+    let left = if vary {0.125f32} else {1.0f32}
+    let right = if vary {0.25f32} else {0.125f32}
+    custom_marks(read.planes[2],48/scale,y,false) && custom_marks(read.planes[2],80/scale,y,false) &&
+        within("resolved left",read.planes[4].pixel(48,64),left-0.004,left+0.004) &&
+        within("resolved right",read.planes[4].pixel(80,64),right-0.004,right+0.004)
+}
+
+fn custom_depth_cut(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    custom_cutout(mut r,mut scene,.Taa,false)?
+}
+
+fn custom_varying_taa(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    custom_cutout(mut r,mut scene,.Taa,true)?
+}
+
+fn custom_varying_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    custom_cutout(mut r,mut scene,.Fsr3,true)?
+}

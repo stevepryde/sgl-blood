@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Along each axis sum the absolute changes in linear display RGB.
+// A constant patch or clipped channel can hide a missing RCAS pass,
+// so use a midtone step with room for overshoot on both sides.
+priv fn post_variation(p: CapturePlane) -> [f64;2] needs { std.sys.Stdio } {
+    let sum = [0.0f64;2]
+    for y in 0..128 {
+        for x in 0..128 {
+            for c in 0..3 {
+                let v = p.pixel(x,y,c)
+                if !(v >= 0.0 && v <= 1.0) {
+                    std.sys.Stdio.eprintln("Display channel ${c} at ${x},${y} was ${v}")
+                    return [std.f64.NAN;2]
+                }
+                if x > 0 { sum[0] += (v-p.pixel(x-1,y,c)).abs().to_f64() }
+                if y > 0 { sum[1] += (v-p.pixel(x,y-1,c)).abs().to_f64() }
+            }
+        }
+    }
+    sum
+}
+
+priv fn post_rcas(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = aa
+    let flat = [0.0f32;2]
+    let reference = Vec.new<u8>()
+    let previous = [0.0f64;2]
+    for strength in [0.0f32,0.8,1.0] {
+        r.views[0].settings.sharpening = if strength == 0.0 {.Off} else {.On}
+        r.views[0].settings.sharpness = strength
+        // Start each temporal resolve from the same phase. MetalFX keeps
+        // its own phase across cuts, so start at a fresh view as well.
+        if aa == .MetalFx {
+            let next = sgl.r3d.View.new(r.renderer,r.gpu,r.target.format,r.target.size,1.0,r.views[0].settings)?
+            sgl.r3d.View.release(std.mem.replace(mut r.views[0].view,move next))
+        } else { r.views[0].view.reset_history() }
+        if aa is .Taa | .Fsr3 | .MetalFx {
+            for _ in 0..(if aa == .Taa {15u64} else {7u64}) { r.draw(mut scene,.Warmup)? }
+        }
+        let pair = CaptureSet.new([.Antialiased,.ToneMapped])
+        pair.draw(mut r,mut scene)?
+        if !post_mode(r,aa) { return false }
+        if r.views[0].settings.scene_resolution == .Half && pair.planes[0].size != [64;2] {
+            std.sys.Stdio.eprintln("Expected half-size HDR input to sharpening")
+            return false
+        }
+        let display = pair.planes[1]
+        let variation = post_variation(display)
+        // Sharpening belongs exclusively in post. A second RCAS pass
+        // inside the upscaler would already change the HDR samples.
+        if strength == 0.0 {
+            reference = pair.planes[0].raw.clone()
+            flat = [display.pixel(64,64),display.pixel(8,8)]
+            // PBR Neutral in the linear range, minus its 0.04 offset.
+            if !within("unsharpened centre",flat[0],0.315,0.325) ||
+                !within("unsharpened backdrop",flat[1],0.115,0.125) { return false }
+        } else if pair.planes[0].raw != reference {
+            std.sys.Stdio.eprintln("Sharpness ${strength} affected the HDR input to post")
+            return false
+        }
+        for axis in 0..2 {
+            if !(variation[axis] > previous[axis]) {
+                std.sys.Stdio.eprintln("At sharpness ${strength}, axis ${axis} variation ${variation[axis]} failed to exceed ${previous[axis]}")
+                return false
+            }
+        }
+        // Gamma-2 encoding into RGB10A2 and the display half store
+        // allow a few 1/1023 steps, even far from any contrast.
+        for c in 0..3 {
+            if !within("constant centre under RCAS",display.pixel(64,64,c)-flat[0],-0.003,0.003) ||
+                !within("constant backdrop under RCAS",display.pixel(8,8,c)-flat[1],-0.003,0.003) { return false }
+        }
+        previous = variation
+    }
+    true
+}
+
+fn post_sharpen(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,emitter([0.16;3]),-8.0)?
+    let bright = material(mut scene,emitter([0.36;3]))?
+    let _ = quad(mut scene,bright,math.Vec3.Z.scale(-4.0),math.Vec3.new(1.5,0.25,0.0),math.Vec3.new(-0.25,1.5,0.0))?
+    r.views[0].settings.tone_mapping = .KhronosPbrNeutral
+    r.views[0].settings.fsr_quality = .NativeAa
+    for aa in [sgl.r3d.Antialiasing.Off,.Smaa,.Taa,.Fsr3,.MetalFx] {
+        if post_supported(r,aa) && !post_rcas(mut r,mut scene,aa)? {
+            std.sys.Stdio.eprintln("Sharpening failed with ${post_method(aa)}")
+            return false
+        }
+    }
+    // Blood also supports the smaller SMAA source and the EASU path.
+    r.views[0].settings.scene_resolution = .Half
+    if !post_rcas(mut r,mut scene,.Smaa)? { return false }
+    r.views[0].settings.upscaling = .On
+    post_rcas(mut r,mut scene,.Off)?
+}

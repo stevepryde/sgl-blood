@@ -1,100 +1,180 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace gpu_scenarios
 
-@derive(Copy, Eq)
-enum Scenario {
-    Sunlight, Material, Occlusion, Spotlight, Cascades, PointShadow, Indirect,
-    Crystal, Velvet, World, Planar, Waterline, Stylized, Ocean, Skin, Motion, Shader,
-    Taa, Fsr, MetalFx
+@derive(Copy)
+enum Capability { Base, Fsr, MetalFx, Hardware }
+
+linear struct Suite {
+    list: bool = false, smoke: bool = false, filter: str = "",
+    rig: Option<Rig> = .None, selected: u32 = 0, passed: u32 = 0, skipped: u32 = 0,
+    failed: u32 = 0, aborted: bool = false
 }
 
-const CASES: [(str,Scenario);20] = [
-    ("directional diffuse response", .Sunlight), ("material recolor", .Material),
-    ("depth and disocclusion", .Occlusion), ("spotlight cone", .Spotlight),
-    ("near and far cascade shadows", .Cascades), ("point light shadow", .PointShadow),
-    ("voxel GI from offscreen emission", .Indirect),
-    ("Crystal screen reflection", .Crystal), ("Velvet screen reflection", .Velvet),
-    ("world ray reflection", .World), ("planar mirror", .Planar),
-    ("waterline extinction", .Waterline), ("cel and lava water", .Stylized), ("ocean phase", .Ocean),
-    ("weighted joint skinning", .Skin), ("motion after canceled pose", .Motion),
-    ("custom Slang varyings and parameters", .Shader), ("TAA accumulation and reset", .Taa),
-    ("FSR 3 upscaling", .Fsr), ("MetalFX upscaling", .MetalFx)
-]
-
-fn run(mut r: Rig, which: Scenario) -> bool
-    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
-    let scene = sgl.r3d.Scene.new(r.gpu, sgl.r3d.SceneOptions {})?
-    defer { sgl.r3d.Scene.release(move scene) }
-    r.views[0].settings = defaults()
-    r.views[0].input = camera()
-    match which {
-        .Sunlight => sunlight(mut r, mut scene)?
-        .Material => recolor(mut r, mut scene)?
-        .Occlusion => occlusion(mut r, mut scene)?
-        .Spotlight => spotlight(mut r, mut scene)?
-        .Cascades => cascades(mut r, mut scene)?
-        .PointShadow => local_shadow(mut r, mut scene)?
-        .Indirect => indirect(mut r, mut scene)?
-        .Crystal => screen(mut r, mut scene, .Crystal)?
-        .Velvet => screen(mut r, mut scene, .Velvet)?
-        .World => rear_mirror(mut r, mut scene, false)?
-        .Planar => rear_mirror(mut r, mut scene, true)?
-        .Waterline => water(mut r, mut scene, false)?
-        .Stylized => water(mut r, mut scene, true)?
-        .Ocean => ocean(mut r, mut scene)?
-        .Skin => skin(mut r, mut scene, false)?
-        .Motion => skin(mut r, mut scene, true)?
-        .Shader => custom(mut r, mut scene)?
-        .Taa => temporal(mut r, mut scene, .Taa)?
-        .Fsr => temporal(mut r, mut scene, .Fsr3)?
-        .MetalFx => temporal(mut r, mut scene, .MetalFx)?
-    }
+fn elapsed_ms(start: u64) -> u64 needs { sgl.host.Native } {
+    (sgl.host.now_ns() - start + 500000) / 1000000
 }
 
-fn suite() -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
-    let rig = Rig.new() ?? {
-        std.sys.Stdio.eprintln("Could not open the headless GPU, renderer or target")
-        return 1
-    }
-    defer { Rig.release(move rig) }
-    let passed = 0u32
-    let skipped = 0u32
-    let failed = 0u32
-    for (name, which) in CASES {
-        if (which == .MetalFx && sgl.gpu.Driver.limit(rig.gpu.device, 27) == 0) ||
-            (which == .Fsr && !sgl.r3d.GraphicsDevice.probe(rig.gpu.device).fsr) {
-            std.sys.Stdio.eprintln("SKIP ${name} (unsupported device)")
-            skipped += 1
-            continue
+fn release_rig(move owner: Option<Rig>) needs { sgl.host.Native, sgl.gpu.Driver } {
+    if move owner is .Some(rig) { Rig.release(move rig) }
+}
+
+fn unsupported(feature: Capability, device: u64) -> bool needs { sgl.gpu.Driver } {
+    match feature {
+        .Base => false
+        .Fsr => !sgl.r3d.GraphicsDevice.probe(device).fsr
+        .MetalFx => sgl.gpu.Driver.limit(device, 27) == 0
+        .Hardware => {
+            // Ray queries and the BLAS/TLAS limits required by EffectiveConfig.
+            for limit in 18u32..23 { if sgl.gpu.Driver.limit(device, limit) == 0 { return true } }
+            false
         }
-        let ok = match try run(mut rig, which) {
-            .Ok(result) => result
-            .Err(err) => {
-                let detail = match err {
-                    .Shader(.Validate {message}) => message
-                    .Shader(.Input {reason, ..}) => reason
-                    .Shader(_) => "shader contract failed"
-                    .GpuAllocation => "GPU resource or pipeline creation failed"
-                    .DeviceLimit => "device limit exceeded"
-                    .InvalidFrame => "frame failed"
-                    _ => "scene setup or rendering failed"
-                }
-                std.sys.Stdio.eprintln("ERROR ${name} (${detail})")
-                return 1
+    }
+}
+
+fn Suite.run(mut s: Suite, id: str, name: str, feature: Capability = .Base,
+    body: (mut Rig, mut sgl.r3d.Scene) -> Result<bool,sgl.r3d.SceneError>)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    if s.aborted || (!id.contains(s.filter) && !name.contains(s.filter)) { return }
+    s.selected += 1
+    if s.list {
+        if (try std.sys.Stdio.write_out("${id}  ${name}\n")) is .Err(_) { s.aborted = true }
+        return
+    }
+    let rig = match s.rig.take() {
+        .Some(previous) => move previous
+        .None => Rig.new() ?? {
+            std.sys.Stdio.eprintln("Could not open the headless GPU, renderer or target")
+            s.aborted = true
+            return
+        }
+    }
+    defer {
+        let old = std.mem.replace(mut s.rig, .Some(move rig))
+        release_rig(move old)
+    }
+    if unsupported(feature, rig.gpu.device) {
+        std.sys.Stdio.eprintln("SKIP ${id} (${name}, unsupported device)")
+        s.skipped += 1
+        return
+    }
+    let start = sgl.host.now_ns()
+    let outcome = try {
+        let scene = sgl.r3d.Scene.new(rig.gpu, sgl.r3d.SceneOptions {})?
+        defer { sgl.r3d.Scene.release(move scene) }
+        rig.begin_case()?
+        defer { rig.end_case(mut scene) }
+        body(mut rig, mut scene)?
+    }
+    // A final warmup can still be in flight. Attribute asynchronous GPU
+    // errors to the case that submitted it, including on filtered runs.
+    rig.host.poll(true)
+    let elapsed = elapsed_ms(start)
+    let ok = match outcome {
+        .Ok(result) => result
+        .Err(err) => {
+            let detail = match err {
+                .Shader(.Validate {message}) => message
+                .Shader(.Input {reason, ..}) => reason
+                .Shader(_) => "shader contract failed"
+                .GpuAllocation => "GPU resource or pipeline creation failed"
+                .DeviceLimit => "device limit exceeded"
+                .InvalidFrame => "frame failed"
+                _ => "scene setup or rendering failed"
             }
-        }
-        if ok {
-            std.sys.Stdio.eprintln("PASS ${name}")
-            passed += 1
-        } else {
-            std.sys.Stdio.eprintln("FAIL ${name}")
-            failed += 1
+            std.sys.Stdio.eprintln("ERROR ${id} (${detail})")
+            false
         }
     }
-    std.sys.Stdio.eprintln("gpu_scenarios ${passed} passed, ${failed} failed, ${skipped} skipped")
-    if failed == 0 { 0 } else { 1 }
+    if rig.host.has_error() {
+        std.sys.Stdio.eprintln("Aborting after GPU error")
+        s.aborted = true
+    }
+    if ok && !s.aborted {
+        std.sys.Stdio.eprintln("PASS ${id} (${name}, ${elapsed} ms)")
+        s.passed += 1
+    } else {
+        std.sys.Stdio.eprintln("FAIL ${id} (${name}, ${elapsed} ms)")
+        s.failed += 1
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { sgl.host.Native, sgl.gpu.Driver } { suite() }
+// Each entry binds its stable filter ID and title directly to the scenario.
+fn cases(mut s: Suite) needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    s.run("sunlight", "directional diffuse response") { mut r, mut scene => try sunlight(mut r, mut scene) }
+    s.run("recolor", "material recolor") { mut r, mut scene => try recolor(mut r, mut scene) }
+    s.run("occlusion", "depth and disocclusion") { mut r, mut scene => try occlusion(mut r, mut scene) }
+    s.run("spotlight", "spotlight cone") { mut r, mut scene => try spotlight(mut r, mut scene) }
+    s.run("cascades", "near and far cascade shadows") { mut r, mut scene => try cascades(mut r, mut scene) }
+    s.run("local_shadow", "point light shadow") { mut r, mut scene => try local_shadow(mut r, mut scene) }
+    s.run("indirect", "voxel GI from offscreen emission") { mut r, mut scene => try indirect(mut r, mut scene) }
+    s.run("screen_crystal", "Crystal screen reflection") { mut r, mut scene => try screen(mut r, mut scene, .Crystal) }
+    s.run("screen_velvet", "Velvet screen reflection") { mut r, mut scene => try screen(mut r, mut scene, .Velvet) }
+    s.run("rear_mirror_world", "world ray reflection") { mut r, mut scene => try rear_mirror(mut r, mut scene, false) }
+    s.run("rear_mirror_planar", "planar mirror") { mut r, mut scene => try rear_mirror(mut r, mut scene, true) }
+    s.run("water_extinction", "waterline extinction") { mut r, mut scene => try water(mut r, mut scene, false) }
+    s.run("water_stylized", "cel and lava water") { mut r, mut scene => try water(mut r, mut scene, true) }
+    s.run("ocean", "ocean phase") { mut r, mut scene => try ocean(mut r, mut scene) }
+    s.run("skin", "weighted joint skinning") { mut r, mut scene => try skin(mut r, mut scene, false) }
+    s.run("skin_motion", "motion after canceled pose") { mut r, mut scene => try skin(mut r, mut scene, true) }
+    s.run("custom", "custom Slang varyings and parameters") { mut r, mut scene => try custom(mut r, mut scene) }
+    // MetalFX may finish disposing its completion handlers asynchronously.
+    s.run("temporal_metalfx", "MetalFX upscaling", .MetalFx) { mut r, mut scene => try temporal(mut r, mut scene, .MetalFx) }
+    s.run("temporal_taa", "TAA accumulation and reset") { mut r, mut scene => try temporal(mut r, mut scene, .Taa) }
+    s.run("temporal_fsr", "FSR 3 upscaling", .Fsr) { mut r, mut scene => try temporal(mut r, mut scene, .Fsr3) }
+    // Each group starts with the cases exercised on software GPUs in CI.
+    s.assets_cases()
+    s.scatter_cases()
+    s.particles_cases()
+    s.planar_cases()
+    s.reflection_cases()
+    s.rays_cases()
+    s.edges_cases()
+    s.gi_cases()
+    s.water_cases()
+    s.submerged_cases()
+    s.custom_cases()
+    s.post_cases()
+    s.accuracy_cases()
+    s.temporal_cases()
+    s.capture_cases()
+    s.canvas_cases()
+    s.velox_cases()
+    s.effects_cases()
+}
+
+fn suite(args: [str]) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    let s = Suite {}
+    defer {
+        let Suite {rig,..} = move s
+        release_rig(move rig)
+    }
+    let i = 0u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg == "--list" { s.list = true }
+        else if arg == "--smoke" { s.smoke = true }
+        else if arg == "--filter" && s.filter.is_empty() && i < args.len &&
+            !args[i].is_empty() && !args[i].starts_with("--") {
+            s.filter = args[i].clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("Usage: gpu_scenarios [--list] [--smoke] [--filter substring]")
+            return 2
+        }
+    }
+    let start = sgl.host.now_ns()
+    cases(mut s)
+    if s.selected == 0 {
+        std.sys.Stdio.eprintln("No GPU scenarios matched '${s.filter}'")
+        return 2
+    }
+    if s.list { return if s.aborted { 1 } else { 0 } }
+    let elapsed = elapsed_ms(start)
+    std.sys.Stdio.eprintln("gpu_scenarios ${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped in ${elapsed} ms")
+    if s.failed == 0 && !s.aborted { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { sgl.host.Native, sgl.gpu.Driver } { suite(std.os.args()) }
 }

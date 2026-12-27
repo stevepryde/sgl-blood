@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Look at the same eight metres of white diffuse floor from either side
+// of the interface. Only the incident beam passes through the water.
+fn water_light_view(height: f32, direction: math.Vec3) -> sgl.r3d.FrameInput {
+    let input = water_down(math.Vec3.Y.scale(height))
+    input.camera.projection = sgl.r3d.perspective(2.0*std.f32.atan2(4.0,height),1.0,NEAR)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = direction.normalize_or_zero()
+    input.directional_lights[0] = .Some(sun)
+    move input
+}
+
+// The red and blue channels traverse the water. An identical green
+// beam bypasses it and measures the dry response at every pixel.
+fn water_reference_beam(height: f32, direction: math.Vec3) -> sgl.r3d.FrameInput {
+    let input = water_light_view(height,direction)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = direction.normalize_or_zero()
+    sun.color = [1.0,0.0,1.0]
+    input.directional_lights[0] = .Some(sun)
+    sun.color = [0.0,1.0,0.0]
+    input.directional_lights[1] = .Some(sun)
+    move input
+}
+
+fn water_receiver(mut r: Rig, mut scene: sgl.r3d.Scene, resolution: u32 = 128) -> sgl.r3d.WaterCaustics
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let m = diffuse([1.0;3])
+    m.roughness = 1.0
+    let receiver = material(mut scene,m)?
+    let _ = water_plane(mut scene,receiver,0.0,5.0)?
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {extent:8.0,resolution,displacement_bound:0.99},[])?
+    // Leave a millimetre past the card for depth reconstruction error.
+    let pool = sgl.r3d.WaterCaustics {field,receiver,extent:8.0,origin:math.Vec3.new(-4.0,2.0,-4.0),depths:[1.0,2.001]}
+    r.views[0].input = water_light_view(1.5,math.Vec3.NEG_Y)
+    scene.set_water_caustics(.Some(pool.clone()))?
+    move pool
+}
+
+// Normal-incidence transmission through an air/water interface (n = 1.33).
+fn water_transmission() -> f32 { 1.0-(0.33/2.33)*(0.33/2.33) }
+
+fn water_flat_light(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pool = water_receiver(mut r,mut scene,8)?
+    pool.attenuation_distance = 2.0
+    pool.attenuation_color = [0.5,0.75,1.0]
+    scene.set_water_caustics(.Some(pool.clone()))?
+    r.draw(mut scene)?
+    let dry = r.raw.clone()
+    r.views[0].settings.water_caustics = .High
+    r.draw(mut scene)?
+    let t = water_transmission()
+    for y in 0..128 {
+        for x in 0..128 {
+            for c in 0..3 {
+                let base = color_pixel(dry,r.sample_format,r.pitch,x,y,c)
+                let ratio = r.pixel(x,y,c)/base
+                let expected = t*[0.5f32,0.75,1.0][c]
+                // Two half-float stores and the ratio of two half values.
+                if !(base > 0.0 && std.f32.abs(ratio-expected) < 0.003) {
+                    std.sys.Stdio.eprintln("flat transmission at ${x},${y} channel ${c}, ${ratio} vs ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    pool.origin.x = 0.0
+    pool.light = 1
+    scene.set_water_caustics(.Some(pool.clone()))?
+    // Red comes from light zero, green from light one and blue from both.
+    // A wrong light index changes the wrong channel even at equal power.
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.NEG_Y
+    sun.color = [1.0,0.0,1.0]
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    sun.color = [0.0,1.0,1.0]
+    r.views[0].input.directional_lights[1] = .Some(sun)
+    let other = water_camera(mut r,defaults())?
+    defer water_drop_camera(mut r,other)
+    let pair = CaptureSet.new([.Composite,.Composite])
+    pair.planes[1].view_index = 1
+    for quality in [sgl.r3d.CausticsQuality.Low,.High] {
+        r.views[0].settings.water_caustics = quality
+        pair.draw(mut r,mut scene)?
+        for y in 0..128 {
+            for x in 0..128 {
+                for c in 0..3 {
+                    let base = pair.planes[1].pixel(x,y,c)
+                    let wet = pair.planes[0].pixel(x,y,c)
+                    let expected = if x < 64 {1.0f32} else {[1.0f32,t*0.75,(1.0+t)*0.5][c]}
+                    if !(base > 0.0 && std.f32.abs(wet/base-expected) < 0.003) {
+                        std.sys.Stdio.eprintln("light isolation at ${x},${y} channel ${c}, ${wet} vs dry ${base}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    pool.origin.y = -1.0
+    scene.set_water_caustics(.Some(move pool))?
+    r.draw(mut scene)?
+    if r.raw != pair.planes[1].raw { std.sys.Stdio.eprintln("caustics lit a dry floor"); return false }
+    scene.set_water_caustics(.None)?
+    r.draw(mut scene)?
+    if r.raw != pair.planes[1].raw { std.sys.Stdio.eprintln("caustics survived detachment"); return false }
+    true
+}
+
+fn water_focus(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let config = water_receiver(mut r,mut scene)?
+    let field = config.field
+    if !((try scene.remove_water_body(field)) is .Err(.ShaderResourceInUse)) { fail .InvalidFrame }
+    r.views[0].settings.water_caustics = .Low
+    r.draw(mut scene)?
+    let flat = r.raw.clone()
+    let base = r.pixel(64,64)
+    let _ = scene.advance_water(field,0.01,[sgl.r3d.WaterImpulse {center:[4.0;2],height:0.25,radius:1.2}])?
+    r.draw(mut scene)?
+    let crest = r.raw.clone()
+    if !(base > 0.0 && r.pixel(64,64) > 1.5*base && r.pixel(8,8) == color_pixel(flat,r.sample_format,r.pitch,8,8,0)) {
+        std.sys.Stdio.eprintln("local wave did not focus the incident light")
+        return false
+    }
+    r.draw(mut scene)?
+    if crest != r.raw { std.sys.Stdio.eprintln("paused caustic changed"); return false }
+    scene.reset_water(field)?
+    r.draw(mut scene,.Cancel)?
+    r.draw(mut scene)?
+    if flat != r.raw { std.sys.Stdio.eprintln("reset caustic retained a wave"); return false }
+    true
+}
+
+fn water_partial(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = water_receiver(mut r,mut scene,8)?
+    // At high quality one receiver texel spans 8/192 metres. Choose
+    // solar incidence by inverse Snell refraction to shift the footprint
+    // a fraction of that width, including either side of the 1/4 point.
+    r.resize([192;2])?
+    r.views[0].settings.water_caustics = .High
+    for cells in [0.0f32,0.24,0.26,0.5,0.75] {
+        let exit = std.f32.atan2(cells*8.0/192.0,2.0)
+        let theta = std.f32.asin(1.33*std.f32.sin(exit))
+        r.views[0].input = water_reference_beam(1.5,math.Vec3.new(std.f32.tan(theta),-1.0,0.0))
+        r.draw(mut scene)?
+        for y in 0..192 {
+            for x in 0..192 {
+                let base = r.pixel(x,y,1)
+                let ratio = r.pixel(x,y)/base
+                // Only the entrance column loses light. At these angles
+                // the Fresnel correction is below one half-float step.
+                let expected = water_transmission()*(if x == 0 {1.0-cells} else {1.0})
+                if !(base > 0.0 && std.f32.abs(ratio-expected) < 0.003) {
+                    std.sys.Stdio.eprintln("shift ${cells} at ${x},${y}, ${ratio} vs ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn water_overlaps(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, radius: f32) -> sgl.r3d.InstanceId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    quad(mut scene,mat,math.Vec3.ZERO,math.Vec3.X.scale(radius),math.Vec3.NEG_Z.scale(radius),false,.Moving)?
+}
+
+fn water_owner(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let red = material(mut scene,diffuse([1.0,0.0,0.0]))?
+    let blue = material(mut scene,diffuse([0.0,0.0,1.0]))?
+    let a = water_overlaps(mut scene,red,1.0)?
+    let b = water_overlaps(mut scene,blue,5.0)?
+    let block = material(mut scene,diffuse())?
+    let blocker = water_plane(mut scene,block,0.5,2.0)?
+    let cover = sgl.r3d.InstanceState.new(scene.instance(blocker)?.model)
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {extent:8.0,resolution:8},[])?
+    let pool = sgl.r3d.WaterCaustics {field,receiver:red,extent:8.0,origin:math.Vec3.new(-4.0,2.0,-4.0),depths:[1.0,2.001]}
+    r.views[0].input = water_light_view(1.5,math.Vec3.NEG_Y)
+    let image = CaptureSet.new([.Composite,.Motion])
+    for split in [false,true] {
+        r.views[0].settings.diagnostics.disable.fused_opaque = split
+        r.views[0].settings.occlusion_culling = false
+        r.views[0].settings.water_caustics = .Off
+        cover.visible = false
+        scene.set_instance(blocker,cover)?
+        r.draw(mut scene)?
+        let original_red = r.pixel(64,64) > r.pixel(64,64,2)
+        r.views[0].settings.water_caustics = .High
+        for hidden in [false,true] {
+            r.views[0].settings.occlusion_culling = hidden
+            if hidden && !r.views[0].view.occlusion_culling_in_effect(r.views[0].settings) { continue }
+            for receiver in [red,blue] {
+                pool.receiver = receiver
+                scene.set_water_caustics(.Some(pool.clone()))?
+                if hidden {
+                    // The near card hides all of red but leaves blue visible
+                    // around it. On departure only red should draw late.
+                    cover.visible = true
+                    scene.set_instance(blocker,cover)?
+                    for id in [a,b] { scene.set_instance(id,sgl.r3d.InstanceState.new(scene.instance(id)?.model))? }
+                    r.draw(mut scene,.Warmup)?
+                    cover.visible = false
+                    scene.set_instance(blocker,cover)?
+                }
+                // The two cards have identical depth. Their opposite UV
+                // motion identifies the G-buffer owner independently of RGB.
+                let step = if receiver == red || hidden {0.25f32} else {-0.25f32}
+                for (id,dx) in [(a,step),(b,-step)] {
+                    let state = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+                    state.pose = scene.instance(id)?.pose
+                    state.pose.w_axis.x += dx
+                    scene.set_instance(id,state)?
+                }
+                image.draw(mut r,mut scene)?
+                let motion = image.planes[1].pixel(64,64)
+                let red_light = image.planes[0].pixel(64,64)
+                let blue_light = image.planes[0].pixel(64,64,2)
+                let winner = hidden || original_red
+                let expected = (if winner {step} else {-step})/8.0
+                if !(std.f32.abs(motion-expected) < 0.001 && red_light.is_finite() && blue_light.is_finite() &&
+                    (if winner {red_light > 0.25 && blue_light == 0.0} else {blue_light > 0.25 && red_light == 0.0})) {
+                    std.sys.Stdio.eprintln("split ${split}, hidden ${hidden}, expected red ${winner}, motion ${motion} vs ${expected}, red ${red_light}, blue ${blue_light}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

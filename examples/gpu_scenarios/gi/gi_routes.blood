@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn gi_chunk(mut scene: sgl.r3d.Scene, color: [f32;3]) -> [sgl.r3d.InstanceId;3]
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let wall_mat = material(mut scene,diffuse([0.6;3]))?
+    let lamp = material(mut scene,emitter(color))?
+    let floor = material(mut scene,diffuse([0.3;3]))?
+    [gi_slab(mut scene,wall_mat,math.Vec3.Z.scale(-2.1),math.Vec3.new(16.0,4.0,0.2))?,
+        gi_slab(mut scene,lamp,math.Vec3.Z.scale(2.6),math.Vec3.new(16.0,3.0,0.2))?,
+        gi_slab(mut scene,floor,math.Vec3.Y.scale(-1.6),math.Vec3.new(16.0,0.2,5.0))?]
+}
+
+// Keep the two stages separate. A lit composite can still retain stale
+// colour after the resolve, especially on the first frame after a cut.
+priv fn gi_stream(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.dynamic_gi = .High
+    r.views[0].settings.ambient_occlusion = .High
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .Quality
+    r.views[0].input.hemisphere_light = sgl.r3d.HemisphereLight {sky_color:[1.0;3],ground_color:[1.0;3],intensity:1.0}
+    r.resize([96,64])?
+    let room = gi_chunk(mut scene,[8.0,4.0,2.0])?
+    let captures = CaptureSet.new([.Composite])
+    if aa != .Off { captures.planes.push(CapturePlane {sample:.Antialiased}) }
+    let old = [[0.0f32;3];2]
+    for tick in 0..7 {
+        if tick == 3 { r.resize([131,87])? }
+        if tick == 4 {
+            for id in room { scene.remove_instance(id)? }
+            scene.move_origin([32768.0,0.0,0.0])?
+            let _ = gi_chunk(mut scene,[1.0,3.0,8.0])?
+        }
+        let path = [-4.0f32,0.0,4.0,4.0,-4.0,0.0,4.0]
+        gi_look(mut r,math.Vec3.new(path[tick],0.0,1.8),math.Vec3.NEG_Z,0.9599311)
+        r.views[0].input.camera_cut = tick == 4
+        captures.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != aa {
+            std.sys.Stdio.eprintln("Unrequested AA fallback during GI stream")
+            return false
+        }
+        for i in 0..captures.planes.len() {
+            let p = captures.planes[i]
+            let x = p.size[0].to_u64()/2
+            let y = p.size[1].to_u64()/2
+            for c in 0..3 {
+                let value = p.pixel(x,y,c)
+                if !(value > 0.0 && value.is_finite()) {
+                    std.sys.Stdio.eprintln("GI blackout at tick ${tick}, target ${i}, channel ${c}")
+                    return false
+                }
+                if tick == 2 { old[i][c] = value }
+                if tick == 3 && !within("resized wall",value/old[i][c],0.9,1.1) { return false }
+            }
+            let dominant = if tick < 4 {0u64} else {2u64}
+            if p.pixel(x,y,dominant) <= 2.0*p.pixel(x,y,2-dominant) {
+                std.sys.Stdio.eprintln("Wrong GI colour at tick ${tick}, target ${i}")
+                return false
+            }
+            // This projected band stays on the wall even as the viewport
+            // changes. Check the first submission of each new chunk.
+            if tick == 0 || tick == 4 {
+                for row in y/2..y+y/2 { for col in x/2..x+x/2 {
+                    if !(p.pixel(col,row,dominant) > p.pixel(col,row,2-dominant)) {
+                        std.sys.Stdio.eprintln("Stale GI patch at ${col},${row} on tick ${tick}, target ${i}")
+                        return false
+                    }
+                } }
+            }
+        }
+    }
+    true
+}
+
+fn gi_streaming(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    gi_stream(mut r,mut scene,.Off)?
+}
+
+fn gi_taa(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    gi_stream(mut r,mut scene,.Taa)?
+}
+
+fn gi_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    gi_stream(mut r,mut scene,.Fsr3)?
+}
+
+// The roof blocks only the sun. The panel at (2.5,1.5,-6) reflects
+// in the road to (2.5,-1.5,-6), i.e. pixel (88,64). Separate those
+// paths before enabling GI, contact shading and automatic exposure.
+fn gi_tunnel(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let matte = material(mut scene,diffuse([0.45;3]))?
+    let _ = gi_slab(mut scene,matte,math.Vec3.new(0.0,-0.1,-4.0),math.Vec3.new(16.0,0.2,24.0))?
+    let _ = gi_slab(mut scene,matte,math.Vec3.new(0.0,3.1,0.0),math.Vec3.new(12.0,0.2,9.0))?
+    for side in [-5.0f32,5.0] {
+        let _ = gi_slab(mut scene,matte,math.Vec3.new(side,1.5,0.0),math.Vec3.new(0.2,3.0,9.0))?
+    }
+    let polished = material(mut scene,mirror())?
+    let _ = quad(mut scene,polished,math.Vec3.new(2.0,0.01,-4.0),math.Vec3.X.scale(1.0),math.Vec3.NEG_Z.scale(8.0))?
+    let red = material(mut scene,emitter([6.0,0.0,0.0]))?
+    let _ = quad(mut scene,red,math.Vec3.new(2.5,1.5,-6.0),math.Vec3.X,math.Vec3.Y)?
+    let direction = math.Vec3.new(0.0,-0.5,-1.0).normalize_or_zero()
+    gi_look(mut r,math.Vec3.Y.scale(1.5),direction)
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.illuminance = 12.0
+    sun.direction = math.Vec3.new(0.1,-1.0,0.1).normalize_or_zero()
+    sun.shadow = .Some(sgl.r3d.DirectionalShadow {distance:30.0,cascades:2})
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    r.draw(mut scene)?
+    let expected = 0.45f32 * 12.0 / std.f32.PI
+    if !within("roof shadow",r.mean(64,64),0.0,0.01*expected) { return false }
+    let exposed = sun
+    exposed.shadow = .None
+    r.views[0].input.directional_lights[0] = .Some(exposed)
+    r.draw(mut scene)?
+    if !within("sun without roof shadow",r.mean(64,64)/expected,0.95,1.05) { return false }
+    r.views[0].input.directional_lights[0] = .None
+    r.draw(mut scene)?
+    if !within("unlit mirror",r.mean(88,64),0.0,0.001) { return false }
+    r.views[0].settings.screen_space_reflections = .Full
+    for _ in 0..4 { r.draw(mut scene,.Warmup)? }
+    r.draw(mut scene)?
+    if !within("red image in mirror",r.mean(88,64),0.1,6.1) ||
+        !within("diffuse beside mirror",r.mean(64,64),0.0,0.001) { return false }
+
+    r.views[0].settings.dynamic_gi = .High
+    r.views[0].settings.ambient_occlusion = .High
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    let auto = sgl.r3d.AutoExposure.default()
+    auto.correction_max = 2.0
+    auto.compensation = sgl.r3d.CompensationCurve.new([[0.0,-2.473931]]) ?? fail .InvalidFrame
+    r.views[0].input.exposure.automatic = .Some(move auto)
+    r.views[0].view.reset_history()
+    let exposure = [CapturePlane {sample:.Exposure}]
+    r.draw_many(mut scene,.Composite,mut exposure)?
+    let indoor = r.mean(64,64,1)
+    let before = exposure[0].pixel(0,0)
+    for step in 1..5 {
+        gi_look(mut r,math.Vec3.new(0.0,1.5,-step.to_f32()),direction)
+        if step < 4 { r.draw(mut scene,.Warmup)? }
+    }
+    r.draw_many(mut scene,.Composite,mut exposure)?
+    let after = exposure[0].pixel(0,0)
+    if !(before.is_finite() && after > 0.0 && after < before) {
+        std.sys.Stdio.eprintln("Exposure on exiting tunnel ${before} to ${after}")
+        return false
+    }
+    within("road outside tunnel",r.mean(64,64,1),std.num.max(2.0*indoor,0.9*expected),1.5*expected)
+}

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Fill all eight readback slots. The red card covers the right half at
+// two metres, with a green wall at six. Check the last row where stale
+// pitches and reusing a slot too soon corrupt a different attachment.
+fn capture_attachments(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,emitter([0.0,0.75,0.0]),-6.0)?
+    let mat = material(mut scene,emitter([0.75,0.0,0.125]))?
+    let _ = quad(mut scene,mat,math.Vec3.new(1.0,0.0,-2.0),math.Vec3.X,math.Vec3.Y.scale(4.0))?
+    let images = CaptureSet.new([.Depth,.Composite,.Antialiased,.Motion,.Exposure,.ToneMapped,.Display])
+    for size in [[193u32,111u32],[79,37]] {
+        r.resize(size)?
+        for half in [false,true] {
+            r.views[0].settings.scene_resolution = if half { .Half } else { .Full }
+            r.draw_many(mut scene,.SourceId,mut images.planes)?
+            let w = r.sample_size[0].to_u64()
+            let y = r.sample_size[1].to_u64()-1
+            let left = r.ids[2*y*w]
+            let right = r.ids[2*(y*w+w-1)]
+            if left == 0 || right == 0 || left == right {
+                std.sys.Stdio.eprintln("Expected distinct wall and card IDs, got ${left} and ${right}")
+                return false
+            }
+            let p = images.planes
+            // The tone and display targets stay at output resolution.
+            let ox = size[0].to_u64()-1
+            let oy = size[1].to_u64()-1
+            let code = p[6].code(ox,oy)
+            let red = p[5].pixel(ox,oy)
+            if !within("wall reversed depth",p[0].z(0,y),0.01665,0.01668) ||
+                !within("card reversed depth",p[0].z(w-1,y),0.0499,0.0501) ||
+                !within("card emission",p[1].pixel(w-1,y),0.747,0.753) ||
+                !within("resolved wall",p[2].pixel(0,y,1),0.747,0.753) ||
+                !within("stationary card",p[3].pixel(w-1,y),-0.00001,0.00001) ||
+                !within("manual exposure",p[4].z(0,0),0.99,1.01) ||
+                !within("display transfer",code.to_f32()-255.0*sgl.r3d.linear_to_srgb(red),-2.0,2.0) { return false }
+        }
+        r.views[0].settings.scene_resolution = .Full
+    }
+    true
+}
+
+fn film_bytes(host: sgl.host.Gpu, copy: sgl.r3d.Readback) -> Vec<u8>
+    needs { sgl.host.Native } fails { sgl.r3d.SceneError } {
+    let bytes = Vec.filled(copy.bytes, 0u8)
+    if !host.read_buffer(copy.buffer, copy.bytes, mut bytes) || host.has_error() { fail .InvalidFrame }
+    move bytes
+}
+
+priv fn solid_bytes(image_data: sgl.r3d.OutputFrame, color: [u8;4]) -> bool needs { std.sys.Stdio } {
+    // A 5x3 region has padding on every GPU row, none in the returned frame.
+    if image_data.width != 5 || image_data.height != 3 || image_data.rgba8.len() != 60 { return false }
+    for i in 0..60 {
+        if image_data.rgba8[i] != color[i%4] {
+            std.sys.Stdio.eprintln("Readback byte ${i} is ${image_data.rgba8[i]}, expected ${color[i%4]}")
+            return false
+        }
+    }
+    true
+}
+
+fn capture_readback(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let device = r.gpu.device
+    let rgba = display_target(device, [5,3], .Rgba8Unorm)?
+    defer release_target(rgba)
+    let bgra = display_target(device, [5,3], .Bgra8Unorm)?
+    defer release_target(bgra)
+    let fp = display_target(device, [5,3], .Rgba16Float)?
+    defer release_target(fp)
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let recorded = true
+    errdefer { if recorded { sgl.host.Gpu.encoder_drop(enc) } }
+    // A borrowed render view without a copy source is legal for drawing.
+    // Reject readback before dispatch, then use the same encoder successfully.
+    let view_only = rgba
+    view_only.texture = 0
+    match try sgl.r3d.Readback.encode(device,enc,view_only) {
+        .Err(.InvalidTexture) => ()
+        .Err(_) => fail .InvalidFrame
+        .Ok(copy) => { sgl.r3d.Readback.release(move copy); fail .InvalidFrame }
+    }
+    // Different clears also expose a swapped MRT or reused readback buffer.
+    let pass = sgl.gpu.Driver.begin_mrt(enc, [rgba.view_id,bgra.view_id,fp.view_id], [0,1,0,1,0,1],
+        [55.0f32/255.0,0.0,1.0,0.5, 230.0/255.0,64.0/255.0,20.0/255.0,0.0, 0.5,0.21484375,1.0,0.25], 0,0,0)
+    if pass == 0 { fail .GpuAllocation }
+    sgl.gpu.Driver.end(pass)
+    let a = sgl.r3d.Readback.encode(device,enc,rgba) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move a)
+    let b = sgl.r3d.Readback.encode(device,enc,bgra) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move b)
+    let c = sgl.r3d.Readback.encode(device,enc,fp) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move c)
+    recorded = false
+    if !r.host.encoder_submit(enc) { fail .InvalidFrame }
+    let raw = film_bytes(r.host,a)?
+    let swizzled = film_bytes(r.host,b)?
+    let half = film_bytes(r.host,c)?
+    // IEC sRGB maps linear 55/255 and binary-exact 55/256 to 128, .5 to 188.
+    // Switching the surface transfer on identical bytes must encode once.
+    solid_bytes(a.decode(sgl.r3d.PostOutput.texture(rgba),raw) ?? fail .InvalidFrame,[55,0,255,255]) &&
+        solid_bytes(a.decode(sgl.r3d.PostOutput.surface(rgba,true)?,raw) ?? fail .InvalidFrame,[128,0,255,255]) &&
+        solid_bytes(b.decode(sgl.r3d.PostOutput.texture(bgra),swizzled) ?? fail .InvalidFrame,[230,64,20,255]) &&
+        solid_bytes(c.decode(sgl.r3d.PostOutput.texture(fp),half) ?? fail .InvalidFrame,[188,128,255,255]) &&
+        solid_bytes(c.decode(sgl.r3d.PostOutput.surface(fp,false)?,half) ?? fail .InvalidFrame,[128,55,255,255])
+}
+
+fn capture_hud(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let gpu = r.gpu
+    let canvas = sgl.r2d.Renderer.try_with_scene_format(gpu.device,gpu.queue,96,48,.Bgra8Unorm,.Gamma,.Bgra8Unorm) ?? fail .GpuAllocation
+    defer sgl.r2d.Renderer.release(move canvas)
+    let target = sgl.r3d.ViewTarget { texture: canvas.scene_texture(), view_id: canvas.scene_view(),
+        format: canvas.scene_format(), size: [96,48] }
+    let output = sgl.r3d.PostOutput.texture(target)
+    let settings = defaults()
+    let input = camera()
+    input.camera.projection = sgl.r3d.perspective(1.570796327,2.0,NEAR)
+    input.backdrop = .Color([0.0,0.0,0.5])
+    // Left half red from the scene, right half blue from the backdrop.
+    let mat = material(mut scene,emitter([0.5,0.0,0.0]))?
+    let _ = quad(mut scene,mat,math.Vec3.new(-4.0,0.0,-4.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(5.0))?
+    let view = sgl.r3d.View.new(r.renderer,gpu,target.format,target.size,1.0,settings)?
+    let frames = Vec.new<sgl.r3d.ViewFrame>()
+    defer sgl.r3d.release_views(move frames)
+    frames.push(sgl.r3d.ViewFrame.new(move view,move input,settings,.External(output)))
+    let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+    let brush = sgl.r2d.Overlay.new(canvas.white_texture(mut assets) ?? fail .GpuAllocation)
+    let list = sgl.r2d.DrawList.new()
+    brush.fill_rect(mut list.world,sgl.r2d.Rect.new(0.0,0.0,96.0,48.0))
+    brush.color = [0.0,1.0,0.0,1.0]
+    brush.fill_rect(mut list.screen,sgl.r2d.Rect.new(16.0,8.0,40.0,20.0))
+    brush.color = [1.0,0.0,0.0,0.5]
+    brush.fill_rect(mut list.screen,sgl.r2d.Rect.new(40.0,16.0,32.0,20.0))
+
+    let plan = r.host.encoder_new()
+    if plan == 0 { fail .GpuAllocation }
+    { defer sgl.host.Gpu.encoder_drop(plan); let _ = r.renderer.compile(mut scene,plan,mut frames)? }
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let recorded = true
+    { errdefer sgl.host.Gpu.encoder_drop(enc); r.renderer.render(mut scene,enc,mut frames)? }
+    errdefer {
+        if recorded {
+            sgl.host.Gpu.encoder_drop(enc)
+            let _ = r.renderer.discard_frame(mut scene,mut frames)
+        }
+    }
+    let before = sgl.r3d.Readback.encode(gpu.device,enc,target) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move before)
+    canvas.encode_screen(gpu.queue,enc,mut list)
+    let after = sgl.r3d.Readback.encode(gpu.device,enc,target) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move after)
+    recorded = false
+    if !r.host.encoder_submit(enc) { r.renderer.discard_frame(mut scene,mut frames); fail .InvalidFrame }
+    if !r.renderer.finish_frame(mut scene,mut frames) { fail .InvalidFrame }
+    let old = before.decode(output,film_bytes(r.host,before)?) ?? fail .InvalidFrame
+    let raw = film_bytes(r.host,after)?
+    let now = after.decode(output,raw) ?? fail .InvalidFrame
+    let png = sgl.r2d.encode_scene_png(96,48,now.rgba8) ?? fail .InvalidFrame
+    let still = image.decode(png,image.Caps {max_pixels:4608}) ?? fail .InvalidFrame
+    if still.w != 96 || still.h != 48 || still.pixels != now.rgba8 { return false }
+    for y in 0..48 {
+        for x in 0..96 {
+            let i = 4*(96*y+x)
+            // Output decoding makes alpha opaque. Check the actual canvas
+            // before decoding can hide a blend-state error.
+            if raw[y*after.pitch.to_u64()+4*x+3] != 255 {
+                std.sys.Stdio.eprintln("HUD lost canvas opacity at (${x},${y})")
+                return false
+            }
+            let green = x >= 16 && x < 56 && y >= 8 && y < 28
+            let glass = x >= 40 && x < 72 && y >= 16 && y < 36
+            for k in 0..4 {
+                // Neutral tone mapping leaves pure half-intensity primaries below
+                // the shoulder. Allow one display code for dither and rounding.
+                let scene_byte = if k == 3 {255} else if k == (if x < 48 {0} else {2}) {188} else {0}
+                let src = old.rgba8[i+k].to_i32()
+                let dst = still.pixels[i+k].to_i32()
+                let base = if !green {src} else if k == 1 || k == 3 {255} else {0}
+                let expected_twice = if !glass {2*base} else if k == 0 || k == 3 {255+base} else {base}
+                if (src-scene_byte).abs() > 1 || (2*dst-expected_twice).abs() > (if glass {2} else {0}) {
+                    std.sys.Stdio.eprintln("HUD (${x},${y}) channel ${k}: scene ${src}, still ${dst}, expected ${expected_twice}/2")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

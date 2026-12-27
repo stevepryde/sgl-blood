@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn particles_soft(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Six columns at wall gaps -1, 0, .5, 1, 2 metres and open sky.
+    // Place one blended half above one additive half. All probes lie
+    // off axis, so the oblique projection needs per-ray reconstruction.
+    let black = material(mut scene,emitter([0.0;3]))?
+    let desc = sgl.r3d.SpriteBatch.new(spark_white(mut scene)?)
+    desc.soft_distance = 2.0
+    let over = scene.add_sprite_batch(desc)?
+    desc.blend = .Additive
+    let add = scene.add_sprite_batch(desc)?
+    let lens = r.views[0].input.camera.projection
+    let oblique = lens
+    oblique.x_axis.z = 0.003
+    let ortho = math.Mat4.orthographic_rh_zo(-6.0,6.0,-6.0,6.0,100.0,NEAR)
+    let gaps = [-1.0f32,0.0,0.5,1.0,2.0]
+    let opacity = [0.0f32,0.0,0.125,0.25,0.5,0.5]
+    for projection in [lens,ortho,oblique] {
+        r.views[0].input.camera.projection = projection
+        for depth in [4.0f32,12.0] {
+            let scale = if projection == ortho {6.0f32} else {depth}
+            let sprite = sgl.r3d.Sprite.new(math.Vec3.new(0.0,0.5*scale,-depth),math.Vec2.new(2.0*scale,scale))
+            sprite.tint = [1.0,0.0,0.0,0.5]
+            scene.set_sprites(over,[sprite.clone()])?
+            sprite.position.y *= -1.0
+            scene.set_sprites(add,[sprite])?
+            let cards = Vec.new<sgl.r3d.InstanceId>()
+            for i in 0..5 {
+                let z = depth+gaps[i]
+                let width = if projection == ortho {6.0f32} else {z}
+                let x = (20.0*i.to_f32()-50.0)*width/64.0
+                cards.push(quad(mut scene,black,math.Vec3.new(x,0.0,-z),
+                    math.Vec3.X.scale(0.125*width),math.Vec3.Y.scale(width))?)
+            }
+            r.draw(mut scene)?
+            for i in 0..6 {
+                for y in [32u64,96] {
+                    if !spark_check(r,14+20*i,y,[opacity[i],0.0,0.0],0.004) {
+                        std.sys.Stdio.eprintln("Sprite depth ${depth} m, column ${i}")
+                        return false
+                    }
+                }
+            }
+            for card in cards { scene.remove_instance(card)? }
+        }
+    }
+    true
+}
+
+fn particles_sprite_motion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,emitter([0.125;3]),-8.0)?
+    r.views[0].settings.antialiasing = .Taa
+    let desc = sgl.r3d.SpriteBatch.new(spark_white(mut scene)?)
+    let blended = scene.add_sprite_batch(desc)?
+    desc.blend = .Masked {cutoff:0.5}
+    let masked = scene.add_sprite_batch(desc)?
+    // Four separate lanes fit in one image. Hold 12 frames, then
+    // move for 23 at 1.5 or 4 pixels/frame and hold for 12 more.
+    // Each shape covers 20x16 pixels. Exclude a 2 px jitter/resolve
+    // margin. Allow two half-float stores for composite and TAA.
+    for frame in 0..47 {
+        let step = std.num.min(std.num.max(frame,11u64)-11,23u64)
+        let earlier = if frame > 22 {std.num.min(frame-22,23u64)} else {0u64}
+        for lane in [0u64,2] {
+            let x = 16.0f32+1.5*step.to_f32()
+            let y = 19+30*lane
+            let sprite = sgl.r3d.Sprite.new(math.Vec3.new((x-64.0)/16.0,(64.0-y.to_f32())/16.0,-4.0),
+                math.Vec2.new(1.25,1.0))
+            sprite.tint = [0.5,0.5,0.5,if lane == 0 {1.0} else {0.5}]
+            let fast = sprite.clone()
+            fast.position.x = (16.0+4.0*step.to_f32()-64.0)/16.0
+            fast.position.y -= 30.0/16.0
+            scene.set_sprites(if lane == 0 {masked} else {blended},[sprite,fast])?
+        }
+        r.draw(mut scene,.Antialiased)?
+        if r.views[0].view.stats().antialiasing != .Taa {
+            std.sys.Stdio.eprintln("Sprite motion requires TAA")
+            return false
+        }
+        for lane in 0..4 {
+            let rate = if lane%2 == 0 {1.5f32} else {4.0f32}
+            let cx = 16.0f32+rate*step.to_f32()
+            let cy = 19+30*lane
+            let cleared = 16.0f32+rate*earlier.to_f32()-12.0
+            for y in cy-6..cy+6 { for x in 4..124 {
+                let center = x.to_f32()+0.5
+                let inside = std.f32.abs(center-cx) < 8.0
+                if !inside && center >= cleared { continue }
+                let value = if !inside {0.125f32} else if lane < 2 {0.5f32} else {0.3125f32}
+                if !spark_check(r,x,y,[value;3],value/512.0) {
+                    std.sys.Stdio.eprintln("TAA sprite frame ${frame}, lane ${lane}")
+                    return false
+                }
+            } }
+        }
+    }
+    true
+}
+
+fn particles_sprite_retirement(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // A row of .4 px strips at z=-8 is only partially sampled under
+    // jitter. History must remain identical to the no-sprite run after
+    // removing a masked batch far to the left.
+    r.views[0].settings.antialiasing = .Taa
+    let strips = material(mut scene,emitter([1.0;3]))?
+    for i in 0..12 {
+        let x = (28.25+2.0*i.to_f32())/8.0
+        let _ = quad(mut scene,strips,math.Vec3.new(x,0.0,-8.0),math.Vec3.X.scale(0.025),math.Vec3.Y.scale(6.0))?
+    }
+    let desc = sgl.r3d.SpriteBatch.new(spark_white(mut scene)?)
+    desc.blend = .Masked {cutoff:0.5}
+    let batch = scene.add_sprite_batch(desc)?
+    scene.set_sprites(batch,[sgl.r3d.Sprite.new(math.Vec3.new(-1.5,0.0,-4.0),math.Vec2.ONE)])?
+    let reference = Vec.new<f32>()
+    let mixed = false
+    for with_sprite in [true,false] {
+        r.views[0].view.reset_history()
+        r.views[0].input = camera()
+        let index = 0u64
+        for frame in 0..44 {
+            if with_sprite && frame == 28 { scene.remove_sprite_batch(batch)? }
+            if frame < 27 { r.draw(mut scene,.Warmup)?; continue }
+            r.draw(mut scene,.Antialiased)?
+            if frame == 27 {
+                if !spark_check(r,40,64,if with_sprite {[1.0f32;3]} else {[0.0f32;3]},0.002) { return false }
+                continue
+            }
+            if !spark_check(r,40,64,[0.0;3],0.002) { return false }
+            for y in 60..68 { for x in 90..118 { for c in 0..3 {
+                let value = r.pixel(x,y,c)
+                if with_sprite {
+                    reference.push(value)
+                    if value > 0.0 && value < 1.0 { mixed = true }
+                } else if reference[index] != value || !value.is_finite() {
+                    std.sys.Stdio.eprintln("Masked retirement changed distant strips at frame ${frame}, (${x},${y})")
+                    return false
+                }
+                index += 1
+            } } }
+        }
+    }
+    if !mixed { std.sys.Stdio.eprintln("The strips did not accumulate any partial coverage") }
+    mixed
+}

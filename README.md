@@ -101,7 +101,7 @@ See **[Getting Started](docs/getting-started.md)** for the full workspace tests,
 Runnable demos live in [`examples/`](examples/README.md) and are documented step-by-step in **[Building & Running Examples](docs/examples.md)**:
 
 - **[Native host](examples/host_smoke/)** — render and read back a 3D scene or open a window with `--window`.
-- **[20 headless 3D scenarios](docs/r3d-examples.md)** — compare GPU results for lighting, reflections, water, animation, custom shaders and antialiasing.
+- **[Headless GPU regressions](examples/gpu_scenarios/README.md)** — check 2D, R3D, Velox, post effects and capture with pixel readbacks. See the [renderer examples](docs/r3d-examples.md) for individual effects.
 - **[Motion playback](examples/motion_playback/)** — compile and play locomotion and an action without a GPU.
 - **Velox Native Window (macOS)** — interactive ocean and sky rendered directly to Metal (`scripts/build window && open out/Velox.app`).
 - **Velox Offscreen Readback** — native headless GPU readback verification (`scripts/build native`).

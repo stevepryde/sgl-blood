@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A lacquered panel, stems, crossbars and rails as narrow as 1/8 pixel.
+// Each jitter site has its own PBR radiance, so a uniform unlit edge
+// cannot establish whether these marks retain their integrated brightness.
+const AA_STROKES: [[f32;4];13] = [
+    [1.0,63.0,3.25,3.75], [1.0,63.0,27.5,29.0],
+    [5.25,6.5,9.0,22.0], [12.75,14.0,9.0,22.0], [6.5,12.75,15.25,16.0],
+    [20.5,21.25,9.0,22.0], [21.25,29.0,9.0,10.25], [21.25,27.0,15.0,15.5],
+    [21.25,29.0,21.25,22.0], [38.25,38.75,8.0,23.0], [41.0,56.0,12.75,13.0],
+    [41.0,56.0,16.0,16.125], [41.0,56.0,19.125,19.875]
+]
+
+struct StrokeMeasure {
+    raw: [f64;4] = [0.0;4], filtered: [f64;4] = [0.0;4], wall: [f64;3] = [std.f64.MAX;3],
+    steps: [f32;2] = [0.0;2], last: [f32;2] = [0.0;2], hits: u32 = 0, missed: bool = false
+}
+
+fn stroke_integrate(mut sum: [f64;4], p: CapturePlane, x: u64, y: u64) {
+    let divisor = 1.0 + std.num.max(p.pixel(x,y),std.num.max(p.pixel(x,y,1),p.pixel(x,y,2))).to_f64()
+    for c in 0..3 { sum[c] += p.pixel(x,y,c).to_f64()/divisor }
+    sum[3] += 1.0/divisor
+}
+
+fn StrokeMeasure.record(mut q: StrokeMeasure, src: CapturePlane, out: CapturePlane, x: u64, y: u64, t: u64, hit: bool) {
+    let colors = [src.pixel(x,y,2),out.pixel(x,y,2)]
+    if t > 65 {
+        for k in 0..2 { q.steps[k] += aa_square(colors[k]-q.last[k]) }
+    }
+    q.last = colors
+    let ink = false
+    let wall = false
+    for row in std.num.max(y,1)-1..=std.num.min(y+1,31) {
+        for col in std.num.max(x,1)-1..=std.num.min(x+1,63) {
+            if src.pixel(col,row,2) >= 0.45*(1.0-AA_HALF) { ink = true } else { wall = true }
+        }
+    }
+    q.missed = q.missed || !ink || !wall
+    if hit { q.hits += 1 }
+    else {
+        for c in 0..3 { q.wall[c] = std.num.min(q.wall[c],src.pixel(x,y,c).to_f64()) }
+    }
+    stroke_integrate(mut q.raw,src,x,y)
+    stroke_integrate(mut q.filtered,out,x,y)
+}
+
+fn StrokeMeasure.valid(q: StrokeMeasure, i: u64) -> bool needs { std.sys.Stdio } {
+    let mixed = q.hits > 0 && q.hits < 32
+    if mixed && !(q.steps[1] < q.steps[0]/4.0) {
+        std.sys.Stdio.eprintln("Stroke modulation at ${i%64},${i/64} got ${q.steps[1]} vs raw ${q.steps[0]}")
+        return false
+    }
+    for c in 0..3 {
+        let expected = q.raw[c]/q.raw[3]
+        let observed = q.filtered[c]/q.filtered[3]
+        if mixed {
+            // Allow one stratum of integrated signal error. When the whole
+            // footprint misses the ink, only the 1% feedback floor is assured.
+            let fraction = (observed-q.wall[c])/(expected-q.wall[c])
+            let low = if q.missed {0.01f64} else {15.0f64/16.0}
+            if !(fraction >= low && fraction <= 17.0/16.0) {
+                std.sys.Stdio.eprintln("Stroke ${i%64},${i/64},${c} retained ${fraction} of signal, expected ${low} to 17/16")
+                return false
+            }
+        } else {
+            // Single-surface gradients allow one display code plus storage
+            // over sixteen phases and two light changes.
+            let tolerance = expected*(16.0/1024.0+2.0/512.0)+1.0/255.0
+            if !(std.f64.abs(observed-expected) <= tolerance) {
+                std.sys.Stdio.eprintln("Panel ${i%64},${i/64},${c} got ${observed}, expected ${expected} +/- ${tolerance}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn accuracy_lit(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let l = AccuracyLens {size:[64,32]}
+    l.setup(mut r,0.0)?
+    let panel = sgl.r3d.SurfaceMaterial.default()
+    panel.base = [0.005,0.047,0.175,1.0]
+    panel.emission = [0.001,0.012,0.044]
+    panel.roughness = 0.44
+    panel.metallic = 0.35
+    let ink = panel.clone()
+    ink.base = [0.7,0.92,1.0,1.0]
+    ink.emission = [0.32,0.42,0.45]
+    let panel_id = material(mut scene,panel)?
+    let ink_id = material(mut scene,ink)?
+    let _ = l.layer(mut scene,panel_id,[[-8.0,72.0,-8.0,40.0]],4.012)?
+    let _ = l.layer(mut scene,ink_id,AA_STROKES)?
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.new(-0.4,0.3,-1.0)
+    sun.illuminance = 1.0
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    // The control view stays at full power. It shares jitter sites and
+    // geometry with the edited view while each history settles normally.
+    let target = display_target(r.gpu.device,l.size)?
+    defer { release_target(target) }
+    let settings = r.views[0].settings
+    let control = sgl.r3d.View.new(r.renderer,r.gpu,target.format,l.size,1.0,settings)?
+    let input = r.views[0].input.clone()
+    r.views.push(sgl.r3d.ViewFrame.new(move control,move input,settings,.External(sgl.r3d.PostOutput.texture(target))))
+    defer { if (try r.views.pop()) is .Ok(v) { sgl.r3d.ViewFrame.release(move v) } }
+    let a = CaptureSet.new([.Composite,.Depth,.Motion,.Antialiased,.Display,.Display,.Composite])
+    a.planes[5].view_index = 1
+    a.planes[6].view_index = 1
+    let measures = Vec.filled(64*32,StrokeMeasure {})
+    for t in 0..=96 {
+        let dim = t > 48 && t%3 == 0
+        sun.illuminance = if dim {1.0-1.0/512.0} else {1.0}
+        r.views[0].input.directional_lights[0] = .Some(sun)
+        r.views[1].input.elapsed_seconds = r.views[0].input.elapsed_seconds
+        if t == 0 { r.draw(mut scene,.Warmup)?; continue }
+        l.capture(mut a,mut r,mut scene,t)?
+        let src = a.planes[0]
+        let out = a.planes[3]
+        let j = l.jitter(t)
+        let changed = false
+        for y in 0..32 {
+            for x in 0..64 {
+                let px = x.to_f32()+0.5-j[0]
+                let py = y.to_f32()+0.5-j[1]
+                let hit = for b in AA_STROKES {
+                    if px >= b[0] && px < b[1] && py >= b[2] && py < b[3] { break true }
+                } else { false }
+                if !accuracy_depth(a.planes[1],t,x,y,if hit {4.0} else {4.012}) ||
+                    !accuracy_velocity(a.planes[2],t,x,y,0.0) { return false }
+                if (src.pixel(x,y,2) >= 0.45*(1.0-AA_HALF)) != hit {
+                    std.sys.Stdio.eprintln("Stroke tick ${t} at ${x},${y} blue ${src.pixel(x,y,2)}, expected ink ${hit}")
+                    return false
+                }
+                for c in 0..3 {
+                    if !src.pixel(x,y,c).is_finite() || !out.pixel(x,y,c).is_finite() {
+                        std.sys.Stdio.eprintln("Nonfinite panel tick ${t} at ${x},${y},${c}")
+                        return false
+                    }
+                    if dim && !accuracy_value("lighting step",t,x,y,c,a.planes[4].code(x,y,c).to_f32(),
+                        a.planes[5].code(x,y,c).to_f32(),1.0) { return false }
+                }
+                if src.pixel(x,y,2) < a.planes[6].pixel(x,y,2) { changed = true }
+                if t > 64 { measures[y*64+x].record(src,out,x,y,t,hit) }
+            }
+        }
+        if dim && !changed {
+            std.sys.Stdio.eprintln("Light edit did not reach TAA input at tick ${t}")
+            return false
+        }
+    }
+    for i in 0..measures.len() { if !measures[i].valid(i) { return false } }
+    true
+}

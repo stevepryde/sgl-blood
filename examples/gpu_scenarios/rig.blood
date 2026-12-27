@@ -2,7 +2,6 @@
 namespace gpu_scenarios
 
 // With a square 90 degree lens each metre at z = -4 spans 16 pixels.
-// Both the four and eight byte attachments have whole 256 byte rows.
 const SIDE: u32 = 128
 const NEAR: f32 = 0.1
 
@@ -29,7 +28,27 @@ fn defaults() -> sgl.r3d.Settings {
 linear struct Rig {
     host: sgl.host.Gpu, gpu: sgl.r3d.UploadContext, renderer: sgl.r3d.Renderer,
     target: sgl.r3d.ViewTarget, views: Vec<sgl.r3d.ViewFrame>,
-    ring: sgl.r3d.ReadbackRing, raw: Vec<u8>, depths: Vec<f32> = []
+    ring: sgl.r3d.ReadbackRing, ring_depth: u64 = 1, raw: Vec<u8> = [], sample_size: [u32;2] = [0;2], pitch: u64 = 0,
+    sample_format: sgl.gpu.TextureFormat = .Rgba8UnormSrgb,
+    depths: Vec<f32> = [], ids: Vec<u32> = [], normals: Vec<f32> = []
+}
+
+fn display_target(device: u64, size: [u32;2], format: sgl.gpu.TextureFormat = .Rgba8UnormSrgb) -> sgl.r3d.ViewTarget
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
+    if std.num.max(size[0],size[1]).to_u64() > sgl.gpu.Driver.limit(device,0) { fail .DeviceLimit }
+    let texture = sgl.gpu.Driver.texture(device, size[0], size[1], 1, format.code(), 1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+    let view_id = sgl.gpu.Driver.view(texture, 0, 1)
+    if view_id == 0 { fail .GpuAllocation }
+    sgl.r3d.ViewTarget { texture, view_id, format, size }
+}
+
+fn release_target(target: sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, target.view_id)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, target.texture)
 }
 
 fn Rig.new() -> Rig needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -38,43 +57,212 @@ fn Rig.new() -> Rig needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.Sc
     let gpu = sgl.r3d.UploadContext { device: host.device(), queue: host.queue() }
     let renderer = sgl.r3d.Renderer.new(gpu)?
     errdefer sgl.r3d.Renderer.release(move renderer)
-    let format = sgl.gpu.TextureFormat.Rgba8UnormSrgb
-    let texture = sgl.gpu.Driver.texture(gpu.device, SIDE, SIDE, 1, format.code(), 1,
-        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
-    if texture == 0 { fail .GpuAllocation }
-    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
-    let view_id = sgl.gpu.Driver.view(texture, 0, 1)
-    if view_id == 0 { fail .GpuAllocation }
-    errdefer sgl.gpu.Driver.release(sgl.gpu.VIEW, view_id)
-    let target = sgl.r3d.ViewTarget { texture, view_id, format, size: [SIDE;2] }
+    let target = display_target(gpu.device, [SIDE;2])?
+    errdefer release_target(target)
+    let views = default_views(renderer, gpu, target)?
+    Rig { host: move host, gpu, renderer: move renderer, target, views: move views,
+        ring: sgl.r3d.ReadbackRing.new(1) }
+}
+
+fn default_views(renderer: sgl.r3d.Renderer, gpu: sgl.r3d.UploadContext, target: sgl.r3d.ViewTarget)
+    -> Vec<sgl.r3d.ViewFrame> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let settings = defaults()
-    let view = sgl.r3d.View.new(renderer, gpu, format, target.size, 1.0, settings)?
+    let view = sgl.r3d.View.new(renderer, gpu, target.format, target.size, 1.0, settings)?
     let views = Vec.new<sgl.r3d.ViewFrame>()
     views.push(sgl.r3d.ViewFrame.new(move view, camera(), settings, .External(sgl.r3d.PostOutput.texture(target))))
-    Rig { host: move host, gpu, renderer: move renderer, target, views: move views,
-        ring: sgl.r3d.ReadbackRing.new(1), raw: Vec.filled(8*SIDE.to_u64()*SIDE.to_u64(), 0u8) }
+    move views
+}
+
+fn Rig.begin_case(mut r: Rig) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    r.clear_sample()
+    if r.target.size != [SIDE;2] {
+        let target = display_target(r.gpu.device, [SIDE;2])?
+        release_target(r.target)
+        r.target = target
+    }
+    if r.views.is_empty() {
+        let views = default_views(r.renderer, r.gpu, r.target)?
+        let empty = std.mem.replace(mut r.views, move views)
+        sgl.r3d.release_views(move empty)
+    }
+}
+
+fn Rig.end_case(mut r: Rig, mut scene: sgl.r3d.Scene) needs { sgl.gpu.Driver } {
+    // A case may fail between a submitted, unfinished attempt and its
+    // retry. The shared renderer must not retain the previous scene.
+    let frames = std.mem.replace(mut r.views, [])
+    let _ = r.renderer.discard_frame(mut scene,mut frames)
+    sgl.r3d.release_views(move frames)
+}
+
+fn Rig.add_view(mut r: Rig, move input: sgl.r3d.FrameInput, settings: sgl.r3d.Settings, size: [u32;2] = [SIDE;2])
+    -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let target = display_target(r.gpu.device,size)?
+    errdefer release_target(target)
+    let view = sgl.r3d.View.new(r.renderer,r.gpu,target.format,size,1.0,settings)?
+    r.views.push(sgl.r3d.ViewFrame.new(move view,move input,settings,.External(sgl.r3d.PostOutput.texture(target))))
+    target
+}
+
+fn Rig.drop_view(mut r: Rig, target: sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
+    // The view may have changed position during a camera order test.
+    for i in 0..r.views.len() {
+        if r.views[i].output is .External(out) && out.target.texture == target.texture {
+            if (try r.views.swap_remove(i)) is .Ok(frame) { sgl.r3d.ViewFrame.release(move frame) }
+            break
+        }
+    }
+    release_target(target)
 }
 
 fn Rig.release(move rig: Rig) needs { sgl.host.Native, sgl.gpu.Driver } {
     let Rig {host, renderer, views, ring, target, ..} = move rig
     sgl.r3d.ReadbackRing.release(move ring)
     sgl.r3d.release_views(move views)
-    sgl.gpu.Driver.release(sgl.gpu.VIEW, target.view_id)
-    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, target.texture)
+    release_target(target)
     sgl.r3d.Renderer.release(move renderer)
     sgl.host.Gpu.release(move host)
 }
 
-@derive(Copy, Eq)
-enum Sample { Composite, Depth, Motion, Display, Warmup, Cancel }
+fn Rig.clear_sample(mut r: Rig) {
+    r.sample_size = [0;2]
+    r.pitch = 0
+    r.raw.clear()
+    r.depths.clear()
+    r.normals.clear()
+    r.ids.clear()
+}
+
+fn Rig.resize(mut r: Rig, size: [u32;2]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let settings = r.views[0].settings
+    if size != r.target.size {
+        let next = display_target(r.gpu.device, size)?
+        errdefer release_target(next)
+        r.views[0].view.resize(size, 1.0, settings)?
+        r.views[0].output = .External(sgl.r3d.PostOutput.texture(next))
+        release_target(r.target)
+        r.target = next
+    } else {
+        r.views[0].view.resize(size, 1.0, settings)?
+    }
+    r.clear_sample()
+}
+
+@derive(Copy, Eq, Show)
+enum Sample {
+    Composite, Depth, Normal, Motion, LitScene, ToneMapped, SourceId, Antialiased,
+    TemporalComposition, Exposure, DynamicGiLight, DepthOfField, HdrEffect, AmbientOcclusion,
+    Display, Warmup, Cancel, Supersede
+}
+
+// A set of planes shares a single recorded frame. Keep one ring slot per
+// plane so no source can overwrite another before the host maps the copies.
+struct CapturePlane {
+    sample: Sample, view_index: u64 = 0, raw: Vec<u8> = [], size: [u32;2] = [0;2],
+    pitch: u64 = 0, buffer: u64 = 0, format: sgl.gpu.TextureFormat = .Rgba8Unorm
+}
+
+fn Sample.enable(sample: Sample, mut d: sgl.r3d.Diagnostics) {
+    if sample == .ToneMapped { d.capture_tone_target = true }
+    if sample == .SourceId { d.capture_source_id = true }
+    if sample == .DynamicGiLight { d.capture_dynamic_gi_light = true }
+}
+
+fn CapturePlane.encode(mut p: CapturePlane, frame: sgl.r3d.ViewFrame,
+    mut ring: sgl.r3d.ReadbackRing, device: u64, enc: u64)
+    needs { sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let source: Option<sgl.r3d.ViewTarget> = match p.sample {
+        .Composite => frame.view.diagnostic_target(.Composite)
+        .Depth => frame.view.diagnostic_target(.Depth)
+        .Normal => frame.view.diagnostic_target(.Normal)
+        .Motion => frame.view.diagnostic_target(.Motion)
+        .LitScene => frame.view.diagnostic_target(.LitScene)
+        .ToneMapped => frame.view.diagnostic_target(.ToneMapped)
+        .SourceId => frame.view.diagnostic_target(.SourceId)
+        .Antialiased => frame.view.diagnostic_target(.Antialiased)
+        .TemporalComposition => frame.view.diagnostic_target(.TemporalComposition)
+        .Exposure => frame.view.diagnostic_target(.Exposure)
+        .DynamicGiLight => frame.view.diagnostic_target(.DynamicGiLight)
+        .DepthOfField => frame.view.diagnostic_target(.DepthOfField)
+        .HdrEffect => frame.view.diagnostic_target(.HdrEffect)
+        .AmbientOcclusion => frame.view.diagnostic_target(.AmbientOcclusion)
+        .Display => if frame.output is .External(out) { .Some(out.target) } else { .None }
+        .Warmup | .Cancel | .Supersede => .None
+    }
+    let target = source.unwrap_or(sgl.r3d.ViewTarget {})
+    let .Ok((buffer, bytes, pitch)) = try ring.encode(device, enc, target) else {
+        std.sys.Stdio.eprintln("Could not copy ${p.sample} from view ${p.view_index}")
+        fail .InvalidFrame
+    }
+    p.buffer = buffer
+    p.size = target.size
+    p.format = target.format
+    p.pitch = pitch.to_u64()
+    p.raw.resize_u8(bytes, 0)
+}
+
+fn CapturePlane.read(mut p: CapturePlane, host: sgl.host.Gpu)
+    needs { sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let bytes = p.raw.len()
+    if !host.read_buffer(p.buffer, bytes, mut p.raw) {
+        std.sys.Stdio.eprintln("Could not read ${p.sample} from view ${p.view_index}")
+        fail .InvalidFrame
+    }
+    p.buffer = 0
+}
 
 fn Rig.draw(mut r: Rig, mut scene: sgl.r3d.Scene, sample: Sample = .Composite)
     needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let extra = Vec.new<CapturePlane>()
+    r.draw_many(mut scene, sample, mut extra)?
+}
+
+// Unlike .Cancel, GPU writes have already landed. The next render of this
+// scene must supersede the pending attempt without committing its history.
+fn Rig.supersede(mut r: Rig, mut scene: sgl.r3d.Scene)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.draw(mut scene,.Supersede)?
+}
+
+fn Rig.draw_many(mut r: Rig, mut scene: sgl.r3d.Scene, sample: Sample, mut extra: [CapturePlane],
+    refresh: Option<sgl.r3d.LiveSpecularProbeId> = .None)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.clear_sample()
+    for p in mut extra {
+        p.raw.clear()
+        p.size = [0;2]
+        p.pitch = 0
+        p.buffer = 0
+        if p.view_index >= r.views.len() { fail .InvalidFrame }
+    }
+    let capture = !(sample is .Warmup | .Cancel | .Supersede)
+    let depth = extra.len + (if capture { 1u64 } else { 0u64 })
+    if depth > 8 { fail .InvalidFrame }
+    if depth != 0 && depth != r.ring_depth {
+        let old = std.mem.replace(mut r.ring, sgl.r3d.ReadbackRing.new(depth.to_u32()))
+        sgl.r3d.ReadbackRing.release(move old)
+        r.ring_depth = depth
+    }
     let enc = r.host.encoder_new()
     if enc == 0 { fail .GpuAllocation }
     // As in CaptureSession, take the linear view list for this attempt.
     let frames = std.mem.replace(mut r.views, Vec.new<sgl.r3d.ViewFrame>())
+    let diagnostics = frames[0].settings.diagnostics
+    let saved = [diagnostics;8]
+    sample.enable(mut frames[0].settings.diagnostics)
+    for i in 0..extra.len {
+        let index = extra[i].view_index
+        saved[i] = frames[index].settings.diagnostics
+        extra[i].sample.enable(mut frames[index].settings.diagnostics)
+    }
     defer {
+        // More than one plane may request flags on the same view.
+        let i = extra.len
+        while i > 0 {
+            i -= 1
+            frames[extra[i].view_index].settings.diagnostics = saved[i]
+        }
+        frames[0].settings.diagnostics = diagnostics
         let empty = std.mem.replace(mut r.views, move frames)
         sgl.r3d.release_views(move empty)
     }
@@ -85,61 +273,88 @@ fn Rig.draw(mut r: Rig, mut scene: sgl.r3d.Scene, sample: Sample = .Composite)
     }
     if sample == .Cancel {
         sgl.host.Gpu.encoder_drop(enc)
-        if !r.renderer.discard_frame(mut scene, mut frames) { fail .InvalidFrame }
+        if !r.renderer.discard_frame(mut scene, mut frames) || r.host.has_error() { fail .InvalidFrame }
         return
     }
-    let buffer = 0u64
-    let bytes = 0u64
-    if sample != .Warmup {
-        let target = match sample {
-            .Composite => frames[0].view.diagnostic_target(.Composite)
-            .Depth => frames[0].view.diagnostic_target(.Depth)
-            .Motion => frames[0].view.diagnostic_target(.Motion)
-            _ => Option<sgl.r3d.ViewTarget>.Some(r.target)
-        }
-        let .Ok((slot, size, _)) = try r.ring.encode(r.gpu.device, enc, target.unwrap_or(sgl.r3d.ViewTarget {})) else {
+    let primary = CapturePlane { sample, raw: std.mem.replace(mut r.raw, []) }
+    if depth != 0 || refresh.is_some() {
+        errdefer {
             sgl.host.Gpu.encoder_drop(enc)
-            r.renderer.discard_frame(mut scene, mut frames)
-            std.sys.Stdio.eprintln("Could not copy the render target")
-            fail .InvalidFrame
+            let _ = r.renderer.discard_frame(mut scene, mut frames)
         }
-        buffer = slot
-        bytes = size
+        if refresh is .Some(id) {
+            let _ = r.renderer.refresh_specular_probe(scene, enc, frames[0].input, frames[0].settings, id, .FacePerCall)?
+        }
+        if capture { primary.encode(frames[0], mut r.ring, r.gpu.device, enc)? }
+        for p in mut extra { p.encode(frames[p.view_index], mut r.ring, r.gpu.device, enc)? }
     }
     if !r.host.encoder_submit(enc) {
         r.renderer.discard_frame(mut scene, mut frames)
         std.sys.Stdio.eprintln("GPU submission failed")
         fail .InvalidFrame
     }
-    if !r.renderer.finish_frame(mut scene, mut frames) { fail .InvalidFrame }
-    if buffer != 0 && !r.host.read_buffer(buffer, bytes, mut r.raw) {
-        std.sys.Stdio.eprintln("GPU readback failed")
-        fail .InvalidFrame
+    if sample == .Supersede {
+        if r.host.has_error() {
+            let _ = r.renderer.discard_frame(mut scene, mut frames)
+            fail .InvalidFrame
+        }
+        return
     }
+    if !r.renderer.finish_frame(mut scene, mut frames) { fail .InvalidFrame }
+    if capture { primary.read(r.host)? }
+    for p in mut extra { p.read(r.host)? }
     if r.host.has_error() {
         std.sys.Stdio.eprintln("GPU reported a device or validation error")
         fail .InvalidFrame
     }
-    if sample == .Depth {
-        sgl.r3d.decode_diagnostic_depth(r.raw, [SIDE;2], NEAR, 0.0, false, mut r.depths) ?? fail .InvalidFrame
-    }
+    r.raw = move primary.raw
+    r.sample_size = primary.size
+    r.sample_format = primary.format
+    r.pitch = primary.pitch
+    if capture { r.decode(sample)? }
     frames[0].input.elapsed_seconds += 1.0 / 60.0
 }
 
-// Mean linear component of a square patch on the HDR composite or motion attachment.
+fn Rig.decode(mut r: Rig, sample: Sample) fails { sgl.r3d.SceneError } {
+    if sample == .Depth {
+        sgl.r3d.decode_diagnostic_depth(r.raw, r.sample_size, NEAR, 0.0, false, mut r.depths) ?? fail .InvalidFrame
+    } else if sample == .SourceId {
+        sgl.r3d.decode_diagnostic_source_ids(r.raw, r.sample_size, mut r.ids) ?? fail .InvalidFrame
+    } else if sample == .Normal {
+        sgl.r3d.decode_diagnostic_normals(r.raw, r.sample_size, mut r.normals) ?? fail .InvalidFrame
+    }
+}
+
+// Keep channel reads relative to the padded GPU row, even on small targets.
+fn color_pixel(raw: [u8], format: sgl.gpu.TextureFormat, pitch: u64, x: u64, y: u64, channel: u64) -> f32 {
+    if channel >= 4 { return std.f32.NAN }
+    let c = x*4+channel
+    match format {
+        .Rgba16Float => sgl.r3d.f16_to_f32(std.bytes.load_u16_le(raw, y*pitch+c*2))
+        .Rgba32Float => std.f32.from_bits(std.bytes.load_u32_le(raw, y*pitch+c*4))
+        .R32Float => if channel == 0 { std.f32.from_bits(std.bytes.load_u32_le(raw, y*pitch+x*4)) } else { std.f32.NAN }
+        _ => std.f32.NAN
+    }
+}
+
+fn Rig.pixel(r: Rig, x: u64, y: u64, channel: u64 = 0) -> f32 {
+    if x >= r.sample_size[0].to_u64() || y >= r.sample_size[1].to_u64() { return std.f32.NAN }
+    color_pixel(r.raw, r.sample_format, r.pitch, x, y, channel)
+}
+
 fn Rig.mean(r: Rig, x: u64, y: u64, channel: u64 = 0, radius: u64 = 2) -> f32 {
+    if radius > x || radius > y { return std.f32.NAN }
     let sum = 0.0f32
     for row in y-radius..y+radius+1 {
         for col in x-radius..x+radius+1 {
-            let i = (row*SIDE.to_u64()+col)*8 + channel*2
-            sum += sgl.r3d.f16_to_f32(std.bytes.load_u16_le(r.raw, i))
+            sum += r.pixel(col,row,channel)
         }
     }
     sum / ((2*radius+1)*(2*radius+1)).to_f32()
 }
 
 fn within(label: str, measured: f32, low: f32, high: f32) -> bool needs { std.sys.Stdio } {
-    if measured >= low && measured <= high { return true }
+    if measured.is_finite() && measured >= low && measured <= high { return true }
     std.sys.Stdio.eprintln("${label} measured ${measured}, expected ${low} to ${high}")
     false
 }

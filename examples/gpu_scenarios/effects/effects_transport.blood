@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn effects_transport(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu,[33,25])?
+    defer { FxTaa.release(move f) }
+    // An affine surface integrates to its centre. Independent green
+    // and blue gradients distinguish both scale and sign errors.
+    for (dx,dy) in [(0.375f32,-0.25f32),(-0.125,0.5)] {
+        f.tick(mut r,0,{ x,y => [64.0,4.0+x.to_f32(),4.0+2.0*y.to_f32()] },.Warmup)?
+        f.motion.vector({ _,_ => [2.0*dx/33.0,-2.0*dy/25.0,0.0,1.0] })
+        for t in 1..5 {
+            let jx = if t%2 == 0 { 0.25f32 } else { -0.375f32 }
+            let jy = if t < 3 { 0.125f32 } else { -0.25f32 }
+            f.curr.f2_jitter = [jx*2.0/33.0,-jy*2.0/25.0]
+            f.tick(mut r,t,{ x,y =>
+                [64.0,4.0+x.to_f32()-t.to_f32()*dx-jx,4.0+2.0*(y.to_f32()-t.to_f32()*dy-jy)]
+            })?
+            // The clamped viewport edge cannot enter this support. Allow
+            // one binary16 rounding unit per history write.
+            for y in 2*t..25-2*t {
+                for x in 2*t..33-2*t {
+                    let want = [64.0f32,4.0+x.to_f32()-t.to_f32()*dx,4.0+2.0*(y.to_f32()-t.to_f32()*dy)]
+                    for c in 0..3 {
+                        let bound = if c == 0 { 0.0f32 } else { want[c]*t.to_f32()/1024.0 }
+                        if !within("affine ramp",r.pixel(x,y,c),want[c]-bound,want[c]+bound) {
+                            std.sys.Stdio.eprintln("Tick ${t} pixel (${x},${y}) channel ${c} shift ${dx},${dy}")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // At half-pixel displacement two equal peaks give the hue midpoint.
+    // The 4096 emitter covers half the prior footprint and history has
+    // half the two-frame exposure. Linear HDR filtering would turn it white.
+    f.curr.f2_jitter = [0.0;2]
+    f.tick(mut r,0,{ x,_ =>
+        if x == 7 { [10.0,1.0,1.0] } else if x == 8 { [1.0,10.0,1.0] }
+        else if x == 23 { [4096.0;3] } else { [0.0;3] }
+    },.Warmup)?
+    f.motion.vector({ _,_ => [1.0/33.0,0.0,0.0,1.0] })
+    f.tick(mut r,1,{ x,_ =>
+        if x == 8 { [5.5,5.5,1.0] } else if x == 23 { [4096.0;3] } else { [0.0;3] }
+    })?
+    for y in 0..25 {
+        if fx_rgb(r,8,y) != [5.5,5.5,1.0] { return false }
+        for c in fx_rgb(r,24,y) {
+            if !within("half-pixel emitter energy",c/(1.0+c),1024.0/4097.0-1.0/4096.0,1024.0/4097.0+1.0/4096.0) { return false }
+        }
+    }
+    f.motion.vector({ _,_ => [0.5/33.0,0.0,0.0,1.0] })
+    for t in 0..2 {
+        f.tick(mut r,t,{ x,_ => if x < 8 { [65504.0;3] } else { [0.0;3] } })?
+    }
+    for y in 0..25 {
+        for c in fx_rgb(r,8,y) {
+            if c <= 0.0 || c/(1.0+c) >= 0.25 { return false }
+        }
+        if fx_rgb(r,9,y) != [0.0;3] { return false }
+    }
+    true
+}
+
+fn effects_viewport(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for uv in [false,true] {
+        let f = FxTaa.new(r.gpu)?
+        defer { FxTaa.release(move f) }
+        if uv { f.inputs.attribs.motion_scale = [2.0,-2.0] }
+        // Each displacement flips parity. Increase contrast so every
+        // supported observation lies in the local colour range.
+        for (n,dx,dy) in [(1u64,0.0f32,0.0f32),(2,1.0,-2.0),(3,-3.0,2.0)] {
+            f.motion.vector({ _,_ =>
+                if uv { [dx/17.0,dy/9.0,0.0,1.0] } else { [2.0*dx/17.0,-2.0*dy/9.0,0.0,1.0] }
+            })
+            f.tick(mut r,n,{ x,y =>
+                [3.0,1.0+(fx_stripe(x,y,0)[1]-1.0)*n.to_f32()/4.0,1.0]
+            })?
+            if !fx_match(r,n,{ x,y =>
+                let amplitude = n.to_f32()/4.0
+                if n == 2 && x >= 1 && y <= 6 { amplitude = 0.25/2.0 }
+                if n == 3 && x <= 13 && y >= 2 { amplitude = (0.25-0.5+0.75)/3.0 }
+                [3.0,1.0+(fx_stripe(x,y,0)[1]-1.0)*amplitude,1.0]
+            },0.002) { return false }
+        }
+        // A half pixel reaches exactly 0 at the left edge and exactly
+        // width at the right. Only the former is in the viewport.
+        f.tick(mut r,0,{ _,_ => [3.0,1.0,1.0] },.Warmup)?
+        f.motion.vector({ x,_ =>
+            let dx = if x < 8 { 0.5f32 } else { -0.5f32 }
+            [if uv { dx/17.0 } else { 2.0*dx/17.0 },0.0,0.0,1.0]
+        })
+        f.tick(mut r,1,{ x,y => fx_stripe(x,y,0) })?
+        if !fx_match(r,1,{ x,y =>
+            let a = fx_stripe(x,y,0)
+            if x != 16 { a[1] = (1.0+a[1])/2.0 }
+            a
+        }) { return false }
+    }
+    true
+}
+
+fn effects_ramp(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    let sites = [[0.0f32;2];16]
+    let centroid = [0.0f32;2]
+    for t in 0..33 {
+        let d = f.site(t)
+        if t == 0 {
+            if d != [0.0;2] { return false }
+        } else if t <= 16 { sites[t-1] = d }
+        else if sites[t-17] != d { return false }
+        centroid[0] += d[0]
+        centroid[1] += d[1]
+        f.tick(mut r,t,{ x,y => [8192.0,1.0+x.to_f32()+d[0],1.0+y.to_f32()+d[1]] })?
+        // The mean of an affine signal is its value at the mean site.
+        // Omit the one-sided neighbourhood at the viewport border.
+        for y in 1..8 {
+            for x in 1..16 {
+                if r.pixel(x,y) != 8192.0 { return false }
+                for c in 0..2 {
+                    let p = 1.0+(if c == 0 { x } else { y }).to_f32()
+                    let mean = p+centroid[c]/(t+1).to_f32()
+                    let bound = p*(t+1).to_f32()/1024.0
+                    if !within("stationary affine moment",r.pixel(x,y,c+1),mean-bound,mean+bound) { return false }
+                }
+            }
+        }
+    }
+    // Marginal stratification alone admits a diagonal. Every dyadic
+    // partition of area 1/16 must get one sample in every cell.
+    for w in [1u64,2,4,8,16] {
+        let occupied = [false;16]
+        for d in sites {
+            if std.f32.abs(d[0]) >= 0.5 || std.f32.abs(d[1]) >= 0.5 { return false }
+            let bin = ((d[0]+0.5)*w.to_f32()).to_u64()+w*((d[1]+0.5)*(16/w).to_f32()).to_u64()
+            if occupied[bin] { return false }
+            occupied[bin] = true
+        }
+    }
+    true
+}
+
+fn fx_wave(x: f64, y: f64) -> [f64;2] {
+    let angle = 2.0f64*std.f64.PI/32.0
+    [0.375*std.f64.sin(angle*(11.0*x+10.0*y)),0.375*std.f64.sin(angle*(4.0*y-6.0*x))]
+}
+
+fn fx_sinc(k: f64) -> f64 {
+    let a = std.f64.PI*k/32.0
+    std.f64.sin(a)/a
+}
+
+// Each sine integrates over a unit square by a product of sinc factors.
+// Measure both phase response and error over a whole 32x32 period, with
+// a guard band for edge extension. Check the first stop independently.
+fn effects_detail(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu,FX_SIZE)?
+    defer { FxTaa.release(move f) }
+    let attenuation = [fx_sinc(11.0)*fx_sinc(10.0),fx_sinc(6.0)*fx_sinc(4.0)]
+    let previous = Vec.filled(1024,[0.0f64;2])
+    let pan = [0.0f64;2]
+    let signal = [0.0f64;2]
+    let power = [0.0f64;2]
+    let squared = [0.0f64;2]
+    for n in 0..257 {
+        let d = f.site(n)
+        let step = if n < 32 || n >= 128 { [0.0f64;2] }
+            else if n < 64 { [0.375f64,0.25] }
+            else if n < 96 { [0.5f64,-0.5] } else { [0.125f64,0.25] }
+        pan[0] += step[0]
+        pan[1] += step[1]
+        f.motion.vector({ _,_ => [-step[0].to_f32()/32.0,step[1].to_f32()/24.0,0.0,1.0] })
+        f.tick(mut r,n,{ x,y =>
+            let wave = fx_wave(x.to_f64()+0.5+pan[0]+d[0].to_f64(),y.to_f64()+0.5+pan[1]+d[1].to_f64())
+            [(0.5+wave[0]).to_f32(),(0.5+wave[1]).to_f32(),1.0]
+        },if n >= 32 { .Antialiased } else { .Warmup })?
+        if n < 32 { continue }
+        let modulation = [0.0f64;2]
+        let residual = [0.0f64;2]
+        for i in 0..1024 {
+            let x = 16+i%32
+            let y = 8+i/32
+            let centre = fx_wave(x.to_f64()+0.5+pan[0],y.to_f64()+0.5+pan[1])
+            if r.pixel(x,y,2) != 1.0 { return false }
+            for c in 0..2 {
+                let v = r.pixel(x,y,c).to_f64()-0.5
+                let target = centre[c]*attenuation[c]
+                let err = v-target
+                let diff = v-previous[i][c]
+                previous[i][c] = v
+                if std.f64.abs(v) > 0.375 || (n == 128 && std.f64.abs(diff) > 0.75/16.0) ||
+                    (n >= 144 && std.f64.abs(diff) >= 0.75/4.0) || (n >= 240 && std.f64.abs(err) >= 0.75/4.0) {
+                    std.sys.Stdio.eprintln("Diagonal tick ${n}, (${x},${y}) mode ${c} step ${diff} error ${err}")
+                    return false
+                }
+                if n < 128 {
+                    power[c] += target*target
+                    signal[c] += target*v
+                    squared[c] += err*err
+                }
+                if n >= 144 { modulation[c] += diff*diff }
+                if n >= 240 { residual[c] += err*err }
+            }
+        }
+        for c in 0..2 {
+            if std.num.max(modulation[c],residual[c]) >= 1024.0*(0.75/16.0)*(0.75/16.0) { return false }
+        }
+    }
+    // In-phase contrast floors and moving error from the Rust comparison.
+    let minimum = [0.33f64,0.77]
+    for c in 0..2 {
+        if signal[c] < minimum[c]*power[c] || squared[c] >= 0.5*power[c] {
+            std.sys.Stdio.eprintln("Moving mode ${c} contrast ${signal[c]/power[c]} error ${squared[c]/power[c]}")
+            return false
+        }
+    }
+    true
+}
+
+fn effects_stops(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu,[65,9])?
+    defer { FxTaa.release(move f) }
+    let hits = 0u64
+    for n in 0..51 {
+        let dx = f.site(n)[0]
+        if n == 1 {
+            dx = -0.25
+            f.curr.f2_jitter = [0.5/65.0,0.0]
+        }
+        // Three separate tracks. An edge moves left half a pixel.
+        // An isolated stripe and a set of bars move right a quarter.
+        f.motion.vector({ x,_ =>
+            let travel = if x < 14 { -0.5f32 } else { 0.25f32 }
+            [if n == 1 { travel*2.0/65.0 } else { 0.0 },0.0,0.0,1.0]
+        })
+        let edge = if n == 0 { 8.75f32 } else { 8.25f32 }
+        f.tick(mut r,n,{ x,_ =>
+            if x < 14 {
+                [3.0,if x.to_f32()+dx >= edge { 1.0 } else { 0.0 },0.0]
+            } else if x < 26 {
+                let v = if x%4 == 0 { 0.125f32 } else if x%4 != 1 { 0.0625f32 }
+                    else if n == 0 || dx > 0.0 { 1.0f32 } else { 0.0f32 }
+                [3.0,v,0.0]
+            } else if x%4 == 1 && n < 2+(x-26)/4 { [32.0,8.0,2.0] }
+            else { [0.125,0.0625,0.03125] }
+        })?
+        if n >= 2 && dx >= 0.25 { hits += 1 }
+        // The displaced edge mixes an old half-step with a quarter
+        // observation. The first stopped sample is dark but the right
+        // neighbour supports retaining this initial 3/4 exposure.
+        let expected = if n == 0 { 0.0f32 } else { (0.75+hits.to_f32())/(n+1).to_f32() }
+        for y in 0..9 {
+            if std.f32.abs(r.pixel(8,y,1)-expected) > 17.0/4096.0 { return false }
+            if n >= 17 {
+                for x in 16..24 {
+                    let value = r.pixel(x,y,1)
+                    if x%4 == 1 {
+                        if value <= 0.0 || value >= 1.0 || (dx > 0.0 && value <= 0.0625) ||
+                            (dx <= 0.0 && value > 0.125) { return false }
+                    } else if std.f32.abs(value-(if x%4 == 0 { 0.125f32 } else { 0.0625f32 })) > 17.0/4096.0 {
+                        return false
+                    }
+                }
+            }
+            for x in 28..65 {
+                if n >= 2+(x-26)/4 && fx_rgb(r,x,y) != [0.125,0.0625,0.03125] {
+                    std.sys.Stdio.eprintln("Departed bar returned at ${x},${y} on tick ${n}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

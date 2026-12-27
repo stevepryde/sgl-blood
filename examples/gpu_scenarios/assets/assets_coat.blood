@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Constant radiance 4 on +X (red) and +Z (green) through all seven
+// levels. The other faces are black. 0x4400 and 0x3c00 are half 4 and 1.
+fn coat_probe() -> sgl.r3d.BakedSpecularProbe {
+    let texels = Vec.new<u16>()
+    for mip in 0..7 {
+        let side = 64u64 >> mip.to_u32()
+        for face in 0..6 {
+            let red = if face == 0 { 0x4400u16 } else { 0 }
+            // Probe captures point face 4 along -Z, face 5 along +Z.
+            let green = if face == 5 { 0x4400u16 } else { 0 }
+            for _ in 0..side*side {
+                texels.push(red)
+                texels.push(green)
+                texels.push(0)
+                texels.push(0x3c00)
+            }
+        }
+    }
+    sgl.r3d.BakedSpecularProbe {
+        center:math.Vec3.ZERO,world_to_local:math.Mat4.IDENTITY,blend:math.Vec3.ZERO,proxy:.None,
+        influence:sgl.r3d.SpecularProbeBox {min:math.Vec3.splat(-30.0),max:math.Vec3.splat(30.0)},
+        radiance:sgl.r3d.SpecularProbeRadiance {face_size:64,texels:.Rgba16Float(move texels)}
+    }
+}
+
+fn assets_coat(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = scene.set_baked_specular_probes([coat_probe()])?
+    let map = scene.add_texture(asset_solid([218,128,218,255]))?
+    let id = wall(mut scene,mirror())?
+    r.views[0].input.camera_cut = true
+    // The base's 45° tilt reflects +X instead of +Z. A coat with no
+    // separate map should still reflect +Z at dielectric F0 (4 * 0.04).
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        for level in [sgl.r3d.ScreenSpaceReflections.Off,.Half,.Full] {
+            if level == .Off && method == .Velvet { continue }
+            r.views[0].settings.reflection_method = method
+            r.views[0].settings.screen_space_reflections = level
+            let bare_red = 0.0f32
+            for step in 0..3 {
+                let a = sgl.r3d.AssetMaterial.default()
+                a.base = [0.9,0.9,0.9,1.0]
+                a.roughness = 0.05
+                a.coat_roughness = 0.05
+                if step != 1 { a.clearcoat = 1.0 }
+                if step != 0 { a.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0)) }
+                scene.set_material(id,a,sgl.r3d.SurfaceMaterial.authored(a),[map])?
+                r.draw(mut scene)?
+                let red = r.pixel(64,64)
+                let green = r.pixel(64,64,1)
+                let blue = r.pixel(64,64,2)
+                let valid = false
+                if step == 0 { valid = green > 3.0 && red < 0.01 }
+                if step == 1 { bare_red = red; valid = red > 3.0 && green < 0.01 }
+                if step == 2 { valid = red > 3.0 && red < bare_red && green > 0.1 && green < 0.25 }
+                if !valid || !(red >= 0.0 && red <= 4.0 && green >= 0.0 && green <= 4.0 && blue == 0.0) {
+                    let mode = if level == .Off { "off" } else if method == .Crystal { "Crystal" } else { "Velvet" }
+                    let half = level == .Half
+                    std.sys.Stdio.eprintln("probe ${mode} half=${half} step ${step} RGB (${red},${green},${blue})")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// The signed octahedron stores base and coat directions separately.
+// Compare their angular chord errors against authored sphere samples.
+fn assets_sphere(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,diffuse())?
+    let directions = Vec.new<math.Vec3>()
+    let sheet = sgl.r3d.ModelMesh {material:mat,vertices:[],indices:[],deformation:sgl.r3d.MeshDeformation.default()}
+    for i in 0..1024 {
+        let z = 1.0f32-2.0*(i.to_f32()+0.5)/1024.0
+        let radius = std.f32.sqrt(1.0-z*z)
+        let angle = 2.3999631f32*i.to_f32()
+        let n = math.Vec3.new(radius*std.f32.cos(angle),radius*std.f32.sin(angle),z).normalize_or_zero()
+        directions.push(n)
+        let center = math.Vec3.new((i%32).to_f32()/4.0-3.875,3.875-(i/32).to_f32()/4.0,-4.0)
+        let tile = quad_mesh(mat,center,math.Vec3.X.scale(0.125),math.Vec3.Y.scale(0.125))
+        for v in mut tile.vertices {
+            v.normal = [n.x,n.y,n.z]
+            v.tangent = [0.0;4]
+        }
+        for index in tile.indices { sheet.indices.push(index+4*i.to_u32()) }
+        sheet.vertices.append_move(move tile.vertices)
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new([move sheet])?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    r.draw(mut scene,.Normal)?
+    // A full signed half ULP times sqrt(6) for the octahedron and
+    // sqrt(3) for normalization is under 0.12 degrees (chord 0.002095).
+    for i in 0..directions.len() {
+        let x = i%32*4+2
+        let y = i/32*4+2
+        let u = r.pixel(x,y,2)
+        let v = r.pixel(x,y,3)
+        let z = 1.0-std.f32.abs(u)-std.f32.abs(v)
+        if z < 0.0 {
+            u += if u < 0.0 { -z } else { z }
+            v += if v < 0.0 { -z } else { z }
+        }
+        let coat = math.Vec3.new(u,v,z).normalize_or_zero()
+        let base_error = asset_normal(r,x,y).distance(directions[i])
+        let coat_error = coat.distance(directions[i])
+        if !(base_error < 0.002095 && coat_error < 0.002095) {
+            std.sys.Stdio.eprintln("normal ${i} base error ${base_error} coat error ${coat_error}")
+            return false
+        }
+    }
+    true
+}

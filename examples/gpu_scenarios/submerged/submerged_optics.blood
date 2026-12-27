@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Shift the principal point half a pixel so (64,64) is precisely axial.
+// At (64,y) a 90-degree lens then gives the ray (0,(64-y)/64,-1).
+fn dive_lens(eye: math.Vec3, near: f32 = 0.25, direction: math.Vec3 = math.Vec3.NEG_Z,
+    up: math.Vec3 = math.Vec3.Y) -> sgl.r3d.Camera {
+    let p = sgl.r3d.perspective(1.570796327,1.0,near)
+    p.z_axis.x = -1.0/128.0
+    p.z_axis.y = 1.0/128.0
+    sgl.r3d.Camera {eye,view:math.Mat4.look_to_rh(eye,direction,up),projection:p}
+}
+
+fn dive_parallel(eye: math.Vec3, direction: math.Vec3, up: math.Vec3, span: f32, near: f32) -> sgl.r3d.Camera {
+    let p = math.Mat4.orthographic_rh_zo(-span,span,-span,span,16.0,near)
+    p.w_axis.x = 1.0/128.0
+    p.w_axis.y = -1.0/128.0
+    sgl.r3d.Camera {eye,view:math.Mat4.look_to_rh(eye,direction,up),projection:p}
+}
+
+fn basin_top(ior: f32) -> sgl.r3d.SurfaceMaterial {
+    let m = sgl.r3d.SurfaceMaterial.default()
+    m.metallic = 0.0
+    m.roughness = 0.0
+    m.ior = ior
+    m.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+    m.transmission = 1.0
+    // Ordinary slab transmission would erase the blue control.
+    m.thickness = 3.0
+    m.attenuation_distance = 0.1
+    m.attenuation_color = [0.01;3]
+    move m
+}
+
+fn dive_basin(mut r: Rig, mut scene: sgl.r3d.Scene, ior: f32 = 1.0, white_wall: bool = false)
+    -> sgl.r3d.WaterMedium needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.ambient_occlusion = .Off
+    r.views[0].input.backdrop = .Color([1.0;3])
+    let surface = material(mut scene,basin_top(ior))?
+    let _ = quad(mut scene,surface,math.Vec3.ZERO,math.Vec3.X.scale(8.0),math.Vec3.NEG_Z.scale(8.0))?
+    if white_wall { let _ = wall(mut scene,emitter([1.0;3]))? }
+    sgl.r3d.WaterMedium {
+        surface,bounds:[math.Vec3.splat(-8.0),math.Vec3.new(8.0,0.0,8.0)],
+        extinction:math.Vec3.new(0.25,0.5,0.0),in_scattering:math.Vec3.Y.scale(0.25)
+    }
+}
+
+fn dive_rgb(r: Rig, x: u64 = 64, y: u64 = 64) -> [f32;3] {
+    [r.pixel(x,y),r.pixel(x,y,1),r.pixel(x,y,2)]
+}
+
+// Half floats store ten fraction bits. Two steps near 1 cover both
+// writes and 6 mm at 0.25/m covers the inferred length from red.
+fn wet_path(rgb: [f32;3], metres: f32) -> bool needs { std.sys.Stdio } {
+    let red = -4.0*std.f32.ln(rgb[0])
+    let green = 0.25+0.75*std.f32.exp(-0.5*metres)
+    within("water path in metres",red,metres-0.006,metres+0.006) &&
+        within("green with scattering",rgb[1],green-0.002,green+0.002) &&
+        within("unattenuated blue",rgb[2],0.998,1.002)
+}
+
+fn dive_fog(mut r: Rig) {
+    r.views[0].settings.atmosphere = true
+    r.views[0].input.atmosphere = true
+    r.views[0].input.fog.density = 0.2
+    r.views[0].input.fog.albedo = [0.0;3]
+    r.views[0].input.fog.length = 8.0
+}
+
+fn submerged_fog(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let basin = dive_basin(mut r,mut scene)?
+    r.views[0].input.camera = dive_lens(math.Vec3.NEG_Y)
+    dive_fog(mut r)
+    // The blue sky sees two air intervals around a detached basin.
+    // Zero sky fog must suppress both. At half share only air fades.
+    basin.bounds[0].z = -4.0
+    basin.bounds[1].z = -2.0
+    r.views[0].input.fog.sky_affect = 0.0
+    scene.set_water_medium(.Some(basin.clone()))?
+    r.draw(mut scene)?
+    if !wet_path(dive_rgb(r),2.0) { return false }
+    basin.bounds[1].z = 8.0
+    r.views[0].input.fog.sky_affect = 0.5
+    scene.set_water_medium(.Some(basin.clone()))?
+    r.draw(mut scene)?
+    let sky = 0.5+0.5*std.f32.exp(-0.2*4.0)
+    if !within("blue sky beyond four metres of water",dive_rgb(r)[2],sky-0.01,sky+0.01) { return false }
+
+    // Blue measures air alone. The ratio cancels the froxel integration
+    // error so short and long wet paths have the same tight water bound.
+    let _ = wall(mut scene,emitter([1.0;3]))?
+    for metres in [4.0f32,2.0,0.0] {
+        basin.bounds[0].z = -metres
+        scene.set_water_medium(.Some(basin.clone()))?
+        r.draw(mut scene)?
+        let rgb = dive_rgb(r)
+        let air = 0.2*(4.0-metres)
+        if !within("air optical depth",-std.f32.ln(rgb[2]),air-0.05,air+0.05) ||
+            !within("water optical depth",-std.f32.ln(rgb[0]/rgb[2]),metres*0.25-0.004,metres*0.25+0.004) { return false }
+    }
+    true
+}
+
+fn submerged_refraction(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let basin = dive_basin(mut r,mut scene,1.0,true)?
+    let surface = basin.surface
+    let water = basin.extinction
+    basin.extinction = math.Vec3.ZERO
+    scene.set_water_medium(.Some(basin.clone()))?
+    // Just inside the critical angle the white wall is visible. Just
+    // outside, the reflected ray cannot reach it in the camera frustum.
+    for n in [1.2f32,1.6,1.333] {
+        scene.set_material(surface,sgl.r3d.AssetMaterial.default(),basin_top(n),[])?
+        for offset in [-0.02f32,0.02] {
+            let angle = std.f32.asin(1.0/n)+offset
+            let ray = math.Vec3.new(0.0,std.f32.cos(angle),-std.f32.sin(angle))
+            r.views[0].input.camera = dive_lens(math.Vec3.NEG_Y,0.25,ray)
+            r.draw(mut scene)?
+            let light = dive_rgb(r)[0]
+            if !within("Snell window at IOR ${n}, angle ${angle}",light,
+                if offset < 0.0 {0.25} else {0.0},if offset < 0.0 {1.001} else {0.001}) { return false }
+        }
+    }
+    basin.extinction = water
+    scene.set_water_medium(.Some(move basin))?
+    let red = material(mut scene,emitter([1.0,0.0,0.0]))?
+    // At slope -1/2, entry is two metres away in Z. Snell's law
+    // predicts y = -2.20 on the strip, versus -1.00 straight through.
+    let _ = quad(mut scene,red,math.Vec3.new(0.0,-2.2,-3.99),math.Vec3.X.scale(2.0),math.Vec3.Y.scale(0.25))?
+    r.views[0].input.camera = dive_lens(math.Vec3.Y)
+    r.draw(mut scene)?
+    let through = dive_rgb(r,64,96)
+    let bent = r.renderer.binding_tier() == .Extended
+    // At cos(i)=1/sqrt(5) and n=1.333, Fresnel reflects 7.695%.
+    // The extended path travels 1.99/sin(t) m with sin(t)=0.67099,
+    // versus sqrt(5) m straight through to the original white wall.
+    let length = if bent {2.96578f32} else {std.f32.sqrt(5.0)}
+    let red_light = 0.92305*std.f32.exp(-0.25*length)
+    let blue_light = if bent {0.0f32} else {0.92305f32}
+    if !within("transmitted red",through[0],red_light-0.003,red_light+0.003) ||
+        !within("refracted strip blue",through[2],blue_light-0.002,blue_light+0.002) { return false }
+    // From below, slope +1/2 reflects at the surface onto a submerged
+    // second strip. Unfolding the reflection gives its total wet length.
+    let _ = quad(mut scene,red,math.Vec3.new(0.0,-1.0,-3.99),math.Vec3.X.scale(2.0),math.Vec3.Y.scale(0.75))?
+    r.views[0].input.camera = dive_lens(math.Vec3.NEG_Y)
+    r.draw(mut scene)?
+    let reflected = dive_rgb(r,64,32)
+    let expected = std.f32.exp(-0.25*std.f32.hypot(3.99,3.99*0.5))
+    within("red after internal reflection",reflected[0],expected-0.003,expected+0.003) &&
+        within("sky through internal reflection",reflected[2],0.0,0.001)
+}
+
+// A head-on ray misses all opaque geometry. Only green scatter returns
+// from below the surface. White sky leakage would turn the red control on.
+fn dive_scatter(r: Rig, expected: f32) -> bool needs { std.sys.Stdio } {
+    let light = dive_rgb(r)
+    within("leaked red beyond water",light[0],0.0,0.001) &&
+        within("leaked blue beyond water",light[2],0.0,0.001) &&
+        within("integrated green scatter",light[1],expected-0.002,expected+0.002)
+}
+
+fn submerged_bottom(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let basin = dive_basin(mut r,mut scene,1.5)?
+    basin.extinction = math.Vec3.splat(0.5)
+    basin.in_scattering = math.Vec3.Y
+    r.views[0].input.camera = dive_lens(math.Vec3.Y,0.25,math.Vec3.NEG_Y,math.Vec3.NEG_Z)
+    for metres in [0.25f32,1.0,2.0,8.0] {
+        basin.bounds[0].y = -metres
+        scene.set_water_medium(.Some(basin.clone()))?
+        r.draw(mut scene)?
+        // 4% Fresnel loss at normal incidence with n = 1.5.
+        if !dive_scatter(r,0.96*(1.0-std.f32.exp(-0.5*metres))) { return false }
+    }
+    // The entire basin precedes the near plane. The lens contacts
+    // the surface and sees only scatter on both sides of y=0.
+    scene.set_material(basin.surface,sgl.r3d.AssetMaterial.default(),basin_top(1.333),[])?
+    basin.bounds[0].y = -0.1
+    scene.set_water_medium(.Some(move basin))?
+    for y in [0.001f32,-0.001] {
+        r.views[0].input.camera = dive_lens(math.Vec3.Y.scale(y),0.25,math.Vec3.NEG_Y,math.Vec3.NEG_Z)
+        r.draw(mut scene)?
+        if !dive_scatter(r,1.0-std.f32.exp(-0.05)) { return false }
+    }
+    true
+}
+
+fn dive_release_secondary(mut r: Rig) needs { sgl.gpu.Driver } {
+    if (try r.views.pop()) is .Ok(frame) { sgl.r3d.ViewFrame.release(move frame) }
+}
+
+fn submerged_wall(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let basin = dive_basin(mut r,mut scene,1.0,true)?
+    scene.set_water_medium(.Some(move basin))?
+    let output = display_target(r.gpu.device,r.target.size)?
+    defer release_target(output)
+    let settings = r.views[0].settings
+    let other = sgl.r3d.View.new(r.renderer,r.gpu,output.format,output.size,1.0,settings)?
+    r.views.push(sgl.r3d.ViewFrame.new(move other,r.views[0].input.clone(),settings,
+        .External(sgl.r3d.PostOutput.texture(output))))
+    defer dive_release_secondary(mut r)
+    let pair = CaptureSet.new([.Composite,.Composite])
+    pair.planes[1].view_index = 1
+    // Opposing cameras share a submission. At 4 cm some surface
+    // crossings fall before near. At zero the horizontal ray is dry.
+    for height in [1.0f32,0.04,0.0] {
+        r.views[0].input.camera = dive_lens(math.Vec3.Y.scale(height))
+        r.views[1].input.camera = dive_lens(math.Vec3.NEG_Y.scale(height))
+        pair.draw(mut r,mut scene)?
+        for i in 0..2 {
+            let eye = if i == 0 {height} else {-height}
+            let plane = pair.planes[i]
+            for row in [8u64,32,64,96,120] {
+                let rise = (64.0-row.to_f32())/16.0
+                let end = eye+rise
+                // Similar triangles on the vertical wall at z = -4.
+                let fraction = if eye >= 0.0 && end >= 0.0 {0.0f32}
+                    else if eye <= 0.0 && end <= 0.0 {1.0f32}
+                    else { -std.f32.min(eye,end)/std.f32.abs(rise) }
+                let rgb = [plane.pixel(64,row),plane.pixel(64,row,1),plane.pixel(64,row,2)]
+                if !wet_path(rgb,fraction*std.f32.hypot(4.0,rise)) {
+                    std.sys.Stdio.eprintln("Eye at ${eye} m, row ${row}")
+                    return false
+                }
+            }
+        }
+    }
+    // Tilt the depth plane. Both rays still travel the same distance,
+    // even though the depth buffer contains different values.
+    r.views[0].input.camera = dive_lens(math.Vec3.NEG_Y)
+    r.views[0].input.camera.projection.x_axis.z = 0.08
+    r.draw(mut scene)?
+    for x in [40u64,88] { if !wet_path(dive_rgb(r,x),std.f32.hypot(4.0,1.5)) { return false } }
+    true
+}

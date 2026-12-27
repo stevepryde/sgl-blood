@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Velox renders straight into the caller's target. Read the actual stored
+// bytes (including alpha), accounting for row padding and channel order.
+priv struct VeloxImage {
+    raw: Vec<u8>, pitch: u64, bgra: bool
+}
+
+priv fn VeloxImage.at(im: VeloxImage, x: u64, y: u64) -> [i32;4] {
+    let i = y * im.pitch + x * 4
+    let r = if im.bgra { 2u64 } else { 0u64 }
+    [im.raw[i+r].to_i32(), im.raw[i+1].to_i32(), im.raw[i+2-r].to_i32(), im.raw[i+3].to_i32()]
+}
+
+priv fn velox_read(mut r: Rig, enc: u64, target: sgl.r3d.ViewTarget) -> VeloxImage
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let (buffer, bytes, pitch) = r.ring.encode(r.gpu.device, enc, target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail .InvalidFrame
+    }
+    if !r.host.encoder_submit(enc) { fail .InvalidFrame }
+    let raw: Vec<u8> = []
+    raw.resize_u8(bytes, 0)
+    if !r.host.read_buffer(buffer, bytes, mut raw) || r.host.has_error() { fail .InvalidFrame }
+    VeloxImage { raw: move raw, pitch: pitch.to_u64(), bgra: target.format is .Bgra8Unorm | .Bgra8UnormSrgb }
+}
+
+priv fn velox_new(r: Rig, target: sgl.r3d.ViewTarget, scene: sgl.velox.Scene) -> sgl.velox.Renderer
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let settings = sgl.velox.Settings { width: target.size[0], height: target.size[1], format: target.format }
+    sgl.velox.Renderer.new(r.gpu.device, r.gpu.queue, settings, scene) ?? fail .InvalidFrame
+}
+
+priv fn velox_encode(r: Rig, mut renderer: sgl.velox.Renderer, target: sgl.r3d.ViewTarget, frame: sgl.velox.FrameInput) -> u64
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    errdefer sgl.host.Gpu.encoder_drop(enc)
+    renderer.encode(r.gpu.queue, enc, target.view_id, frame) ?? fail .InvalidFrame
+    enc
+}
+
+priv fn velox_draw(mut r: Rig, mut renderer: sgl.velox.Renderer, target: sgl.r3d.ViewTarget, frame: sgl.velox.FrameInput) -> VeloxImage
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let enc = velox_encode(r, mut renderer, target, frame)?
+    velox_read(mut r, enc, target)?
+}
+
+priv fn velox_texel(gpu: sgl.r3d.UploadContext, rgba: [u8;4], format: sgl.gpu.TextureFormat = .Rgba8Unorm) -> u64
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let tex = sgl.gpu.Driver.texture(gpu.device, 1, 1, 1, format.code(), 1, sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_COPY_DST)
+    if tex == 0 { fail .GpuAllocation }
+    defer { sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex) }
+    sgl.gpu.Driver.write_texture(gpu.queue, tex, 0, 0, 0, 1, 1, 4, rgba)
+    let view = sgl.gpu.Driver.view(tex, 0, 1)
+    if view == 0 { fail .GpuAllocation }
+    view
+}
+
+priv fn velox_maps(gpu: sgl.r3d.UploadContext, base: [u8;4], normal: [u8;4] = [128,128,255,255]) -> [u64;3]
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let color = velox_texel(gpu, base, .Rgba8UnormSrgb)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.VIEW, color)
+    let bump = velox_texel(gpu, normal)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.VIEW, bump)
+    [color, bump, velox_texel(gpu, [255,235,0,255])?]
+}
+
+priv fn velox_release(maps: [u64;3]) needs { sgl.gpu.Driver } {
+    for view in maps { sgl.gpu.Driver.release(sgl.gpu.VIEW, view) }
+}
+
+priv fn velox_panel(textures: [u64;3], center: [f32;3], half: [f32;2], horizontal: bool = false) -> sgl.velox.Batch {
+    let vertices: Vec<sgl.velox.Vertex> = []
+    let corners: [[f32;2];4] = [[-1.0,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,1.0]]
+    for v in corners {
+        let x = center[0] + v[0] * half[0]
+        let y = v[1] * half[1]
+        vertices.push(sgl.velox.Vertex {
+            position: if horizontal { [x,center[1],center[2]-y] } else { [x,center[1]+y,center[2]] }
+            normal: if horizontal { [0.0,1.0,0.0] } else { [0.0,0.0,1.0] }
+            tangent: [1.0,0.0,0.0,1.0], uv: [0.0;2], color: [65535;4]
+        })
+    }
+    let mesh = sgl.velox.Mesh { vertices: move vertices, indices: [0,1,2,0,2,3], textures }
+    sgl.velox.Batch { meshes: [move mesh], instances: [sgl.velox.Instance {}] }
+}
+
+fn velox_normals(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [196,196,196,255], [128,240,192,255])?
+    defer { velox_release(maps) }
+    let wall = velox_panel(maps, [0.0,0.0,-4.0], [1.2,0.9])
+    wall.cast_shadows = false
+    let scene = sgl.velox.Scene {
+        batches: [move wall], sun: sgl.velox.Sun { direction: [0.0,1.0,0.0], intensity: 12.0 }
+    }
+    let target = r.target
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    // Vertical sun cannot light a flat wall directly. The tangent-space
+    // +Y normal must still face the sun after changing X handedness.
+    let frame = sgl.velox.FrameInput {}
+    let a = velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+    let reflected = sgl.velox.Instance {}
+    reflected.transform[0][0] = -1.0
+    renderer.set_instances(0, [move reflected]) ?? fail .InvalidFrame
+    let b = velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+    if a[1] > 140 && (a[1]-b[1]).abs() < 5 { return true }
+    std.sys.Stdio.eprintln("Upward normal under vertical sun, green ${a[1]} to ${b[1]} when mirrored")
+    false
+}
+
+// Place the only active source in the last legal slot. An upload or
+// shader loop that stops a slot too early leaves the wall dark.
+priv fn velox_light_sample(mut r: Rig, scene: sgl.velox.Scene) -> [i32;4]
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let target = r.target
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    let frame = sgl.velox.FrameInput { camera: sgl.velox.Camera { eye: [0.0,2.0,0.0] } }
+    velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+}
+
+priv fn velox_rejected(r: Rig, settings: sgl.velox.Settings, scene: sgl.velox.Scene) -> bool
+    needs { sgl.gpu.Driver } {
+    let renderer = sgl.velox.Renderer.new(r.gpu.device, r.gpu.queue, settings, scene) ?? return true
+    sgl.velox.Renderer.release(move renderer)
+    false
+}
+
+fn velox_lights(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [196,196,196,255])?
+    defer { velox_release(maps) }
+    let scene = sgl.velox.Scene {
+        batches: [velox_panel(maps, [0.0,2.0,-4.0], [1.2,0.9])]
+        sun: sgl.velox.Sun { direction: [0.8,0.5,0.0], intensity: 0.15 }
+    }
+    let settings = sgl.velox.Settings { width: SIDE, height: SIDE, format: r.target.format }
+    let dark = velox_light_sample(mut r, scene)?
+    let light = sgl.velox.PointLight {
+        position: [0.0,2.0,-2.5], range: 8.0, color: [0.04,1.0,0.04],
+        intensity: 36.0, radius: 0.25, specular: 0.3
+    }
+    let off = light
+    off.intensity = 0.0
+    for i in 0..63 { scene.lights.push(off) }
+    scene.lights.push(light)
+    let direct = velox_light_sample(mut r, scene)?
+    scene.lights.push(light)
+    if !velox_rejected(r, settings, scene) {
+        std.sys.Stdio.eprintln("Velox accepted 65 point lights")
+        return false
+    }
+    scene.lights.clear()
+    let emitter = sgl.velox.Emitter { position: [0.0,2.0,-3.5], power: 2.0, color: [1.0,0.0,0.0], phase: 0.0 }
+    let silent = emitter
+    silent.power = 0.0
+    for i in 0..1023 { scene.emitters.push(silent) }
+    scene.emitters.push(emitter)
+    let indirect = velox_light_sample(mut r, scene)?
+    scene.emitters.push(emitter)
+    if !velox_rejected(r, settings, scene) {
+        std.sys.Stdio.eprintln("Velox accepted 1025 emitters")
+        return false
+    }
+    // Use the same contrast thresholds as the WebGPU version of this wall.
+    if direct[1] > dark[1]+30 && direct[1] > direct[0] && direct[1] > direct[2] &&
+        indirect[0] > dark[0]+30 && indirect[0] > indirect[1] && indirect[0] > indirect[2] { return true }
+    std.sys.Stdio.eprintln("Velox point light G ${dark[1]} to ${direct[1]}, emitter R ${dark[0]} to ${indirect[0]}")
+    false
+}
+
+fn velox_shadows(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [196,196,196,255])?
+    defer { velox_release(maps) }
+    // The ray from the wall centre reaches the slab 3 m up and 1.5 m
+    // closer to the eye. The slab itself is outside the camera's view.
+    let scene = sgl.velox.Scene {
+        batches: [velox_panel(maps, [0.0,2.0,-4.0], [2.4,1.0]),
+                  velox_panel(maps, [0.0,5.0,-2.5], [0.8,0.8], true)]
+        sun: sgl.velox.Sun { direction: [0.0,2.0,1.0], intensity: 14.0 }
+    }
+    let target = r.target
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    let frame = sgl.velox.FrameInput { camera: sgl.velox.Camera { eye: [0.0,2.0,0.0] } }
+    let before = velox_draw(mut r, mut renderer, target, frame)?
+    let blocked = before.at(64,64)
+    // x=21 is 1.53 m left of centre, beyond the 0.8 m shadow.
+    let side = before.at(21,64)
+    renderer.set_instances(1, []) ?? fail .InvalidFrame
+    let lit = velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+    if side[1] > blocked[1]+15 && lit[1] > blocked[1]+15 { return true }
+    std.sys.Stdio.eprintln("Velox green after removing caster ${blocked[1]} to ${lit[1]}, side ${side[1]}")
+    false
+}
+
+fn velox_bounce(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [196,196,196,255])?
+    defer { velox_release(maps) }
+    let wall = velox_panel(maps, [0.0,2.0,-4.0], [2.4,1.0])
+    wall.cast_shadows = false
+    let slab = velox_panel(maps, [0.0,5.0,-4.0], [3.0,0.7], true)
+    slab.instances[0].tint = [1.0,0.0,0.0,1.0]
+    let scene = sgl.velox.Scene {
+        batches: [move wall, move slab]
+        sun: sgl.velox.Sun { direction: [0.0,1.0,0.0], intensity: 48.0 }
+    }
+    let target = r.target
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    // Vertical sunlight grazes the neutral wall. The only colour edit
+    // is above the frustum, so it can reach the camera only via flux.
+    let frame = sgl.velox.FrameInput { camera: sgl.velox.Camera { eye: [0.0,2.0,0.0] } }
+    let red = velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+    renderer.set_instances(1, [sgl.velox.Instance { tint: [0.0,1.0,0.0,1.0] }]) ?? fail .InvalidFrame
+    let green = velox_draw(mut r, mut renderer, target, frame)?.at(64,64)
+    if red[0] > green[0] && red[1] < green[1] { return true }
+    std.sys.Stdio.eprintln("Velox bounce R ${red[0]} to ${green[0]}, G ${red[1]} to ${green[1]}")
+    false
+}
+
+priv fn velox_foreground(im: VeloxImage, size: [u32;2]) -> bool needs { std.sys.Stdio } {
+    let w = size[0].to_u64()
+    let h = size[1].to_u64()
+    let center = im.at(w/2, h/2)
+    let sky = im.at(w/8, h/8)
+    if center[3] != 255 || center[0] <= std.num.max(center[1],center[2])+30 ||
+        sky[3] != 255 || sky[2] <= sky[0] {
+        std.sys.Stdio.eprintln("Expected opaque red card and blue sky, card R/B ${center[0]}/${center[2]}, sky R/B ${sky[0]}/${sky[2]}")
+        return false
+    }
+    // Width = 2.4 m at 4 m distance, 60 degree vertical FoV. Allow
+    // one partially covered pixel on each side of the silhouette.
+    let count = 0u64
+    for x in 0..w {
+        let p = im.at(x, h/2)
+        if p[0] > std.num.max(p[1],p[2])+30 { count += 1 }
+    }
+    let expected = 0.3 * std.f32.sqrt(3.0) * h.to_f32()
+    within("Velox card width in pixels", count.to_f32(), expected-2.0, expected+2.0)
+}
+
+priv fn velox_card(maps: [u64;3]) -> sgl.velox.Scene {
+    sgl.velox.Scene { batches: [velox_panel(maps, [0.0,0.0,-4.0], [1.2,0.9])] }
+}
+
+fn velox_placement(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [224,36,20,255])?
+    defer { velox_release(maps) }
+    let scene = velox_card(maps)
+    let target = r.target
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    for bad in [[0u32,64u32],[64u32,0u32]] {
+        let settings = sgl.velox.Settings { width: bad[0], height: bad[1], format: target.format }
+        if !velox_rejected(r, settings, scene) || (try renderer.resize(bad[0],bad[1])).is_ok() {
+            std.sys.Stdio.eprintln("Velox accepted dimensions ${bad[0]} by ${bad[1]}")
+            return false
+        }
+    }
+    if (try renderer.set_instances(1, [])).is_ok() {
+        std.sys.Stdio.eprintln("Velox accepted a missing batch")
+        return false
+    }
+    let frame = sgl.velox.FrameInput {}
+    if !velox_foreground(velox_draw(mut r, mut renderer, target, frame)?, target.size) { return false }
+    for size in [[137u32,99u32],[85u32,63u32]] {
+        renderer.resize(size[0],size[1]) ?? fail .InvalidFrame
+        let odd = display_target(r.gpu.device, size, target.format)?
+        defer { release_target(odd) }
+        if !velox_foreground(velox_draw(mut r, mut renderer, odd, frame)?, size) { return false }
+    }
+    renderer.resize(SIDE,SIDE) ?? fail .InvalidFrame
+    let away = sgl.velox.Instance {}
+    away.transform[3][0] = 40.0
+    renderer.set_instances(0, [move away]) ?? fail .InvalidFrame
+    let moved = velox_draw(mut r, mut renderer, target, frame)?
+    renderer.set_instances(0, []) ?? fail .InvalidFrame
+    let empty = velox_draw(mut r, mut renderer, target, frame)?
+    let sky = moved.at(64,64)
+    if sky[2] <= sky[0] {
+        std.sys.Stdio.eprintln("Velox moved card did not reveal sky, R/B ${sky[0]}/${sky[2]}")
+        return false
+    }
+    for y in 0..SIDE.to_u64() {
+        for x in 0..SIDE.to_u64() {
+            if moved.at(x,y) != empty.at(x,y) {
+                std.sys.Stdio.eprintln("Velox moved card differs from hidden card at ${x},${y}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn velox_still(mut r: Rig, scene: sgl.velox.Scene, format: sgl.gpu.TextureFormat,
+    frame: sgl.velox.FrameInput) -> VeloxImage
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let target = display_target(r.gpu.device, [128,96], format)?
+    defer { release_target(target) }
+    let renderer = velox_new(r, target, scene)?
+    defer { sgl.velox.Renderer.release(move renderer) }
+    velox_draw(mut r, mut renderer, target, frame)?
+}
+
+fn velox_encoding(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [224,36,20,255])?
+    defer { velox_release(maps) }
+    let scene = velox_card(maps)
+    let frame = sgl.velox.FrameInput {}
+    let reference = velox_still(mut r, scene, .Rgba8Unorm, frame)?
+    if !velox_foreground(reference, [128,96]) { return false }
+    let formats: [sgl.gpu.TextureFormat;3] = [.Bgra8Unorm,.Rgba8UnormSrgb,.Bgra8UnormSrgb]
+    for format in formats {
+        let other = velox_still(mut r, scene, format, frame)?
+        // One UNORM code of rounding, up to three with the sRGB transfer
+        // on store. A missing or duplicate transfer shifts midtones by tens.
+        let tolerance: i32 = if format.is_srgb() { 3 } else { 1 }
+        for y in 0..96 {
+            for x in 0..128 {
+                let a = reference.at(x,y)
+                let b = other.at(x,y)
+                for c in 0..4 {
+                    if (a[c]-b[c]).abs() > tolerance {
+                        std.sys.Stdio.eprintln("Velox ${format} pixel ${x},${y} channel ${c} was ${b[c]}, RGBA reference ${a[c]}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn velox_water(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let maps = velox_maps(r.gpu, [255,10,8,255])?
+    defer { velox_release(maps) }
+    let coast = velox_texel(r.gpu, [255;4])?
+    defer { sgl.gpu.Driver.release(sgl.gpu.VIEW, coast) }
+    // Rest pose is far outside both frusta. A 16 m local displacement
+    // under X scale 8 puts the 6 m wide panel at (0,2,-12).
+    let panel = velox_panel(maps, [0.0;3], [0.375,1.5])
+    panel.instances[0].transform[0][0] = 8.0
+    panel.instances[0].transform[3] = [128.0,2.0,-12.0,1.0]
+    panel.max_displacement = 16.0
+    let scene = sgl.velox.Scene {
+        batches: [move panel]
+        sun: sgl.velox.Sun { direction: [0.0,1.0,1.0], intensity: 12.0 }
+        water: .Some(sgl.velox.Water { coast, origin: [-48.0,-88.0] })
+        style: .Some(VELOX_DISPLACE)
+    }
+    let frame = sgl.velox.FrameInput {
+        camera: sgl.velox.Camera { eye: [0.0,2.0,0.0] }
+        reflection: sgl.velox.Reflection { height: 1.0, separate_view: true }
+    }
+    let reflected = velox_still(mut r, scene, .Rgba8Unorm, frame)?
+    scene.batches[0].reflect = false
+    let omitted = velox_still(mut r, scene, .Rgba8Unorm, frame)?
+    let a = reflected.at(64,48)
+    let b = omitted.at(64,48)
+    if a[0] <= std.num.max(a[1],a[2])+30 || b[0] <= std.num.max(b[1],b[2])+30 {
+        std.sys.Stdio.eprintln("Missing displaced panel, centre R/B ${a[0]}/${a[2]} and ${b[0]}/${b[2]}")
+        return false
+    }
+    // The ocean image is 4 m below the eye. Row 48 + 48*sqrt(3)*4/12
+    // is 76. Sample a patch inside the reflected panel to allow ripples.
+    let delta = 0i32
+    for y in 72..80 {
+        for x in 58..70 {
+            let on = reflected.at(x,y)
+            let off = omitted.at(x,y)
+            delta += (on[0]-on[1]) - (off[0]-off[1])
+        }
+    }
+    if delta > 10*96 { return true }
+    std.sys.Stdio.eprintln("Velox ocean reflection R-G change ${delta.to_f32()/96.0} codes")
+    false
+}
+
+priv fn velox_hud(mut r: Rig, over_card: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let gpu = r.gpu
+    let canvas = sgl.r2d.Renderer.try_new(gpu.device,gpu.queue,96,64,.Rgba8Unorm) ?? fail .GpuAllocation
+    defer { sgl.r2d.Renderer.release(move canvas) }
+    let target = sgl.r3d.ViewTarget {
+        texture: canvas.scene_texture(), view_id: canvas.scene_view(), format: canvas.scene_format(), size: [96,64]
+    }
+    let renderer = if over_card {
+        let maps = velox_maps(gpu, [224,36,20,255])?
+        defer { velox_release(maps) }
+        velox_new(r, target, velox_card(maps))?
+    } else {
+        velox_new(r, target, sgl.velox.Scene {})?
+    }
+    defer { sgl.velox.Renderer.release(move renderer) }
+    let frame = sgl.velox.FrameInput {}
+    let before = if over_card {
+        // Use a separate reference target so a missed draw cannot leave
+        // the same card behind for the overlay to load.
+        let reference = display_target(gpu.device, target.size, target.format)?
+        defer { release_target(reference) }
+        velox_draw(mut r, mut renderer, reference, frame)?
+    } else {
+        velox_draw(mut r, mut renderer, target, frame)?
+    }
+    if over_card && !velox_foreground(before, target.size) { return false }
+    let sky = before.at(12,8)
+    if sky[3] != 255 || sky[2] <= sky[0] || sky[2] < 20 {
+        std.sys.Stdio.eprintln("Expected opaque blue sky before HUD, R/B/A ${sky[0]}/${sky[2]}/${sky[3]}")
+        return false
+    }
+    let list = sgl.r2d.DrawList.new()
+    let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+    let white = canvas.white_texture(mut assets) ?? fail .GpuAllocation
+    let hud = sgl.r2d.Overlay.new(white)
+    hud.color = [0.0,1.0,0.0,1.0]
+    let rect = sgl.r2d.Rect.new(9.0,7.0,22.0,10.0)
+    let enc = if over_card {
+        // A second Velox pass and a clipped overlay in one submission.
+        hud.clip = .Some(rect)
+        hud.fill_rect(mut list.screen, sgl.r2d.Rect.new(0.0,0.0,96.0,64.0))
+        let commands = velox_encode(r, mut renderer, target, frame)?
+        errdefer sgl.host.Gpu.encoder_drop(commands)
+        canvas.try_encode_overlay(gpu.queue, commands, target.view_id, 96,64, mut list) ?? fail .InvalidFrame
+        commands
+    } else {
+        // Canvas screen composition must also preserve a submitted frame.
+        hud.fill_rect(mut list.screen, rect)
+        let commands = r.host.encoder_new()
+        if commands == 0 { fail .GpuAllocation }
+        canvas.encode_screen(gpu.queue, commands, mut list)
+        commands
+    }
+    let after = velox_read(mut r, enc, target)?
+    for y in 0..64 {
+        for x in 0..96 {
+            let inside = x >= 9 && x < 31 && y >= 7 && y < 17
+            let expected = if inside { [0i32,255,0,255] } else { before.at(x,y) }
+            if after.at(x,y) != expected {
+                std.sys.Stdio.eprintln("Velox HUD mismatch at ${x},${y}, inside HUD ${inside}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn velox_canvas(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    velox_hud(mut r, false)?
+}
+
+fn velox_overlay(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    velox_hud(mut r, true)?
+}

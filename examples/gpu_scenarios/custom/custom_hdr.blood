@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn custom_apply(mut input: sgl.r3d.FrameInput, effect: sgl.r3d.HdrEffectId, params: [f32]) {
+    input.hdr_effect = .Some(sgl.r3d.HdrEffect {effect,parameters:custom_bytes(params)})
+}
+
+fn custom_layers(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Different sizes, two users of one effect with different parameters,
+    // and a third camera that must bypass it entirely.
+    let other = r.add_view(camera(),defaults(),[80,48])?
+    defer r.drop_view(other)
+    let third = r.add_view(camera(),defaults(),[32,32])?
+    defer r.drop_view(third)
+    let array = scene.add_shader_texture_r32f([1,1,2],custom_bytes([0.375,0.125]))?.id
+    let volume = scene.add_shader_volume([1,1,2],[0,255,0,255,0,0,255,255])?.id
+    let a = scene.add_shader_buffer(custom_bytes([0.25,0.0,0.0,0.0]))?.id
+    let b = scene.add_shader_buffer(custom_bytes([0.5,0.0,0.0,0.0]))?.id
+    let shader = scene.add_hdr_effect(custom_sample(),[array,volume,a])?
+    r.views[0].input.backdrop = .Color([0.5;3])
+    r.draw(mut scene,.Display)?
+    let plain = r.raw.clone()
+    custom_apply(mut r.views[0].input,shader,[1.0])
+    custom_apply(mut r.views[1].input,shader,[2.0])
+    let read = CaptureSet.new([.HdrEffect,.HdrEffect])
+    read.planes[1].view_index = 1
+    for step in 0..3 {
+        if step == 1 {
+            scene.set_hdr_effect_resources(shader,[array,volume,b])?
+            r.draw(mut scene,.Cancel)?
+            if !((try scene.set_hdr_effect_resources(shader,[array,array,a])) is .Err(.InvalidShaderResource(_))) ||
+                !((try scene.remove_shader_resource(volume)) is .Err(.ShaderResourceInUse)) {
+                std.sys.Stdio.eprintln("Conflicting or still-referenced HDR inputs were accepted")
+                return false
+            }
+        } else if step == 2 { scene.set_hdr_effect_resources(shader,[array,volume,a])? }
+        read.draw(mut r,mut scene)?
+        if r.views[2].view.diagnostic_target(.HdrEffect).is_some() { fail .InvalidFrame }
+        for i in 0..2 {
+            let p = read.planes[i]
+            let gain = if i == 0 {1.0f32} else {2.0f32}
+            let offset = if step == 1 {0.5f32} else {0.25f32}
+            for x in [16u64,64] {
+                let left = x == 16
+                let red = if left {0.375f32} else {0.125f32}
+                let green = if left {gain} else {0.0f32}
+                if !within("array",p.pixel(x,16),gain*red,gain*red) ||
+                    !within("volume",p.pixel(x,16,1),green,green) ||
+                    !within("shared storage",p.pixel(x,16,2),offset*gain,offset*gain) { return false }
+            }
+        }
+    }
+    r.views[0].input.hdr_effect = .None
+    r.views[1].input.hdr_effect = .None
+    r.draw(mut scene,.Display)?
+    if r.raw != plain || r.views[0].view.diagnostic_target(.HdrEffect).is_some() {
+        std.sys.Stdio.eprintln("Removing an HDR effect left a visible result or a stale target")
+        return false
+    }
+    scene.remove_hdr_effect(shader)?
+    scene.remove_shader_resource(array)?
+    scene.remove_shader_resource(volume)?
+    true
+}
+
+fn custom_split(mut scene: sgl.r3d.Scene) -> sgl.r3d.HdrEffectId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for left in [true,false] {
+        let z = if left {2.0f32} else {9.0f32}
+        let x = if left {-4.0f32} else {10.0f32}
+        let id = material(mut scene,emitter([if left {2.0} else {1.0},2.0,2.0]))?
+        let _ = quad(mut scene,id,math.Vec3.new(x,0.0,-z),math.Vec3.X.scale(std.f32.abs(x)),math.Vec3.Y.scale(16.0))?
+    }
+    scene.add_hdr_effect(custom_effect(),[])?
+}
+
+// Independent Beer-Lambert reference from the unjittered lens and plane
+// intersections. Two half-float roundings cover the input and output.
+fn custom_attenuation(mut r: Rig, mut scene: sgl.r3d.Scene, fsr: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let id = custom_split(mut scene)?
+    custom_apply(mut r.views[0].input,id,[0.02,0.08,0.2,0.0])
+    if fsr {
+        r.views[0].settings.antialiasing = .Fsr3
+        r.views[0].settings.fsr_quality = .Performance
+        for _ in 0..4 { r.draw(mut scene,.Warmup)? }
+    }
+    let read = CaptureSet.new([.Antialiased,.HdrEffect])
+    for side in [128u32,64] {
+        if side == 64 {
+            if fsr { break }
+            r.resize([side;2])?
+        }
+        read.draw(mut r,mut scene)?
+        if read.planes[1].size != [side;2] || (fsr && (r.views[0].view.stats().antialiasing != .Fsr3 ||
+            r.views[0].view.render_size() != [64;2])) { fail .InvalidFrame }
+        for y in 0..side.to_u64() {
+            for x in 0..side.to_u64() {
+                let mid = side.to_u64()/2
+                if fsr && x >= mid-4 && x < mid+4 { continue }
+                let u = (x.to_f32()+0.5)/mid.to_f32()-1.0
+                let v = (y.to_f32()+0.5)/mid.to_f32()-1.0
+                let d = std.f32.sqrt(1.0+u*u+v*v)*(if x < mid {2.0} else {9.0})
+                let sigma = [0.02f32,0.08,0.2]
+                for c in 0..3 {
+                    let given = read.planes[0].pixel(x,y,c)
+                    let ratio = read.planes[1].pixel(x,y,c) / (given*std.f32.exp(-sigma[c]*d))
+                    if !ratio.is_finite() || std.f32.abs(ratio-1.0) > 1.0/1024.0 {
+                        std.sys.Stdio.eprintln("Attenuation at (${x},${y}) channel ${c}, ratio to expected ${ratio}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn custom_hdr_distance(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    custom_attenuation(mut r,mut scene,false)?
+}
+
+fn custom_hdr_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    custom_attenuation(mut r,mut scene,true)?
+}
+
+fn custom_context(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let id = custom_split(mut scene)?
+    let other = r.add_view(camera(),defaults())?
+    defer r.drop_view(other)
+    custom_apply(mut r.views[0].input,id,[0.0,0.0,0.0,4.0])
+    custom_apply(mut r.views[1].input,id,[0.0,0.0,0.0,5.0])
+    let read = CaptureSet.new([.HdrEffect])
+    read.planes[0].view_index = 1
+    r.draw_many(mut scene,.HdrEffect,mut read.planes)?
+    for y in 0..128 {
+        for x in 0..128 {
+            let u = x.to_f32()+0.5
+            let v = y.to_f32()+0.5
+            let z = if x < 64 {2.0f32} else {9.0f32}
+            let distance = z*std.f32.sqrt(1.0+((u-64.0)*(u-64.0)+(v-64.0)*(v-64.0))/4096.0)
+            if !custom_rgb(r,x,y,[if x < 64 {2.0} else {1.0},z,distance],0.009) { return false }
+            let p = read.planes[0]
+            if p.pixel(x,y) != u || p.pixel(x,y,1) != v || p.pixel(x,y,2) != 256.0 {
+                std.sys.Stdio.eprintln("Wrong effect pixel centre or dimensions at (${x},${y})")
+                return false
+            }
+        }
+    }
+    // Past an hour a 100 microsecond remainder disappears from the f32 time.
+    // Phase must come from the double-precision clock instead.
+    r.views[0].input.elapsed_seconds = 3600.0001
+    r.views[0].input.exposure.stops = 1.0
+    custom_apply(mut r.views[0].input,id,[0.0,0.0,0.0,3.0])
+    r.draw(mut scene,.HdrEffect)?
+    if !within("exposure",r.pixel(64,64),2.0,2.0) || !within("elapsed seconds",r.pixel(64,64,1),3600.0,3600.0) ||
+        !within("hour remainder",r.pixel(64,64,2),0.0000999,0.0001001) { return false }
+    // Orthographic distances are measured from the camera plane. Beyond
+    // the left edge of the 8 m card lies sky, saturated to finite half.
+    r.views[0].input.camera.projection = math.Mat4.orthographic_rh_zo(-12.0,12.0,-12.0,12.0,100.0,NEAR)
+    custom_apply(mut r.views[0].input,id,[0.0,0.0,0.0,2.0])
+    r.draw(mut scene,.HdrEffect)?
+    for x in 0..128 {
+        let expected = if x < 21 { [65504.0f32,65504.0,1.0] } else if x < 64 { [2.0f32,2.0,0.0] } else { [9.0f32,9.0,0.0] }
+        if !custom_rgb(r,x,0,expected,0.01) || !custom_rgb(r,x,64,expected,0.01) { return false }
+    }
+    true
+}
+
+fn custom_position(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let id = scene.add_hdr_effect(custom_effect(),[])?
+    let mat = material(mut scene,emitter([1.0;3]))?
+    let _ = quad(mut scene,mat,math.Vec3.new(-3.0,0.0,-6.0),math.Vec3.X.scale(7.0),math.Vec3.Y.scale(10.0))?
+    let eye = math.Vec3.new(2.0,1.5,3.0)
+    r.views[0].input = camera(eye)
+    r.views[0].input.camera.view = math.Mat4.look_to_rh(eye,math.Vec3.new(-0.6,0.0,-0.8),math.Vec3.Y)
+    custom_apply(mut r.views[0].input,id,[20.0,20.0,20.0,1.0])
+    r.draw(mut scene,.HdrEffect)?
+    // The 3:4 yaw triangle gives forward (-.6,0,-.8), right (.8,0,-.6).
+    for y in 0..128 {
+        for x in 0..128 {
+            let u = (x.to_f32()+0.5)/64.0-1.0
+            let v = 1.0-(y.to_f32()+0.5)/64.0
+            let d = 9.0/(0.8+0.6*u)
+            let px = 2.0+d*(0.8*u-0.6)
+            let py = 1.5+d*v
+            if px > -9.98 && px < 3.98 && std.f32.abs(py) < 9.98 {
+                if !custom_rgb(r,x,y,[px+20.0,py+20.0,14.0],0.017) { return false }
+            } else if px < -10.02 || px > 4.02 || std.f32.abs(py) > 10.02 {
+                if !custom_rgb(r,x,y,[0.0;3]) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn custom_post_order(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let id = custom_split(mut scene)?
+    custom_apply(mut r.views[0].input,id,[10000.0,10000.0,10000.0,0.0])
+    r.views[0].settings.depth_of_field = .Medium
+    r.views[0].settings.bloom = .On
+    r.views[0].input.depth_of_field.focus_distance = 2.0
+    let read = CaptureSet.new([.Antialiased,.DepthOfField,.ToneMapped])
+    read.draw(mut r,mut scene)?
+    for y in 0..128 {
+        for x in 0..128 {
+            for c in 0..3 {
+                let before = read.planes[0].pixel(x,y,c)
+                let dof = read.planes[1].pixel(x,y,c)
+                let tone = read.planes[2].pixel(x,y,c)
+                if !(before >= 1.0 && before <= 2.0 && dof == 0.0 && tone >= 0.0 && tone <= 1.0/255.0) {
+                    std.sys.Stdio.eprintln("At (${x},${y}) channel ${c}: before effect ${before}, focused ${dof}, tone ${tone}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}

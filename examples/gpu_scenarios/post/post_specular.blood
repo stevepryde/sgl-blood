@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Direct radiance of a smooth white conductor under a unit distant
+// light ten degrees off the viewing axis. Integrate the *individual*
+// quantised normals, independent of GPU mip filtering. Walter's GGX
+// distribution and height-correlated Smith masking in slope space.
+priv fn post_ggx(pixels: [u8], toward: math.Vec3) -> f64 {
+    let lx = toward.x.to_f64()
+    let lz = toward.z.to_f64()
+    let half_length = std.f64.sqrt(2.0*(1.0+lz))
+    let alpha2 = 0.12*0.12*0.12*0.12
+    let sum = 0.0f64
+    for i in 0..pixels.len/4 {
+        let x = pixels[4*i].to_f64()-127.5
+        let y = pixels[4*i+1].to_f64()-127.5
+        let z = pixels[4*i+2].to_f64()-127.5
+        let norm = std.f64.sqrt(x*x+y*y+z*z)
+        let nv = z/norm
+        let nl = (x*lx+z*lz)/norm
+        if nl <= 0.0 { continue }
+        let nh = (nv+nl)/half_length
+        let denom = 1.0+(alpha2-1.0)*nh*nh
+        let distribution = alpha2/(std.f64.PI*denom*denom)
+        let view = std.f64.sqrt(1.0+alpha2*(1.0/(nv*nv)-1.0))
+        let light = std.f64.sqrt(1.0+alpha2*(1.0/(nl*nl)-1.0))
+        sum += distribution/(2.0*nv*(view+light))
+    }
+    sum/(pixels.len/4).to_f64()
+}
+
+priv fn post_glossy(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Box-Muller slope population, sigma=0.25 on each axis.
+    let pixels = Vec.new<u8>()
+    for y in 0u32..128 {
+        for x in 0u32..128 {
+            let h1 = (x.wrapping_mul(73856093)^y.wrapping_mul(19349663)).wrapping_mul(2654435761)
+            let h2 = (x.wrapping_mul(83492791)^y.wrapping_mul(29712150)).wrapping_mul(2246822519)
+            let rho = 0.25*std.f64.sqrt(-2.0*std.f64.ln((h1.to_f64()+0.5)/4294967296.0))
+            let (sn,cs) = std.f64.sin_cos(std.f64.TAU*(h2.to_f64()+0.5)/4294967296.0)
+            post_normal(mut pixels,rho*cs,rho*sn)
+        }
+    }
+    let toward = math.Vec3.new(0.17364818,0.0,0.98480775)
+    let reference = post_ggx(pixels,toward)
+    let tex = scene.add_texture(.Rgba8(image.Image {w:128,h:128,pixels:move pixels}))?
+    let a = sgl.r3d.AssetMaterial.default()
+    a.normal_texture = .Some(post_map(10.0))
+    a.roughness = 0.12
+    let id = scene.add_material(a,sgl.r3d.SurfaceMaterial.authored(a),[tex])?
+    post_panel(mut scene,id)?
+    // Ten repeats over an 8m plane, 4*tan(0.5) m visible either side:
+    // 5.46 texels per pixel. Jitter should leave each filtered lobe stable.
+    r.views[0].input.camera.projection = sgl.r3d.perspective(1.0,1.0,NEAR)
+    post_sun(mut r,toward)
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .NativeAa
+    let settle = if aa == .Taa {64u64} else {12u64}
+    for _ in 0..settle { r.draw(mut scene,.Warmup)? }
+    let pair = CaptureSet.new([.Composite,.Antialiased])
+    let sums = Vec.filled(3072,[0.0f64;2])
+    let squares = Vec.filled(3072,[0.0f64;2])
+    let last = Vec.filled(3072,[0.0f64;2])
+    let spike = [0.0f64;2]
+    for phase in 0..16 {
+        pair.draw(mut r,mut scene)?
+        if !post_mode(r,aa) { return false }
+        for y in 48..80 {
+            for x in 48..80 {
+                for c in 0..3 {
+                    let i = ((y-48)*32+x-48)*3+c
+                    for j in 0..2 {
+                        let v = pair.planes[j].pixel(x,y,c).to_f64()
+                        if !(v.is_finite() && v > 0.0) {
+                            std.sys.Stdio.eprintln("${pair.planes[j].sample} at phase ${phase}, pixel ${x},${y} channel ${c} was ${v}")
+                            return false
+                        }
+                        if phase > 0 { spike[j] = std.num.max(spike[j],(v-last[i][j]).abs()) }
+                        last[i][j] = v
+                        sums[i][j] += v
+                        squares[i][j] += v*v
+                    }
+                }
+            }
+        }
+    }
+    // Both stages should preserve energy. The reference is for the
+    // central ray, so keep the scenario's bound for the off-axis patch.
+    let rms = [0.0f64;2]
+    for j in 0..2 {
+        let energy = 0.0f64
+        let variance = 0.0f64
+        for i in 0..sums.len() {
+            let mean = sums[i][j]/16.0
+            energy += mean
+            variance += squares[i][j]/16.0-mean*mean
+        }
+        energy /= sums.len().to_f64()
+        if !within("glossy energy / supersampled GGX",(energy/reference).to_f32(),0.65,1.5) {
+            std.sys.Stdio.eprintln("Energy ${energy} on ${pair.planes[j].sample}, GGX reference ${reference}")
+            return false
+        }
+        rms[j] = std.f64.sqrt(std.num.max(variance,0.0)/sums.len().to_f64())/energy
+        spike[j] /= energy
+    }
+    // Each temporal resolve must damp the jittered input, including its
+    // worst step. MetalFX is a separate system filter. The TAA and FSR3
+    // scenarios additionally specify a 5% peak-to-mean step ceiling.
+    if !(rms[1] < rms[0] && spike[1] < spike[0]) {
+        std.sys.Stdio.eprintln("Relative glossy RMS ${rms[0]} -> ${rms[1]}, largest step ${spike[0]} -> ${spike[1]}")
+        return false
+    }
+    within("relative glossy shimmer",rms[1].to_f32(),0.0,0.02) &&
+        (aa == .MetalFx || within("largest relative glossy step",spike[1].to_f32(),0.0,0.05))
+}
+
+fn post_glossy_taa(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_glossy(mut r,mut scene,.Taa)?
+}
+
+fn post_glossy_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_glossy(mut r,mut scene,.Fsr3)?
+}
+
+fn post_glossy_metalfx(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_glossy(mut r,mut scene,.MetalFx)?
+}

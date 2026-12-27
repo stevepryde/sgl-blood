@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+const FX_SIZE: [u32;2] = [64,48]
+
+linear struct FxMirror {
+    ctx: sgl.post_fx.PostFxContext, ssr: sgl.post_fx.ScreenSpaceReflection,
+    cam: sgl.post_fx.CameraAttribs, color: FxImage, normal: FxImage, depth: FxImage,
+    rough: FxImage, motion: FxImage
+}
+
+fn FxMirror.new(gpu: sgl.r3d.UploadContext, reversed: bool, jitter: [f32;2] = [0.0;2])
+    -> FxMirror needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let depth = FxImage.depth(gpu,FX_SIZE)?
+    errdefer release_target(depth.target)
+    let color = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    errdefer release_target(color.target)
+    let normal = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    errdefer release_target(normal.target)
+    let motion = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    errdefer release_target(motion.target)
+    let rough = FxImage.new(gpu,FX_SIZE,.R32Float)?
+    motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
+    FxMirror {
+        ctx: sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo { transition_duration: 0.0 }),
+        ssr: sgl.post_fx.ScreenSpaceReflection.new(gpu.device), cam: fx_camera(FX_SIZE,reversed,0.1,0.0,jitter),
+        color: move color, normal: move normal, depth: move depth, rough: move rough,
+        motion: move motion
+    }
+}
+
+fn FxMirror.release(move m: FxMirror) needs { sgl.gpu.Driver } {
+    let FxMirror { ctx,ssr,color,normal,depth,rough,motion,.. } = move m
+    sgl.post_fx.ScreenSpaceReflection.release(move ssr)
+    sgl.post_fx.PostFxContext.release(move ctx)
+    for t in [color.target,normal.target,depth.target,rough.target,motion.target] { release_target(t) }
+}
+
+// Reset illumination between probes so an old hit cannot stand in for a
+// missed ray. Read the texture directly. A linear copy can bleed a
+// neighbouring hit into a miss and leave only subnormal confidence.
+fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0, budget: u32 = 128,
+    index: u32 = 0) needs { sgl.gpu.Driver, sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    m.cam.ui_frame_index = index
+    fx_prepare(mut m.ctx,index,FX_SIZE,m.cam.f_far_plane_depth == 0.0)
+    m.ssr.prepare_resources(m.ctx,enc,flags)
+    m.ctx.execute(m.depth.target.view_id,m.cam,m.cam)
+    let inputs = sgl.post_fx.SsrInputs {
+        color: m.color.target.view_id, depth: m.depth.target.view_id, normal: m.normal.target.view_id,
+        motion: m.motion.target.view_id, material: m.rough.target.view_id,
+        reset_accumulation: index == 0, frame_time: 1.0/60.0,
+        attribs: sgl.post_fx.ScreenSpaceReflectionAttribs { max_traversal_intersections: budget }
+    }
+    if m.ssr.execute(mut m.ctx,enc,inputs) != .Ready {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail .InvalidFrame
+    }
+    let (texture,view_id) = m.ssr.get_ssr_radiance()
+    let target = sgl.r3d.ViewTarget { texture,view_id,format: .Rgba16Float,size: FX_SIZE }
+    let buffer = fx_encode(mut r,enc,target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail .InvalidFrame
+    }
+    if !r.host.encoder_submit(enc) { fail .InvalidFrame }
+    fx_read(mut r,buffer)?
+}
+
+fn fx_point(cam: sgl.post_fx.CameraAttribs, x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new((x/32.0-1.0-cam.f2_jitter[0])*z/cam.m_proj[0],
+        (1.0-y/24.0-cam.f2_jitter[1])*z/cam.m_proj[5],z)
+}
+
+// A single mirror texel at (16,24), with a normal bisecting the eye
+// direction and a ray to the red texel (18,24) on a plane 2 cm beyond.
+// One lookup crosses column 17. The second reaches the plane in the
+// 18-19 coarse cell. Only a third can confirm the hit at full resolution.
+fn effects_budget(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed)?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        let origin = fx_point(cam,16.5,24.5,2.0)
+        m.color.vector({ x,y =>
+            if x == 18 && y == 24 { [1.0,0.0,0.0,1.0] } else { [0.0,1.0,0.0,1.0] }
+        })
+        m.depth.scalar({ x,y => fx_depth(cam,if x == 16 && y == 24 { 2.0 } else { 2.02 }) })
+        m.rough.scalar({ x,y => if x == 16 && y == 24 { 0.0 } else { 1.0 } })
+        for (budget,end) in [(0u32,18.5f32),(1,18.5),(2,18.5),(3,18.5),(4,18.5),(128,80.5)] {
+            let hit = fx_point(cam,end,24.55,2.02)
+            let toward = hit.add(origin.scale(-1.0)).normalize_or_zero()
+            let n = toward.add(origin.normalize_or_zero().scale(-1.0)).normalize_or_zero()
+            m.normal.vector({ x,y =>
+                if x == 16 && y == 24 { [n.x,n.y,n.z,0.0] } else { [0.0,0.0,-1.0,0.0] }
+            })
+            m.trace(mut r,0,budget)?
+            let red = r.pixel(16,24)
+            let alpha = r.pixel(16,24,3)
+            let visible = budget >= 3 && end < 64.0
+            if r.pixel(16,24,1) != 0.0 || r.pixel(16,24,2) != 0.0 ||
+                (if visible { red <= 0.9 || alpha <= 0.9 } else { red != 0.0 || alpha != 0.0 }) {
+                std.sys.Stdio.eprintln("SSR budget ${budget}, reversed ${reversed}, expected hit ${visible}, red ${red}, alpha ${alpha}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+// The floor y=-1 and wall z=4*f project their seam to row 30.
+// Reflection preserves x and puts y=2/3 at y=-8/3, row 40.
+fn FxMirror.floor(mut m: FxMirror) needs { sgl.gpu.Driver } {
+    let cam = m.cam.clone()
+    m.depth.scalar({ _,y =>
+        let base = if y < 30 { 4.0f32 } else { 24.0/(y.to_f32()-23.5) }
+        fx_depth(cam,base*cam.m_proj[5])
+    })
+    m.normal.vector({ _,y => if y >= 30 { [0.0,1.0,0.0,0.0] } else { [0.0,0.0,-1.0,0.0] } })
+}
+
+fn effects_mirror(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed)?
+        defer { FxMirror.release(move m) }
+        m.floor()
+        m.rough.scalar({ _,y => if y >= 30 { 0.0 } else { 1.0 } })
+        m.color.vector({ x,y => [if x >= 32 { 1.0 } else { 0.0 },if y < 20 { 1.0 } else { 0.0 },0.0,1.0] })
+        m.motion.vector({ _,y => [if y < 30 { 8.0/64.0 } else { 0.0 },0.0,0.0,1.0] })
+        for flags in 0..4 {
+            // The previous source was four columns left of the hit.
+            let left = if (flags.to_u32() & sgl.post_fx.PREVIOUS_FRAME) != 0 { 36u64 } else { 32u64 }
+            for n in 0..3 {
+                m.trace(mut r,flags.to_u32(),128,n.to_u32())?
+                for y in 34..42 {
+                    for x in 28..40 {
+                        let alpha = r.pixel(x,y,3)
+                        if alpha <= 0.1 || (r.pixel(x,y) > alpha*0.5) != (x >= left) ||
+                            (r.pixel(x,y,1) > alpha*0.5) != (y >= 40) {
+                            std.sys.Stdio.eprintln("SSR flags ${flags} reversed ${reversed} frame ${n} pixel (${x},${y}) RG ${r.pixel(x,y)},${r.pixel(x,y,1)} confidence ${alpha}")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn effects_mask(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed)?
+        defer { FxMirror.release(move m) }
+        m.floor()
+        m.color.vector({ _,_ => [1.0,0.5,0.25,1.0] })
+        // A rough neighbour must not hide the only eligible ray in a
+        // half-resolution quad. Exercise both parities on both axes.
+        for (vertical,strip) in [(true,31u64),(true,32),(false,36),(false,37)] {
+            m.rough.scalar({ x,y =>
+                if y >= 30 && (if vertical { x } else { y }) == strip { 0.0 } else { 1.0 }
+            })
+            let full = [0.0f32;48]
+            for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+                m.trace(mut r,flags)?
+                let count = if vertical { 8u64 } else { 12u64 }
+                for i in 0..count {
+                    let x = if vertical { strip } else { 26+i }
+                    let y = if vertical { 34+i } else { strip }
+                    let a = r.pixel(x,y,3)
+                    if !within("strip confidence",a,0.1,1.0) { return false }
+                    let radiance = [1.0f32,0.5,0.25,1.0]
+                    for c in 0..4 {
+                        let v = r.pixel(x,y,c)
+                        // Allow 1% colour error and 3% confidence shift
+                        // between adjacent ray origins (upstream #647).
+                        if std.f32.abs(v/a-radiance[c]) > 0.01 ||
+                            (flags != 0 && std.f32.abs(v-full[4*i+c]) > 0.03) ||
+                            r.pixel(if vertical { x+1 } else { x },if vertical { y } else { y+1 },c) != 0.0 {
+                            std.sys.Stdio.eprintln("Mirror strip (${x},${y}) channel ${c} flags ${flags} value ${v} alpha ${a}")
+                            return false
+                        }
+                        full[4*i+c] = v
+                    }
+                }
+            }
+        }
+        // 0.2005 exceeds 0.2 but rounds to it in 8-bit storage. A second
+        // eligibility test on the quantized value changes nearby reflections.
+        m.color.vector({ x,y => [x.to_f32(),y.to_f32(),0.0,1.0] })
+        for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+            let baseline = Vec.new<u8>()
+            for value in [0.2005f32,0.3] {
+                m.rough.scalar({ x,y =>
+                    if (y == 36 && (x == 20 || x == 27)) || (y == 37 && (x == 34 || x == 41)) { value }
+                    else if y >= 30 { 0.15 } else { 1.0 }
+                })
+                m.trace(mut r,flags)?
+                if r.pixel(32,36,3) <= 0.1 || r.pixel(20,36,3) != 0.0 { return false }
+                // A 64-wide half-float image has no row padding.
+                if baseline.is_empty() { baseline = r.raw.clone() }
+                else if baseline != r.raw {
+                    std.sys.Stdio.eprintln("Excluded roughness changed SSR, flags ${flags} reversed ${reversed}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// Isolate three projection boundaries. Red and green name the reflected
+// texel. Divide by alpha to recover its coordinates from premultiplied RGB.
+@derive(Copy,Eq,Show)
+enum FxRoom { Floor, Ceiling, Wall }
+
+fn fx_surface(room: FxRoom, h: f32) -> (f32,[f32;4],bool) {
+    if room == .Floor && h < -0.125 { return (-1.0/h,[0.0,1.0,0.0,0.0],true) }
+    if room == .Ceiling {
+        if h > 0.5/1.8 { return (0.5/h,[0.0,-1.0,0.0,0.0],true) }
+        if h < -1.0/5.5 { return (-1.0/h,[0.0,1.0,0.0,0.0],false) }
+        return (50.0,[0.0,0.0,-1.0,0.0],false)
+    }
+    if room == .Wall {
+        // Camera pitched 0.3 radians down. Wall half a metre away.
+        let s = std.f32.sin(0.3)
+        let c = std.f32.cos(0.3)
+        let wall = 0.5/(s*h+c)
+        if (h*c-s)*wall < -0.3 { return (0.3/(s-h*c),[0.0,c,-s,0.0],false) }
+        return (wall,[0.0,-s,-c,0.0],true)
+    }
+    (8.0,[0.0,0.0,-1.0,0.0],false)
+}
+
+fn effects_projection(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for room in [FxRoom.Floor,.Ceiling,.Wall] {
+        let jitter = if room == .Floor { [6.0f32/64.0,-4.0/48.0] } else { [0.0f32;2] }
+        let m = FxMirror.new(r.gpu,room == .Ceiling,jitter)?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        let focal = cam.m_proj[5]*24.0
+        let cy = 24.0*(1.0-jitter[1])
+        let rows = [(0.0f32,[0.0f32;4],false);48]
+        for y in 0..48 { rows[y] = fx_surface(room,(cy-y.to_f32()-0.5)/focal) }
+        m.depth.scalar({ _,y => fx_depth(cam,rows[y].0) })
+        m.normal.vector({ _,y => rows[y].1 })
+        m.rough.scalar({ _,y => if rows[y].2 { 0.0 } else { 1.0 } })
+        m.color.vector({ x,y => [x.to_f32(),y.to_f32(),0.0,1.0] })
+        m.trace(mut r)?
+        let checked = 0u64
+        for y in 0..48 {
+            if !rows[y].2 { continue }
+            for x in 0..64 {
+                let a = r.pixel(x,y,3)
+                if a == 0.0 { continue }
+                let h = (cy-y.to_f32()-0.5)/focal
+                let u = x.to_f32()+0.5
+                let v = 0.0f32
+                match room {
+                    // Mirror the floor ray about the seam at z=8.
+                    .Floor => { v = cy+focal*(0.25+h) }
+                    // The floor at -1 appears at +2 above the ceiling
+                    // mirror plane y=0.5. Direct floor pixels occupy the
+                    // last partial cell of mip 5, rows 32 through 47.
+                    .Ceiling => {
+                        if 2.0/h > 5.5 { return false }
+                        v = cy+focal*h/2.0
+                    }
+                    .Wall => {
+                        // Unfold the reflected floor through z=0.5 and
+                        // project its real position back to the sensor.
+                        let s = std.f32.sin(0.3)
+                        let c = std.f32.cos(0.3)
+                        let t = 0.3/(s-h*c)
+                        let z = 1.0-t*(s*h+c)
+                        let depth = z*c+0.3*s
+                        if t < 0.0 || depth <= 0.0 { continue }
+                        u = 32.0+(u-32.0)*t/depth
+                        v = cy+focal*(0.3*c-z*s)/depth
+                        if u < 1.0 || u >= 63.0 || v < 1.0 || v >= 47.0 { continue }
+                    }
+                }
+                // Grazing views can blend neighbouring hits 1.5 texels
+                // apart. The front-facing wall needs only one texel.
+                let tolerance = if room == .Floor { 1.0f32 } else { 1.5f32 }
+                if std.f32.abs(r.pixel(x,y)/a-std.f32.floor(u)) > tolerance ||
+                    std.f32.abs(r.pixel(x,y,1)/a-std.f32.floor(v)) > tolerance {
+                    std.sys.Stdio.eprintln("SSR ${room} (${x},${y}) expected (${u},${v}), got (${r.pixel(x,y)/a},${r.pixel(x,y,1)/a})")
+                    return false
+                }
+                checked += 1
+            }
+        }
+        if checked <= (if room == .Wall { 100u64 } else { 200u64 }) {
+            std.sys.Stdio.eprintln("SSR ${room} only ${checked} mirror texels reflected")
+            return false
+        }
+        if room == .Floor {
+            // A blown-out source must leave a finite, lit reflection
+            // under both direct mirror and glossy reconstruction.
+            m.color.vector({ _,y => if rows[y].2 { [0.5;4] } else { [std.f32.INFINITY;4] } })
+            for roughness in [0.0f32,40.0/255.0] {
+                m.rough.scalar({ _,y => if rows[y].2 { roughness } else { 1.0 } })
+                m.trace(mut r)?
+                let lit = 0u64
+                for y in 0..48 {
+                    for x in 0..64 {
+                        if rows[y].2 && r.pixel(x,y,3) > 0.0 && r.pixel(x,y) > 1.0 { lit += 1 }
+                    }
+                }
+                if lit <= 200 { return false }
+            }
+        }
+    }
+    true
+}

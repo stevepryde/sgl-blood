@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn water_down(eye: math.Vec3) -> sgl.r3d.FrameInput {
+    let input = camera(eye)
+    input.camera.view = math.Mat4.look_to_rh(eye, math.Vec3.NEG_Y, math.Vec3.NEG_Z)
+    move input
+}
+
+fn water_plane(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, height: f32, radius: f32) -> sgl.r3d.InstanceId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    quad(mut scene, mat, math.Vec3.Y.scale(height), math.Vec3.X.scale(radius), math.Vec3.NEG_Z.scale(radius))?
+}
+
+fn water_grid(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, start: math.Vec3, step: f32, columns: u64 = 64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let stride = columns.to_u32()
+    let vertices = Vec.with_capacity<sgl.r3d.Vertex>(columns*64)
+    let indices = Vec.with_capacity<u32>((columns-1)*63*6)
+    for z in 0..64 {
+        for x in 0..columns {
+            let a = (z*columns+x).to_u32()
+            vertices.push(sgl.r3d.Vertex {
+                position: [start.x+x.to_f32()*step, start.y, start.z+z.to_f32()*step],
+                normal: [0.0,1.0,0.0], tangent: [1.0,0.0,0.0,1.0],
+                uv: [x.to_f32()/(columns-1).to_f32(),z.to_f32()/63.0], uv1: [0.0;2], color: [1.0;4]
+            })
+            if x+1 < columns && z < 63 {
+                for i in [a,a+stride,a+1,a+1,a+stride,a+stride+1] { indices.push(i) }
+            }
+        }
+    }
+    let mesh = sgl.r3d.ModelMesh {vertices: move vertices, indices: move indices,
+        material: mat, deformation: sgl.r3d.MeshDeformation.default()}
+    let id = scene.add_model(sgl.r3d.PreparedModel.new([move mesh])?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(id), .Static)?
+}
+
+fn water_bounds() -> [math.Vec3;2] {
+    [math.Vec3.new(-8.0,-4.0,-8.0),math.Vec3.new(8.0,0.0,8.0)]
+}
+
+fn water_glass(ior: f32 = 1.33) -> sgl.r3d.SurfaceMaterial {
+    let m = mirror()
+    m.alpha = .Blend {receives_screen_space_reflections: true, keeps_specular: true}
+    m.metallic = 0.0
+    m.transmission = 1.0
+    m.ior = ior
+    move m
+}
+
+fn water_flat(mut scene: sgl.r3d.Scene, m: sgl.r3d.SurfaceMaterial) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let surface = material(mut scene, m)?
+    let _ = water_plane(mut scene, surface, 0.0, 8.0)?
+    let floor = material(mut scene, emitter([0.4,0.35,0.25]))?
+    let _ = water_plane(mut scene, floor, -2.0, 8.0)?
+    surface
+}
+
+struct WaterPatch {
+    rgb: Vec<[f32;3]> = [], mean: [f32;3] = [0.0;3], peak: [f32;3] = [0.0;3], contrast: f32 = 0.0
+}
+
+// The central 80 pixels are strictly inside the top and the bottom.
+fn water_patch(r: Rig, top: u64 = 24, bottom: u64 = 104) -> WaterPatch
+    needs { std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let patch = WaterPatch {}
+    let sum = 0.0f64
+    let energy = 0.0f64
+    for y in top..bottom {
+        for x in 24..104 {
+            let rgb = [0.0f32;3]
+            for c in 0..3 {
+                let value = r.pixel(x,y,c)
+                if !value.is_finite() || value < 0.0 {
+                    std.sys.Stdio.eprintln("invalid water radiance at ${x},${y} channel ${c}: ${value}")
+                    fail .InvalidFrame
+                }
+                rgb[c] = value
+                patch.mean[c] += value
+                patch.peak[c] = std.num.max(value,patch.peak[c])
+            }
+            patch.rgb.push(rgb)
+            let light = (0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2]).to_f64()
+            sum += light
+            energy += light*light
+        }
+    }
+    let n = patch.rgb.len().to_f64()
+    for c in 0..3 { patch.mean[c] /= n.to_f32() }
+    patch.contrast = std.f64.sqrt(std.num.max(0.0f64,energy/n-sum*sum/(n*n))).to_f32()
+    move patch
+}
+
+fn WaterPatch.delta(before: WaterPatch, after: WaterPatch) -> (f32,f32) {
+    let sum = 0.0f32
+    let peak = 0.0f32
+    for i in 0..before.rgb.len() {
+        for c in 0..3 {
+            let d = std.f32.abs(before.rgb[i][c]-after.rgb[i][c])
+            sum += d*d
+            peak = std.num.max(peak,d)
+        }
+    }
+    (std.f32.sqrt(sum/(3*before.rgb.len()).to_f32()),peak)
+}
+
+fn water_patterns(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let surface = water_flat(mut scene, water_glass(1.0))?
+    let m = sgl.r3d.WaterMedium.new(surface,water_bounds())
+    m.extinction = math.Vec3.new(0.25,0.5,0.0)
+    m.in_scattering = math.Vec3.Y.scale(0.25)
+    scene.set_water_medium(.Some(m.clone()))?
+    // One metre spans 16 pixels. Put the central sample exactly on a cell corner.
+    let eye = math.Vec3.new(-0.03125,4.0,-0.03125)
+    r.views[0].input = water_down(eye)
+    r.draw(mut scene)?
+    // A 2 m column with IOR 1 has no interface loss. Green includes
+    // in-scattering, red only extinction, blue is the lossless control.
+    let red = 0.4*std.f32.exp(-0.5)
+    let green = 0.25+(0.35-0.25)*std.f32.exp(-1.0)
+    if !within("water red",r.mean(64,64),red-0.002,red+0.002) ||
+        !within("water green",r.mean(64,64,1),green-0.002,green+0.002) ||
+        !within("water blue",r.mean(64,64,2),0.249,0.251) { return false }
+
+    let flat = sgl.r3d.WaterStyle {transmission:0.0, reflection_strength:0.0, flow_speed:0.0,
+        surface_color:[0.05,0.05,0.08]}
+    m.style = flat.clone()
+    scene.set_water_medium(.Some(m.clone()))?
+    r.draw(mut scene)?
+    let uniform = water_patch(r)?
+    if !within("flat tint",uniform.mean[0],0.049,0.051) ||
+        !within("flat contrast",uniform.contrast,0.0,0.0001) { return false }
+    m.style.surface_caustics = 1.0
+    m.style.caustic_scale = 1.0
+    m.style.caustic_jitter = 0.0
+    m.style.caustic_warp = 0.0
+    m.style.caustic_patches = 0.0
+    m.style.caustic_base = 1.0
+    m.style.caustic_strength = 1.6
+    m.style.caustic_color = [1.0,0.1,0.7]
+    scene.set_water_medium(.Some(m.clone()))?
+    r.draw(mut scene)?
+    let grid = water_patch(r)?
+    // Every integer metre lies on a bright line and every half-metre
+    // intersection at a cell centre. Check both axes independently.
+    for y in 24..104 {
+        for x in 24..104 {
+            let red = grid.rgb[(y-24)*80+x-24][0]
+            if ((x%16 == 0 || y%16 == 0) && red < 0.95) ||
+                (x%16 == 8 && y%16 == 8 && red > 0.1) {
+                std.sys.Stdio.eprintln("misplaced caustic grid at ${x},${y}, red ${red}")
+                return false
+            }
+        }
+    }
+    m.style.caustic_jitter = 0.45
+    scene.set_water_medium(.Some(m.clone()))?
+    r.draw(mut scene)?
+    let jitter = water_patch(r)?
+    if jitter.contrast < 0.05 || grid.delta(jitter).0 < 0.03 {
+        std.sys.Stdio.eprintln("jitter did not break the grid")
+        return false
+    }
+    m.style = flat.clone()
+    m.style.contour_lines = 1.0
+    m.style.contour_step = 0.08
+    m.style.contour_highlight = 1.0
+    m.style.contour_color = [0.6,0.85,1.0]
+    scene.set_water_medium(.Some(m.clone()))?
+    r.draw(mut scene)?
+    let ink = water_patch(r)?
+    if ink.contrast < 0.08 || ink.peak[2] < 0.5 {
+        std.sys.Stdio.eprintln("no bright contour stripes, contrast ${ink.contrast}")
+        return false
+    }
+
+    // Equal products of flow speed and elapsed seconds must give the
+    // same moving pattern even after shifting the render origin.
+    m.style = sgl.r3d.WaterStyle.synthwave()
+    scene.set_water_medium(.Some(m.clone()))?
+    r.views[0].input.elapsed_seconds = 1.0
+    r.draw(mut scene)?
+    let before = water_patch(r)?
+    r.views[0].input.elapsed_seconds = 2.0
+    r.draw(mut scene)?
+    let later = water_patch(r)?
+    m.style.flow_speed = 0.5
+    scene.set_water_medium(.Some(move m))?
+    scene.move_origin([37.5,0.0,-21.25])?
+    r.views[0].input = water_down(eye.sub(math.Vec3.new(37.5,0.0,-21.25)))
+    r.views[0].input.elapsed_seconds = 2.0
+    r.draw(mut scene)?
+    let (rms,peak) = before.delta(water_patch(r)?)
+    within("animated grid RMS",before.delta(later).0,0.03,2.0) &&
+        within("rebased grid RMS",rms,0.0,0.001) && within("rebased grid peak",peak,0.0,0.005)
+}
+
+fn water_presets(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {
+        resolution:64, extent:16.0, origin:math.Vec3.new(-8.0,0.0,-8.0)},[])?
+    let shader = scene.add_shader(water_surface(),[scene.water_surface_input(field)?])?
+    let m = water_glass()
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:0.5})
+    let surface = material(mut scene,m)?
+    water_grid(mut scene,surface,math.Vec3.new(-7.875,0.0,-7.875),0.25)?
+    let floor = material(mut scene,emitter([0.4,0.35,0.25]))?
+    let _ = water_plane(mut scene,floor,-2.0,8.0)?
+    let medium = sgl.r3d.WaterMedium.new(surface,water_bounds())
+    medium.field = .Some(field)
+    medium.style = sgl.r3d.WaterStyle {transmission:0.0,reflection_strength:0.0,surface_color:[0.01,0.02,0.04],
+        emission:4.0,emission_color:[0.0,0.9,1.0],ripple_paint:0.5,ripple_reach:0.5,ripple_softness:0.2}
+    scene.set_water_medium(.Some(move medium))?
+    r.views[0].input = water_down(math.Vec3.Y.scale(3.5))
+    r.draw(mut scene)?
+    let flat = water_patch(r)?
+    if flat.peak[1] > 0.03 || flat.peak[2] > 0.05 {
+        std.sys.Stdio.eprintln("flat surface emitted ripple light")
+        return false
+    }
+    let crest = sgl.r3d.WaterImpulse {center:[8.0;2],radius:1.5,height:0.45}
+    for _ in 0..4 { let _ = scene.advance_water(field,0.06,[crest])? }
+    r.draw(mut scene)?
+    let wave = water_patch(r)?
+    if wave.peak[1] < 1.5 || wave.peak[2] < 1.8 || wave.peak[0] > 0.05 {
+        std.sys.Stdio.eprintln("missing cyan ripple emission, blue peak ${wave.peak[2]}")
+        return false
+    }
+    scene.set_water_foam(field,true)?
+    r.views[0].input.environment = .Sky(sgl.r3d.Sky.default())
+    // The field stays paused. Each preset should retain its signature
+    // over the same crest, from inked highlights to HDR emission.
+    let previous = Vec.new<WaterPatch>()
+    for (name,preset) in [("realistic",sgl.r3d.WaterPreset.Realistic),("cel",.CelShaded),("ukiyo-e",.UkiyoE),
+        ("bioluminescent",.Bioluminescent),("synthwave",.Synthwave),("lava",.Lava),("ice",.Ice),("swamp",.Swamp)] {
+        let basin = sgl.r3d.WaterMedium.preset(surface,water_bounds(),preset)
+        basin.field = .Some(field)
+        scene.set_water_medium(.Some(move basin))?
+        r.views[0].input.elapsed_seconds = 1.25
+        r.draw(mut scene)?
+        let patch = water_patch(r)?
+        let (red,green,blue) = (patch.mean[0],patch.mean[1],patch.mean[2])
+        let peak = patch.peak
+        let sd = patch.contrast
+        let ok = match preset {
+            .Realistic => blue > red && green > red && red > 0.0
+            .CelShaded => blue > red && peak[0] > 0.6 && sd > 0.05
+            .UkiyoE => blue > red && sd > 0.02
+            .Bioluminescent => peak[2] > peak[0] && peak[2] > 0.5
+            .Synthwave => peak[0] > 0.4 && peak[2] > 0.4 && sd > 0.05
+            .Lava => red > blue && peak[0] > 0.5
+            .Ice => {
+                r.views[0].input.elapsed_seconds = 15.0
+                r.draw(mut scene)?
+                sd > 0.005 && patch.delta(water_patch(r)?).1 < 0.0001
+            }
+            .Swamp => green > blue && sd > 0.005
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("water preset ${name}, RGB ${red} ${green} ${blue}, peak ${peak[0]} ${peak[1]} ${peak[2]}, contrast ${sd}")
+            return false
+        }
+        // Two blue styles can satisfy the same palette test. Reject an
+        // accidental preset alias on the identical paused surface.
+        for other in previous {
+            if patch.delta(other).0 < 0.01 {
+                std.sys.Stdio.eprintln("water preset ${name} is indistinguishable from an earlier preset")
+                return false
+            }
+        }
+        previous.push(move patch)
+    }
+    true
+}
+
+fn water_cover(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let panel = material(mut scene,emitter([0.5,1.0,4.0]))?
+    let _ = quad(mut scene,panel,math.Vec3.new(0.0,3.0,-7.0),math.Vec3.X.scale(16.0),math.Vec3.Y.scale(8.0))?
+    let m = water_glass()
+    m.planar_reflector = .Some(scene.add_planar_reflector(
+        sgl.r3d.PlanarReflector.new(math.Vec3.ZERO,math.Vec3.Y))?)
+    let surface = water_flat(mut scene,m)?
+    r.views[0].settings.planar_reflections = .Full
+    let eye = math.Vec3.new(0.0,1.2,5.5)
+    r.views[0].input = camera(eye)
+    let basin = sgl.r3d.WaterMedium.new(surface,water_bounds())
+    basin.style = sgl.r3d.WaterStyle {transmission:0.0,reflection_strength:2.0,surface_color:[0.0;3],flow_speed:0.0}
+    scene.set_water_medium(.Some(basin.clone()))?
+    r.draw(mut scene)?
+    // The mirrored eye at y=-1.2 sees the panel between y=0.46
+    // and y=3.39 at these rows, with no intervening water.
+    let bare = water_patch(r,72,88)?
+    basin.style.floating_cover = 1.0
+    basin.style.cover_color = [0.05,0.08,0.02]
+    basin.style.cover_split = 0.0
+    scene.set_water_medium(.Some(basin.clone()))?
+    r.draw(mut scene)?
+    let crust = water_patch(r,72,88)?
+    basin.style.floating_cover = 0.5
+    basin.style.cover_pieces = 1.0
+    scene.set_water_medium(.Some(move basin))?
+    r.draw(mut scene)?
+    let pieces = water_patch(r,72,88)?
+    // Full cover suppresses the reflected blue source. Discrete pieces
+    // admit some of it again, while still blocking part of the panel.
+    if bare.mean[2] > 0.25 && bare.mean[2] > 3.0*crust.mean[2] && pieces.contrast > 0.02 &&
+        pieces.mean[2] > crust.mean[2] && pieces.mean[2] < bare.mean[2] { return true }
+    std.sys.Stdio.eprintln("reflected blue, bare ${bare.mean[2]}, crust ${crust.mean[2]}, pieces ${pieces.mean[2]}")
+    false
+}

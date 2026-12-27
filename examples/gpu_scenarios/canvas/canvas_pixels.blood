@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Read the sRGB surface, including the canvas blit. This catches channel order,
+// missing hardware transfer compensation and viewport errors invisible to the mock.
+fn Rig.canvas_draw(mut r: Rig, mut renderer: sgl.r2d.Renderer, mut list: sgl.r2d.DrawList,
+                   cam: sgl.r2d.Camera, lights: sgl.r2d.LightFrame)
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    renderer.render_lit(r.gpu.queue,enc,r.target.view_id,SIDE,SIDE,cam,mut list,lights)
+    let .Ok((buffer,bytes,pitch)) = try r.ring.encode(r.gpu.device,enc,r.target) else {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail .InvalidFrame
+    }
+    if !r.host.encoder_submit(enc) { fail .InvalidFrame }
+    r.clear_sample()
+    r.pitch = pitch.to_u64()
+    r.raw.resize_u8(bytes,0)
+    if !r.host.read_buffer(buffer,bytes,mut r.raw) || r.host.has_error() { fail .InvalidFrame }
+}
+
+fn Rig.canvas_rgb(r: Rig, x: u64, y: u64) -> [u8;3] {
+    let i = y*r.pitch+x*4
+    [r.raw[i],r.raw[i+1],r.raw[i+2]]
+}
+
+// One code for quantization and one for sRGB conversion on the final store.
+fn Rig.canvas_expect(r: Rig, x: u64, y: u64, expected: [u8;3]) -> bool needs { std.sys.Stdio } {
+    let actual = r.canvas_rgb(x,y)
+    for i in 0..3 {
+        if (actual[i].to_f32()-expected[i].to_f32()).abs() > 2.0 {
+            std.sys.Stdio.eprintln("2D (${x},${y}) channel ${i} measured ${actual[i]}, expected ${expected[i]}")
+            return false
+        }
+    }
+    true
+}
+
+fn canvas_sprites(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let renderer = sgl.r2d.Renderer.try_new(r.gpu.device,r.gpu.queue,SIDE,SIDE,r.target.format) ?? fail .GpuAllocation
+    defer { sgl.r2d.Renderer.release(move renderer) }
+    let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+    let white = renderer.white_texture(mut assets) ?? fail .GpuAllocation
+    let palette: [[u8;3];9] = [
+        [255,0,0], [0,255,0], [0,0,255],
+        [0,255,255], [255,255,0], [255,0,255],
+        [255,255,255], [64,64,64], [128,128,128]
+    ]
+    let tex = sgl.r2d.Texture { width: 3, height: 3, rgba: [] }
+    for color in palette {
+        for v in color { tex.rgba.push(v) }
+        tex.rgba.push(255)
+    }
+    let sheet = assets.insert("grid",tex.clone())
+    renderer.upload_texture(sheet,tex) ?? fail .GpuAllocation
+    // A registered normal map must still use the single-target pipeline
+    // when this world has no lights. Its RGB must come from the sheet.
+    let map = sgl.r2d.Texture { width: 3, height: 3, rgba: [] }
+    for _ in 0..9 { for v in [255u8,128,128,255] { map.rgba.push(v) } }
+    let normal = assets.insert("right",map.clone())
+    renderer.upload_normal_map(sheet,normal,map) ?? fail .GpuAllocation
+
+    // After the quarter turn each world +X unit moves down eight pixels,
+    // +Y moves right eight. The flipped 2×2 sits over a later, lower blue quad.
+    let cam = sgl.r2d.Camera.new(SIDE,SIDE).with_units(sgl.r2d.WorldUnits { pixels_per_unit: 4.0, y_up: true })
+    cam.center = math.Vec2.new(3.0,10.0)
+    cam.rotation = std.f32.TAU/4.0
+    cam.zoom = 2.0
+    let list = sgl.r2d.DrawList.new()
+    let pos = math.Vec2.new(-1.0,12.0)
+    list.push_world(sgl.r2d.SpriteInstance { texture: sheet, normal: .Some(normal), pos, scale: math.Vec2.splat(4.0),
+        src: .Some(sgl.r2d.Rect.new(0.0,0.0,2.0,2.0)), flip_x: true, color: [0.5,1.0,1.0,0.5] })
+    list.push_world(sgl.r2d.SpriteInstance { texture: white, pos, scale: math.Vec2.splat(8.0),
+        color: [0.0,0.0,1.0,1.0], z: -1.0 })
+
+    renderer.set_ui_scale(2.0)
+    let overlay = sgl.r2d.Overlay.new(white)
+    overlay.clip = .Some(sgl.r2d.Rect.new(34.75,10.75,2.5,10.5))
+    overlay.fill_rect(mut list.screen,sgl.r2d.Rect.new(30.0,8.0,16.0,16.0))
+    let src = sgl.r2d.Rect.new(0.0,0.0,3.0,3.0)
+    let tile = sgl.r2d.SpriteInstance.new(sheet,math.Vec2.splat(11.0))
+    tile.normal = .Some(normal)
+    list.push_screen_tiled(tile,src,math.Vec2.splat(14.0),math.Vec2.splat(6.0))
+    tile.pos.y = 29.0
+    list.push_screen_nine_slice(tile,src,math.Vec2.new(14.0,10.0),1.0)
+    r.canvas_draw(mut renderer,mut list,cam,sgl.r2d.LightFrame {})?
+
+    // Clockwise from the upper left, yellow, green, red, cyan at half alpha.
+    if !r.canvas_expect(76,28,[64,128,128]) || !r.canvas_expect(84,28,[0,128,128]) ||
+       !r.canvas_expect(84,36,[64,0,128]) || !r.canvas_expect(76,36,[0,128,255]) ||
+       !r.canvas_expect(88,32,[0;3]) || !r.canvas_expect(68,30,[0;3]) ||
+       !r.canvas_expect(69,21,[255;3]) || !r.canvas_expect(74,42,[255;3]) ||
+       !r.canvas_expect(75,43,[0;3]) { return false }
+    // Two repeats and the leading third of the next. Each slice corner must
+    // stay 2×2 on the surface while the middle bands stretch independently.
+    for y in 0..28 {
+        for x in 0..28 {
+            if !r.canvas_expect(x+8,y+8,palette[(y/4%3)*3+x/4%3]) { return false }
+            if y < 20 {
+                let col = if x < 2 { 0u64 } else if x >= 26 { 2u64 } else { 1u64 }
+                let row = if y < 2 { 0u64 } else if y >= 18 { 2u64 } else { 1u64 }
+                if !r.canvas_expect(x+8,y+48,palette[row*3+col]) { return false }
+            }
+        }
+    }
+
+    // Change only the middle texel, enlarge that row and flip. The midpoint
+    // is equal parts red and cyan. No magenta may leak at either edge.
+    tex.rgba[17] = 0
+    if !(renderer.replace_texture(sheet,tex) ?? fail .GpuAllocation) { return false }
+    renderer.set_filter(.Linear)
+    renderer.set_ui_scale(1.0)
+    list.clear()
+    list.push_screen(sgl.r2d.SpriteInstance { texture: sheet, pos: math.Vec2.new(18.5,44.0),
+        scale: math.Vec2.new(8.5,8.0), src: .Some(sgl.r2d.Rect.new(0.0,1.0,2.0,1.0)), flip_x: true })
+    r.canvas_draw(mut renderer,mut list,cam,sgl.r2d.LightFrame {})?
+    r.canvas_expect(10,40,[255,0,0]) && r.canvas_expect(18,44,[128;3]) &&
+        r.canvas_expect(26,47,[0,255,255]) && r.canvas_expect(76,28,[0;3])
+}
+
+fn canvas_lighting(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let cam = sgl.r2d.Camera.new(128,64)
+    for space in [sgl.r2d.LightingSpace.Gamma,sgl.r2d.LightingSpace.Linear] {
+        let linear = space == .Linear
+        let renderer = sgl.r2d.Renderer.try_with_scene_format(r.gpu.device,r.gpu.queue,128,64,
+            r.target.format,space,.Bgra8Unorm) ?? fail .GpuAllocation
+        defer { sgl.r2d.Renderer.release(move renderer) }
+        let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+        let white = renderer.white_texture(mut assets) ?? fail .GpuAllocation
+        let tex = sgl.r2d.Texture { width: 1, height: 1, rgba: [255,128,128,255] }
+        let normal = assets.insert("right",tex.clone())
+        renderer.upload_normal_map(white,normal,tex) ?? fail .GpuAllocation
+        tex.rgba = [0,0,128,128]
+        let cookie = assets.insert("blue",tex.clone())
+        renderer.upload_light_cookie(cookie,tex) ?? fail .GpuAllocation
+        renderer.set_clear_color([0.5;3])
+        let list = sgl.r2d.DrawList.new()
+        list.push_world(sgl.r2d.SpriteInstance { texture: white, pos: math.Vec2.new(64.0,30.0),
+            scale: math.Vec2.new(128.0,60.0) })
+        list.push_world(sgl.r2d.SpriteInstance { texture: white, pos: math.Vec2.new(100.0,12.0),
+            scale: math.Vec2.splat(8.0), light_mask: 2 })
+        for flip in [false,true] {
+            let pos = math.Vec2.new(if flip { 116.5 } else { 100.5 },32.5)
+            list.push_world(sgl.r2d.SpriteInstance { texture: white, pos, scale: math.Vec2.splat(8.0),
+                normal: .Some(normal), flip_x: flip })
+        }
+        list.push_screen(sgl.r2d.SpriteInstance { texture: white, pos: math.Vec2.new(108.0,46.0),
+            scale: math.Vec2.splat(8.0), color: [0.5,1.0,0.0,1.0] })
+
+        let lights = sgl.r2d.LightFrame { canvas_modulate: [0.25,0.25,0.25,1.0] }
+        lights.lights.push(sgl.r2d.PointLight { pos: math.Vec2.new(64.5,32.5), cookie: .Some(cookie),
+            texture_scale: 128.0, height: 0.0 })
+        for green in [false,true] {
+            let pos = math.Vec2.new(if green { 54.5 } else { 24.5 },28.5)
+            let light = sgl.r2d.PointLight.analytic(pos,40.0,1.0)
+            light.shadows = true
+            light.energy = 0.5
+            light.color = if green { [0.0,1.0,0.0] } else { [1.0,0.0,0.0] }
+            lights.lights.push(move light)
+        }
+        lights.occluders.push([math.Vec2.new(39.5,20.0),math.Vec2.new(39.5,37.0)])
+        r.canvas_draw(mut renderer,mut list,cam,lights)?
+
+        // An opaque white receiver sees 1/4 ambient plus 1/2 of the bell.
+        // At r/4 and r/2 the bell is 225/272 and 9/20. Blue adds (128/255)^2.
+        // Use the IEC sRGB codes only for the linear frame. Blit adds 32 rows.
+        let ambient = if linear { 137u8 } else { 64u8 }
+        let near = if linear { 213u8 } else { 169u8 }
+        let far = if linear { 183u8 } else { 121u8 }
+        let blue = if linear { 188u8 } else { 128u8 }
+        let clear = if linear { 65u8 } else { 32u8 }
+        if !r.canvas_expect(34,60,[near,ambient,blue]) || !r.canvas_expect(44,60,[ambient,near,blue]) ||
+           !r.canvas_expect(100,44,[ambient;3]) || !r.canvas_expect(100,64,[ambient;3]) ||
+           !r.canvas_expect(116,64,[ambient,ambient,blue]) || !r.canvas_expect(108,78,[128,255,0]) ||
+           !r.canvas_expect(64,95,[clear;3]) || !r.canvas_expect(64,96,[0;3]) ||
+           !r.canvas_expect(64,31,[0;3]) { return false }
+
+        // Each sample now receives the farther light through the old wall.
+        lights.occluders.clear()
+        r.canvas_draw(mut renderer,mut list,cam,lights)?
+        if !r.canvas_expect(34,60,[near,far,blue]) || !r.canvas_expect(44,60,[far,near,blue]) { return false }
+    }
+    true
+}
+
+// Layer coverage and normal-map weight must both fade with foreground
+// opacity. The two are independent when a flat sprite covers a mapped one.
+fn canvas_masks(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let renderer = sgl.r2d.Renderer.try_new(r.gpu.device,r.gpu.queue,SIDE,SIDE,r.target.format) ?? fail .GpuAllocation
+    defer { sgl.r2d.Renderer.release(move renderer) }
+    let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+    let white = renderer.white_texture(mut assets) ?? fail .GpuAllocation
+    let tex = sgl.r2d.Texture { width: 1, height: 1, rgba: [255,255,255,255] }
+    renderer.upload_light_cookie(white,tex) ?? fail .GpuAllocation
+    let back = assets.insert("back",tex.clone())
+    renderer.upload_texture(back,tex) ?? fail .GpuAllocation
+    tex.rgba = [255,128,128,255]
+    let right = assets.insert("right",tex.clone())
+    renderer.upload_normal_map(white,right,tex) ?? fail .GpuAllocation
+    tex.rgba = [204,128,25,255]
+    let away = assets.insert("away",tex.clone())
+    renderer.upload_normal_map(back,away,tex) ?? fail .GpuAllocation
+    let lights = sgl.r2d.LightFrame { canvas_modulate: [0.125,0.125,0.125,1.0] }
+    for i in 0..3 {
+        let overhead = i == 2
+        let pos = if overhead { math.Vec2.new(64.5,96.5) } else { math.Vec2.new(24.5,64.5) }
+        let light = sgl.r2d.PointLight.new(white,pos)
+        light.color = [0.0;3]
+        light.color[i] = 0.75
+        light.item_mask = 1u32 << i.to_u32()
+        light.texture_scale = 256.0
+        light.height = if overhead { 128.0 } else { 0.0 }
+        lights.lights.push(move light)
+    }
+
+    let list = sgl.r2d.DrawList.new()
+    let tile = sgl.r2d.SpriteInstance { texture: white, pos: math.Vec2.new(24.5,64.5),
+        scale: math.Vec2.splat(10.0), normal: .Some(right) }
+    list.push_world(tile)
+    for x in [40.5f32,56.5,72.5,88.5,104.5] {
+        tile.pos.x = x
+        list.push_world(tile)
+        if x == 40.5 { continue }
+        let front = sgl.r2d.SpriteInstance { texture: white, pos: tile.pos, scale: tile.scale, light_mask: 2 }
+        if x != 56.5 { front.color[3] = 0.5 }
+        if x == 88.5 { front.shape = .Some(sgl.r2d.Shape { radius: 3.0 }) }
+        if x == 104.5 {
+            front.normal = .Some(right)
+            front.underlay = .Some(sgl.r2d.Underlay { offset: math.Vec2.ZERO, color: [1.0;4] })
+        }
+        list.push_world(front)
+    }
+
+    // Two equally weighted normals (+/-0.6, 0, -0.8) still point strictly
+    // away from a frontal light. Blending octahedral coordinates would fold
+    // these across the seam and produce positive Z.
+    let pair = sgl.r2d.SpriteInstance { texture: back, pos: math.Vec2.new(64.5,96.5),
+        scale: tile.scale, normal: .Some(away), light_mask: 4 }
+    list.push_world(pair)
+    pair.flip_x = true
+    pair.color[3] = 0.5
+    list.push_world(pair)
+    list.push_world(sgl.r2d.SpriteInstance { texture: white, pos: math.Vec2.new(48.5,96.5),
+        scale: tile.scale, light_mask: 4 })
+    r.canvas_draw(mut renderer,mut list,sgl.r2d.Camera.new(SIDE,SIDE),lights)?
+
+    // Coincident light gives full red. Elsewhere +X faces away. A half-flat
+    // cover leaves half intensity times half coverage for each layer. The
+    // opaque green underlay eliminates red but only its top half is mapped.
+    // Each white tile adds 1/8 ambient so a missing dark tile also fails.
+    r.canvas_expect(24,64,[223,32,32]) && r.canvas_expect(40,64,[32;3]) &&
+        r.canvas_expect(56,64,[32,223,32]) && r.canvas_expect(72,64,[80,80,32]) &&
+        r.canvas_expect(88,64,[80,80,32]) && r.canvas_expect(104,64,[32,128,32]) &&
+        r.canvas_expect(48,96,[32,32,223]) && r.canvas_expect(64,96,[32;3])
+}

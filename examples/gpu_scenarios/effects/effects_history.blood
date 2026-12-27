@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Equal exposure and opposite checkerboard phases. The submitted pair
+// averages to one. Replaying a frame replaces its contribution.
+fn effects_retry(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    let frames = [4294967294u64,4294967295,0,0,2,2,3,4,4,5]
+    for attempt in 0..10 {
+        let n = frames[attempt]
+        if attempt == 2 { f.tick(mut r,n,{ _,_ => [999.0;3] },.Cancel)? }
+        let phase = if attempt == 2 || attempt == 4 { 1u64 } else { n%2 }
+        f.inputs.attribs.reset_accumulation = if attempt == 7 { 1u32 } else { 0u32 }
+        f.tick(mut r,n,{ x,y => fx_stripe(x,y,phase) })?
+        if !fx_match(r,attempt,{ x,y =>
+            let a = fx_stripe(x,y,phase)
+            if attempt == 1 || attempt == 6 || attempt == 9 { a[1] = 1.0 }
+            if attempt == 2 || attempt == 3 { a[1] = (2.0+a[1])/3.0 }
+            a
+        },0.002) { return false }
+    }
+    // Leave both effects alive, exchange only the input set. A
+    // consecutive index at the new extent is a fresh observation.
+    let large = FxTaa.new(r.gpu,[32,16])?
+    defer { FxTaa.release(move large) }
+    std.mem.swap(mut f.taa,mut large.taa)
+    std.mem.swap(mut f.ctx,mut large.ctx)
+    large.tick(mut r,6,{ x,y => fx_stripe(x,y,0) })?
+    if !fx_match(r,6,{ x,y => fx_stripe(x,y,0) }) { return false }
+    large.tick(mut r,7,{ x,y => fx_stripe(x,y,1) })?
+    fx_match(r,7,{ _,_ => [3.0,1.0,1.0] })
+}
+
+fn effects_masks(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = FxImage.new(r.gpu,FX_ODD,.R32Float)?
+    defer { release_target(a.target) }
+    let b = FxImage.new(r.gpu,FX_ODD,.R32Float)?
+    defer { release_target(b.target) }
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    for (count,slot) in [(1u64,0u64),(2,0),(2,1)] {
+        f.inputs.responsive_masks.clear()
+        f.tick(mut r,0,{ x,y => fx_stripe(x,y,1) },.Warmup)?
+        a.scalar({ x,y => if slot == 0 && fx_mark(x,y) { 1.0 } else { 0.0 } })
+        b.scalar({ x,y => if slot == 1 && fx_mark(x,y) { 1.0 } else { 0.0 } })
+        f.inputs.responsive_masks.push(a.target.view_id)
+        if count == 2 { f.inputs.responsive_masks.push(b.target.view_id) }
+        for n in 1..4 {
+            f.tick(mut r,n,{ x,y => fx_stripe(x,y,0) })?
+            f.inputs.responsive_masks.clear()
+            // Only the edited neighbourhood loses the first observation.
+            if !fx_match(r,n,{ x,y =>
+                let v = fx_stripe(x,y,0)
+                let marked = (x <= 1 && y <= 1) || (x >= 15 && y >= 7) ||
+                    (x >= 7 && x <= 9 && y >= 3 && y <= 5)
+                if !marked { v[1] = (2.0+(n-1).to_f32()*v[1])/(n+1).to_f32() }
+                v
+            },0.002) { return false }
+        }
+    }
+    // Two marks describe the same unreliable region. Half coverage
+    // halves the prior observation's share from 1/2 to 1/4 in either order.
+    f.tick(mut r,0,{ _,_ => [4.0,1.0,0.0] },.Warmup)?
+    f.motion.vector({ _,_ => [0.5/17.0,0.0,0.0,1.0] })
+    for (first,second,old) in [(0.0f32,0.0f32,0.5f32),(0.25,0.5,0.25),(0.5,0.25,0.25),(0.0,1.0,0.0)] {
+        a.scalar({ _,_ => first })
+        b.scalar({ _,_ => second })
+        f.inputs.responsive_masks = [a.target.view_id,b.target.view_id]
+        f.tick(mut r,1,{ x,_ => [4.0,2.0*(x%2).to_f32(),0.0] })?
+        if !fx_match(r,1,{ x,_ => [4.0,if x%2 == 0 { old } else { 2.0-old },0.0] }) { return false }
+    }
+    // A horizontal pan cannot change horizontal stripes. Unbind the
+    // mark on departure and test the last fractional tap on each side.
+    for dx in [0.0f32,0.375,-0.375] {
+        for amount in [191.0f32/255.0,1.0] {
+            f.motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
+            a.scalar({ x,_ => if x == 8 { amount } else { 0.0 } })
+            f.inputs.responsive_masks = [a.target.view_id]
+            f.tick(mut r,0,{ x,y => [3.0,if x == 8 { ((y+1)%2).to_f32() } else { (y%2).to_f32() },1.0] },.Warmup)?
+            f.inputs.responsive_masks.clear()
+            f.motion.vector({ _,_ => [2.0*dx/17.0,0.0,0.0,1.0] })
+            f.tick(mut r,1,{ _,y => [3.0,(y%2).to_f32(),1.0] })?
+            if !fx_match(r,1,{ _,y => [3.0,(y%2).to_f32(),1.0] }) { return false }
+            f.tick(mut r,1,{ _,y => [3.0,2.0*(y%2).to_f32(),1.0] })?
+            if !fx_match(r,1,{ x,y =>
+                let marked = (x >= 7 && x <= 9) || (x == 6 && dx < 0.0) || (x == 10 && dx > 0.0)
+                [3.0,(y%2).to_f32()*(if marked { 2.0f32 } else { 1.5f32 }),1.0]
+            }) { return false }
+        }
+    }
+    true
+}
+
+fn fx_mark(x: u64, y: u64) -> bool { (x == 0 && y == 0) || (x == 8 && y == 4) || (x == 16 && y == 8) }
+
+// With no contrast along X, horizontal travel cannot change the
+// exposure. Replay against the same mature history to isolate feedback.
+fn effects_confidence(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mark = FxImage.new(r.gpu,FX_ODD,.R32Float)?
+    defer { release_target(mark.target) }
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    for n in 0..80 {
+        f.tick(mut r,n,{ _,y => [3.0,(y%2).to_f32(),1.0] },.Warmup)?
+    }
+    f.inputs.attribs.rigid_object_motion = 1
+    f.tick(mut r,80,{ _,y => [3.0,((y+1)%2).to_f32(),1.0] })?
+    if !fx_match(r,80,{ _,y => [3.0,if y%2 == 0 { 0.1 } else { 0.9 },1.0] },0.001) { return false }
+    f.inputs.attribs.rigid_object_motion = 0
+    for marked in [false,true] {
+        if marked {
+            mark.scalar({ _,_ => 1.0/255.0 })
+            f.inputs.responsive_masks = [mark.target.view_id]
+            f.motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
+            f.tick(mut r,80,{ _,y => [3.0,(y%2).to_f32(),1.0] },.Warmup)?
+        }
+        let last = 0.0f32
+        for step in 0..111 {
+            let dx = step.to_f32()/1000.0
+            f.motion.vector({ _,_ => [2.0*dx/17.0,0.0,0.0,1.0] })
+            f.tick(mut r,if marked { 81 } else { 80 },{ _,y => [3.0,((y+1)%2).to_f32(),1.0] })?
+            let v = r.pixel(8,4,1)
+            // Unmarked response stays within a display code per step.
+            // A persistent mark fades over 90 steps. Smoothstep has peak
+            // slope 1.5, plus 10% feedback and two half stores.
+            let limit = if marked { 1.5f32*1.1/90.0+2.0/1024.0 } else { 1.0f32/255.0 }
+            if v < last || (step > 0 && v-last >= limit) ||
+                (!marked && step == 0 && std.f32.abs(v-0.015) > 0.001) ||
+                (marked && step == 9 && (v <= 0.015 || v >= 0.015+2.0/255.0)) ||
+                (marked && step >= 100 && v != 1.0) {
+                std.sys.Stdio.eprintln("Marked ${marked} at ${dx} pixels, feedback ${last} to ${v}")
+                return false
+            }
+            last = v
+        }
+        if !marked && !within("11 percent lost overlap",last,0.109,0.111) { return false }
+    }
+
+    // Colour clipping to a uniform field is independent of sample age.
+    f.inputs.responsive_masks.clear()
+    f.motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
+    for t in 0..32 { f.tick(mut r,t,{ _,_ => [3.0,2.0,1.0] },.Warmup)? }
+    f.tick(mut r,32,{ _,_ => [3.0,0.0,1.0] })?
+    if !fx_match(r,32,{ _,_ => [3.0,0.0,1.0] }) { return false }
+    f.tick(mut r,33,{ x,y => fx_stripe(x,y,0) })?
+    fx_match(r,33,{ x,y => [3.0,((x+y)%2).to_f32()/17.0,1.0] },1.0/16384.0)
+}
+
+fn fx_edit(x: u64, y: u64, n: u64) -> [f32;3] {
+    let after = n >= 22+y
+    match (x+y)%4 {
+        0 => if after { [65504.0,64.0,8.0] } else { [0.0;3] }
+        1 => if after { [0.0;3] } else { [65504.0,64.0,8.0] }
+        2 => if after { [0.0,1.0,4.0] } else { [4.0,1.0,0.0] }
+        _ => if after { [0.75;3] } else { [0.5;3] }
+    }
+}
+
+fn effects_edits(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mask = FxImage.new(r.gpu,FX_ODD,.R32Float)?
+    defer { release_target(mask.target) }
+    let f = FxTaa.new(r.gpu,FX_ODD,false)?
+    defer { FxTaa.release(move f) }
+    // The old hue is inside the new local colour range. Mark only the
+    // row edited this frame. It must remain clean when the mask retires.
+    for n in 0..48 {
+        f.inputs.responsive_masks.clear()
+        if n >= 22 && n <= 30 {
+            mask.scalar({ _,y => if n == 22+y { 1.0 } else { 0.0 } })
+            f.inputs.responsive_masks.push(mask.target.view_id)
+        }
+        f.tick(mut r,n,{ x,y => fx_edit(x,y,n) })?
+        if !fx_match(r,n,{ x,y => fx_edit(x,y,n) }) { return false }
+    }
+    // A moving step permits neither overshoot nor a change of tint,
+    // including at the viewport edge. Allow a binary16 rounding unit.
+    f.motion.vector({ _,_ => [0.75/17.0,0.5/9.0,0.0,1.0] })
+    f.curr.f2_jitter = [-0.5/17.0,0.5/9.0]
+    for (lo,hi) in [(0.125f32,0.5f32),(0.015625,4096.0)] {
+        for t in 0..9 {
+            f.tick(mut r,t,{ x,y =>
+                let v = if x+2*y < 16 { lo } else { hi }
+                [v,0.25*v,0.125*v]
+            })?
+            for y in 0..9 {
+                for x in 0..17 {
+                    let v = fx_rgb(r,x,y)
+                    if v[0] < lo || v[0] > hi || std.f32.abs(v[1]-v[0]/4.0) > v[0]/1024.0 ||
+                        std.f32.abs(v[2]-v[0]/8.0) > v[0]/1024.0 {
+                        std.sys.Stdio.eprintln("HDR step at ${x},${y} tick ${t} RGB ${v[0]},${v[1]},${v[2]}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}

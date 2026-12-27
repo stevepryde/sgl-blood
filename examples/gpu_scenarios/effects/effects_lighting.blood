@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn fx_paint(x: u64, dx: f32) -> f32 {
+    if (x%6).to_f32()+dx < 2.0 { 1.125 } else { 0.375 }
+}
+
+// Column two straddles two paints equally. Integrate bounded radiance
+// by area before converting to scene-linear output.
+fn fx_exposure(x: u64, k: f32) -> f32 {
+    if x%6 != 2 { return k*fx_paint(x,0.0) }
+    let a = 1.125*k
+    let b = 0.375*k
+    (a+b+2.0*a*b)/(2.0+a+b)
+}
+
+fn effects_lighting(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    let previous = [[0.0f32;3];153]
+    // Place the brightness and hue strips in independent bands. The
+    // blue hue ramp is spatially constant and should never lag the light.
+    for n in 0..169 {
+        let dx = f.site(n)[0]
+        let k = 0.5f32+std.num.clamp(60.0f32-std.f32.abs(n.to_f32()-92.0),0.0,60.0)/60.0
+        f.tick(mut r,n,{ x,y =>
+            let v = fx_paint(x,dx)
+            if y < 4 { [v*k;3] } else { [2.0,v,k] }
+        })?
+        for y in 0..9 {
+            if y == 3 || y == 4 { continue }
+            for x in 0..17 {
+                let rgb = fx_rgb(r,x,y)
+                let old = previous[17*y+x]
+                previous[17*y+x] = rgb
+                if n < 16 { continue }
+                let v = rgb[0]
+                if y < 4 {
+                    if rgb != [v;3] || v < 0.375*k-1.0/1024.0 || v > 1.125*k+1.0/1024.0 ||
+                        std.f32.abs(v-old[0]) >= 3.0*1.125/60.0 ||
+                        (n <= 32 && std.f32.abs(v-fx_exposure(x,k)) >= k*0.75/16.0) {
+                        std.sys.Stdio.eprintln("Brightness at ${x}, tick ${n} light ${k} was ${old[0]}, now ${v}")
+                        return false
+                    }
+                } else if v != 2.0 || std.f32.abs(rgb[2]-k) > 1.0/1024.0 ||
+                    std.f32.abs(rgb[2]-old[2]) > 1.0/60.0+2.0/1024.0 ||
+                    (x%6 != 2 && std.f32.abs(rgb[1]-fx_paint(x,dx)) > 1.0/64.0) {
+                    std.sys.Stdio.eprintln("Hue at ${x}, tick ${n} light ${k} RGB ${rgb[0]},${rgb[1]},${rgb[2]}")
+                    return false
+                }
+            }
+        }
+    }
+
+    // The shadow advances three columns per tick. Outside the penumbra
+    // no exposure brighter than the lit paint may survive. Change two
+    // neighbouring rasters by one binary16 step at the shadow transition.
+    for n in 0..274 {
+        let dx = f.site(n)[0]
+        let end = if n > 32 { (n-32)*3 } else { 0u64 }
+        f.tick(mut r,n,{ x,y =>
+            let v = fx_paint(x,dx)*(if x < end { 0.5f32 } else { 1.0f32 })
+            if n >= 33 && n <= 34 && (y == 5 || y == 7) && x < end {
+                v += if v > 0.5 { 1.0/2048.0 } else { 1.0/8192.0 }
+            }
+            [v;3]
+        },if n >= 16 { .Antialiased } else { .Warmup })?
+        if n < 16 { continue }
+        for x in 0..17 {
+            let v = r.pixel(x,2)
+            if std.f32.abs(v-r.pixel(x,6)) > 1.0/1024.0 { return false }
+            if n > 32 && x+1 >= end && x <= end+1 { continue }
+            let k = if x < end { 0.5f32 } else { 1.0f32 }
+            if fx_rgb(r,x,2) != [v;3] || v < 0.375*k || v > 1.125*k ||
+                ((n <= 32 || n > 272) && std.f32.abs(v-fx_exposure(x,k)) > k*0.75/16.0) {
+                std.sys.Stdio.eprintln("Shadow at ${x} tick ${n}, expected ${fx_exposure(x,k)}, got ${v}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn effects_noise(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    let seed = 0xa53cf97bu32
+    let source = [0.0f32;153]
+    let cycle = [0.0f64;153]
+    let energy = [0.0f64;153]
+    let signal = [0.0f64;153]
+    let error = [0.0f64;2]
+    for n in 0..113 {
+        let dx = f.site(n)[0]
+        for i in 0..153 {
+            // Fixed xorshift32 stream and uniform ±2% illumination.
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 17)
+            seed = seed ^ (seed << 5)
+            let k = 1.0f32+(seed.to_f32()/4294967295.0-0.5)*0.04
+            source[i] = if i < 51 { k } else { fx_paint(i%17,dx)*k }
+        }
+        f.tick(mut r,n,{ x,y => [source[y*17+x];3] },if n > 16 { .Antialiased } else { .Warmup })?
+        if n <= 16 { continue }
+        for i in 0..153 {
+            let rgb = fx_rgb(r,i%17,i/17)
+            if rgb != [rgb[0];3] { return false }
+            let s = source[i].to_f64()
+            let v = rgb[0].to_f64()
+            let band = if i < 51 { 0u64 } else { 1u64 }
+            let target = if band == 0 { 1.0f64 } else { fx_exposure(i%17,1.0).to_f64() }
+            signal[i] += s/(1.0+s)
+            energy[i] += v/(1.0+v)
+            cycle[i] += v/(1.0+v)
+            let delta = v/target-1.0
+            error[band] += delta*delta
+            if n%16 == 0 {
+                let mean = target/(1.0+target)
+                if std.f64.abs(cycle[i]/16.0-mean) >= 0.02*mean {
+                    std.sys.Stdio.eprintln("Noise bias at pixel ${i}, tick ${n} observed ${cycle[i]/16.0}, ideal ${mean}")
+                    return false
+                }
+                cycle[i] = 0.0
+            }
+            if n == 112 && std.f64.abs(energy[i]-signal[i]) > signal[i]*16.0/1024.0 {
+                std.sys.Stdio.eprintln("Noise energy at pixel ${i} measured ${energy[i]} vs ${signal[i]}")
+                return false
+            }
+        }
+    }
+    // Uniform noise has variance amplitude²/3. Require at least four
+    // effective observations in both regions, including sensor error.
+    for band in 0..2 {
+        let pixels = if band == 0 { 51.0f64 } else { 102.0f64 }
+        let variance = error[band]/(96.0*pixels)
+        if variance >= 0.02*0.02/12.0 {
+            std.sys.Stdio.eprintln("Relative variance on band ${band} is ${variance}")
+            return false
+        }
+    }
+    true
+}
+
+// Thirteen independent lit edges, spaced to fit their own 3x3 support.
+// Equal-peak pairs mix on the line between their endpoints. The tilted
+// pairs probe adjacent binary16 values and the fixed-red pair is isoluminant.
+// The area and step budgets follow the upstream mixed-hue regression.
+fn effects_hdr(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let edges: [([f32;3],[f32;3],f32,f32);13] = [
+        ([10.0,1.0,1.0],[1.0,10.0,1.0],0.5,0.2),
+        ([10.0,1.0,1.0],[1.0,1.0,10.0],0.5,0.2),
+        ([1.0,10.0,1.0],[1.0,1.0,10.0],0.5,0.2),
+        ([10.0,1.0,1.0],[1.0,1.0,10.0],0.125,0.2),
+        ([10.0,1.0,1.0],[1.0,1.0,10.0078125],0.125,0.2),
+        ([3.0,1.0,1.0],[1.0,1.0,3.0],0.5,0.06),
+        ([10.0,1.0,0.1],[1.0,10.0,0.1],0.5,0.2),
+        ([1024.0,0.0,4.0],[1024.0,2.0,0.0],0.5,0.1),
+        ([1024.0,0.0,4.0],[1024.0,2.0,0.0],0.125,0.1),
+        ([3.0,2.0+1.0/512.0,1.0],[1.0,3.0,1.0+1.0/256.0],0.5,0.05),
+        ([3.0,2.0+1.0/512.0,1.0],[1.0,3.0,1.0+1.0/256.0],0.125,0.05),
+        ([1.5,0.75+19.0/1024.0,0.0],[1.0/32.0,1.5,3.0/512.0],0.125,0.05),
+        ([1.5,0.75-1.0/512.0,1.0/32.0],[1.0/64.0,1.5,3.0/256.0],0.5,0.05)
+    ]
+    let f = FxTaa.new(r.gpu,[65,9])?
+    defer { FxTaa.release(move f) }
+    let previous = [[0.0f32;3];65]
+    for t in 0..161 {
+        let dy = f.site(t)[1]
+        f.tick(mut r,t,{ x,y =>
+            let (a,b,area,_) = edges[x/5]
+            if y.to_f32()+0.5+dy < 4.0+area { a } else { b }
+        })?
+        for x in 0..65 {
+            if x%5 == 0 || x%5 == 4 { continue }
+            let (a,b,area,step) = edges[x/5]
+            let span = 0.0f32
+            for c in 0..3 { span = std.num.max(span,std.f32.abs(a[c]-b[c])) }
+            for c in 0..3 {
+                let v = r.pixel(x,4,c)
+                let target = a[c]*area+b[c]*(1.0-area)
+                let flat = if a[c] == 0.1 { 0.0999755859375f32 } else { a[c] }
+                if (a[c] == b[c] && v != flat) || v < std.num.min(a[c],b[c])-0.001 ||
+                    v > std.num.max(a[c],b[c])+0.001 ||
+                    (t >= 64 && (std.f32.abs(v-target) >= span*0.08+0.001 || std.f32.abs(v-previous[x][c]) >= step)) {
+                    std.sys.Stdio.eprintln("HDR edge ${x/5} tick ${t} channel ${c} area mean ${target} was ${previous[x][c]} now ${v}")
+                    return false
+                }
+                previous[x][c] = v
+            }
+        }
+    }
+    true
+}
+
+fn effects_pulses(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu)?
+    defer { FxTaa.release(move f) }
+    // Isolated impulse and saturation sites are separated by black.
+    // On a fresh hit the single exposure has weight 1/(tick+1) even
+    // though each complete miss removed the previous colour.
+    for n in 0..49 {
+        let pulse = if n%16 == 3 { [63.0f32,0.0,0.0] } else if n%16 == 5 || n%16 == 13 {
+            [0.0f32,7.0,0.0]
+        } else { [0.0f32;3] }
+        f.tick(mut r,n,{ x,y =>
+            if x == 4 && y == 4 { pulse } else if x == 12 && y == 4 { [std.f32.INFINITY;3] }
+            else { [0.0;3] }
+        })?
+        if !fx_match(r,n,{ x,y =>
+            if x == 4 && y == 4 {
+                let v = pulse
+                for c in 0..3 { v[c] = pulse[c]/(1.0+n.to_f32()*(1.0+pulse[c])) }
+                v
+            } else if x == 12 && y == 4 { [65504.0;3] } else { [0.0;3] }
+        },1.0/4096.0) { return false }
+    }
+    // Component-wise history clipping could leave only red between
+    // magenta neighbours even though the observed stripe is yellow.
+    f.tick(mut r,0,{ _,_ => [1.0/1024.0;3] },.Warmup)?
+    f.tick(mut r,1,{ x,_ => if x == 8 { [3.0,3.0,0.0] } else { [1.0,0.0,1.0] } })?
+    for y in 0..9 {
+        let v = fx_rgb(r,8,y)
+        if v[0] < 1.0 || v[0] > 3.0 || v[1] < 0.75*v[0] || v[2] > 0.25*v[0] { return false }
+    }
+    for n in 0..68 { f.tick(mut r,n,{ _,_ => [3.0,0.0,0.0] },.Warmup)? }
+    f.tick(mut r,68,{ x,y => [((x+y)%2).to_f32();3] })?
+    for y in 0..9 {
+        for x in 0..17 {
+            let v = r.pixel(x,y)
+            if fx_rgb(r,x,y) != [v;3] || v < 0.0 || v > 1.0 { return false }
+        }
+    }
+    true
+}
+
+fn fx_ink(x: u64, y: u64, dx: f32, t: u64) -> f32 {
+    if t >= 49 { return if t < 65 { 0.0 } else { 8.0 } }
+    if x%4 != 2 && (x != 0 || y != 0) { return 0.125 }
+    if dx >= 0.0 { return 0.5 }
+    if t > 16 && dx < -7.0/16.0 { return 1.0/512.0 }
+    0.0625
+}
+
+fn effects_support(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu,[51,9])?
+    defer { FxTaa.release(move f) }
+    let error = [[0.0f32;2];153]
+    for n in 0..66 {
+        let dx = f.site(n)[0]
+        f.tick(mut r,n,{ x,y =>
+            if x < 18 { [fx_ink(x,y,dx,n);3] }
+            else if x < 35 {
+                let delta = if n <= 16 { 0.0f32 } else if (n+x+y)%2 == 0 { 1.0f32/1024.0 } else { -1.0f32/1024.0 }
+                [1.5+delta,1.5-delta,2.0]
+            } else {
+                // One binary16 step below 1/16 is 2^-15.
+                let dark = if n > 16 && (n+y)%3 == 0 { 0.0625f32-1.0/32768.0 } else { 0.0625f32 }
+                let v = if (x%4).to_f32()+dx < 1.0 { 0.75f32 } else { dark }
+                [v*0.25,v*0.75,v]
+            }
+        },if n >= 16 { .Antialiased } else { .Warmup })?
+        if n < 16 { continue }
+        for y in 0..9 {
+            for x in 0..17 {
+                let raw = fx_ink(x,y,dx,n)
+                let v = r.pixel(x,y)
+                if fx_rgb(r,x,y) != [v;3] { return false }
+                if n >= 49 || raw == 0.125 {
+                    if v != raw { return false }
+                } else if n > 16 {
+                    if v < std.num.min(raw,0.125) || v > std.num.max(raw,0.125) { return false }
+                    // Eight bright hits, seven dim ones and one groove.
+                    let mean = (8.0f32/3.0+7.0/17.0+1.0/513.0)/16.0
+                    let i = 17*y+x
+                    let d = v/(1.0+v)-mean
+                    let p = raw/(1.0+raw)-mean
+                    error[i][0] += d*d
+                    error[i][1] += p*p
+                    if n%16 == 0 {
+                        if error[i][0] >= error[i][1] { return false }
+                        error[i] = [0.0;2]
+                    }
+                }
+            }
+            for x in 19..34 {
+                if fx_rgb(r,x,y) != [1.5,1.5,2.0] { return false }
+            }
+            for x in 36..50 {
+                // Full support, half support, then two dark columns. Only
+                // a mixed pixel carries a stratum of sampling uncertainty.
+                let mixed = x%4 == 1
+                let contrast = 3.0f32/7.0-1.0/17.0
+                let target = 1.0f32/17.0+contrast*(if mixed { 0.5f32 } else if x%4 == 0 { 1.0f32 } else { 0.0f32 })
+                let rgb = fx_rgb(r,x,y)
+                let tint = [0.25f32,0.75,1.0]
+                for c in 0..3 {
+                    let tolerance = target/64.0+1.0/32768.0+(if mixed { contrast/16.0 } else { 0.0f32 })
+                    if std.f32.abs(rgb[c]/(1.0+rgb[2])-target*tint[c]) > tolerance*tint[c] {
+                        std.sys.Stdio.eprintln("Stroke changed at ${x},${y} tick ${n} channel ${c}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn effects_pitch(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let f = FxTaa.new(r.gpu,[64,18])?
+    defer { FxTaa.release(move f) }
+    let cam = fx_camera([64,18],true)
+    let hits = [0u64;4]
+    let exposure = [0u64;64]
+    let bins = [1u64,4,12,15]
+    let offset = [11u64,4,13,7]
+    for n in 0..49 {
+        let dx = f.site(n)[0]
+        let site = ((0.5+dx)*16.0).to_u64()
+        let wire = if n > 0 && n <= 32 { 4*site+1 } else { 64u64 }
+        std.mem.swap(mut f.previous,mut f.depth)
+        f.inputs.depth = f.depth.target.view_id
+        f.depth.scalar({ x,y => fx_depth(cam,if x == wire && y >= 3 && y <= 5 { 1.0 } else { 2.0 }) })
+        f.tick(mut r,n,{ x,y =>
+            if y < 3 {
+                if fx_lit(x,y,n) { [15.0,3.75,0.0] } else { [0.0;3] }
+            } else if y < 6 { [3.0,if x == wire { 1.0 } else { 0.0 },0.0] }
+            else {
+                let band = y/3-2
+                let on = (site+offset[band])%16 < bins[band]
+                [if on { 1.0 } else { 0.0 },0.0,0.0]
+            }
+        })?
+        for x in 0..64 {
+            let supported = false
+            for a in std.num.max(1u64,x)-1..std.num.min(64u64,x+2) {
+                for b in 0..3 {
+                    if fx_lit(a,b,n) { supported = true }
+                }
+            }
+            if !supported { exposure[x] = 0 }
+            if fx_lit(x,1,n) { exposure[x] += 1 }
+            let want = 15.0f32/16.0*exposure[x].to_f32()/(n+1).to_f32()
+            let red = r.pixel(x,1)
+            if r.pixel(x,1,1) != red/4.0 || r.pixel(x,1,2) != 0.0 ||
+                std.f32.abs(red/(1.0+red)-want) > want/64.0 {
+                std.sys.Stdio.eprintln("Filament tick ${n} x ${x} energy ${red/(1.0+red)} vs ${want}")
+                return false
+            }
+            let v = r.pixel(x,4,1)
+            if (x != wire && v != 0.0) || (x == wire && std.f32.abs(v-1.0/(n+1).to_f32()) >= 1.0/1024.0) {
+                std.sys.Stdio.eprintln("Wire tick ${n} x ${x} active ${wire} green ${v}")
+                return false
+            }
+        }
+        if n == 0 { continue }
+        for b in 0..4 {
+            // A one-pixel period has no spatial support for the other
+            // phase. Integrate the actual exposed frames over one cycle.
+            let v = r.pixel(32,7+3*b)
+            if v == 1.0 { hits[b] += 1 } else if v != 0.0 { return false }
+            if n%16 == 0 {
+                if hits[b] != bins[b] { return false }
+                hits[b] = 0
+            }
+        }
+    }
+    true
+}
+
+fn fx_lit(x: u64, y: u64, n: u64) -> bool {
+    n > 0 && (x+3*y)%16 == (n-1)%16
+}

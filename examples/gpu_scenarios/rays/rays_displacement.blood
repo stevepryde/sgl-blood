@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn ray_trace_mirror(mut r: Rig, hardware: bool) {
+    r.views[0].input.camera_cut = true
+    r.views[0].settings.hardware_ray_tracing = hardware
+    r.views[0].settings.screen_space_reflections = .Full
+    r.views[0].settings.world_space_reflections = .All
+}
+
+fn ray_trace_mode(scene: sgl.r3d.Scene, hardware: bool, count: u32) -> bool needs { std.sys.Stdio } {
+    let stats = scene.ray_tracing_stats()
+    if stats.hardware == (if hardware { count } else { 0 }) && stats.left_out == 0 { return true }
+    std.sys.Stdio.eprintln("Expected hardware tracing ${hardware} for ${count} objects, got ${stats.hardware} hardware, ${stats.portable} portable, ${stats.left_out} omitted")
+    false
+}
+
+// All four half channels, including the edge pixels. A camera cut resets
+// stochastic history. These paths must hit exactly the same flat surfaces.
+priv fn same_rays(r: Rig, reference: [u8], label: str) -> bool needs { std.sys.Stdio } {
+    for y in 0..r.sample_size[1].to_u64() {
+        for x in 0..r.sample_size[0].to_u64() {
+            for c in 0..4 {
+                let expected = sgl.r3d.f16_to_f32(std.bytes.load_u16_le(reference,y*r.pitch + x*8 + c*2))
+                let found = r.pixel(x,y,c)
+                if !found.is_finite() || found != expected {
+                    std.sys.Stdio.eprintln("${label} at (${x}, ${y}), channel ${c} got ${found}, expected ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn ray_mesh(move mesh: sgl.r3d.ModelMesh) -> sgl.r3d.PreparedModel fails { sgl.r3d.SceneError } {
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(move mesh)
+    sgl.r3d.PreparedModel.with_ray_displacement(sgl.r3d.PreparedModel.new(move meshes)?)?
+}
+
+priv fn ray_shift(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, y: f32, z: f32, bound: f32)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let shader = scene.add_shader(rays_shift(), [])?
+    let surface = scene.material(mat)?.values.clone()
+    surface.shader = .Some(sgl.r3d.MaterialShader {shader, displacement_bound: bound})
+    scene.set_material(mat, sgl.r3d.AssetMaterial.default(), surface, [])?
+    let bytes = Vec.new<u8>()
+    for value in [0.0f32,y,z,0.0] { bytes.push_u32_le(value.to_bits()) }
+    scene.set_shader_parameters(mat, bytes)?
+}
+
+// Behind the eye, move a horizontal strip with many interior BVH nodes
+// across the horizon. Its lower edge rises from y=-4 to (x+4)/8.
+priv fn wedge(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, strips: u32, baked: bool = false)
+    -> (sgl.r3d.InstanceId,Vec<[f32;3]>,Vec<[f32;3]>)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = sgl.r3d.ModelMesh {material: mat, vertices: [], indices: [], deformation: sgl.r3d.MeshDeformation.default()}
+    let raised = Vec.new<[f32;3]>()
+    let rest = Vec.new<[f32;3]>()
+    for i in 0..strips.to_u64()+1 {
+        let u = i.to_f32() / strips.to_f32()
+        let x = 8.0*u-4.0
+        for v in [0.0f32,1.0] {
+            let low = if baked {0.5+x/8.0} else {-4.0f32}
+            let position = [x,low+3.25*v,2.0]
+            mesh.vertices.push(sgl.r3d.Vertex {position, normal: [0.0,0.0,1.0], tangent: [1.0,0.0,0.0,1.0],
+                color: [1.0;4], uv: [u,v], uv1: [0.0;2]})
+            rest.push(position)
+            raised.push([x,u+3.25*v,2.0])
+        }
+        if i < strips.to_u64() {
+            for index in [0u32,2,3,0,3,1] { mesh.indices.push(2*i.to_u32()+index) }
+        }
+    }
+    let prepared = if baked {
+        let meshes = Vec.new<sgl.r3d.ModelMesh>()
+        meshes.push(move mesh)
+        sgl.r3d.PreparedModel.new(move meshes)?
+    } else { ray_mesh(move mesh)? }
+    let model = scene.add_model(move prepared)?
+    (scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?,move rest,move raised)
+}
+
+priv fn wedge_run(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool, sun: bool, strips: u32)
+    -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    if sun {
+        r.views[0].settings.hardware_ray_tracing = true
+        r.views[0].settings.ray_traced_shadows = true
+        let light = sgl.r3d.DirectionalLight.default()
+        light.shadow = .Some(sgl.r3d.DirectionalShadow {distance:16.0,cascades:1})
+        light.angular_diameter = 0.0
+        r.views[0].input.directional_lights[0] = .Some(light)
+        let _ = wall(mut scene, diffuse([1.0;3]))?
+    } else {
+        ray_trace_mirror(mut r,hardware)
+        let _ = wall(mut scene, mirror())?
+    }
+    r.views[0].input.camera_cut = true
+    r.views[0].input.visibility_mask = 2
+    let panel = diffuse([6.0;3])
+    panel.visibility_group = 2
+    panel.unlit = true
+    panel.double_sided = true
+    // Baseline hardware queries route masked triangles to the portable BVH.
+    if !sun && (!hardware || sgl.gpu.Driver.limit(r.gpu.device,23) != 0) { panel.alpha = .Mask {cutoff:0.5} }
+    let mat = material(mut scene, panel)?
+    // Bake the sloped control directly into an ordinary mesh. Its strip
+    // topology must match for bit-exact comparisons of interpolated HDR.
+    let (control,_,_) = wedge(mut scene,mat,strips,true)?
+    r.draw(mut scene)?
+    let reference = r.raw.clone()
+    let upper = if sun { 36u64 } else { 48u64 }
+    let lower = 127-upper
+    let high = r.mean(64,upper)
+    let low = r.mean(64,lower)
+    // Compare the displaced and baked surfaces in the same coordinate
+    // frame. A changed origin can round the interpolated radiance by one
+    // half-float step even when both surfaces have identical positions.
+    scene.move_origin([32.0,16.0,-8.0])?
+    r.views[0].input.camera = camera(math.Vec3.new(-32.0,-16.0,8.0)).camera
+    r.draw(mut scene)?
+    if !within("rebased upper edge",r.mean(64,upper),high-0.02,high+0.02) ||
+        !within("rebased lower edge",r.mean(64,lower),low-0.02,low+0.02) { return false }
+    let rebased = r.raw.clone()
+    scene.set_render_origin([0.0;3])?
+    r.views[0].input.camera = camera().camera
+    scene.remove_instance(control)?
+    let (id,rest,raised) = wedge(mut scene,mat,strips)?
+    r.draw(mut scene)?
+    // At the reflector's virtual image distance 10 m, these rays cross
+    // y=+/-2.4 m. Parallel shadow rays hit y=+/-1.7 m at the wall.
+    let sign = if sun { -1.0f32 } else { 1.0f32 }
+    if !within("newly covered",sign*(high-r.mean(64,upper)),0.75,6.1) ||
+        !within("vacated edge",sign*(r.mean(64,lower)-low),0.75,6.1) { return false }
+    let original = r.raw.clone()
+    scene.set_instance_ray_positions(id,.Some(raised.view_of()))?
+    r.draw(mut scene,.Cancel)?
+    r.draw(mut scene)?
+    if !ray_trace_mode(scene,hardware,2) || !same_rays(r,reference,"retry displaced") { return false }
+    scene.set_instance_ray_positions(id,.Some(rest.view_of()))?
+    r.supersede(mut scene)?
+    scene.set_instance_ray_positions(id,.Some(raised.view_of()))?
+    r.draw(mut scene)?
+    if !same_rays(r,reference,"superseded surface") { return false }
+    scene.move_origin([32.0,16.0,-8.0])?
+    r.views[0].input.camera = camera(math.Vec3.new(-32.0,-16.0,8.0)).camera
+    r.views[0].input.visibility_mask = 0
+    r.draw(mut scene)?
+    if !within("excluded wedge",r.mean(64,upper),low-0.02,low+0.02) ||
+        scene.ray_displacement(id)? != .Inactive { return false }
+    r.views[0].input.visibility_mask = 2
+    r.draw(mut scene)?
+    if !same_rays(r,rebased,"reactivate after rebase") { return false }
+    scene.set_instance_ray_positions(id,.None)?
+    scene.set_render_origin([0.0;3])?
+    r.views[0].input.camera = camera().camera
+    r.draw(mut scene)?
+    if !same_rays(r,original,"restore rest") { return false }
+
+    // The material must lift the same geometry using all three sources
+    // (clock, material parameter and the per-instance slope).
+    ray_shift(mut scene,mat,4.5,0.0,5.0)?
+    scene.set_instance_shader_data(id,[0.125,0.0,0.0,0.0])?
+    scene.use_material_ray_displacement(id)?
+    for t in [0.0f64,1.0,0.0] {
+        r.views[0].input.elapsed_seconds = t
+        if t == 1.0 { r.draw(mut scene,.Cancel)? }
+        r.draw(mut scene)?
+        if !ray_trace_mode(scene,hardware,2) { return false }
+        if t == 1.0 {
+            if !same_rays(r,reference,"animated wedge") { return false }
+        } else if !same_rays(r,original,"animated return") { return false }
+    }
+    true
+}
+
+fn rays_mirror(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    wedge_run(mut r,mut scene,false,false,128)?
+}
+
+fn rays_hardware_mirror(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    wedge_run(mut r,mut scene,true,false,128)?
+}
+
+fn rays_sun(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    wedge_run(mut r,mut scene,true,true,8)?
+}
+
+// Local XY becomes a horizontal mirror at y=-1. Its negative X scale
+// reverses winding and the different Y and Z scales expose space mixups.
+priv fn grazing_rays(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_trace_mirror(mut r,hardware)
+    let light = material(mut scene,emitter([6.0;3]))?
+    let target = quad(mut scene,light,math.Vec3.new(0.0,1.0,-12.0),math.Vec3.X.scale(6.0),math.Vec3.Y)?
+    let hidden = sgl.r3d.InstanceState.new(scene.instance(target)?.model)
+    hidden.visible = false
+    scene.set_instance(target,hidden)?
+    let surface = mirror()
+    surface.double_sided = true
+    let mat = material(mut scene,surface)?
+    let center = math.Vec3.Y.scale(16.0)
+    let u = math.Vec3.X.scale(8.0)
+    let v = math.Vec3.Y.scale(16.0)
+    let id = quad(mut scene,mat,center,u,v)?
+    let model = scene.instance(id)?.model
+    let state = sgl.r3d.InstanceState.new(model)
+    state.pose = math.Mat4.from_cols(math.Vec4.new(-2.0,0.0,0.0,0.0),math.Vec4.new(0.0,0.0,-0.5,0.0),
+        math.Vec4.new(0.0,1.5,0.0,0.0),math.Vec4.new(0.0,-1.0,0.0,1.0))
+    scene.set_instance(id,state)?
+    r.draw(mut scene)?
+    let reference = r.raw.clone()
+    // At row 76 the reflected ray reaches z=-12 at y=12*12.5/64-2.
+    if !within("grazing reflection",r.pixel(64,76),0.5,6.1) { return false }
+    scene.set_model(model,ray_mesh(quad_mesh(mat,center.add(math.Vec3.Z.scale(0.25)),u,v))?)?
+    ray_shift(mut scene,mat,0.0,-0.25,0.25)?
+    scene.set_instance_ray_positions(id,.Some([[-8.0,0.0,0.0],[8.0,0.0,0.0],[8.0,32.0,0.0],[-8.0,32.0,0.0]]))?
+    r.draw(mut scene)?
+    if !ray_trace_mode(scene,hardware,2) || !same_rays(r,reference,"grazing displaced receiver") { return false }
+    // The raster position stays fixed. The outgoing ray can now cross
+    // the other triangle 0.375 m above the raster mirror.
+    scene.set_instance_ray_positions(id,.None)?
+    r.draw(mut scene)?
+    let loss = 0.0f32
+    for y in 75..83 {
+        for x in 34..94 {
+            let lit = sgl.r3d.f16_to_f32(std.bytes.load_u16_le(reference,y*r.pitch+x*8))
+            let rest = r.pixel(x,y)
+            if !rest.is_finite() { return false }
+            loss = std.num.max(loss,lit-rest)
+        }
+    }
+    within("grazing obstruction by the other triangle",loss,0.5,6.1)
+}
+
+fn rays_grazing(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    grazing_rays(mut r,mut scene,false)?
+}
+
+fn rays_hardware_grazing(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    grazing_rays(mut r,mut scene,true)?
+}
+
+// The primary view cannot see group 2 and has no ray consumers. Move the
+// tracing view from beyond its range back to the origin after editing the
+// hidden geometry. Removing that view drops the last visible user.
+fn rays_secondary(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,mirror())?
+    let panel = emitter([6.0;3])
+    panel.visibility_group = 2
+    panel.double_sided = true
+    let mat = material(mut scene,panel)?
+    let (id,rest,raised) = wedge(mut scene,mat,8)?
+    scene.set_instance_ray_positions(id,.Some(rest.view_of()))?
+    r.draw(mut scene,.Warmup)?
+    if scene.ray_displacement(id)? != .Inactive { return false }
+    if !tracing_view(mut r,mut scene,id,raised)? { return false }
+    r.draw(mut scene,.Warmup)?
+    scene.ray_displacement(id)? == .Inactive
+}
+
+priv fn tracing_view(mut r: Rig, mut scene: sgl.r3d.Scene, id: sgl.r3d.InstanceId, raised: [[f32;3]]) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let second = r.add_view(camera(),defaults())?
+    defer r.drop_view(second)
+    r.views[1].settings.screen_space_reflections = .Full
+    r.views[1].settings.world_space_reflections = .All
+    r.views[1].input = camera(math.Vec3.Z.scale(-2000.0))
+    r.views[1].input.visibility_mask = 2
+    let extra = [CapturePlane {sample:.Composite,view_index:1}]
+    r.draw_many(mut scene,.Warmup,mut extra)?
+    if !within("distant view",color_pixel(extra[0].raw,extra[0].format,extra[0].pitch,64,48,0),0.0,0.01) { return false }
+    scene.set_instance_ray_positions(id,.Some(raised))?
+    r.views[1].input = camera()
+    r.views[1].input.visibility_mask = 2
+    r.views[1].input.camera_cut = true
+    r.draw_many(mut scene,.Composite,mut extra)?
+    let p = extra[0]
+    if scene.ray_displacement(id)? != .Active || !within("non-tracing view",r.mean(64,48),0.0,0.01) ||
+        !within("reactivated view",color_pixel(p.raw,p.format,p.pitch,64,48,0),5.0,6.1) ||
+        !within("stale position",color_pixel(p.raw,p.format,p.pitch,64,79,0),0.0,0.01) { return false }
+    true
+}
+
+// A visible blend keeps screen tracing and hence finite ray reach. The
+// pane sits to the right of the measured rays. Scale the moved panel by
+// its virtual distance ratio to preserve the same projected coverage.
+fn rays_blended_reach(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    ray_trace_mirror(mut r,true)
+    let _ = wall(mut scene,mirror())?
+    let panel = emitter([6.0;3])
+    panel.double_sided = true
+    let mat = material(mut scene,panel)?
+    let (id,_,raised) = wedge(mut scene,mat,8)?
+    scene.set_instance_ray_positions(id,.Some(raised.view_of()))?
+    let glass = mirror()
+    glass.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+    glass.base[3] = 0.5
+    let pane = material(mut scene,glass)?
+    let cover = quad(mut scene,pane,math.Vec3.new(1.0,0.0,-2.0),math.Vec3.X.scale(0.5),math.Vec3.Y)?
+    r.draw(mut scene)?
+    if !within("near reflection with pane",r.mean(64,48),5.0,6.1) { return false }
+    let distant = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+    distant.pose = math.Mat4.from_scale_rotation_translation(math.Vec3.new(201.0,201.0,1.0),
+        math.Quat.IDENTITY,math.Vec3.Z.scale(2000.0))
+    scene.set_instance(id,distant)?
+    r.draw(mut scene)?
+    if !within("distant reflection with pane",r.mean(64,48),0.0,0.01) { return false }
+    let hidden = sgl.r3d.InstanceState.new(scene.instance(cover)?.model)
+    hidden.visible = false
+    scene.set_instance(cover,hidden)?
+    r.draw(mut scene)?
+    ray_trace_mode(scene,true,2) && within("distant direct reflection",r.mean(64,48),5.0,6.1)
+}
+
+// The wall at -4 is a metre from the lamp. Only the private ray positions
+// enter the light path, so a raster shadow map cannot block the centre.
+fn rays_local_shadow(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.hardware_ray_tracing = true
+    r.views[0].settings.ray_traced_shadows = true
+    r.views[0].input.camera_cut = true
+    let _ = wall(mut scene,diffuse())?
+    let shield = diffuse([0.0;3])
+    shield.double_sided = true
+    let mat = material(mut scene,shield)?
+    let mesh = quad_mesh(mat,math.Vec3.new(7.0,0.0,-3.25),math.Vec3.X.scale(2.0),math.Vec3.Y.scale(4.0))
+    let model = scene.add_model(ray_mesh(move mesh)?)?
+    let item = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    let points = [[-2.0f32,-4.0,-3.25],[2.0,-4.0,-3.25],[2.0,4.0,-3.25],[-2.0,4.0,-3.25]]
+    r.draw(mut scene)?
+    if !within("no shadow light",r.mean(64,64),0.0,0.001) { return false }
+    let light = sgl.r3d.Light.default()
+    light.position = math.Vec3.Z.scale(-3.0)
+    light.casts_shadow = true
+    light.range = 0.5
+    light.shape = .Point {radius:0.0}
+    let id = scene.add_light(light)?
+    r.draw(mut scene)?
+    if !within("wall beyond lamp range",r.mean(64,64),0.0,0.001) { return false }
+    light.range = 2.0
+    scene.set_light(id,light)?
+    r.draw(mut scene)?
+    let lit = r.mean(64,64)
+    if !within("lamp reaches wall",lit,0.1,1.0) { return false }
+    scene.set_instance_ray_positions(item,.Some(points))?
+    r.draw(mut scene)?
+    if !ray_trace_mode(scene,true,2) || !within("wall behind displaced blocker",r.mean(64,64),0.0,0.01) { return false }
+    r.views[0].settings.ray_traced_shadows = false
+    r.draw(mut scene)?
+    if !within("wall lit at rest positions",r.mean(64,64),0.98*lit,1.02*lit) { return false }
+    r.views[0].settings.ray_traced_shadows = true
+    // Two ray-only screens at x=+/-2.125 m are wholly outside
+    // attenuation. At the wall centre the visible part of a 4 m disc
+    // is its middle strip, about 64% by area. A 1 m disc is fully lit.
+    // Use both sides to retain large occluded arcs after denoising.
+    let other = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    for (object,x) in [(item,-2.125f32),(other,2.125)] {
+        scene.set_instance_ray_positions(object,.Some([[x,-5.0,-8.0],[x,-5.0,2.0],[x,5.0,2.0],[x,5.0,-8.0]]))?
+    }
+    for shape in [sgl.r3d.LightShape.Point {radius:1.0},
+        .Spot {direction:math.Vec3.NEG_Z,inner_angle:0.25,outer_angle:0.5,radius:1.0}] {
+        light.shape = shape
+        scene.set_light(id,light)?
+        r.views[0].input.shadow_softness = 1.0
+        r.draw(mut scene)?
+        let hard = r.mean(64,64,0,5)
+        r.views[0].input.shadow_softness = 4.0
+        r.draw(mut scene,.Warmup)?
+        r.views[0].input.camera_cut = false
+        for _ in 0..5 { r.draw(mut scene,.Warmup)? }
+        r.draw(mut scene)?
+        r.views[0].input.camera_cut = true
+        if !within("lit under unit disc",hard,0.1,1.0) ||
+            !within("soft shadow outside attenuation",r.mean(64,64,0,5)/hard,0.4,0.9) { return false }
+    }
+    true
+}

@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn water_pulse(x: f32, z: f32, height: f32 = 0.25) -> sgl.r3d.WaterImpulse {
+    sgl.r3d.WaterImpulse {center:[x,z],radius:0.5,height}
+}
+
+fn water_spread(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // The public probes must advance even when no surface draws. Compare
+    // fronts at depths 1 and 4 with the physical speed sqrt(g * depth).
+    let z = 8.0625f32
+    let shallow = scene.add_water_field(sgl.r3d.WaterBasin {extent:16.0,depth:1.0},[])?
+    let deep = scene.add_water_field(sgl.r3d.WaterBasin {extent:16.0,depth:4.0},[])?
+    for id in [shallow,deep] {
+        let _ = scene.advance_water(id,0.009,[water_pulse(z,z)])?
+        for _ in 0..60 { let _ = scene.advance_water(id,0.009,[])? }
+    }
+    // The rigid wall at x=8 should reproduce an image source 0.9375 m
+    // beyond it. A third field proves that the wave has reached the wall.
+    let mask = Vec.filled(128*128,false)
+    for i in 0..128 { mask[i*128+64] = true }
+    let desc = sgl.r3d.WaterBasin {extent:16.0}
+    let closed = scene.add_water_field(desc,mask)?
+    let reflected = scene.add_water_field(desc,[])?
+    let open = scene.add_water_field(desc,[])?
+    let a = water_pulse(7.0625,z)
+    let b = water_pulse(8.9375,z)
+    for field in [closed,reflected,open] {
+        if field == reflected { let _ = scene.advance_water(field,0.01,[a,b])? }
+        else { let _ = scene.advance_water(field,0.01,[a])? }
+        for _ in 0..42 { let _ = scene.advance_water(field,0.01,[])? }
+    }
+    r.draw(mut scene,.Warmup)?
+    for (id,depth) in [(shallow,1.0f32),(deep,4.0)] {
+        let distance = 0.0f32
+        let peak = 0.0f32
+        for i in 0..60 {
+            let d = i.to_f32()/8.0
+            let h = scene.sample_water(id,[z+d,z])?.height
+            for point in [[z-d,z],[z,z-d],[z,z+d]] {
+                let other = scene.sample_water(id,point)?.height
+                if !(std.f32.abs(other-h) < 0.00001) {
+                    std.sys.Stdio.eprintln("asymmetric wave at distance ${d}")
+                    return false
+                }
+            }
+            if h > peak { peak = h; distance = d }
+        }
+        // 0.549 s queued, 54 ticks including the initial pulse. Resolve
+        // the maximum to half a pulse radius plus one 0.125 m cell.
+        let predicted = 0.53*std.f32.sqrt(9.81*depth)
+        if peak < 0.005 || !within("crest distance",distance,predicted-0.375,predicted+0.375) { return false }
+    }
+    let transmitted = false
+    let bounced = false
+    for i in 0..128 {
+        let p = [(i.to_f32()+0.5)/8.0,z]
+        let h = scene.sample_water(closed,p)?.height
+        let free = scene.sample_water(open,p)?.height
+        if i >= 64 {
+            if h != 0.0 { std.sys.Stdio.eprintln("wave leaked through wall at cell ${i}"); return false }
+            if i > 64 && free > 0.01 { transmitted = true }
+        } else {
+            if h-free > 0.01 { bounced = true }
+            let image = scene.sample_water(reflected,p)?.height
+            if !within("mirror-source error",h-image,-0.00001,0.00001) { return false }
+        }
+    }
+    if !transmitted || !bounced { std.sys.Stdio.eprintln("missing incident or reflected wave") }
+    transmitted && bounced
+}
+
+fn water_rest(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,emitter([1.0,0.5,0.25]))?
+    r.draw(mut scene,.Display)?
+    let ordinary = r.raw.clone()
+    let mask = [true;64]
+    mask[18] = false
+    let basin = sgl.r3d.WaterBasin {resolution:8,extent:8.0}
+    let id = scene.add_water_field(basin,mask)?
+    let p = water_pulse(2.5,2.5)
+    let step = scene.advance_water(id,30.0,[p,water_pulse(2.5,2.5,-0.25)])?
+    r.draw(mut scene,.Warmup)?
+    if !within("bounded long step",step,0.07999,0.08001) ||
+        !within("opposing pulses",scene.sample_water(id,p.center)?.height,0.0,0.0) { return false }
+    let _ = scene.advance_water(id,0.01,[p])?
+    r.draw(mut scene,.Warmup)?
+    let first = scene.sample_water(id,p.center)?.height
+    let accepted = scene.advance_water(id,1.0,[])?
+    r.draw(mut scene,.Display)?
+    // No flux through any of the four faces. Time damping is the only loss.
+    let h = scene.sample_water(id,p.center)?.height
+    if ordinary != r.raw { std.sys.Stdio.eprintln("unbound field changed the ordinary wall"); return false }
+    if !within("isolated pulse",first,0.24999,0.25001) ||
+        !within("damping error",h-first*std.f32.exp(-accepted),-0.00001,0.00001) { return false }
+    scene.remove_water_body(id)?
+    let fresh = scene.add_water_field(basin,[])?
+    if !((try scene.advance_water(id,0.01,[p])) is .Err(.UnknownWaterBody)) {
+        std.sys.Stdio.eprintln("retired water handle could disturb a new basin")
+        return false
+    }
+    r.draw(mut scene,.Warmup)?
+    within("replacement basin",scene.sample_water(fresh,p.center)?.height,0.0,0.0)
+}
+
+fn water_damping(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {resolution:8,extent:2.0,depth:2.0},[])?
+    let shader = scene.add_shader(water_mode(),[scene.water_surface_input(field)?])?
+    let m = emitter([0.0;3])
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:0.0})
+    let _ = wall(mut scene,m)?
+    let _ = scene.advance_water(field,0.01,[sgl.r3d.WaterImpulse {center:[0.875;2],height:0.001,radius:0.125}])?
+    // Project onto the closed basin's (7,7) cosine mode. Its 6-tick phase
+    // follows sin(theta/2) = sqrt(2) * Courant * sin(7 pi/16).
+    let phase = 12.0*std.f64.asin(std.f64.sqrt(2.0*9.81*2.0)*0.04*std.f64.sin(7.0*std.f64.PI/16.0))
+    let weights = [0.0f64;8]
+    for i in 0..8 { weights[i] = std.f64.cos((i.to_f64()+0.5)*7.0*std.f64.PI/8.0) }
+    let previous = 0.0f64
+    let amplitude = 0.0f64
+    for cycle in 0..5 {
+        if cycle > 0 {
+            for dt in [0.028f32,0.016] { let _ = scene.advance_water(field,dt,[])?; r.draw(mut scene,.Warmup)? }
+            let _ = scene.advance_water(field,0.016,[])?
+        }
+        r.draw(mut scene)?
+        let h = 0.0f64
+        for z in 0..8 {
+            for x in 0..8 {
+                let value = (r.pixel(x,z,0)-r.pixel(x,z,1))/1024.0
+                let point = [(x.to_f32()+0.5)*0.25,(z.to_f32()+0.5)*0.25]
+                let published = scene.sample_water(field,point)?.height
+                if !within("GPU and submitted probe",value-published,-0.000001,0.000001) { return false }
+                h += value.to_f64()*weights[x]*weights[z]
+            }
+        }
+        if cycle == 0 {
+            amplitude = std.f64.abs(h)
+            if !(amplitude > 0.0009) { std.sys.Stdio.eprintln("missing short wave, amplitude ${amplitude}"); return false }
+        }
+        else {
+            let quadrature = (previous*std.f64.exp(-0.06)-h*std.f64.cos(phase))/std.f64.sin(phase)
+            let next = std.f64.sqrt(h*h+quadrature*quadrature)
+            if !(next > 0.0 && next < amplitude) {
+                std.sys.Stdio.eprintln("wave amplitude cycle ${cycle}, ${amplitude} to ${next}")
+                return false
+            }
+            amplitude = next
+        }
+        previous = h
+    }
+    true
+}
+
+fn water_distance(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {resolution:23,extent:11.5},[])?
+    if scene.water_shore_input(field)?.is_some() { fail .InvalidFrame }
+    let mask = Vec.filled(23*23,false)
+    scene.set_water_obstacles(field,mask)?
+    let .Some(shore) = scene.water_shore_input(field)? else { fail .InvalidFrame }
+    let shader = scene.add_shader(water_shore(),[shore])?
+    let m = emitter([0.0;3])
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:0.0})
+    let mat = wall(mut scene,m)?
+    // Brute force all solid sites including a run on the same column.
+    // With no obstacles the API returns the 11.5 m square's diagonal.
+    let sites = Vec.new<[u64;2]>()
+    for step in 0..3 {
+        if step == 1 { sites = [[0,22],[1,1],[16,4],[9,12],[17,17],[22,0]] }
+        if step == 2 { sites = [[5,0],[5,18],[5,16],[5,3],[22,22]] }
+        for v in mut mask { v = false }
+        for p in sites { mask[p[1]*23+p[0]] = true }
+        scene.set_water_obstacles(field,mask)?
+        r.draw(mut scene)?
+        for y in 0..23 {
+            for x in 0..23 {
+                let closest = 2.0f32*23.0*23.0
+                for p in sites {
+                    let dx = x.to_f32()-p[0].to_f32()
+                    let dy = y.to_f32()-p[1].to_f32()
+                    closest = std.num.min(closest,dx*dx+dy*dy)
+                }
+                let metres = 0.5*std.f32.sqrt(closest)
+                let actual = r.pixel(x,y,0)
+                // One half step at 16 metres.
+                if !(std.f32.abs(metres-actual) < 0.016) {
+                    std.sys.Stdio.eprintln("shore ${step} at ${x},${y}, ${actual} vs ${metres} m")
+                    return false
+                }
+            }
+        }
+    }
+    if !((try scene.set_water_obstacles(field,[])) is .Err(.ShaderResourceInUse)) ||
+        !((try scene.remove_shader_resource(shore)) is .Err(.ShaderResourceInUse)) { fail .InvalidFrame }
+    scene.set_material(mat,sgl.r3d.AssetMaterial.default(),diffuse(),[])?
+    r.draw(mut scene,.Warmup)?
+    scene.remove_shader(shader)?
+    scene.set_water_obstacles(field,[])?
+    if scene.water_shore_input(field)?.is_some() { fail .InvalidFrame }
+    scene.remove_water_body(field)?
+    true
+}

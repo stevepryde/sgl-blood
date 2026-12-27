@@ -130,6 +130,8 @@ def build(pack):
     styles = {"velox_default": SOURCE / "style.slang"}
     if pack.examples:
         styles["velox_thalassa"] = ROOT / "examples/velox/thalassa.slang"
+        if pack.target != "web":
+            styles["scenario_velox_displace"] = ROOT / "examples/gpu_scenarios/velox/velox_displace.slang"
     scratch = ROOT / "out/velox-slang"
     scratch.mkdir(parents=True, exist_ok=True)
     for key, path in styles.items():

@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn reflection_pose(mut r: Rig, eye: math.Vec3, down: f32, aspect: f32) {
+    r.views[0].input.camera.eye = eye
+    r.views[0].input.camera.view = math.Mat4.look_to_rh(eye,math.Vec3.new(0.0,-down,-1.0).normalize_or_zero(),math.Vec3.Y)
+    r.views[0].input.camera.projection = sgl.r3d.perspective(1.0,aspect,NEAR)
+}
+
+fn reflection_contact(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let floor = material(mut scene,mirror())?
+    let light = material(mut scene,emitter([2.0;3]))?
+    let u = math.Vec3.X.scale(6.0)
+    let _ = quad(mut scene,floor,math.Vec3.ZERO,u,math.Vec3.NEG_Z.scale(4.0))?
+    let _ = quad(mut scene,light,math.Vec3.new(0.0,0.075,-4.0),u,math.Vec3.Y.scale(0.075))?
+    let _ = quad(mut scene,light,math.Vec3.new(0.0,0.15,-4.5),u,math.Vec3.NEG_Z.scale(0.5))?
+    let _ = quad(mut scene,light,math.Vec3.new(0.0,1.075,-5.0),u,math.Vec3.Y.scale(0.925))?
+    reflection_pose(mut r,math.Vec3.new(0.0,1.2,2.5),1.1/7.0,1.6)
+    r.views[0].settings.screen_space_reflections = .Full
+    r.resize([256,160])?
+    reflection_settle(mut r,mut scene,7)?
+    // tan(atan(1.2/6.5)-atan(1.1/7)) gives the seam at row 83.9.
+    // No self-hit gap there and no black gap where rays cross the ledge.
+    for y in 84..104 {
+        if !within("step reflection row ${y}",r.pixel(128,y),0.5,2.01) { return false }
+    }
+    true
+}
+
+priv fn reflection_pillars(mut r: Rig, mut scene: sgl.r3d.Scene, roughness: f32) -> sgl.r3d.InstanceId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let m = mirror()
+    m.base = [0.9,0.9,0.9,1.0]
+    m.roughness = roughness
+    let floor = material(mut scene,m)?
+    let _ = quad(mut scene,floor,math.Vec3.Z.scale(-14.0),math.Vec3.X.scale(12.0),math.Vec3.NEG_Z.scale(16.0))?
+    let card = material(mut scene,emitter([4.0,3.0,2.0]))?
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    for x in [-1.8f32,0.0,1.8] {
+        meshes.push(quad_mesh(card,math.Vec3.new(x,1.5,-6.0),math.Vec3.X.scale(0.35),math.Vec3.Y.scale(1.5)))
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    reflection_pose(mut r,math.Vec3.new(0.0,0.65,2.0),0.025,1.5)
+    scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+}
+
+priv fn reflection_luma(r: Rig, x: u64, y: u64) -> f32 {
+    0.2126*r.pixel(x,y)+0.7152*r.pixel(x,y,1)+0.0722*r.pixel(x,y,2)
+}
+
+priv fn reflection_crystal_cycle(mut r: Rig, mut scene: sgl.r3d.Scene, roughness: f32) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pillars = reflection_pillars(mut r,mut scene,roughness)?
+    r.views[0].input.environment = reflection_sky(mut scene,[0x3000,0x3000,0x3000,0x3c00])?
+    r.views[0].settings.screen_space_reflections = .Full
+    r.resize([192,128])?
+    let samples = Vec.filled(184*50,[0.0f32;16])
+    for jitter in [false,true] {
+        if !jitter && roughness == 0.0 { continue }
+        r.views[0].settings.antialiasing = if jitter { .Taa } else { .Off }
+        r.views[0].view.reset_history()
+        for _ in 0..32 { r.draw(mut scene,.Warmup)? }
+        // Read pre-TAA luminance below the projected base of the cards.
+        // A full cycle of jitter catches persistent motion at warm edges.
+        for phase in 0..16 {
+            r.draw(mut scene)?
+            if r.views[0].view.stats().antialiasing != r.views[0].settings.antialiasing {
+                std.sys.Stdio.eprintln("Unexpected AA mode during Crystal cycle, TAA requested ${jitter}")
+                return false
+            }
+            for y in 74..124 {
+                for x in 4..188 {
+                    let value = reflection_luma(r,x,y)
+                    if !value.is_finite() { std.sys.Stdio.eprintln("Nonfinite reflection at ${x},${y}"); return false }
+                    samples[(y-74)*184+x-4][phase] = value
+                }
+            }
+        }
+        let active = 0u64
+        let worst = 0.0f32
+        let variance = 0.0f64
+        let residual = 0.0f32
+        if jitter {
+            scene.remove_instance(pillars)?
+            r.draw(mut scene,.Warmup)?
+            r.draw(mut scene)?
+        }
+        for i in 0..samples.len() {
+            let s = samples[i]
+            let mean = 0.0f32
+            for v in s { mean += v/16.0 }
+            if jitter && mean <= 0.35 { continue }
+            active += 1
+            for phase in 0..16 {
+                let d = (s[phase]-mean).to_f64()
+                variance += d*d/16.0
+                let last = if jitter && phase > 0 {s[phase-1]} else {s[0]}
+                worst = std.f32.max(worst,std.f32.abs(s[phase]-last))
+            }
+            if jitter { residual += reflection_luma(r,4+i%184,74+i/184) }
+        }
+        if jitter {
+            if !within("lit reflection footprint",active.to_f32(),1000.0,9200.0) ||
+                !within("Crystal temporal RMS",std.f64.sqrt(variance/active.to_f64()).to_f32(),0.0,0.03) ||
+                !within("Crystal peak step",worst,0.0,0.30) ||
+                !within("two-frame residual",residual/active.to_f32(),0.0,0.25) { return false }
+        } else if !within("stationary Crystal variation",worst,0.0,0.0001) { return false }
+    }
+    true
+}
+
+fn reflection_glossy_cycle(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    reflection_crystal_cycle(mut r,mut scene,0.12)?
+}
+
+fn reflection_mirror_cycle(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    reflection_crystal_cycle(mut r,mut scene,0.0)?
+}
+
+fn reflection_warm_edges(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pillars = reflection_pillars(mut r,mut scene,0.12)?
+    r.views[0].input.environment = reflection_sky(mut scene,[0x1c00,0x1c00,0x1c00,0x3c00])?
+    r.views[0].settings.antialiasing = .Fsr3
+    r.views[0].settings.fsr_quality = .Quality
+    r.views[0].settings.screen_space_reflections = .Half
+    r.views[0].settings.reflection_method = .Velvet
+    r.views[0].settings.sharpening = .On
+    r.views[0].settings.sharpness = 0.8
+    r.resize([288,192])?
+    let a = CaptureSet.new([.Display,.Antialiased])
+    for _ in 0..72 { r.draw(mut scene,.Warmup)? }
+    let last = Vec.filled(288*192,0.0f32)
+    let peak = [0u8;2]
+    let energy = [0u64;2]
+    let worst = 0.0f32
+    // Quality samples each output pixel eight times on average over
+    // 18 phases. A single settled step cannot exceed one sample's share.
+    for phase in 0..20 {
+        if phase == 19 {
+            scene.remove_instance(pillars)?
+            for _ in 0..5 { r.draw(mut scene,.Warmup)? }
+        }
+        a.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != .Fsr3 { std.sys.Stdio.eprintln("FSR3 fell back"); return false }
+        for (j,first,end) in [(0u64,34u64,86u64),(1,112,180)] {
+            let sum = 0u64
+            for y in first..end {
+                for x in 0..288 {
+                    let raw = a.planes[1].pixel(x,y)
+                    let bounded = raw/(1.0+raw)
+                    if !bounded.is_finite() { std.sys.Stdio.eprintln("Nonfinite warm edge at ${x},${y}"); return false }
+                    if phase > 0 && phase < 19 {
+                        worst = std.f32.max(worst,std.f32.abs(last[y*288+x]-bounded))
+                    }
+                    last[y*288+x] = bounded
+                    let code = a.planes[0].code(x,y)
+                    if phase < 19 { peak[j] = std.num.max(peak[j],code) }
+                    sum += code.to_u64()
+                }
+            }
+            if phase == 18 { energy[j] = sum }
+            if phase == 19 && (!within("warm band ${j}",peak[j].to_f32(),128.0,255.0) ||
+                !within("warm band ${j} residual",sum.to_f32()/energy[j].to_f32(),0.0,0.25)) { return false }
+        }
+    }
+    within("FSR Quality warm-edge step",worst,0.0,0.125)
+}
+
+fn reflection_blended_cycle(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let bed = material(mut scene,emitter([0.08,0.14,0.16]))?
+    let water = mirror()
+    water.base = [0.06,0.18,0.24,0.6]
+    water.metallic = 0.0
+    water.transmission = 0.75
+    water.thickness = 1.0
+    water.ior = 1.333
+    water.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+    let surface = material(mut scene,water)?
+    let light = material(mut scene,emitter([1.6,1.4,1.0]))?
+    let _ = quad(mut scene,bed,math.Vec3.new(0.0,-1.5,-6.0),math.Vec3.X.scale(8.0),math.Vec3.NEG_Z.scale(10.0))?
+    let _ = quad(mut scene,surface,math.Vec3.Z.scale(-2.0),math.Vec3.X.scale(8.0),math.Vec3.NEG_Z.scale(6.0))?
+    let wall_id = quad(mut scene,light,math.Vec3.new(0.0,1.5,-8.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(1.5))?
+    reflection_pose(mut r,math.Vec3.new(0.0,1.1,2.0),0.1,1.6)
+    r.views[0].input.environment = reflection_sky(mut scene,[0x3400,0x3400,0x3400,0x3c00])?
+    r.views[0].settings.antialiasing = .Fsr3
+    r.views[0].settings.fsr_quality = .NativeAa
+    r.views[0].settings.screen_space_reflections = .Full
+    r.resize([256,160])?
+    for _ in 0..24 { r.draw(mut scene,.Warmup)? }
+    // A permanently reactive receiver flashes around the shoreline.
+    // Check peak-to-peak through display encoding, then ensure that
+    // apparent stability did not come from frozen history.
+    let low = Vec.filled(256*160*4,255u8)
+    let high = Vec.filled(256*160*4,0u8)
+    for _ in 0..12 {
+        r.draw(mut scene,.Display)?
+        if r.views[0].view.stats().antialiasing != .Fsr3 { std.sys.Stdio.eprintln("FSR3 fell back"); return false }
+        for i in 84*1024..156*1024 {
+            low[i] = std.num.min(low[i],r.raw[i])
+            high[i] = std.num.max(high[i],r.raw[i])
+        }
+    }
+    let sum = 0.0f32
+    for y in 84..156 {
+        for x in 16..240 {
+            let d = 0u8
+            for c in 0..3 {
+                let i = y*1024+x*4+c
+                d = std.num.max(d,high[i]-low[i])
+            }
+            if d > 12 { std.sys.Stdio.eprintln("Blended receiver at ${x},${y} changed by ${d} codes"); return false }
+            sum += d.to_f32()*d.to_f32()
+        }
+    }
+    let before = r.raw[120*1024+128*4].to_f32()
+    scene.remove_instance(wall_id)?
+    for _ in 0..5 { r.draw(mut scene,.Warmup)? }
+    r.draw(mut scene,.Display)?
+    within("blended receiver RMS",std.f32.sqrt(sum/(72.0*224.0)),0.0,2.0) &&
+        within("departed wall contrast",before-r.raw[120*1024+128*4].to_f32(),15.0,255.0)
+}
+
+fn reflection_pan_wall(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Adjacent roughness values straddle Velvet's 0.4 cutoff and its
+    // old 0.7 boundary. An opening that leaves the screen should alter
+    // the glossy lower wall only, even with half-size representative changes.
+    let ns = Vec.new<u8>()
+    let mr = Vec.new<u8>()
+    for y in 0..64 {
+        for x in 0..64 {
+            let even = (x/8+y/8)%2 == 0
+            let tilt = if even {124u8} else {132u8}
+            let value = if y < 4 {if (x+y)%2 == 0 {101u8} else {103u8}} else if even {158u8} else {199u8}
+            for v in [tilt,128,255,255] { ns.push(v) }
+            for v in [255u8,value,255,255] { mr.push(v) }
+        }
+    }
+    let normal = scene.add_texture(.Rgba8(image.Image {w:64,h:64,pixels:move ns}))?
+    let rough = scene.add_texture(.Rgba8(image.Image {w:64,h:64,pixels:move mr}))?
+    let m = mirror()
+    m.roughness = 1.0
+    m.base = [0.8,0.8,0.8,1.0]
+    m.metallic = 0.55
+    let authored = sgl.r3d.AssetMaterial.default()
+    authored.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    authored.mr_texture = .Some(sgl.r3d.MaterialTexture.new(1))
+    let upper = scene.add_material(authored,m,[normal,rough])?
+    let lower = material(mut scene,mirror())?
+    let u = math.Vec3.Z.scale(1.4)
+    let v = math.Vec3.Y.scale(0.5)
+    let mesh = quad_mesh(upper,math.Vec3.new(0.4,0.5,-1.6),u,v)
+    for vertex in mut mesh.vertices { vertex.uv = [vertex.position[2],vertex.position[1]] }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(move mesh)
+    meshes.push(quad_mesh(lower,math.Vec3.new(0.4,-0.5,-1.6),u,v))
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    let opening = material(mut scene,emitter([10.0;3]))?
+    let _ = quad(mut scene,opening,math.Vec3.new(-0.63,0.0,-2.66),math.Vec3.X.scale(0.09),math.Vec3.Y.scale(0.8))?
+    r.views[0].input.environment = reflection_sky(mut scene,[0x3000,0x3000,0x3000,0x3c00])?
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.screen_space_reflections = .Half
+    r.views[0].input.camera.projection = sgl.r3d.perspective(1.0,1.5,NEAR)
+    r.resize([480,320])?
+    for method in [sgl.r3d.ReflectionMethod.Crystal,.Velvet] {
+        r.views[0].settings.reflection_method = method
+        r.views[0].view.reset_history()
+        let min = [std.f32.MAX;13]
+        let max = [0.0f32;13]
+        let start = 0.0f32
+        let end = 0.0f32
+        for tick in 0..48 {
+            let yaw = (23.0+5.0*std.f32.clamp((tick.to_f32()-16.0)/8.0,0.0,1.0))*std.f32.PI/180.0
+            let c = std.f32.cos(yaw)
+            let s = std.f32.sin(yaw)
+            r.views[0].input.camera.view = math.Mat4.look_to_rh(math.Vec3.ZERO,math.Vec3.new(s,0.0,-c),math.Vec3.Y)
+            if tick < 8 { r.draw(mut scene,.Warmup)?; continue }
+            r.draw(mut scene)?
+            if r.views[0].view.stats().antialiasing != .Taa { std.sys.Stdio.eprintln("TAA fell back"); return false }
+            // Reflect x=-0.63 about x=0.4. Project the resulting
+            // virtual point (1.43,y,-2.66) under the scripted yaw.
+            let scale = (160.0/std.f32.tan(0.5))/(2.66*c+1.43*s)
+            let x = (240.0+scale*(1.43*c-2.66*s)).to_u64()
+            for i in 0..13 {
+                let value = reflection_luma(r,x,(160.0-0.05*(i+1).to_f32()*scale).to_u64())
+                if !value.is_finite() { std.sys.Stdio.eprintln("Nonfinite rough patch ${i}"); return false }
+                min[i] = std.f32.min(min[i],value)
+                max[i] = std.f32.max(max[i],value)
+            }
+            end = reflection_luma(r,x,(160.0+0.4*scale).to_u64())
+            if !end.is_finite() { std.sys.Stdio.eprintln("Nonfinite glossy doorway"); return false }
+            if tick < 16 { start = std.f32.max(start,end) }
+        }
+        for i in 0..13 {
+            if !within("rough patch ${i} luminance ratio",min[i]/max[i],0.9,1.0) { return false }
+        }
+        if !within("glossy doorway",start,1.0,10.1) || !within("after pan",end,0.0,0.5*start) { return false }
+    }
+    true
+}

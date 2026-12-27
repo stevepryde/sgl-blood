@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A uniform field has no detail. Patry scales the field's stops from
+// middle grey by c. At +/-2 stops and c=1, 3/4 and 1/2 these are the
+// hand-calculated linear Khronos PBR Neutral results (0.04 offset above
+// the 0.08 toe). Keep the input fixed at middle grey. Applying the
+// contrast before the exposure would leave both sides unchanged.
+priv fn post_grey(mut r: Rig, mut scene: sgl.r3d.Scene, highlight: bool, contrast: f32, expected: f32) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].input.backdrop = .Color([0.18;3])
+    r.views[0].input.exposure.stops = if highlight {2.0} else {-2.0}
+    r.views[0].input.local_exposure = sgl.r3d.LocalExposure {
+        highlight_contrast:if highlight {contrast} else {1.0},
+        shadow_contrast:if highlight {1.0} else {contrast}
+    }
+    r.draw(mut scene,.ToneMapped)?
+    if !post_mode(r,r.views[0].settings.antialiasing) { return false }
+    // Allow four binary16 steps at the brightest grey for grid sums and colour stores.
+    for y in 0..r.target.size[1].to_u64() {
+        for x in 0..r.target.size[0].to_u64() {
+            for c in 0..3 {
+                let v = r.pixel(x,y,c)
+                if !((v-expected).abs() <= 0.002) {
+                    std.sys.Stdio.eprintln("${post_method(r.views[0].settings.antialiasing)} contrast ${contrast} at ${x},${y} channel ${c} gave ${v}, expected ${expected}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn post_local(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.tone_mapping = .KhronosPbrNeutral
+    r.views[0].settings.fsr_quality = .NativeAa
+    for aa in [sgl.r3d.Antialiasing.Off,.Smaa,.Taa,.Fsr3,.MetalFx] {
+        if !post_supported(r,aa) { continue }
+        r.views[0].settings.antialiasing = aa
+        if !post_grey(mut r,mut scene,true,1.0,0.68)? ||
+            !post_grey(mut r,mut scene,true,0.75,0.469117)? ||
+            !post_grey(mut r,mut scene,true,0.5,0.32)? ||
+            !post_grey(mut r,mut scene,false,0.5,0.05)? ||
+            !post_grey(mut r,mut scene,false,0.75,0.0253125)? ||
+            !post_grey(mut r,mut scene,false,1.0,0.01265625)? { return false }
+    }
+    true
+}
+
+priv fn post_supported(r: Rig, aa: sgl.r3d.Antialiasing) -> bool needs { sgl.gpu.Driver } {
+    if aa == .MetalFx { return sgl.gpu.Driver.limit(r.gpu.device,27) != 0 }
+    if aa == .Fsr3 { return sgl.r3d.GraphicsDevice.probe(r.gpu.device).fsr }
+    true
+}
+
+// A resize can leave stale cells even if a uniform field still looks
+// correct. Check the full moving boundary against a fresh second view
+// and require highlight compression and shadow lift on opposite sides.
+fn post_local_resize(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.tone_mapping = .KhronosPbrNeutral
+    if !post_grey(mut r,mut scene,true,0.5,0.32)? { return false }
+    r.resize([160,96])?
+    if !post_grey(mut r,mut scene,true,0.5,0.32)? { return false }
+    r.views[0].input.exposure.stops = 0.0
+    r.views[0].input.local_exposure.shadow_contrast = 0.5
+    r.views[0].input.backdrop = .Color([0.045;3])
+    let white = material(mut scene,emitter([0.72;3]))?
+    let _ = quad(mut scene,white,math.Vec3.new(-4.0,0.0,-4.0),math.Vec3.X.scale(4.5),math.Vec3.Y.scale(8.0))?
+    r.draw(mut scene,.ToneMapped)?
+    r.resize([96,144])?
+    let target = display_target(r.gpu.device,r.target.size)?
+    defer release_target(target)
+    let settings = r.views[0].settings
+    let second = sgl.r3d.View.new(r.renderer,r.gpu,target.format,target.size,1.0,settings)?
+    r.views.push(sgl.r3d.ViewFrame.new(move second,r.views[0].input.clone(),settings,.External(sgl.r3d.PostOutput.texture(target))))
+    defer {
+        if (try r.views.pop()) is .Ok(frame) { sgl.r3d.ViewFrame.release(move frame) }
+    }
+    let pair = CaptureSet.new([.ToneMapped,.ToneMapped])
+    pair.planes[1].view_index = 1
+    pair.draw(mut r,mut scene)?
+    for y in 0..144 {
+        for x in 0..96 {
+            for c in 0..3 {
+                let v = pair.planes[0].pixel(x,y,c)
+                let fresh = pair.planes[1].pixel(x,y,c)
+                if !((v-fresh).abs() <= 0.002) {
+                    std.sys.Stdio.eprintln("Resized exposure at ${x},${y} channel ${c} gave ${v}, fresh view ${fresh}")
+                    return false
+                }
+            }
+        }
+    }
+    within("left highlight",pair.planes[0].pixel(8,72),0.31,0.34) &&
+        within("right shadow",pair.planes[0].pixel(88,72),0.04,0.055)
+}
+
+// 0.125 -> 4 moves the metered average five stops. At two stops per
+// second a 250 ms step is half a stop, well outside the easing region.
+// A cancelled manual exposure must neither overwrite the correction
+// nor restart adaptation. A cancelled cut must still reset it on retry.
+fn post_adaptation(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let auto = sgl.r3d.AutoExposure.default()
+    auto.speed_brighten = 2.0
+    auto.speed_darken = 2.0
+    r.views[0].input.frame_time_ms = 250.0
+    r.views[0].input.exposure.automatic = .Some(auto.clone())
+    r.views[0].input.backdrop = .Color([0.125;3])
+    r.draw(mut scene,.Exposure)?
+    let start = std.f32.log2(r.pixel(0,0))
+    // Half one histogram bin is 8/62 stop.
+    if !within("initial metering, stops",start,2.87,3.13) { return false }
+    r.views[0].input.exposure = sgl.r3d.Exposure {stops:-6.0,automatic:.None}
+    r.draw(mut scene,.Cancel)?
+    r.views[0].input.exposure = sgl.r3d.Exposure {stops:0.0,automatic:.Some(move auto)}
+    r.views[0].input.backdrop = .Color([4.0;3])
+    for tick in 1..3 {
+        r.draw(mut scene,.Exposure)?
+        let delta = start-std.f32.log2(r.pixel(0,0))
+        if !within("adaptation after discard, stops",delta,0.5*tick.to_f32()-0.001,0.5*tick.to_f32()+0.001) { return false }
+    }
+    r.views[0].input.camera_cut = true
+    r.draw(mut scene,.Cancel)?
+    r.views[0].input.camera_cut = false
+    r.draw(mut scene,.Exposure)?
+    let cut = std.f32.log2(r.pixel(0,0))
+    if !within("metering after cut retry, stops",cut,-2.13,-1.87) { return false }
+    r.views[0].input.backdrop = .Color([0.125;3])
+    r.draw(mut scene,.Exposure)?
+    within("reverse adaptation, stops",std.f32.log2(r.pixel(0,0))-cut,0.499,0.501)
+}
+
+// At four metres one pixel spans 1/16 m. A slope of 1/20 changes
+// which samples hit the 1.5-pixel slats at every jitter phase.
+priv fn post_stripes(mut scene: sgl.r3d.Scene, width: f32, pitch: f32, skew: f32) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let m = diffuse([0.5;3])
+    m.unlit = true
+    let strip = material(mut scene,m)?
+    let _ = wall(mut scene,emitter([0.1;3]),-5.0)?
+    let count = std.f32.ceil((64.0+skew.abs()*64.0)/pitch).to_u64()
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    for i in 0..2*count+1 {
+        let x = (i.to_f32()-count.to_f32())*pitch/16.0
+        meshes.push(quad_mesh(strip,math.Vec3.new(x,0.0,-4.0),math.Vec3.X.scale(width/32.0),math.Vec3.new(skew*4.5,4.5,0.0)))
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    strip
+}
+
+priv fn post_meter(mut r: Rig, mut scene: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = post_stripes(mut scene,1.5,4.0,0.05)?
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .NativeAa
+    r.views[0].input.exposure.automatic = .Some(sgl.r3d.AutoExposure.default())
+    // The faster side closes 1/30 of a small gap at 60 Hz. After 128
+    // frames less than 2% of the reset bias remains on this side.
+    // Two full TAA cycles then cover both reuse and phase wrap.
+    for _ in 0..128 { r.draw(mut scene,.Warmup)? }
+    let low = std.f32.MAX
+    let high = std.f32.MIN
+    for tick in 0..32 {
+        r.draw(mut scene,.Exposure)?
+        if !post_mode(r,aa) { return false }
+        let stops = std.f32.log2(r.pixel(0,0))
+        // 3/8 bright before trimming 10% from each tail. The resulting
+        // geometric mean needs +2.52 EV, within 0.13 EV bin rounding
+        // and 0.1 EV from at most a few rows of unmatched slat phase.
+        if !within("metered slats, stops",stops,2.29,2.75) {
+            std.sys.Stdio.eprintln("Metering tick ${tick}")
+            return false
+        }
+        low = std.num.min(low,stops)
+        high = std.num.max(high,stops)
+    }
+    // At white the sRGB slope is 1.055 / 2.4. Bounding the range
+    // also bounds every successive pair. Zero would hide stuck history.
+    let code = std.f32.log2(1.0+2.4/(255.0*1.055))
+    within("still exposure range, stops",high-low,std.f32.EPSILON,code)
+}
+
+fn post_meter_taa(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_meter(mut r,mut scene,.Taa)?
+}
+
+fn post_meter_fsr(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_meter(mut r,mut scene,.Fsr3)?
+}
+
+fn post_meter_metalfx(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    post_meter(mut r,mut scene,.MetalFx)?
+}

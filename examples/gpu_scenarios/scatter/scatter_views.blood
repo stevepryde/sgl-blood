@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn scatter_affine(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,emitter([1.0;3]))?
+    let model = scatter_card(mut scene,mat)?
+    let pose = math.Mat4.from_scale(math.Vec3.new(-1.5,0.75,1.0))
+    pose.y_axis.x = 0.25
+    pose.x_axis.z = 0.5
+    pose.w_axis.z = -4.0
+    let object = sgl.r3d.InstanceState.new(model)
+    object.pose = pose
+    let id = scene.add_instance(object,.Static)?
+    let expected = CaptureSet.new([.Depth,.Normal,.Composite,.Motion])
+    r.draw_many(mut scene,.SourceId,mut expected.planes)?
+    let center = 2*(64*128+64)
+    if r.ids[center] == 0 { return false }
+    scene.remove_instance(id)?
+    let data = Vec.new<sgl.r3d.ScatterInstance>()
+    for _ in 0..128 { data.push(scatter_at(-20.0,-5.0)) }
+    data.push(sgl.r3d.ScatterInstance.new(pose))
+    let _ = scene.add_scatter(model,data)?
+    r.views[0].input.camera_cut = true
+    let actual = CaptureSet.new([.Depth,.Normal,.Composite,.Motion])
+    r.draw_many(mut scene,.SourceId,mut actual.planes)?
+    if r.ids[center] != 0 || r.ids[center+1] != 0 {
+        std.sys.Stdio.eprintln("Scatter leaked an ordinary object or primitive ID")
+        return false
+    }
+    // Orthogonality to (-1.5,0,.5) and (.25,.75,0) gives n=(3,-1,9).
+    // At (68.5,64.5) the ray is (4.5/64,-.5/64,-1); n dot p = -36.
+    let z = NEAR*(9.0-14.0/64.0)/36.0
+    if !within("sheared depth",actual.planes[0].z(68,64),z-0.000001,z+0.000001) { return false }
+    let normals = Vec.new<f32>()
+    sgl.r3d.decode_diagnostic_normals(actual.planes[1].raw,[128;2],mut normals) ?? fail .InvalidFrame
+    let n = [3.0f32,-1.0,9.0]
+    for c in 0..3 {
+        let direction = n[c]/std.f32.sqrt(91.0)
+        if !within("sheared normal",normals[3*(64*128+68)+c],direction-0.002,direction+0.002) { return false }
+    }
+    for y in 0..128 { for x in 0..128 {
+        let dz = actual.planes[0].z(x,y)-expected.planes[0].z(x,y)
+        if !within("scatter minus ordinary depth",dz,-0.000001,0.000001) { return false }
+        for p in 1..4 { for c in 0..4 {
+            let diff = actual.planes[p].pixel(x,y,c)-expected.planes[p].pixel(x,y,c)
+            if !within("scatter minus ordinary",diff,-0.001,0.001) {
+                std.sys.Stdio.eprintln("${actual.planes[p].sample} at (${x}, ${y}) channel ${c}")
+                return false
+            }
+        }}
+    }}
+    true
+}
+
+fn scatter_mirror(mut scene: sgl.r3d.Scene) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let m = mirror()
+    m.planar_reflector = .Some(scene.add_planar_reflector(
+        sgl.r3d.PlanarReflector.new(math.Vec3.Z.scale(-4.0),math.Vec3.Z))?)
+    let _ = wall(mut scene,m)?
+}
+
+fn scatter_cameras(mut r: Rig, mut scene: sgl.r3d.Scene, reflected: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let m = emitter([1.0;3])
+    m.double_sided = true
+    let mat = material(mut scene,m)?
+    let model = scatter_card(mut scene,mat)?
+    let z = if reflected { 2.0f32 } else { -4.0 }
+    let _ = scene.add_scatter(model,[scatter_at(0.0,z)])?
+    if reflected {
+        scatter_mirror(mut scene)?
+        r.views[0].settings.planar_reflections = .Full
+    }
+    let settings = r.views[0].settings
+    let target = display_target(r.gpu.device,[128;2])?
+    let small = display_target(r.gpu.device,[96;2]) ?? { release_target(target); fail .GpuAllocation }
+    defer { release_target(small); release_target(target) }
+    let view = sgl.r3d.View.new(r.renderer,r.gpu,target.format,target.size,1.0,settings)?
+    let eye = if reflected { math.Vec3.X.scale(3.0) } else { math.Vec3.Z.scale(-7.0) }
+    let input = camera(eye)
+    if !reflected { input.camera.view = math.Mat4.look_to_rh(eye,math.Vec3.Z,math.Vec3.Y) }
+    r.views.push(sgl.r3d.ViewFrame.new(move view,move input,settings,.External(sgl.r3d.PostOutput.texture(target))))
+    let reversed = false
+    defer {
+        if reversed { r.views.swap(0,1) }
+        if (try r.views.pop()) is .Ok(other) { sgl.r3d.ViewFrame.release(move other) }
+    }
+    let sample = if reflected { Sample.Composite } else { Sample.Depth }
+    let pair = CaptureSet.new([sample,sample])
+    pair.planes[1].view_index = 1
+    for order in 0..2 {
+        pair.draw(mut r,mut scene)?
+        for i in 0..2 {
+            let first = i == order
+            let p = pair.planes[i]
+            if reflected {
+                // The virtual card is at z=-10. The second eye is 3 m
+                // to the right, moving the image 19.2 pixels to the left.
+                let left = if first { 64u64 } else { 45u64 }
+                let other = if first { 45u64 } else { 64u64 }
+                if !within("reflected card",p.pixel(left,64),0.8,1.01) ||
+                   !within("other eye's reflection",p.pixel(other,64),0.0,0.01) { return false }
+            } else {
+                // Opposite eyes see the card at 4 m and 3 m, respectively.
+                let width = if first { 32u64 } else { 42u64 }
+                let z = NEAR/(if first {4.0f32} else {3.0})
+                let left = (128-width)/2
+                for y in 0..128 { for x in 0..128 {
+                    let expected = if x >= left && x < left+width && y >= left && y < left+width { z } else { 0.0f32 }
+                    if !within("per-eye depth",p.z(x,y),expected-0.000001,expected+0.000001) { return false }
+                }}
+            }
+        }
+        r.views.swap(0,1)
+        reversed = !reversed
+    }
+    if reflected { return true }
+    if (try r.views.pop()) is .Ok(other) {
+        defer r.views.push(move other)
+        r.views[0].input = camera(math.Vec3.Z.scale(-6.0))
+        r.draw(mut scene,.Depth)?
+        if !scatter_square(r,0,0) { return false }
+        other.view.resize([96;2],1.0,settings)?
+        other.output = .External(sgl.r3d.PostOutput.texture(small))
+        other.input = camera()
+    } else { fail .InvalidFrame }
+    r.views.swap(0,1)
+    reversed = true
+    let depth = CaptureSet.new([.Depth])
+    r.draw_many(mut scene,.Motion,mut depth.planes)?
+    // On return its 96 px target has a 24 px card and no history.
+    if depth.planes[0].size != [96;2] || !scatter_motion_at(r,52,48,0.0,0.0) { return false }
+    for x in 0..96 {
+        let expected = if x >= 36 && x < 60 { 0.025f32 } else { 0.0 }
+        if !within("resized card",depth.planes[0].z(x,48),expected-0.000001,expected+0.000001) { return false }
+    }
+    true
+}
+
+fn scatter_views(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    scatter_cameras(mut r,mut scene,false)?
+}
+
+fn scatter_planar(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    scatter_cameras(mut r,mut scene,true)?
+}

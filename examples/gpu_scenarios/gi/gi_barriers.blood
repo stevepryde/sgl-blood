@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Closed form of ∫ d²/(pi r⁴) dx dy for a Lambertian receiver facing
+// a rectangular source. Use inclusion-exclusion at the four corners.
+priv fn gi_corner(x: f64, y: f64, d: f64) -> f64 {
+    let a = std.f64.sqrt(x*x+d*d)
+    let b = std.f64.sqrt(y*y+d*d)
+    x/a*std.f64.atan(y/a) + y/b*std.f64.atan(x/b)
+}
+
+fn gi_rectangle(x: f64, y: f64, w: f64, h: f64, d: f64) -> f32 {
+    ((gi_corner(w-x,h-y,d)+gi_corner(w+x,h+y,d)+gi_corner(w-x,h+y,d)+gi_corner(w+x,h-y,d))/(2.0*std.f64.PI)).to_f32()
+}
+
+@derive(Copy)
+priv struct GiStrips {
+    means: [f32;6] = [0.0;6]
+    spread: f32 = 0.0
+}
+
+// The camera is 2 m from the wall. Sample [-1.5,1.5] × [-1,1] on its
+// face. Normalise by the local form factor so falloff is not flicker.
+priv fn gi_strips(r: Rig) -> GiStrips {
+    let values = GiStrips {}
+    let sum = 0.0f64
+    let square = 0.0f64
+    for y in 32..96 {
+        for x in 16..112 {
+            let predicted = 4.8 * gi_rectangle((x.to_f64()-63.5)/32.0,(y.to_f64()-63.5)/32.0,1.6,1.0,5.0)
+            let v = r.pixel(x,y)/predicted
+            values.means[(y-32)/32*3+(x-16)/32] += v/1024.0
+            sum += v.to_f64()
+            square += v.to_f64()*v.to_f64()
+        }
+    }
+    let average = sum / 6144.0
+    values.spread = (std.f64.sqrt(std.num.max(0.0,square/6144.0-average*average))/average).to_f32()
+    values
+}
+
+priv fn gi_door_setup(mut r: Rig, mut scene: sgl.r3d.Scene) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    gi_look(mut r,math.Vec3.Z.scale(-0.5))
+    r.views[0].settings.dynamic_gi = .High
+    let white = material(mut scene,diffuse([0.6;3]))?
+    let power = material(mut scene,emitter([8.0,4.0,2.0]))?
+    let _ = gi_slab(mut scene,white,math.Vec3.Z.scale(-2.6),math.Vec3.new(4.0,3.0,0.2))?
+    let _ = quad(mut scene,power,math.Vec3.Z.scale(2.5),math.Vec3.X.scale(1.6),math.Vec3.NEG_Y)?
+    let lining = emitter([0.12,0.25,0.31])
+    lining.emits_into_gi = false
+    material(mut scene,lining)?
+}
+
+// At half travel the edge bisects the symmetrical panel as seen from
+// the centre. Each RGB channel must be closer to half than to either
+// endpoint. Test a persistent moving structure, never respawn it.
+priv fn gi_slide(mut r: Rig, mut scene: sgl.r3d.Scene, hardware: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([96,64])?
+    gi_look(mut r,math.Vec3.Z.scale(6.5),math.Vec3.NEG_Z,0.9599311)
+    r.views[0].settings.dynamic_gi = .High
+    r.views[0].settings.hardware_ray_tracing = hardware
+    let white = material(mut scene,diffuse([0.6;3]))?
+    let power = material(mut scene,emitter([8.0,4.0,2.0]))?
+    let _ = gi_slab(mut scene,white,math.Vec3.X.scale(2.6),math.Vec3.new(0.2,3.0,4.0))?
+    let _ = gi_slab(mut scene,power,math.Vec3.X.scale(-2.6),math.Vec3.new(0.2,2.0,3.2))?
+    let paint = emitter([0.12,0.25,0.31])
+    paint.emits_into_gi = false
+    let lining = material(mut scene,paint)?
+    let _ = gi_slab(mut scene,lining,math.Vec3.Z.scale(-2.1),math.Vec3.new(5.4,3.0,0.2))?
+    for h in [-1.6f32,1.6] {
+        let _ = gi_slab(mut scene,lining,math.Vec3.Y.scale(h),math.Vec3.new(5.4,0.2,4.0))?
+    }
+    let door = gi_slab(mut scene,lining,math.Vec3.NEG_Z.scale(2.1),math.Vec3.new(0.12,3.2,4.2),.MovingStructure)?
+    r.draw(mut scene)?
+    if hardware && scene.ray_tracing_stats().hardware == 0 {
+        std.sys.Stdio.eprintln("No hardware instances during half-open door test")
+        return false
+    }
+    let source = [8.0f32,4.0,2.0]
+    let factor = 0.6 * gi_rectangle(0.0,0.0,1.6,1.0,5.0)
+    for c in 0..3 {
+        if !within("half-open door",r.mean(71,32,c,1)/(source[c]*factor),0.25,0.75) { return false }
+    }
+    gi_move(mut scene,door,math.Vec3.ZERO)?
+    r.draw(mut scene)?
+    let dark = r.mean(71,32,0,1)
+    gi_move(mut scene,door,math.Vec3.NEG_Z.scale(4.2))?
+    r.draw(mut scene)?
+    let lit = r.mean(71,32,0,1)
+    for c in 0..3 {
+        if !within("open door",r.mean(71,32,c,1)/(source[c]*factor),0.5,2.0) { return false }
+    }
+    if !within("closed door",dark,0.0,0.5*lit) { return false }
+    gi_move(mut scene,door,math.Vec3.ZERO)?
+    r.draw(mut scene,.Cancel)?
+    r.draw(mut scene)?
+    within("door closed after cancelled edit",r.mean(71,32,0,1),0.0,dark+0.1*(lit-dark))
+}
+
+fn gi_door(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    gi_slide(mut r,mut scene,false)?
+}
+
+fn gi_door_hardware(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    gi_slide(mut r,mut scene,true)?
+}
+
+// Removing and rebuilding a static divider follows a different dirty
+// path. Move a receive-only object across the light path behind the eye.
+// A wrongly voxelized receiver will flash a subset of the wall.
+fn gi_demolition(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let lining = gi_door_setup(mut r,mut scene)?
+    let size = math.Vec3.new(4.2,3.2,0.12)
+    let barrier = gi_slab(mut scene,lining,math.Vec3.ZERO,size)?
+    let matte = material(mut scene,diffuse([0.2,0.55,0.7]))?
+    let prop = gi_slab(mut scene,matte,math.Vec3.Z,math.Vec3.new(0.6,0.8,0.6),.Moving)?
+    r.draw(mut scene)?
+    let closed = gi_strips(r)
+    scene.remove_instance(barrier)?
+    r.draw(mut scene)?
+    let first = gi_strips(r)
+    let previous = first
+    let squares = [0.0f32;6]
+    for i in 0..6 {
+        gi_move(mut scene,prop,math.Vec3.new(i.to_f32()*0.5-1.25,-0.4,0.5))?
+        r.draw(mut scene)?
+        let now = gi_strips(r)
+        if !within("demolished wall spread",now.spread,0.0,0.2) { return false }
+        for j in 0..6 {
+            let change = now.means[j]-previous.means[j]
+            if !within("local wall flash",change,-0.05,0.05) { return false }
+            squares[j] += change*change
+        }
+        previous = now
+    }
+    let _ = gi_slab(mut scene,lining,math.Vec3.ZERO,size)?
+    r.draw(mut scene)?
+    let rebuilt = gi_strips(r)
+    for i in 0..6 {
+        let lit = previous.means[i]
+        let dark = closed.means[i]
+        if !within("strip relative to open panel",lit,0.5,2.0) ||
+            !within("first frame after demolition",first.means[i]/lit,0.9,1.1) ||
+            !within("wall flicker RMS",std.f32.sqrt(squares[i]/6.0),0.0,0.01) ||
+            !within("light through static divider",dark,0.0,0.5*lit) ||
+            !within("first rebuilt frame",rebuilt.means[i],0.0,dark+0.1*(lit-dark)) { return false }
+    }
+    true
+}
+
+// Sub-voxel partitions straddle a voxel plane or lie halfway between
+// cells. Remove only the floor to establish a lit control at each tier.
+fn gi_storeys(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let lamp = material(mut scene,emitter([8.0,4.0,2.0]))?
+    let receiver = material(mut scene,diffuse([0.6;3]))?
+    let floor = material(mut scene,diffuse([0.48;3]))?
+    let _ = gi_slab(mut scene,receiver,math.Vec3.Y.scale(-2.6),math.Vec3.new(4.0,0.2,4.0))?
+    let _ = gi_slab(mut scene,lamp,math.Vec3.Y.scale(2.6),math.Vec3.new(3.2,0.2,3.2))?
+    let predicted = 4.8 * gi_rectangle(0.0,0.0,1.6,1.6,5.0)
+    let levels = [sgl.r3d.DynamicGiQuality.Low,.Medium,.High,.High]
+    let shift = [0.0f32,-0.001,0.001,0.25]
+    let thickness = [0.01f32,0.05,0.12,0.25]
+    for i in 0..4 {
+        r.views[0].settings.dynamic_gi = levels[i]
+        let slab = gi_slab(mut scene,floor,math.Vec3.new(shift[i],shift[i],-shift[i]),math.Vec3.new(4.4,thickness[i],4.4))?
+        let peak = 0.0f32
+        for offset in [-0.6f32,0.0,0.6] {
+            let eye = math.Vec3.new(offset,-0.5,0.0)
+            r.views[0].input.camera.view = math.Mat4.look_at_rh(eye,math.Vec3.Y.scale(-2.5),math.Vec3.NEG_Z)
+            r.views[0].input.camera.eye = eye
+            r.draw(mut scene)?
+            if !within("inter-storey leak",r.mean(64,64),0.0,0.75*predicted) { return false }
+            peak = std.num.max(peak,r.mean(64,64))
+        }
+        scene.remove_instance(slab)?
+        r.draw(mut scene)?
+        let lit = r.mean(64,64)
+        if !within("removed floor",lit/predicted,0.5,2.0) || !within("floor attenuation",peak/lit,0.0,0.75) { return false }
+    }
+    true
+}

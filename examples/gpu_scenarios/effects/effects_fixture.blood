@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Supply scene buffers directly. Keep the GPU passes, submission, pitched
+// readback and half-float conversion on the same path as the game.
+struct FxImage {
+    target: sgl.r3d.ViewTarget, queue: u64, bytes: Vec<u8> = []
+}
+
+// The native SPIR-V paths read raw scalar floats, with no depth
+// comparison. Both reject queue uploads to depth attachments. Supply
+// R32Float samples there and Metal's required depth2d on that backend.
+fn FxImage.depth(gpu: sgl.r3d.UploadContext, size: [u32;2]) -> FxImage
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let backend = sgl.gpu.Driver.limit(gpu.device,30)
+    FxImage.new(gpu,size,if backend == 2 || backend == 3 { .R32Float } else { .Depth32Float })?
+}
+
+fn FxImage.new(gpu: sgl.r3d.UploadContext, size: [u32;2], format: sgl.gpu.TextureFormat)
+    -> FxImage needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_COPY_DST
+    let texture = sgl.gpu.Driver.texture(gpu.device,size[0],size[1],1,format.code(),1,usage)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+    let view_id = sgl.gpu.Driver.view(texture,0,1)
+    if view_id == 0 { fail .GpuAllocation }
+    FxImage { target: sgl.r3d.ViewTarget { texture, view_id, format, size }, queue: gpu.queue }
+}
+
+fn FxImage.upload(img: FxImage) needs { sgl.gpu.Driver } {
+    let t = img.target
+    sgl.gpu.Driver.write_texture(img.queue,t.texture,0,0,0,t.size[0],t.size[1],
+        t.size[0]*t.format.bytes_per_pixel(),img.bytes)
+}
+
+fn FxImage.scalar(mut img: FxImage, sample: (u64,u64) -> f32) needs { sgl.gpu.Driver } {
+    img.bytes.clear()
+    for y in 0..img.target.size[1].to_u64() {
+        for x in 0..img.target.size[0].to_u64() {
+            img.bytes.push_u32_le(sample(x,y).to_bits())
+        }
+    }
+    img.upload()
+}
+
+fn FxImage.vector(mut img: FxImage, sample: (u64,u64) -> [f32;4]) needs { sgl.gpu.Driver } {
+    img.bytes.clear()
+    let n = if img.target.format == .Rg32Float { 2u64 } else { 4u64 }
+    for y in 0..img.target.size[1].to_u64() {
+        for x in 0..img.target.size[0].to_u64() {
+            let v = sample(x,y)
+            for c in 0..n { img.bytes.push_u32_le(v[c].to_bits()) }
+        }
+    }
+    img.upload()
+}
+
+// Left-handed perspective, +Z forward, with optional displacement of
+// the optical axis in NDC and of the eye along Z in metres.
+fn fx_camera(size: [u32;2], reversed: bool, near: f32 = 0.1, eye: f32 = 0.0,
+    j: [f32;2] = [0.0;2]) -> sgl.post_fx.CameraAttribs {
+    let w = size[0].to_f32()
+    let h = size[1].to_f32()
+    let far = 100.0f32
+    let a = if reversed { near/(near-far) } else { far/(far-near) }
+    let b = if reversed { far*near/(far-near) } else { far*near/(near-far) }
+    let sy = 1.0f32/std.f32.tan(0.5)
+    let sx = sy*h/w
+    let proj: [f32;16] = [sx,0.0,0.0,0.0, 0.0,sy,0.0,0.0, j[0],j[1],a,1.0, 0.0,0.0,b,0.0]
+    let inv: [f32;16] = [1.0/sx,0.0,0.0,0.0, 0.0,1.0/sy,0.0,0.0, 0.0,0.0,0.0,1.0/b, -j[0]/sx,-j[1]/sy,1.0,-a/b]
+    let cam = sgl.post_fx.CameraAttribs {
+        f4_position: [0.0,0.0,eye,1.0], f4_viewport_size: [w,h,1.0/w,1.0/h], f2_jitter: j,
+        m_view: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,-eye,1.0],
+        m_view_inv: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,eye,1.0],
+        m_proj: proj, m_proj_inv: inv, m_view_proj: proj, m_view_proj_inv: inv
+    }
+    for i in 0..4 {
+        cam.m_view_proj[12+i] -= eye*proj[8+i]
+        cam.m_view_proj_inv[4*i+2] += eye*inv[4*i+3]
+    }
+    if reversed { cam.set_clip_planes(far,near) } else { cam.set_clip_planes(near,far) }
+    move cam
+}
+
+fn fx_depth(cam: sgl.post_fx.CameraAttribs, z: f32) -> f32 {
+    if z == 0.0 { return cam.f_far_plane_depth }
+    cam.m_proj[10] + cam.m_proj[14]/z
+}
+
+fn fx_prepare(mut ctx: sgl.post_fx.PostFxContext, index: u32, size: [u32;2], reversed: bool) needs { sgl.gpu.Driver } {
+    ctx.prepare_resources(sgl.post_fx.FrameDesc { index, width: size[0], height: size[1],
+        output_width: size[0], output_height: size[1] },
+        if reversed { sgl.post_fx.REVERSED_DEPTH } else { sgl.post_fx.NONE })
+}
+
+fn fx_encode(mut r: Rig, enc: u64, target: sgl.r3d.ViewTarget) -> u64
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let (buffer,bytes,pitch) = r.ring.encode(r.gpu.device,enc,target) ?? fail .InvalidFrame
+    r.pitch = pitch.to_u64()
+    r.sample_size = target.size
+    r.sample_format = target.format
+    r.raw.resize_u8(bytes,0)
+    buffer
+}
+
+fn fx_read(mut r: Rig, buffer: u64) needs { sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let bytes = r.raw.len()
+    if !r.host.read_buffer(buffer,bytes,mut r.raw) || r.host.has_error() { fail .InvalidFrame }
+    for y in 0..r.sample_size[1].to_u64() {
+        for x in 0..r.sample_size[0].to_u64() {
+            for c in 0..4 {
+                if !r.pixel(x,y,c).is_finite() {
+                    std.sys.Stdio.eprintln("Nonfinite post effect at (${x},${y}) channel ${c}")
+                    fail .InvalidFrame
+                }
+            }
+        }
+    }
+}
+
+fn fx_rgb(r: Rig, x: u64, y: u64) -> [f32;3] { [r.pixel(x,y),r.pixel(x,y,1),r.pixel(x,y,2)] }
+
+fn fx_match(r: Rig, n: u64, expected: (u64,u64) -> [f32;3], tolerance: f32 = 0.0) -> bool
+    needs { std.sys.Stdio } {
+    for y in 0..r.sample_size[1].to_u64() {
+        for x in 0..r.sample_size[0].to_u64() {
+            let want = expected(x,y)
+            let got = fx_rgb(r,x,y)
+            for c in 0..3 {
+                if std.f32.abs(got[c]-want[c]) > tolerance {
+                    std.sys.Stdio.eprintln("Frame ${n} pixel (${x},${y}) channel ${c} got ${got[c]} expected ${want[c]} ± ${tolerance}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+const FX_ODD: [u32;2] = [17,9]
+linear struct FxTaa {
+    ctx: sgl.post_fx.PostFxContext, taa: sgl.post_fx.TemporalAntiAliasing,
+    color: FxImage, depth: FxImage, previous: FxImage, motion: FxImage,
+    curr: sgl.post_fx.CameraAttribs, prev: sgl.post_fx.CameraAttribs,
+    inputs: sgl.post_fx.TaaInputs
+}
+
+fn FxTaa.new(gpu: sgl.r3d.UploadContext, size: [u32;2] = FX_ODD, reversed: bool = true,
+    format: sgl.gpu.TextureFormat = .Rgba32Float)
+    -> FxTaa needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let cam = fx_camera(size,reversed)
+    let color = FxImage.new(gpu,size,.Rgba32Float)?
+    errdefer release_target(color.target)
+    let depth = FxImage.depth(gpu,size)?
+    errdefer release_target(depth.target)
+    let previous = FxImage.depth(gpu,size)?
+    errdefer release_target(previous.target)
+    let motion = FxImage.new(gpu,size,format)?
+    depth.scalar({ _,_ => fx_depth(cam,2.0) })
+    previous.scalar({ _,_ => fx_depth(cam,2.0) })
+    motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
+    let inputs = sgl.post_fx.TaaInputs { color: color.target.view_id, depth: depth.target.view_id,
+        motion: motion.target.view_id, depth_motion: format == .Rgba32Float }
+    FxTaa { ctx: sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo {}),
+        taa: sgl.post_fx.TemporalAntiAliasing.new(gpu.device),
+        curr: cam.clone(), prev: move cam, color: move color, depth: move depth,
+        previous: move previous, motion: move motion, inputs: move inputs }
+}
+
+fn FxTaa.release(move fixture: FxTaa) needs { sgl.gpu.Driver } {
+    let FxTaa { ctx, taa, color, depth, previous, motion, .. } = move fixture
+    sgl.post_fx.TemporalAntiAliasing.release(move taa)
+    sgl.post_fx.PostFxContext.release(move ctx)
+    for t in [color.target,depth.target,previous.target,motion.target] { release_target(t) }
+}
+
+fn FxTaa.prepare(mut f: FxTaa, index: u64) needs { sgl.gpu.Driver } {
+    f.curr.ui_frame_index = index.to_u32()
+    fx_prepare(mut f.ctx,index.to_u32(),f.color.target.size,f.curr.f_far_plane_depth == 0.0)
+    f.taa.prepare_resources(f.ctx,f.inputs.index)
+}
+
+// Sample position relative to pixel centre, in sensor pixels (+Y down).
+fn FxTaa.site(mut f: FxTaa, index: u64) -> [f32;2] needs { sgl.gpu.Driver } {
+    f.prepare(index)
+    let j = f.taa.get_jitter_offset(f.inputs.index)
+    f.curr.f2_jitter = j
+    [-0.5*j[0]*f.curr.f4_viewport_size[0], 0.5*j[1]*f.curr.f4_viewport_size[1]]
+}
+
+fn FxTaa.tick(mut f: FxTaa, mut r: Rig, index: u64, paint: (u64,u64) -> [f32;3],
+    sample: Sample = .Antialiased)
+    needs { sgl.gpu.Driver, sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    f.prepare(index)
+    f.color.vector({ x,y =>
+        let rgb = paint(x,y)
+        [rgb[0],rgb[1],rgb[2],0.25]
+    })
+    f.ctx.execute(f.previous.target.view_id,f.curr,f.prev)
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let buffer = 0u64
+    let ready = f.taa.execute(f.ctx,enc,f.inputs) == .Ready
+    if !ready || sample == .Cancel {
+        sgl.host.Gpu.encoder_drop(enc)
+        f.taa.settle(false)
+        if !ready || r.host.has_error() { fail .InvalidFrame }
+        return
+    }
+    if sample == .Antialiased {
+        errdefer {
+            sgl.host.Gpu.encoder_drop(enc)
+            f.taa.settle(false)
+        }
+        let (texture,view_id) = f.taa.get_accumulated_frame(false,f.inputs.index)
+        buffer = fx_encode(mut r,enc,sgl.r3d.ViewTarget { texture,view_id,format: .Rgba16Float,size: f.color.target.size })?
+    }
+    let submitted = r.host.encoder_submit(enc)
+    f.taa.settle(submitted)
+    if !submitted || r.host.has_error() { fail .InvalidFrame }
+    if sample == .Antialiased { fx_read(mut r,buffer)? }
+}
+
+fn fx_stripe(x: u64, y: u64, phase: u64) -> [f32;3] {
+    [3.0,2.0*((x+y+phase)%2).to_f32(),1.0]
+}

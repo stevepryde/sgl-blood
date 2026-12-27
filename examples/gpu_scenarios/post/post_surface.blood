@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn post_method(aa: sgl.r3d.Antialiasing) -> str {
+    match aa {
+        .Off => "off", .Smaa => "SMAA", .Taa => "TAA",
+        .Fsr3 => "FSR3", .MetalFx => "MetalFX", .Preset => "preset"
+    }
+}
+
+priv fn post_mode(r: Rig, aa: sgl.r3d.Antialiasing) -> bool needs { std.sys.Stdio } {
+    let active = r.views[0].view.stats().antialiasing
+    if active == aa { return true }
+    std.sys.Stdio.eprintln("Requested ${post_method(aa)}, got ${post_method(active)}")
+    false
+}
+
+priv fn post_sun(mut r: Rig, toward: math.Vec3 = math.Vec3.Z) {
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = toward.scale(-1.0)
+    sun.illuminance = 1.0
+    sun.angular_diameter = 0.0
+    r.views[0].input.hemisphere_light.intensity = 0.0
+    r.views[0].input.directional_lights[0] = .Some(sun)
+}
+
+// Front-facing square at z=-4 with one tile across the viewport. The
+// triplanar fixture deliberately squeezes both UVs into one positive quadrant.
+priv fn post_panel(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, stretch: bool = false)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = quad_mesh(mat, math.Vec3.Z.scale(-4.0), math.Vec3.X.scale(4.0), math.Vec3.Y.scale(4.0))
+    for v in mut mesh.vertices {
+        if stretch { for c in mut v.uv { c = 0.25 + 0.001*c } }
+        v.uv[1] = 1.0-v.uv[1]
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(move mesh)
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model), .Static)?
+}
+
+priv fn post_map(tiles: f32) -> sgl.r3d.MaterialTexture {
+    let t = sgl.r3d.MaterialTexture.new(0)
+    t.transform.scale = [tiles;2]
+    t
+}
+
+// The 1:1 control exposes alternating +/-0.6 tilts, +/-0.43 in signed
+// octahedral coordinates. At 2.25 texels/pixel mip 1 already cancels X.
+// Using the temporal colour bias would leak mip 0 back into either lobe.
+fn post_normal_mips(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pixels = Vec.new<u8>()
+    for y in 0..128 {
+        for x in 0..128 {
+            pixels.push(if (x+y)%2 == 0 {204} else {51})
+            pixels.push(128); pixels.push(230); pixels.push(255)
+        }
+    }
+    let tex = scene.add_texture(.Rgba8(image.Image {w:128,h:128,pixels:move pixels}))?
+    let a = sgl.r3d.AssetMaterial.default()
+    a.clearcoat = 1.0
+    a.normal_texture = .Some(post_map(1.0))
+    a.coat_normal_texture = a.normal_texture
+    let m = sgl.r3d.SurfaceMaterial.authored(a)
+    let mat = scene.add_material(a,m,[tex])?
+    post_panel(mut scene,mat)?
+    r.draw(mut scene,.Normal)?
+    for c in [0u64,2] {
+        if !within("resolved positive normal",r.pixel(64,64,c),0.40,0.45) ||
+            !within("resolved negative normal",r.pixel(65,64,c),-0.45,-0.40) { return false }
+    }
+    a.normal_texture = .Some(post_map(2.25))
+    a.coat_normal_texture = a.normal_texture
+    scene.set_material(mat,a,m,[tex])?
+    r.views[0].settings.fsr_quality = .NativeAa
+    for aa in [sgl.r3d.Antialiasing.Off,.Taa,.Fsr3,.MetalFx] {
+        if !post_supported(r,aa) { continue }
+        r.views[0].settings.antialiasing = aa
+        if aa != .Off { r.draw(mut scene,.Warmup)? }
+        r.draw(mut scene,.Normal)?
+        if !post_mode(r,aa) { return false }
+        for y in 48..80 {
+            for x in 48..80 {
+                for c in 0..4 {
+                    let v = r.pixel(x,y,c)
+                    if !(v.abs() < 0.02) {
+                        std.sys.Stdio.eprintln("${post_method(aa)} minified normal at ${x},${y} component ${c} expected cancellation, got ${v}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// A minified, isotropic ripple. The metal and dielectric coat see the same
+// roughness and illumination, but only one of them owns the normal map.
+fn post_lobes(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pixels = Vec.new<u8>()
+    for y in 0..8 {
+        for x in 0..8 {
+            let (sx,cx) = std.f64.sin_cos(std.f64.TAU*(x.to_f64()+0.5)/8.0)
+            let (sy,cy) = std.f64.sin_cos(std.f64.TAU*(y.to_f64()+0.5)/8.0)
+            post_normal(mut pixels,0.45*cx*sy,0.45*sx*cy)
+        }
+    }
+    let tex = scene.add_texture(.Rgba8(image.Image {w:8,h:8,pixels:move pixels}))?
+    let mat = material(mut scene,diffuse())?
+    post_panel(mut scene,mat)?
+    post_sun(mut r)
+    let peaks = [0.0f32;5]
+    for i in 0..5 {
+        let a = sgl.r3d.AssetMaterial.default()
+        a.roughness = 0.08
+        if i < 3 {
+            a.base = [0.0,0.0,0.0,1.0]
+            a.metallic = 0.0
+            a.specular = 0.0
+            a.clearcoat = 1.0
+            a.coat_roughness = 0.08
+        }
+        if i == 1 || i == 4 { a.normal_texture = .Some(post_map(60.0)) }
+        if i == 2 { a.coat_normal_texture = .Some(post_map(60.0)) }
+        scene.set_material(mat,a,sgl.r3d.SurfaceMaterial.authored(a),[tex])?
+        r.draw(mut scene)?
+        for c in 0..3 {
+            let peak = r.mean(64,64,c,1)
+            if !(peak > 0.0 && peak.is_finite()) {
+                std.sys.Stdio.eprintln("Invalid specular peak ${peak} on setup ${i}, channel ${c}")
+                return false
+            }
+            peaks[i] += peak/3.0
+        }
+    }
+    // For this point sun the 3x3 patch has four rays at squared
+    // offset 0.5 px², four at 2.5 and one at 4.5 (64 px focal length).
+    // Integrating GGX at these angles gives (4*638.096 + 4*87.106
+    // + 32.788)/9 * F0, or 13.038 for the 4% coat. Allow 3% for
+    // rounding of the near-unity half-vector and the HDR stores.
+    within("smooth clearcoat peak",peaks[0],12.64,13.44) &&
+        within("clearcoat / metal",peaks[0]/peaks[3],0.038,0.042) &&
+        within("smooth coat over mapped base",peaks[1]/peaks[0],0.99,1.01) &&
+        within("mapped coat / smooth",peaks[2]/peaks[0],0.0,0.1) &&
+        within("mapped metal / smooth",peaks[4]/peaks[3],0.0,0.1)
+}
+
+priv fn post_normal(mut pixels: Vec<u8>, sx: f64, sy: f64) {
+    let scale = 127.5/std.f64.sqrt(1.0+sx*sx+sy*sy)
+    for component in [sx,sy,1.0] {
+        pixels.push(std.f64.round(127.5+scale*component).to_u8())
+    }
+    pixels.push(255)
+}
+
+fn post_cliff(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let pixels = Vec.new<u8>()
+    for y in 0..8 {
+        for x in 0..8 { post_normal(mut pixels,if (x < 4) == (y >= 4) {0.75} else {-0.75},0.0) }
+    }
+    let tex = scene.add_texture(.Rgba8(image.Image {w:8,h:8,pixels:move pixels}))?
+    let a = sgl.r3d.AssetMaterial.default()
+    a.detail_image = .Some(0)
+    let m = sgl.r3d.SurfaceMaterial.default()
+    m.roughness = 0.1
+    let detail = sgl.r3d.MicroDetail {projection:.Triplanar,scale:1.0,strength:1.0,fade_start:5.0,fade_end:7.0}
+    m.micro_detail = .Some(detail)
+    let mat = scene.add_material(a,m,[tex])?
+    post_panel(mut scene,mat,true)?
+    // Each metre spans 16 pixels. Adding +/-0.6 to the tangent plane
+    // gives signed oct X of +/-0.375 (and 0.231 at half strength).
+    r.draw(mut scene,.Normal)?
+    let near = [0.0f32;48]
+    for i in 0..8 {
+        let sign = if i%2 == 0 {1.0f32} else {-1.0f32}
+        if !within("world half-tile tilt",sign*r.pixel(36+i*8,68),0.36,0.39) ||
+            !within("world column tilt",sign*r.pixel(68,36+i*8),0.36,0.39) { return false }
+    }
+    for x in 40..88 { near[x-40] = r.pixel(x,68) }
+    r.views[0].input = camera(math.Vec3.X.scale(0.25))
+    r.draw(mut scene,.Normal)?
+    for x in 40..88 {
+        if !within("translated tilt",r.pixel(x-4,68)-near[x-40],-0.01,0.01) { return false }
+    }
+    r.views[0].input = camera(math.Vec3.Z.scale(2.0))
+    r.draw(mut scene,.Normal)?
+    if !within("detail halfway through fade",r.pixel(66,66),0.20,0.24) { return false }
+    r.views[0].input = camera(math.Vec3.Z.scale(4.0))
+    r.draw(mut scene,.Normal)?
+    if !within("detail beyond fade",r.pixel(66,66),-0.001,0.001) { return false }
+
+    // One whole period per pixel. The final mip averages to a flat
+    // direction but must retain the lost variance at every camera phase.
+    m.micro_detail = .Some(sgl.r3d.MicroDetail {scale:16.0,..detail})
+    scene.set_material(mat,a,m,[tex])?
+    let low = std.f32.MAX
+    let high = 0.0f32
+    for phase in 0..6 {
+        r.views[0].input = camera(math.Vec3.X.scale(phase.to_f32()/96.0))
+        post_sun(mut r)
+        r.draw(mut scene)?
+        let v = r.pixel(64,64)
+        if !within("minified triplanar peak",v,0.05,1.0) { return false }
+        low = std.num.min(low,v)
+        high = std.num.max(high,v)
+    }
+    if !within("subpixel peak variation",high-low,0.0,0.01) { return false }
+    r.views[0].input = camera()
+    post_sun(mut r)
+    // 5x puts the squeezed UVs near (1.25,3.75). Clamping U would
+    // reach the wrong half-tile even though world projection wrapped.
+    m.micro_detail = .Some(sgl.r3d.MicroDetail {projection:.Uv,scale:5.0,..detail})
+    scene.set_material(mat,a,m,[tex])?
+    r.draw(mut scene,.Normal)?
+    for x in 36..96 {
+        if !within("positive UV tilt",r.pixel(x,64),0.36,0.39) { return false }
+    }
+    m.micro_detail = .None
+    scene.set_material(mat,a,m,[tex])?
+    r.draw(mut scene)?
+    within("unfiltered versus minified peak",r.pixel(64,64)/high,10.0,std.f32.MAX)
+}

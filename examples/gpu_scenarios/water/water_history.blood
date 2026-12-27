@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn water_switches(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let surface = water_flat(mut scene,water_glass())?
+    let cel = sgl.r3d.WaterMedium.cel_shaded(surface,water_bounds())
+    let lava = sgl.r3d.WaterMedium.lava(surface,water_bounds())
+    r.views[0].input = water_down(math.Vec3.Y.scale(3.0))
+    r.views[0].settings.antialiasing = .Taa
+    scene.set_water_medium(.Some(cel.clone()))?
+    r.draw(mut scene,.Warmup)?
+    let bad = lava.clone()
+    bad.style.surface_caustics = std.f32.NAN
+    if !((try scene.set_water_medium(.Some(move bad))) is .Err(.InvalidWaterMedium)) {
+        std.sys.Stdio.eprintln("accepted nonfinite water style")
+        return false
+    }
+    // A speculative Lava upload must neither commit its path nor survive
+    // as the tint of the next submitted Cel frame.
+    let capture = CaptureSet.new([.Composite,.TemporalComposition,.Antialiased])
+    for frame in 0..7 {
+        if frame == 1 || frame == 2 {
+            scene.set_water_medium(.Some(lava.clone()))?
+            if frame == 1 {
+                let enc = r.host.encoder_new()
+                if enc == 0 { fail .GpuAllocation }
+                defer sgl.host.Gpu.encoder_drop(enc)
+                let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+                defer sgl.r3d.release_views(std.mem.replace(mut r.views,move frames))
+                let _ = r.renderer.compile(mut scene,enc,mut frames)?
+            } else {
+                r.supersede(mut scene)?
+                r.draw(mut scene,.Cancel)?
+            }
+            scene.set_water_medium(.Some(cel.clone()))?
+        }
+        if frame == 3 { scene.set_water_medium(.Some(lava.clone()))? }
+        if frame == 5 { scene.set_water_medium(.Some(sgl.r3d.WaterMedium.new(surface,water_bounds())))? }
+        capture.draw(mut r,mut scene)?
+        let stats = r.views[0].view.stats()
+        if stats.antialiasing != .Taa || !stats.history_valid {
+            std.sys.Stdio.eprintln("water lost TAA history at frame ${frame}")
+            return false
+        }
+        let expected = if frame == 3 || frame == 5 { 255u8 } else { 0u8 }
+        let tint = [0.0f32;2]
+        for y in 52..76 {
+            for x in 52..76 {
+                let code = capture.planes[1].code(x,y)
+                if code != expected {
+                    std.sys.Stdio.eprintln("water composition at frame ${frame}, ${x},${y}: ${code} vs ${expected}")
+                    return false
+                }
+                for i in 0..2 {
+                    tint[i] += capture.planes[2*i].pixel(x,y,2)-capture.planes[2*i].pixel(x,y)
+                }
+            }
+        }
+        for blue in tint {
+            if !blue.is_finite() || !(if frame == 3 || frame == 4 { blue < 0.0 } else { blue > 0.0 }) {
+                std.sys.Stdio.eprintln("water tint at frame ${frame}, composite ${tint[0]}, resolved ${tint[1]}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn water_camera(mut r: Rig, settings: sgl.r3d.Settings) -> sgl.r3d.ViewTarget
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let target = display_target(r.gpu.device,r.target.size)?
+    errdefer release_target(target)
+    let view = sgl.r3d.View.new(r.renderer,r.gpu,target.format,target.size,1.0,settings)?
+    r.views.push(sgl.r3d.ViewFrame.new(move view,r.views[0].input.clone(),settings,
+        .External(sgl.r3d.PostOutput.texture(target))))
+    target
+}
+
+fn water_drop_camera(mut r: Rig, target: sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
+    if (try r.views.pop()) is .Ok(other) { sgl.r3d.ViewFrame.release(move other) }
+    release_target(target)
+}
+
+fn water_two_views() -> CaptureSet {
+    let a = CaptureSet.new([.Depth,.Motion,.Depth,.Motion])
+    a.planes[2].view_index = 1
+    a.planes[3].view_index = 1
+    move a
+}
+
+// Without an independent height, the first camera supplies the reference
+// depth for the second. Both motion attachments still need checking.
+fn water_read_gauges(a: CaptureSet, height: Option<f32>, motion: f32) -> bool needs { std.sys.Stdio } {
+    let depth: Option<f32> = .None
+    if height is .Some(h) { depth = .Some(4.0-h) }
+    for i in [0u64,2] {
+        let x = a.planes[i].size[0].to_u64()/2
+        let y = a.planes[i].size[1].to_u64()/2
+        let z = NEAR/a.planes[i].z(x,y)
+        let dz = a.planes[i+1].pixel(x,y,2)
+        if depth is .Some(d) {
+            if !within("water camera ${i/2} depth",z,d-0.0001,d+0.0001) { return false }
+        } else { depth = .Some(z) }
+        if !within("water camera ${i/2} depth motion",dz,motion-0.001,motion+0.001) { return false }
+    }
+    true
+}
+
+fn water_motion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = scene.add_water_field(sgl.r3d.WaterBasin {foam:true},[])?
+    let b = scene.add_water_field(sgl.r3d.WaterBasin {},[])?
+    let shader = scene.add_shader(water_probe(),[scene.water_surface_input(a)?,scene.water_surface_input(b)?])?
+    let m = diffuse()
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:1.0})
+    let _ = wall(mut scene,m)?
+    let resized = display_target(r.gpu.device,[96;2])?
+    defer release_target(resized)
+    let other = water_camera(mut r,defaults())?
+    defer water_drop_camera(mut r,other)
+    let capture = water_two_views()
+    r.draw(mut scene,.Warmup)?
+    let crest = water_pulse(1.125,2.125)
+    let _ = scene.advance_water(a,0.01,[crest])?
+    r.draw(mut scene,.Cancel)?
+    if scene.sample_water(a,crest.center)?.height != 0.0 { fail .InvalidFrame }
+    r.supersede(mut scene)?
+    {
+        r.views.swap(0,1)
+        defer r.views.swap(0,1)
+        capture.draw(mut r,mut scene)?
+    }
+    let probe = scene.sample_water(a,crest.center)?
+    let east = scene.sample_water(a,[1.375,2.125])?
+    let north = scene.sample_water(a,[1.125,1.875])?
+    // At half the cosine pulse radius expect half height. The two
+    // opposite samples span 0.5 m, giving signed slopes of +/-0.5.
+    if !(probe.foam > 0.0) || !within("pulse",probe.height,0.24999,0.25001) ||
+        !within("half-radius",east.height,0.12499,0.12501) ||
+        !within("radius",scene.sample_water(a,[1.625,2.125])?.height,0.0,0.0) ||
+        !within("east slope",east.slopes[0],0.49999,0.50001) ||
+        !within("north slope",north.slopes[1],-0.50001,-0.49999) ||
+        !water_read_gauges(capture,.Some(probe.height),0.25) { return false }
+    capture.draw(mut r,mut scene)?
+    if !water_read_gauges(capture,.Some(0.25),0.0) { return false }
+    scene.set_water_foam(a,false)?
+    r.views[0].input.camera_cut = true
+    r.views[1].view.resize(resized.size,1.0,defaults())?
+    r.views[1].output = .External(sgl.r3d.PostOutput.texture(resized))
+    capture.draw(mut r,mut scene)?
+    r.views[0].input.camera_cut = false
+    let paused = scene.sample_water(a,crest.center)?
+    if paused.foam != 0.0 || paused.height != probe.height || !water_read_gauges(capture,.Some(0.25),0.0) { return false }
+    scene.reset_water(a)?
+    r.supersede(mut scene)?
+    let pending = scene.sample_water(a,crest.center)?.height
+    r.draw(mut scene,.Cancel)?
+    if pending != probe.height { std.sys.Stdio.eprintln("reset published before settlement"); return false }
+    if scene.sample_water(a,crest.center)?.height != probe.height { fail .InvalidFrame }
+    capture.draw(mut r,mut scene)?
+    let flat = scene.sample_water(a,crest.center)?
+    if flat.height != 0.0 || flat.slopes != [0.0;2] || !water_read_gauges(capture,.Some(0.0),0.0) { return false }
+
+    // The active camera looks away, and the other skips two submissions.
+    // Reusing the previous allocation must leave the reset cells clear.
+    {
+        let absent = r.views.pop() ?? fail .InvalidFrame
+        defer r.views.push(move absent)
+        r.views[0].input = camera(math.Vec3.X.scale(20.0))
+        let _ = scene.advance_water(a,0.01,[water_pulse(30.0,30.0)])?
+        r.draw(mut scene,.Warmup)?
+        if scene.sample_water(a,crest.center)?.height != 0.0 { fail .InvalidFrame }
+        let _ = scene.advance_water(a,0.01,[water_pulse(2.125,2.125)])?
+        for _ in 0..20 { let _ = scene.advance_water(a,0.01,[])? }
+        r.draw(mut scene,.Warmup)?
+    }
+    let arriving = scene.sample_water(a,crest.center)?.height
+    r.views[0].input = camera()
+    r.views[0].input.camera_cut = true
+    capture.draw(mut r,mut scene)?
+    std.f32.abs(arriving) > 0.001 && water_read_gauges(capture,.Some(arriving),0.0)
+}
+
+fn water_reset(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let a = scene.add_water_field(sgl.r3d.WaterBasin {},[])?
+    let b = scene.add_water_field(sgl.r3d.WaterBasin {},[])?
+    let shader = scene.add_shader(water_probe(),[scene.water_surface_input(a)?,scene.water_surface_input(b)?])?
+    let m = diffuse()
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:1.0})
+    let left = material(mut scene,m)?
+    let right = material(mut scene,diffuse())?
+    for (id,x) in [(left,-1.0f32),(right,1.0)] {
+        let _ = quad(mut scene,id,math.Vec3.new(x,0.0,-4.0),math.Vec3.X.scale(0.75),math.Vec3.Y)?
+    }
+    r.views[0].settings.antialiasing = .Taa
+    let pulse = water_pulse(1.125,2.125)
+    let _ = scene.advance_water(a,0.01,[pulse])?
+    r.draw(mut scene,.Warmup)?
+    r.draw(mut scene,.Warmup)?
+    // The total height is unchanged. Motion must ignore the reset field
+    // while retaining the other's quarter metre, only on the old material.
+    scene.reset_water(a)?
+    let _ = scene.advance_water(b,0.01,[pulse])?
+    scene.set_material(right,sgl.r3d.AssetMaterial.default(),m,[])?
+    let pair = CaptureSet.new([.Motion,.TemporalComposition])
+    pair.draw(mut r,mut scene)?
+    if r.views[0].view.stats().antialiasing != .Taa ||
+        !within("retained wave motion",pair.planes[0].pixel(48,64,2),0.249,0.251) ||
+        !within("new binding motion",pair.planes[0].pixel(80,64,2),-0.001,0.001) ||
+        !within("reset composition",pair.planes[1].code(48,64).to_f32(),255.0,255.0) { return false }
+    pair.draw(mut r,mut scene)?
+    within("settled composition",pair.planes[1].code(48,64).to_f32(),0.0,0.0)
+}

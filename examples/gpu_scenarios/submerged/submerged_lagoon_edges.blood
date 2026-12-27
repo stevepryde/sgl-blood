@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// A half-metre grid covers the 4 m field and the surrounding ocean.
+// Scrolling the origin must move the grid and both wave sources together.
+fn lagoon_grid(mut scene: sgl.r3d.Scene, surface: sgl.r3d.MaterialId)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let vertices = Vec.new<sgl.r3d.Vertex>()
+    let indices = Vec.new<u32>()
+    for z in 0..24 {
+        for x in 0..24 {
+            let u = x.to_f32()*0.5-5.75
+            let v = z.to_f32()*0.5-5.75
+            vertices.push(sgl.r3d.Vertex {
+                position:[u,0.0,v],normal:[0.0,1.0,0.0],tangent:[1.0,0.0,0.0,1.0],
+                uv:[2.0*(u+2.0),2.0*(v+2.0)],uv1:[0.0;2],color:[1.0;4]
+            })
+            if x < 23 && z < 23 {
+                let a = (z*24+x).to_u32()
+                for i in [a,a+24,a+1,a+1,a+24,a+25] { indices.push(i) }
+            }
+        }
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(sgl.r3d.ModelMesh {vertices:move vertices,indices:move indices,material:surface,
+        deformation:sgl.r3d.MeshDeformation.default()})
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+}
+
+fn submerged_lagoon_edges(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let sea = sgl.r3d.Ocean.default()
+    sea.height = 0.4
+    sea.extent = 32.0
+    let ocean = scene.add_ocean(sea)?
+    let field = scene.add_water_field(sgl.r3d.WaterBasin {
+        resolution:8,extent:4.0,origin:math.Vec3.new(-2.0,0.0,-2.0),displacement_bound:3.0
+    },[false;64])?
+    let .Some(shore) = scene.water_shore_input(field)? else { fail .InvalidWaterMedium }
+    let waves = scene.water_surface_input(field)?
+    let shader = scene.add_shader(submerged_lagoon(),[waves,ocean.id,shore])?
+    let top = sgl.r3d.SurfaceMaterial.default()
+    top.double_sided = true
+    top.metallic = 0.0
+    top.ior = 1.0
+    top.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:3.8})
+    let surface = material(mut scene,top)?
+    lagoon_grid(mut scene,surface)?
+    r.views[0].settings.ocean = .High
+    r.views[0].input.backdrop = .Color([1.0;3])
+    r.views[0].input.camera = dive_parallel(math.Vec3.Y.scale(3.0),math.Vec3.NEG_Y,math.Vec3.NEG_Z,4.0,0.25)
+    let depth = CaptureSet.new([.Depth])
+    let height = [0.0f32;128]
+    // Opaque raster depth directly measures surface heights. The field
+    // pulse must move its interior while leaving the open edge unchanged.
+    for pulse in [false,true] {
+        if pulse {
+            let _ = scene.advance_water(field,0.01,[
+                sgl.r3d.WaterImpulse {center:[3.0,2.0],height:0.4,radius:2.0}
+            ])?
+        }
+        depth.draw(mut r,mut scene)?
+        let peak = 0.0f32
+        for x in 4..125 {
+            let h = 3.0-(16.0-15.75*depth.planes[0].z(x,64))
+            if pulse {
+                let rise = h-height[x]
+                if x == 80 && !within("height change at pulse",rise,0.1,0.401) { return false }
+                if x >= 95 && !within("height change at open rim",rise,-0.001,0.001) { return false }
+            }
+            if x > 100 { peak = std.f32.max(peak,std.f32.abs(h)) }
+            height[x] = h
+        }
+        if !within("offshore ocean peak",peak,0.01,0.8) { return false }
+    }
+
+    // All top triangles are clipped. Optical depth must still recover
+    // the earlier raster measurement, including after a dive and rebase.
+    top.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+    top.transmission = 1.0
+    scene.set_material(surface,sgl.r3d.AssetMaterial.default(),top,[])?
+    let basin = sgl.r3d.WaterMedium {
+        surface,bounds:[math.Vec3.new(-6.0,-4.0,-6.0),math.Vec3.new(6.0,0.0,6.0)],
+        field:.Some(field),ocean:.Some(ocean),extinction:math.Vec3.splat(0.25),in_scattering:math.Vec3.ZERO
+    }
+    scene.set_water_medium(.Some(move basin))?
+    let shift = math.Vec3.ZERO
+    for y in [3.0f32,-2.0,3.0] {
+        if y < 0.0 {
+            shift = math.Vec3.new(32.0,2.0,-17.0)
+            scene.move_origin([32.0,2.0,-17.0])?
+        }
+        let eye = math.Vec3.Y.scale(y).sub(shift)
+        let near = if y > 0.0 {4.5f32} else {0.25f32}
+        r.views[0].input.camera = dive_parallel(eye,math.Vec3.NEG_Y,math.Vec3.NEG_Z,4.0,near)
+        r.draw(mut scene)?
+        for x in 4..125 {
+            let length = 4.0+std.f32.min(height[x],y)
+            if !within("lagoon path at ${x}, eye ${y}",-4.0*std.f32.ln(r.pixel(x,64)),length-0.01,length+0.01) { return false }
+        }
+    }
+
+    // A 3 m impulse gives adjacent vertex slopes 0 and 3. Interpolating
+    // unit normals transmits at their midpoint, interpolating slopes
+    // would instead produce total internal reflection there.
+    scene.reset_water(field)?
+    let _ = scene.advance_water(field,0.01,[
+        sgl.r3d.WaterImpulse {center:[2.25,2.25],height:3.0,radius:0.1}
+    ])?
+    top.ior = 1.333
+    scene.set_material(surface,sgl.r3d.AssetMaterial.default(),top,[])?
+    let .Some(medium) = scene.water_medium() else { fail .InvalidWaterMedium }
+    medium.extinction = math.Vec3.ZERO
+    scene.set_water_medium(.Some(move medium))?
+    let eye = math.Vec3.new(0.0,-1.0,0.25).sub(shift)
+    let visible = [0.0f32;128]
+    for near in [0.25f32,5.0] {
+        r.views[0].input.camera = dive_parallel(eye,math.Vec3.Y,math.Vec3.Z,4.0,near)
+        r.draw(mut scene)?
+        if !within("transmission between vertices",r.pixel(72,64),0.8,1.001) ||
+            !within("internal reflection at steep vertex",r.pixel(76,64),0.0,0.001) { return false }
+        for x in 4..125 {
+            let light = r.pixel(x,64)
+            if near > 1.0 && !within("clipped lagoon at ${x}",light,visible[x]-0.01,visible[x]+0.01) { return false }
+            visible[x] = light
+        }
+    }
+    true
+}

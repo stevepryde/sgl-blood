@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn scatter_field(mut scene: sgl.r3d.Scene, value: f32) -> sgl.r3d.ShaderResourceId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let data = Vec.new<u8>()
+    for _ in 0..4 { data.push_u32_le(value.to_bits()) }
+    scene.add_shader_buffer(data)?.id
+}
+
+@derive(Copy)
+struct WindPanel { model: sgl.r3d.ModelId, mat: sgl.r3d.MaterialId, shader: sgl.r3d.ShaderId }
+
+fn wind_panel(mut scene: sgl.r3d.Scene, offset: f32 = 0.0) -> WindPanel
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let field = scatter_field(mut scene,0.5)?
+    let shader = scene.add_shader(scatter_wind(),[field])?
+    let m = diffuse([1.0;3])
+    m.unlit = true
+    m.double_sided = true
+    m.alpha = .Mask {cutoff:0.5}
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:4.0})
+    let mat = material(mut scene,m)?
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(quad_mesh(mat,math.Vec3.X.scale(offset),math.Vec3.X,math.Vec3.Y))
+    let data = Vec.new<Vec<[f32;4]>>()
+    data.push(Vec.filled(4,[0.25f32,0.0,0.0,0.0]))
+    let model = scene.add_model(sgl.r3d.PreparedModel.with_shader_data(move meshes,data,sgl.r3d.PreparedModelOptions {})?)?
+    WindPanel {model,mat,shader}
+}
+
+fn wind_at(x: f32, red: f32 = 1.0) -> sgl.r3d.ScatterInstance {
+    let p = scatter_at(x)
+    p.shader_data = [-0.25,red,0.0,1.0]
+    move p
+}
+
+fn scatter_chunks(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // A permutation of 129 four-pixel squares spans several workgroups
+    // and both windings. Red identifies the placement, green the vertex
+    // stream and blue the current shader resource, even after a rebind.
+    let panel = wind_panel(mut scene)?
+    let placements = Vec.new<sgl.r3d.ScatterInstance>()
+    for n in 0..129 {
+        let i = n*97%129
+        let x = (8.0+7.0*(i%17).to_f32()-64.0)/16.0
+        let y = (64.0-10.0-12.0*(i/17).to_f32())/16.0
+        let p = wind_at(x,i.to_f32()/128.0)
+        p.pose = p.pose.mul(math.Mat4.from_scale(math.Vec3.ONE.scale(0.125)))
+        p.pose.w_axis.y = y
+        if i%4 == 0 { p.pose.x_axis.x *= -1.0 }
+        if i == 17 { p.shader_data[3] = 0.0 }
+        placements.push(move p)
+    }
+    let _ = scene.add_scatter(panel.model,placements)?
+    let sample = CaptureSet.new([.Depth,.Composite])
+    for split in [false,true] {
+        let m = scene.material(panel.mat)?.values.clone()
+        m.roughness = if split { 0.3f32 } else { 0.7 }
+        scene.set_material(panel.mat,sgl.r3d.AssetMaterial.default(),m,[])?
+        r.views[0].settings.diagnostics.disable.fused_opaque = split
+        r.views[0].input.elapsed_seconds = 0.0
+        sample.draw(mut r,mut scene)?
+        let pixels = 0u64
+        for y in 0..128 { for x in 0..128 {
+            let z = sample.planes[0].z(x,y)
+            if z != 0.0 {
+                if !within("scatter reverse depth",z,0.024999,0.025001) { return false }
+                pixels += 1
+            }
+        }}
+        if pixels != 128*16 {
+            std.sys.Stdio.eprintln("Split=${split}, expected 128 visible 4x4 cards, got ${pixels} pixels")
+            return false
+        }
+        for i in 0..129 {
+            let x = 8+7*(i%17)
+            let y = 10+12*(i/17)
+            let expected = if i == 17 { [0.0f32;3] } else { [i.to_f32()/128.0,0.25,0.5] }
+            for c in 0..3 {
+                let value = sample.planes[1].pixel(x,y,c)
+                if value != expected[c] {
+                    std.sys.Stdio.eprintln("Split=${split}, placement ${i}, channel ${c} measured ${value}, expected ${expected[c]}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn scatter_rebind(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let panel = wind_panel(mut scene)?
+    let _ = scene.add_scatter(panel.model,[wind_at(-1.5,0.5)])?
+    let _ = scene.add_scatter(panel.model,[wind_at(1.5)])?
+    let a = scatter_field(mut scene,0.25)?
+    let b = scatter_field(mut scene,0.75)?
+    for (field,blue) in [(a,0.25f32),(b,0.75),(a,0.25)] {
+        scene.set_shader_resources(panel.shader,[field])?
+        r.draw(mut scene)?
+        if !within("first batch red",r.pixel(40,64),0.5,0.5) ||
+           !within("second batch red",r.pixel(88,64),1.0,1.0) ||
+           !within("first batch buffer",r.pixel(40,64,2),blue,blue) ||
+           !within("second batch buffer",r.pixel(88,64,2),blue,blue) { return false }
+    }
+    true
+}
+
+fn scatter_wind_motion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let panel = wind_panel(mut scene)?
+    let _ = scene.add_scatter(panel.model,[wind_at(0.0,0.75)])?
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,48,32) { return false }
+    r.views[0].input = camera(math.Vec3.NEG_Z)
+    r.views[0].input.elapsed_seconds = 0.5
+    r.draw(mut scene,.Motion)?
+    // At 3 m a point's previous screen radius was 3/4 as large.
+    // Wind since then adds half a metre at the previous 16 px/m.
+    if !scatter_motion_at(r,72,68,8.5/4.0+8.0,4.5/4.0) { return false }
+    r.views[0].settings.antialiasing = .Taa
+    r.draw(mut scene,.Warmup)?
+    r.draw(mut scene,.Warmup)?
+    r.draw(mut scene,.TemporalComposition)?
+    // Wind keeps marking the card but its conservative displacement
+    // envelope must not mark empty background after the first submission.
+    r.raw[64*r.pitch+72] == 255 && r.raw[64*r.pitch+40] == 0
+}
+
+fn scatter_wind_frustum(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let panel = wind_panel(mut scene,1.5)?
+    let p = wind_at(4.5)
+    p.shader_data[0] = -3.25
+    let _ = scene.add_scatter(panel.model,[p])?
+    // Pivot and rest geometry are right of the frustum. A three-metre
+    // displacement moves the entire card from x=5..7 to x=2..4.
+    r.draw(mut scene,.Depth)?
+    if !scatter_square(r,96,32) { return false }
+    r.views[0].input.elapsed_seconds = 0.0
+    r.draw(mut scene)?
+    within("displaced red",r.pixel(112,64),1.0,1.0)
+}
+
+fn scatter_shadows(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut scene,diffuse([1.0;3]),-6.0)?
+    let panel = wind_panel(mut scene)?
+    let id = scene.add_scatter(panel.model,[wind_at(0.0)])?
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.new(-1.0,0.0,-1.0).normalize_or_zero()
+    sun.angular_diameter = 0.0
+    sun.shadow = .Some(sgl.r3d.DirectionalShadow {distance:12.0,cascades:1})
+    r.views[0].input.directional_lights[0] = .Some(sun)
+    // Both lights pass through (0,0,-4) en route to x=-2 on the wall.
+    // At pixel 43 we see the receiver, to the left of the actual card.
+    r.draw(mut scene)?
+    let dark = r.mean(43,64,0,1)
+    r.views[0].input.elapsed_seconds = 2.0
+    r.draw(mut scene)?
+    let lit = r.mean(43,64,0,1)
+    if !within("directional shadow",dark,0.0,0.1*lit) ||
+        !within("wind reveals wall at 45 degrees",lit,0.68,0.74) { return false }
+    r.views[0].input.directional_lights[0] = .None
+    let lamp = sgl.r3d.Light.default()
+    lamp.position = math.Vec3.new(2.0,0.0,-2.0)
+    lamp.intensity = 50.0
+    lamp.range = 12.0
+    lamp.casts_shadow = true
+    let _ = scene.add_light(lamp)?
+    let m = scene.material(panel.mat)?.values.clone()
+    let authored = sgl.r3d.AssetMaterial.default()
+    authored.casts_directional_shadow = false
+    scene.set_material(panel.mat,authored,m,[])?
+    r.views[0].input.elapsed_seconds = 0.0
+    r.draw(mut scene)?
+    let open = r.mean(43,64,0,1)
+    if !within("point light without casting",open,0.01,1.0) { return false }
+    authored.casts_directional_shadow = true
+    scene.set_material(panel.mat,authored,m,[])?
+    r.views[0].input.elapsed_seconds = 0.0
+    r.draw(mut scene)?
+    if !within("point shadow",r.mean(43,64,0,1),0.0,0.1*open) { return false }
+    scene.remove_scatter(id)?
+    r.draw(mut scene)?
+    within("point shadow after departure",r.mean(43,64,0,1),0.99*open,1.01*open)
+}

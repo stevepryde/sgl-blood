@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Integrate y*z/(pi r^4) over a horizontal rectangle seen from the
+// vertical wall. Integration over z leaves the difference of two atan
+// terms. The slit mask repeats much faster than the closest wall sample.
+priv fn gi_floor_edge(x: f64, y: f64, z: f64, width: f64) -> f64 {
+    let d = std.f64.sqrt(y*y+z*z)
+    y*(std.f64.atan((width-x)/d)+std.f64.atan((width+x)/d))/(2.0*std.f64.PI*d)
+}
+
+priv fn gi_floor_truth(x: f64, y: f64, strip: bool) -> f32 {
+    if strip {
+        return (gi_floor_edge(x,y-0.002,0.88,2.0)-gi_floor_edge(x,y-0.002,1.12,2.0)).to_f32()
+    }
+    ((gi_floor_edge(x,y,0.0,4.0)-gi_floor_edge(x,y,4.0,4.0))/8.0).to_f32()
+}
+
+const GI_STONE: [f32;3] = [0.25,0.22,0.2]
+priv const GI_POWER: [f32;3] = [12.0,5.4,1.2]
+
+priv fn gi_floor_setup(mut scene: sgl.r3d.Scene, strip: bool)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let grey = material(mut scene,diffuse(GI_STONE))?
+    let _ = gi_slab(mut scene,grey,math.Vec3.new(0.0,2.0,-2.1),math.Vec3.new(8.0,4.0,0.2))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let _ = gi_slab(mut scene,black,math.Vec3.Y.scale(-0.101),math.Vec3.new(8.0,0.2,4.0))?
+    if strip {
+        let _ = quad(mut scene,black,math.Vec3.ZERO,math.Vec3.X.scale(4.0),math.Vec3.NEG_Z.scale(2.0))?
+        let lamp = material(mut scene,emitter(GI_POWER))?
+        let _ = quad(mut scene,lamp,math.Vec3.new(0.0,0.002,-1.0),math.Vec3.X.scale(2.0),math.Vec3.NEG_Z.scale(0.12))?
+    } else {
+        // One white diagonal texel per eight black-or-white texels. At
+        // every coarser footprint the mean linear radiance is one eighth.
+        let pixels = Vec.new<u8>()
+        for y in 0..128 { for x in 0..256 {
+            pixels.push_u32_le(if (x+y)%8 == 0 {0xffffffff} else {0xff000000})
+        } }
+        let tex = scene.add_texture(.Rgba8(image.Image {w:256,h:128,pixels:move pixels}))?
+        let mapped = sgl.r3d.AssetMaterial.default()
+        mapped.emissive_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+        let lamp = scene.add_material(mapped,emitter(GI_POWER),[tex])?
+        let _ = quad(mut scene,lamp,math.Vec3.ZERO,math.Vec3.X.scale(4.0),math.Vec3.NEG_Z.scale(2.0))?
+    }
+}
+
+priv fn gi_floor_sample(r: Rig, x: u64, y: u64) -> f32 {
+    let sum = 0.0f32
+    for c in 0..3 { sum += r.pixel(x,y,c)/(GI_STONE[c]*GI_POWER[c]) }
+    sum / 3.0
+}
+
+// Integer shifts of the camera map the same world points onto different
+// texels. The second view stays fixed, sharing only the current GI field.
+priv fn gi_travel(mut r: Rig, mut scene: sgl.r3d.Scene, strip: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let settings = r.views[0].settings
+    let secondary = r.add_view(r.views[0].input.clone(),settings,r.target.size)?
+    defer { r.drop_view(secondary) }
+    let still = [CapturePlane {sample:.Composite,view_index:1}]
+    let peak_limit = if strip {1.8f32} else {0.56f32}
+    let rms_limit = if strip {0.95f32} else {0.28f32}
+    for (dx,dy) in [(0i32,0i32),(-2,2),(-8,4),(14,-6)] {
+        gi_look(mut r,math.Vec3.new(dx.to_f32()/16.0,2.0+dy.to_f32()/16.0,2.0))
+        r.views[0].input.camera_cut = dx == 14
+        r.draw_many(mut scene,.Composite,mut still)?
+        let errors = 0.0f64
+        let drift = 0.0f64
+        for y in 40..88 { for x in 32..96 {
+            let expected = gi_floor_truth((x.to_f64()-63.5)/16.0,2.0+(63.5-y.to_f64())/16.0,strip)
+            let px = (x.to_i32()-dx).to_u64()
+            let py = (y.to_i32()+dy).to_u64()
+            let value = gi_floor_sample(r,px,py)
+            let err = value/expected-1.0
+            if !within("floor panel spatial error",err,-peak_limit,peak_limit) { return false }
+            errors += err.to_f64()*err.to_f64()
+            for c in 0..3 {
+                let delta = r.pixel(px,py,c)/still[0].pixel(x,y,c)-1.0
+                if !within("floor panel view difference",delta,-0.1,0.1) { return false }
+                drift += delta.to_f64()*delta.to_f64()
+            }
+        } }
+        if !within("wall RMS relative to integral",std.f64.sqrt(errors/3072.0).to_f32(),0.0,rms_limit) ||
+            !within("wall RMS relative to fixed camera",std.f64.sqrt(drift/9216.0).to_f32(),0.0,0.01) { return false }
+    }
+    true
+}
+
+// Compare every pixel to its stationary baseline. Opposite-sign flashes
+// cannot cancel. A probe outside the receiver's influence and a pulsing
+// light out of range must not restart the wall's diffuse history.
+priv fn gi_still(mut r: Rig, mut scene: sgl.r3d.Scene, strip: bool) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let eye = math.Vec3.new(0.0,2.0,2.0)
+    gi_look(mut r,eye)
+    r.views[0].input.camera_cut = false
+    r.draw(mut scene)?
+    let reference = Vec.new<f32>()
+    for y in 40..88 { for x in 32..96 { reference.push(gi_floor_sample(r,x,y)) } }
+    let refresh: Option<sgl.r3d.LiveSpecularProbeId> = .None
+    if strip {
+        refresh = .Some(scene.add_live_specular_probe(sgl.r3d.LiveSpecularProbe {
+            center:eye,world_to_local:math.Mat4.from_translation(eye.scale(-1.0)),
+            influence:sgl.r3d.SpecularProbeBox {min:math.Vec3.ONE.scale(-1.0),max:math.Vec3.ONE},
+            blend:math.Vec3.ZERO,proxy:.None,face_size:64,hidden_groups:0})?)
+    }
+    let extra = Vec.new<CapturePlane>()
+    let lamp = sgl.r3d.Light.default()
+    lamp.position = math.Vec3.new(0.0,2.0,1.0)
+    lamp.range = 1.0
+    let remote: Option<sgl.r3d.LightId> = .None
+    for frame in 0..12 {
+        if frame == 7 && refresh is .Some(probe) {
+            if scene.probe_needs_refresh(probe)? {
+                std.sys.Stdio.eprintln("Live reflection did not publish")
+                return false
+            }
+            refresh = .None
+            remote = .Some(scene.add_light(lamp)?)
+        }
+        if remote is .Some(id) {
+            lamp.intensity = if frame%2 == 0 {0.0f32} else {10.0f32}
+            scene.set_light(id,lamp)?
+        }
+        r.draw_many(mut scene,.Composite,mut extra,refresh)?
+        let deviation = 0.0f32
+        for y in 40..88 { for x in 32..96 {
+            let delta = gi_floor_sample(r,x,y)/reference[(y-40)*64+x-32]-1.0
+            if !within("stationary wall excursion",delta,-0.02,0.02) { return false }
+            deviation += std.f32.abs(delta)
+        } }
+        if !within("stationary wall mean deviation",deviation/3072.0,0.0,0.002) { return false }
+        if !strip && frame == 7 { break }
+    }
+    true
+}
+
+fn gi_strip(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.dynamic_gi = .High
+    gi_floor_setup(mut scene,true)?
+    gi_look(mut r,math.Vec3.new(0.0,2.0,2.0))
+    if !gi_travel(mut r,mut scene,true)? { return false }
+    gi_still(mut r,mut scene,true)?
+}
+
+fn gi_slits(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.dynamic_gi = .High
+    gi_floor_setup(mut scene,false)?
+    gi_look(mut r,math.Vec3.new(0.0,2.0,2.0))
+    if !gi_travel(mut r,mut scene,false)? || !gi_still(mut r,mut scene,false)? { return false }
+    let stone = material(mut scene,diffuse(GI_STONE))?
+    let _ = gi_slab(mut scene,stone,math.Vec3.new(0.0,2.0,1.0),math.Vec3.new(0.6,0.6,0.1),.Moving)?
+    r.draw(mut scene)?
+    let initial = gi_floor_sample(r,64,64)
+    for _ in 0..4 {
+        r.draw(mut scene)?
+        if !within("stationary carried panel",gi_floor_sample(r,64,64)/initial,0.98,1.02) { return false }
+    }
+    true
+}

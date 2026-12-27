@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// Green's theorem, area = integral of x dy around the boundary. Restrict
+// each edge to the filter's Y interval, then integrate x clipped to [0,1].
+// Horizontal closing segments contribute zero. Works for either winding.
+fn clipped_antiderivative(x: f64) -> f64 {
+    if x <= 0.0 {0.0} else if x >= 1.0 {x-0.5} else {0.5*x*x}
+}
+
+fn aa_coverage(points: [[f32;2]], x: u64, y: u64, margin: f32 = 0.0) -> f32 {
+    let side = 1.0+2.0*margin.to_f64()
+    let left = x.to_f64()-margin.to_f64()
+    let top = y.to_f64()-margin.to_f64()
+    let sum = 0.0f64
+    for i in 0..points.len {
+        let a = points[i]
+        let b = points[(i+1)%points.len]
+        let dy = b[1].to_f64()-a[1].to_f64()
+        if dy == 0.0 { continue }
+        let y0 = std.num.clamp(a[1].to_f64()-top,0.0,side)
+        let y1 = std.num.clamp(b[1].to_f64()-top,0.0,side)
+        if y0 == y1 { continue }
+        let slope = (b[0].to_f64()-a[0].to_f64())/dy
+        let origin = a[0].to_f64()-left+(top-a[1].to_f64())*slope
+        let u = (origin+slope*y0)/side
+        let v = (origin+slope*y1)/side
+        let mean = if u == v { std.num.clamp(u,0.0,1.0) } else {
+            (clipped_antiderivative(v)-clipped_antiderivative(u))/(v-u)
+        }
+        sum += mean*(y1-y0)
+    }
+    (std.f64.abs(sum)/side).to_f32()
+}
+
+// Hand-computed calibration for the diagonal slit integral.
+fn aa_area_controls() -> bool {
+    let strip = [[3.0f32,0.0],[3.5,0.0],[3.5,10.0],[3.0,10.0]]
+    aa_coverage(strip,3,2) == 0.5 && aa_coverage(strip,5,2) == 0.0 &&
+        aa_coverage([[2.0,2.0],[3.0,2.0],[2.0,3.0]],2,2) == 0.5 &&
+        aa_coverage([[2.0,2.0],[3.0,2.0],[3.0,3.0],[2.0,3.0]],2,2,0.5) == 0.25 &&
+        aa_coverage([[0.0,0.0],[9.0,0.0],[9.0,9.0],[0.0,9.0]],4,4) == 1.0 &&
+        aa_coverage([[0.0,9.0],[9.0,9.0],[9.0,0.0],[0.0,0.0]],4,4) == 1.0
+}
+
+// With a 90 degree lens at 200x100, a 2 m card spans 50 pixels at 2 m
+// or 40 pixels at 2.5 m. Each half of the script moves a different owner
+// through the same half-metre approach. With AA off there is no jitter
+// uncertainty in the exact pixel centres or in either velocity component.
+fn accuracy_geometry(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([200,100])?
+    let m = material(mut scene,accuracy_unlit(0.5))?
+    let id = quad(mut scene,m,math.Vec3.Z.scale(-2.0),math.Vec3.X,math.Vec3.Y,false,.Moving)?
+    let pose = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+    let a = CaptureSet.new([.Composite,.Motion,.Depth])
+    for t in 0..6 {
+        let eye = if t == 1 { math.Vec3.X.scale(0.04) }
+            else if t == 2 { math.Vec3.Z.scale(0.5) } else { math.Vec3.ZERO }
+        r.views[0].input.camera.eye = eye
+        r.views[0].input.camera.view = math.Mat4.from_translation(eye.scale(-1.0))
+        r.views[0].input.camera.projection = sgl.r3d.perspective(std.f32.PI*0.5,2.0,NEAR)
+        r.views[0].input.camera_cut = t == 0 || t == 2
+        if t == 4 || t == 5 {
+            pose.pose = math.Mat4.from_translation(math.Vec3.Z.scale(if t == 4 {-0.5} else {0.0}))
+            scene.set_instance(id,pose)?
+        }
+        a.draw(mut r,mut scene)?
+        let far = t == 2 || t == 4
+        let radius = if far {20.0f32} else {25.0f32}
+        let distance = if far {2.5f32} else {2.0f32}
+        // At 2.5 m a point is 4/5 as far from screen centre. Receding
+        // reverses that ratio. The camera cut must contribute no velocity.
+        let radial = if t == 3 || t == 5 {0.2f32} else if t == 4 {-0.25f32} else {0.0f32}
+        let dz = if t == 3 || t == 5 {0.5f32} else if t == 4 {-0.5f32} else {0.0f32}
+        let pan = if t == 1 {-1.0f32} else {0.0f32}
+        for y in 0..100 {
+            for x in 0..200 {
+                let dx = x.to_f32()+0.5-100.0
+                let dy = y.to_f32()+0.5-50.0
+                let hit = std.f32.abs(dx-pan) < radius && std.f32.abs(dy) < radius
+                if !accuracy_rgb(a.planes[0],t,x,y,if hit {0.5} else {0.0}) ||
+                    !accuracy_depth(a.planes[2],t,x,y,if hit {distance} else {0.0}) { return false }
+                if hit {
+                    let expected = [(dx*radial+pan)/200.0,dy*radial/100.0,dz,1.0]
+                    for c in 0..4 {
+                        let v = expected[c]
+                        let tolerance = if c == 3 {0.0f32} else {std.f32.abs(v)*AA_HALF+8.0*AA_EPS}
+                        if !accuracy_value("card motion",t,x,y,c,a.planes[1].pixel(x,y,c),v,tolerance) { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}

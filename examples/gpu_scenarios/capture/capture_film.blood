@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn film_settings() -> sgl.r3d.Settings {
+    let settings = defaults()
+    settings.preset = .Low
+    // Live settings would undersample, blur twice or cull newly visible strips.
+    settings.antialiasing = .Fsr3
+    settings.motion_blur = .Full
+    settings.occlusion_culling = true
+    settings
+}
+
+priv fn shutter(n: u16) -> sgl.r3d.CaptureRequest {
+    sgl.r3d.CaptureRequest { frame: 0, samples: n, seconds: 0.0 }
+}
+
+priv fn film_submit(host: sgl.host.Gpu, mut film: sgl.r3d.CaptureSession, enc: u64)
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if !host.encoder_submit(enc) { film.discard_frame(); fail .InvalidFrame }
+    if !film.finish_frame() || host.has_error() { fail .InvalidFrame }
+}
+
+// A frame has one HDR export regardless of its shutter budget. Only synchronize
+// on that final submission. Acquire the borrowed source before settlement.
+priv fn expose(host: sgl.host.Gpu, mut film: sgl.r3d.CaptureSession, request: sgl.r3d.CaptureRequest,
+    index: u32, move input: sgl.r3d.FrameInput, settings: sgl.r3d.Settings) -> Vec<f32>
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let enc = host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let recorded = true
+    let out = match try film.capture(enc,request,index,move input,settings) {
+        .Ok(value) => value
+        .Err(err) => { sgl.host.Gpu.encoder_drop(enc); fail err }
+    }
+    errdefer {
+        if recorded {
+            sgl.host.Gpu.encoder_drop(enc)
+            let _ = film.discard_frame()
+        }
+    }
+    if out.is_some() != (index+1 == request.samples.to_u32()) {
+        std.sys.Stdio.eprintln("Unexpected HDR availability at sample ${index} of ${request.samples}")
+        fail .InvalidFrame
+    }
+    let .Some(target) = out else {
+        recorded = false
+        film_submit(host,mut film,enc)?
+        return []
+    }
+    let copy = sgl.r3d.Readback.encode(host.device(),enc,target) ?? fail .InvalidFrame
+    defer sgl.r3d.Readback.release(move copy)
+    recorded = false
+    film_submit(host,mut film,enc)?
+    let hdr = copy.decode_hdr(film_bytes(host,copy)?) ?? fail .InvalidFrame
+    move hdr.rgba
+}
+
+priv fn film_still(host: sgl.host.Gpu, mut film: sgl.r3d.CaptureSession, request: sgl.r3d.CaptureRequest,
+    input: sgl.r3d.FrameInput, settings: sgl.r3d.Settings) -> Vec<f32>
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let hdr = Vec.new<f32>()
+    for i in 0..request.samples.to_u64() {
+        hdr = expose(host,mut film,request,i.to_u32(),input.clone(),settings)?
+    }
+    move hdr
+}
+
+priv fn film_screen(host: sgl.host.Gpu, output: sgl.r3d.PostOutput) -> Vec<u8>
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let enc = host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    let copy = sgl.r3d.Readback.encode(host.device(),enc,output.target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail .InvalidFrame
+    }
+    defer sgl.r3d.Readback.release(move copy)
+    if !host.encoder_submit(enc) { fail .InvalidFrame }
+    let frame = copy.decode(output,film_bytes(host,copy)?) ?? fail .InvalidFrame
+    move frame.rgba8
+}
+
+fn capture_hdr(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([16;2])?
+    let target = sgl.r3d.PostOutput.texture(r.target)
+    let settings = film_settings()
+    let film = sgl.r3d.CaptureSession.new(r.gpu,sgl.r3d.SceneOptions {},target,settings,camera())?
+    defer sgl.r3d.CaptureSession.release(move film)
+    let square = film.scene.add_hdr_effect(capture_square(),[])?
+    let bytes = Vec.new<u8>()
+    for _ in 0..4 { bytes.push_u32_le(0.125f32.to_bits()) }
+    let input = camera()
+    input.hdr_effect = .Some(sgl.r3d.HdrEffect.new(square,bytes) ?? fail .InvalidFrame)
+    input.exposure.stops = -1.0
+    let hdr = Vec.new<f32>()
+    for i in 0..2 {
+        input.backdrop = .Color([i.to_f32()*4.0,0.25,5.5])
+        hdr = expose(r.host,mut film,shutter(2),i.to_u32(),input.clone(),settings)?
+    }
+    if hdr.len() != 16*16*4 { return false }
+    for i in 0..hdr.len() {
+        if hdr[i] != [2.0f32,0.25,5.5,1.0][i%4] {
+            std.sys.Stdio.eprintln("HDR component ${i} after two samples: ${hdr[i]}")
+            return false
+        }
+    }
+    let mixed = film_screen(r.host,target)?
+    // Mean first, then square and scale by 1/8, then halve exposure.
+    // Squaring each sample before averaging would double red.
+    let plain = camera()
+    plain.backdrop = .Color([0.25,0.00390625,1.890625])
+    let _ = film_still(r.host,mut film,shutter(1),plain,settings)?
+    if mixed != film_screen(r.host,target)? || mixed[2] <= mixed[0] || mixed[0] <= mixed[1] {
+        std.sys.Stdio.eprintln("Exposed nonlinear HDR resolve differs from the equivalent single exposure")
+        return false
+    }
+    // One half-float ulp near the bright flash is 4. A half sum loses
+    // every trailing 1. Only the final 256.9375 may round (spacing .25).
+    for i in 0..16 {
+        plain.backdrop = .Color([65504.0,if i == 0 {4096.0} else {1.0},123.375])
+        hdr = expose(r.host,mut film,shutter(16),i.to_u32(),plain.clone(),settings)?
+    }
+    if hdr.len() != 16*16*4 { return false }
+    for i in 0..16*16 {
+        if hdr[4*i] != 65504.0 || hdr[4*i+2] != 123.375 ||
+            !within("HDR mean after flash",hdr[4*i+1],256.75,257.0) {
+            std.sys.Stdio.eprintln("HDR precision loss at pixel ${i} (${hdr[4*i]}, ${hdr[4*i+1]}, ${hdr[4*i+2]})")
+            return false
+        }
+    }
+    true
+}
+
+// With a 32-pixel square pinhole and a 90° lens, 16/depth pixels span a metre.
+priv fn film_panel(mut scene: sgl.r3d.Scene, mat: sgl.r3d.MaterialId, x: f32, y: f32,
+    w: f32, h: f32, z: f32) -> sgl.r3d.InstanceId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let scale = z/16.0
+    quad(mut scene,mat,math.Vec3.new((x-16.0)*scale,(16.0-y)*scale,-z),
+        math.Vec3.X.scale(w*scale*0.5),math.Vec3.Y.scale(h*scale*0.5),false,.Moving)?
+}
+
+fn capture_shutter(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([32;2])?
+    let settings = film_settings()
+    let film = sgl.r3d.CaptureSession.new(r.gpu,sgl.r3d.SceneOptions {},sgl.r3d.PostOutput.texture(r.target),settings,camera())?
+    defer sgl.r3d.CaptureSession.release(move film)
+    let red = material(mut film.scene,emitter([1.0,0.0,0.0]))?
+    let edge = film_panel(mut film.scene,red,-8.0,16.0,32.0,36.0,2.0)?
+    let state = sgl.r3d.InstanceState.new(film.scene.instance(edge)?.model)
+    let request = sgl.r3d.CaptureRequest {frame:17,samples:8,seconds:3.0,shutter_seconds:1.0}
+    let hdr = Vec.new<f32>()
+    for i in 0..8 {
+        let preview = camera()
+        let sample = request.prepare(i.to_u32(),mut preview,r.target.size)?
+        state.pose = math.Mat4.from_translation(math.Vec3.X.scale(2.0*(sample.seconds-3.0).to_f32()))
+        film.scene.set_instance(edge,state)?
+        hdr = expose(r.host,mut film,request,i.to_u32(),camera(),settings)?
+    }
+    if hdr.len() != 32*32*4 { return false }
+    // Shutter opens at 3 s. The edge advances from column 8 to 24,
+    // exactly on pixel boundaries 9,11,...,23 at the eight midpoints.
+    // Spatial jitter stays inside each pixel, so every crossing is exact.
+    for y in 0..32 {
+        for x in 0..32 {
+            let expected = if x < 9 {1.0f32} else if x >= 23 {0.0f32} else {((24-x)/2).to_f32()/8.0}
+            let k = 4*(y*32+x)
+            if hdr[k] != expected || hdr[k+1] != 0.0 || hdr[k+2] != 0.0 {
+                std.sys.Stdio.eprintln("Shutter at (${x},${y}) gave ${hdr[k]}, expected ${expected}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn capture_subpixels(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([32;2])?
+    let settings = film_settings()
+    let film = sgl.r3d.CaptureSession.new(r.gpu,sgl.r3d.SceneOptions {},sgl.r3d.PostOutput.texture(r.target),settings,camera())?
+    defer sgl.r3d.CaptureSession.release(move film)
+    let red = material(mut film.scene,emitter([1.0,0.0,0.0]))?
+    let green = material(mut film.scene,emitter([0.0,1.0,0.0]))?
+    // Each slat covers exactly 3/8 of its column or row. Vary its phase by
+    // 1/16 pixel. The two directions detect missing jitter on either axis.
+    for i in 0..7 {
+        let _ = film_panel(mut film.scene,red,3.1875+4.0625*i.to_f32(),8.0,0.375,12.0,2.0)?
+    }
+    for i in 0..3 {
+        let _ = film_panel(mut film.scene,green,16.0,18.1875+4.0625*i.to_f32(),36.0,0.375,2.0)?
+    }
+    for n in [1u16,4,16] {
+        let hdr = film_still(r.host,mut film,shutter(n),camera(),settings)?
+        if hdr.len() != 32*32*4 { return false }
+        for y in 0..32 {
+            for x in 0..32 {
+                for k in 0..3 {
+                    let mixed = (k == 0 && x%4 == 3 && x < 28 && y >= 2 && y < 14) ||
+                        (k == 1 && y%4 == 2 && y >= 18 && y <= 26)
+                    let value = hdr[4*(32*y+x)+k]
+                    // Stratified pixel samples: a point sees all or nothing,
+                    // four see one or two hits, sixteen resolve the area exactly.
+                    // Intermediate means such as 1/3 are inexact. Allow one
+                    // half-float step for the final store (ten fraction bits).
+                    let correct = if !mixed {value == 0.0} else if n == 1 {
+                        // Slat i spans [i, i+6] in sixteenths. Only i=2
+                        // places an edge on the pixel centre at 8/16.
+                        let i = if k == 0 {x/4} else {(y-18)/4}
+                        if i == 2 {value == 0.0 || value == 1.0}
+                        else if i < 2 {value == 0.0} else {value == 1.0}
+                    } else if n == 4 {(value-0.25).abs() <= 0.25/1024.0 || (value-0.5).abs() <= 0.5/1024.0}
+                        else {(value-0.375).abs() <= 0.375/1024.0}
+                    if !correct {
+                        std.sys.Stdio.eprintln("${n} samples, strip (${x},${y}), channel ${k}: ${value}, partial coverage ${mixed}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn lens_coverage(hdr: [f32], pinhole: bool) -> bool needs { std.sys.Stdio } {
+    if hdr.len != 32*32*4 { return false }
+    let energy = 0.0f32
+    let sides = 0u32
+    let beyond = false
+    for y in 0..32 {
+        for x in 0..32 {
+            let i = 4*(y*32+x)
+            let focus = if x == 8 && y == 8 {1.0f32} else {0.0f32}
+            let near = hdr[i+1]
+            let offscreen = hdr[i+2]
+            if hdr[i] != focus || !(near >= 0.0 && near <= 1.0 && offscreen >= 0.0 && offscreen <= 1.0) {
+                std.sys.Stdio.eprintln("Lens, focus or radiance error at (${x},${y})")
+                return false
+            }
+            if pinhole {
+                if near != (if x == 16 && y == 16 {1.0} else {0.0}) || offscreen != 0.0 { return false }
+                continue
+            }
+            // Projected radius = .25 * 16 * (1/1 - 1/4) = 3 pixels.
+            // A one-pixel source can touch columns 13..19. Allow one
+            // pixel of missed rim on each side for finite aperture samples.
+            if near > 0.0 {
+                if x < 13 || x > 19 || y < 13 || y > 19 { return false }
+                if x <= 14 { sides |= 1 }
+                if x >= 18 { sides |= 2 }
+                if y <= 14 { sides |= 4 }
+                if y >= 18 { sides |= 8 }
+                energy += near
+            }
+            if offscreen > 0.0 {
+                if x < 30 || y < 21 || y > 29 { return false }
+                beyond = true
+            }
+        }
+    }
+    if pinhole { return true }
+    if sides != 15 || !beyond {
+        std.sys.Stdio.eprintln("Lens reached rim mask ${sides}, saw offscreen strip ${beyond}")
+        return false
+    }
+    // Each lens sample sees exactly one green pixel. Half rounding
+    // bounds the total relative error by one unit in the last place.
+    within("Defocused point energy",energy,1.0-1.0/1024.0,1.0+1.0/1024.0)
+}
+
+fn capture_lens(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.resize([32;2])?
+    let target = sgl.r3d.PostOutput.texture(r.target)
+    let settings = film_settings()
+    settings.depth_of_field = .High
+    let film = sgl.r3d.CaptureSession.new(r.gpu,sgl.r3d.SceneOptions {},target,settings,camera())?
+    defer sgl.r3d.CaptureSession.release(move film)
+    let red = material(mut film.scene,emitter([1.0,0.0,0.0]))?
+    let green = material(mut film.scene,emitter([0.0,1.0,0.0]))?
+    let blue = material(mut film.scene,emitter([0.0,0.0,1.0]))?
+    let _ = film_panel(mut film.scene,red,8.5,8.5,1.0,1.0,4.0)?
+    let _ = film_panel(mut film.scene,green,16.5,16.5,1.0,1.0,1.0)?
+    let _ = film_panel(mut film.scene,blue,33.5,25.5,1.0,3.0,1.0)?
+    let input = camera()
+    input.depth_of_field = sgl.r3d.DepthOfFieldParameters {focus_distance:1.0,f_number:0.1,sensor_height:0.1}
+    let lens = shutter(32)
+    lens.aperture = .Some(sgl.r3d.Aperture {radius:0.25,focus_distance:4.0})
+    for request in [shutter(1),lens] {
+        let pinhole = request.aperture.is_none()
+        input.depth_of_field.focus_distance = 1.0
+        let hdr = film_still(r.host,mut film,request,input,settings)?
+        if !lens_coverage(hdr,pinhole) { return false }
+        let near = film_screen(r.host,target)?
+        input.depth_of_field.focus_distance = 4.0
+        let _ = film_still(r.host,mut film,request,input,settings)?
+        let far = film_screen(r.host,target)?
+        // A physical lens replaces the live screen-space focus pass.
+        if (near == far) == pinhole {
+            std.sys.Stdio.eprintln("Screen focus change with pinhole ${pinhole} changed display ${near != far}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn interrupt_picture(host: sgl.host.Gpu, gpu: sgl.r3d.UploadContext, output: sgl.r3d.PostOutput) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let prior = film_screen(host,output)?
+    let retry = display_target(gpu.device,output.target.size)?
+    defer release_target(retry)
+    let resized = display_target(gpu.device,[15;2])?
+    defer release_target(resized)
+    let settings = film_settings()
+    let film = sgl.r3d.CaptureSession.new(gpu,sgl.r3d.SceneOptions {},output,settings,camera())?
+    defer sgl.r3d.CaptureSession.release(move film)
+    let input = camera()
+    input.backdrop = .Color([6.0;3])
+    let _ = expose(host,mut film,shutter(3),0,input.clone(),settings)?
+    let _ = expose(host,mut film,shutter(3),1,camera(),settings)?
+    input.backdrop = .Color([30.0;3])
+    let enc = host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    {
+        defer sgl.host.Gpu.encoder_drop(enc)
+        let _ = film.capture(enc,shutter(3),2,move input,settings)?
+    }
+    if !film.discard_frame() { fail .InvalidFrame }
+    if film_screen(host,output)? != prior {
+        std.sys.Stdio.eprintln("An unfinished exposure overwrote the live picture")
+        return false
+    }
+    // Reroute the retry without changing dimensions. Only the two submitted
+    // samples survive. Replacing the dropped 30 with 0 must give (6+0+0)/3.
+    film.resize(sgl.r3d.PostOutput.texture(retry))?
+    let hdr = expose(host,mut film,shutter(3),2,camera(),settings)?
+    if hdr.len() != 32*32*4 { return false }
+    for i in 0..hdr.len() {
+        if hdr[i] != (if i%4 == 3 {1.0} else {2.0}) {
+            std.sys.Stdio.eprintln("Retried component ${i}: expected neutral 2, got ${hdr[i]}")
+            return false
+        }
+    }
+    film.resize(sgl.r3d.PostOutput.texture(resized))?
+    let next = film_still(host,mut film,shutter(2),camera(),settings)?
+    if next.len() != 15*15*4 { return false }
+    for i in 0..next.len() {
+        if i%4 != 3 && next[i] != 0.0 { return false }
+    }
+    true
+}
+
+priv fn interrupted_draw(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+    defer { let empty = std.mem.replace(mut r.views,move frames); sgl.r3d.release_views(move empty) }
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    { errdefer sgl.host.Gpu.encoder_drop(enc); r.renderer.render(mut scene,enc,mut frames)? }
+    if !r.host.encoder_submit(enc) { r.renderer.discard_frame(mut scene,mut frames); fail .InvalidFrame }
+    // A submitted live attempt must still finish, even if offline rendering fails.
+    let output = sgl.r3d.PostOutput.texture(r.target)
+    let result = try interrupt_picture(r.host,r.gpu,output)
+    if !r.renderer.finish_frame(mut scene,mut frames) { fail .InvalidFrame }
+    if !result? { return false }
+    r.raw = film_screen(r.host,output)?
+    true
+}
+
+fn capture_cancellation(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = .Taa
+    r.resize([32;2])?
+    let controls = Vec.new<Vec<u8>>()
+    for interrupt in [false,true] {
+        for tick in 0..3 {
+            let input = camera()
+            input.camera_cut = tick == 0
+            input.frame_time_ms = 250.0
+            input.elapsed_seconds = tick.to_f64()/4.0
+            input.backdrop = .Color([if tick == 0 {1.0} else {0.25};3])
+            input.exposure.automatic = .Some(sgl.r3d.AutoExposure.default())
+            r.views[0].input = move input
+            if interrupt && tick == 1 {
+                if !interrupted_draw(mut r,mut scene)? { return false }
+            } else {
+                r.draw(mut scene,.Display)?
+                let frame = sgl.r3d.PostOutput.texture(r.target).decode(r.raw) ?? fail .InvalidFrame
+                r.raw = move frame.rgba8
+            }
+            let stats = r.views[0].view.stats()
+            if stats.antialiasing != .Taa || stats.history_valid != (tick != 0) { return false }
+            if !interrupt { controls.push(std.mem.replace(mut r.raw,[])) }
+            else if r.raw != controls[tick] {
+                std.sys.Stdio.eprintln("Offline cancellation affected live tick ${tick}")
+                return false
+            }
+        }
+    }
+    // A quarter-bright backdrop darkens, then rises as exposure adapts.
+    if controls[0][0] <= controls[1][0] || controls[2][0] <= controls[1][0] {
+        std.sys.Stdio.eprintln("Live exposure failed to adapt: ${controls[0][0]}, ${controls[1][0]}, ${controls[2][0]}")
+        return false
+    }
+    true
+}

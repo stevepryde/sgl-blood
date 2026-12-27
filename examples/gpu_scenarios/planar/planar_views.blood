@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn same_view(label: str, frame: u64, pair: CapturePlane, solo: CapturePlane) -> bool needs { std.sys.Stdio } {
+    if pair.size != solo.size || pair.format != .Rgba16Float || solo.format != .Rgba16Float {
+        std.sys.Stdio.eprintln("${label} frame ${frame} changed HDR dimensions or format")
+        return false
+    }
+    // Compare each stored half, without row padding. Equal NaNs and
+    // infinities cannot qualify as matching HDR frames.
+    for y in 0..pair.size[1].to_u64() {
+        for x in 0..pair.size[0].to_u64() {
+            for c in 0..4 {
+                let a = std.bytes.load_u16_le(pair.raw,y*pair.pitch+x*8+c*2)
+                let b = std.bytes.load_u16_le(solo.raw,y*solo.pitch+x*8+c*2)
+                if a != b || (a & 0x7c00) == 0x7c00 {
+                    std.sys.Stdio.eprintln("${label} frame ${frame} pixel ${x},${y} channel ${c} together ${pair.pixel(x,y,c)}, solo ${solo.pixel(x,y,c)}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+struct PlaneCards { rigid: sgl.r3d.InstanceId, morph: sgl.r3d.InstanceId }
+
+priv fn plane_cards(mut s: sgl.r3d.Scene) -> PlaneCards needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let _ = wall(mut s,emitter([0.1;3]),-8.0)?
+    let red = material(mut s,emitter([1.0,0.0,0.0]))?
+    let green = material(mut s,emitter([0.0,1.0,0.0]))?
+    let u = math.Vec3.X.scale(0.6)
+    let v = math.Vec3.new(0.15,0.6,0.0)
+    let rigid = quad(mut s,red,math.Vec3.new(-1.0,1.0,-4.0),u,v,false,.Moving)?
+    let mesh = quad_mesh(green,math.Vec3.new(1.0,-1.0,-4.0),u,v)
+    plane_morph(mut mesh,-2.0)
+    PlaneCards {rigid,morph:plane_mesh(mut s,move mesh)?}
+}
+
+priv fn plane_step(mut s: sgl.r3d.Scene, cards: PlaneCards, tick: u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    plane_place(mut s,cards.rigid,math.Vec3.X.scale(0.25*tick.to_f32()))?
+    s.set_instance_deformation(cards.morph,[],[tick.to_f32()/8.0])?
+}
+
+priv fn plane_eye(b: bool, tick: u64) -> sgl.r3d.FrameInput {
+    let eye = if b { math.Vec3.Y.scale(0.25*tick.to_f32()) } else { math.Vec3.X.scale(0.125*tick.to_f32()) }
+    let input = camera(eye)
+    input.elapsed_seconds = tick.to_f64()/60.0
+    if b && tick > 2 {
+        let look = math.Vec3.new(-0.05*(tick-2).to_f32(),0.0,-1.0)
+        input.camera.view = math.Mat4.look_to_rh(eye,look.normalize_or_zero(),math.Vec3.Y)
+    }
+    move input
+}
+
+priv fn reference_eye(mut r: Rig, mut s: sgl.r3d.Scene, cards: PlaneCards, b: bool) -> Vec<CapturePlane> needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let frames = Vec.new<CapturePlane>()
+    r.views[0].view.reset_history()
+    let count = if b {7u64} else {9u64}
+    for tick in 0..count {
+        plane_step(mut s,cards,tick)?
+        let image = [CapturePlane {sample:.Antialiased}]
+        if b && (tick == 0 || tick == 5) {
+            // B joins or rejoins on the next frame. Submit A's pose for
+            // matching object footprints, then restart the sole camera
+            // explicitly, independent of automatic gap detection.
+            r.views[0].input = plane_eye(false,tick)
+            r.draw(mut s,.Warmup)?
+            r.views[0].view.reset_history()
+        } else {
+            r.views[0].input = plane_eye(b,tick)
+            r.draw_many(mut s,.Warmup,mut image)?
+        }
+        frames.push(image[0].clone())
+    }
+    move frames
+}
+
+priv fn eye_motion(p: CapturePlane, b: bool) -> bool needs { std.sys.Stdio } {
+    // Frame two. Relative motion at 4 m maps one metre to 1/8 UV.
+    // A pans 1/8 m right, B 1/4 m up. The rigid and deformed cards
+    // move +/-1/4 m. Round to interiors at either raster resolution.
+    let side = p.size[0].to_u64()
+    for green in [false,true] {
+        let x = (if green { 72u64 } else { 56u64 }) - (if b {0u64} else {4u64})
+        let y = (if green { 80u64 } else { 48u64 }) + (if b {8u64} else {0u64})
+        let u = (if green { -0.03125f32 } else { 0.03125f32 }) - (if b {0.0f32} else {0.015625f32})
+        let v = if b { 0.03125f32 } else { 0.0f32 }
+        if !within("horizontal UV",p.pixel(x*side/128,y*side/128),u-0.00005,u+0.00005) ||
+            !within("vertical UV",p.pixel(x*side/128,y*side/128,1),v-0.00005,v+0.00005) ||
+            !within("depth motion",p.pixel(x*side/128,y*side/128,2),-0.001,0.001) { return false }
+    }
+    true
+}
+
+priv fn independent_eyes(mut r: Rig, mut s: sgl.r3d.Scene, aa: sgl.r3d.Antialiasing) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].settings.antialiasing = aa
+    r.views[0].settings.fsr_quality = .Quality
+    // First submission marks new geometry in the composition mask.
+    // Start A in a fresh scene on both runs. B joins after submission.
+    let solo = sgl.r3d.Scene.new(r.gpu,sgl.r3d.SceneOptions {})?
+    defer sgl.r3d.Scene.release(move solo)
+    let initial = plane_cards(mut solo)?
+    let a = reference_eye(mut r,mut solo,initial,false)?
+    let b = reference_eye(mut r,mut solo,initial,true)?
+    let cards = plane_cards(mut s)?
+    r.views[0].view.reset_history()
+    let current = [CapturePlane {sample:.Antialiased},CapturePlane {sample:.Antialiased},
+        CapturePlane {sample:.Motion},CapturePlane {sample:.Motion}]
+    let second = display_target(r.gpu.device,[SIDE;2])?
+    defer release_target(second)
+    let resized = display_target(r.gpu.device,[64;2])?
+    defer release_target(resized)
+    defer plane_release(mut r)
+    for tick in 0..9 {
+        plane_step(mut s,cards,tick)?
+        r.views[0].input = plane_eye(false,tick)
+        if tick == 1 {
+            let cfg = r.views[0].settings
+            plane_view(mut r,camera(),cfg,.External(sgl.r3d.PostOutput.texture(second)))?
+        }
+        if tick == 7 {
+            let cfg = r.views[1].settings
+            r.views[1].view.resize([64;2],1.0,cfg)?
+            r.views[1].output = .External(sgl.r3d.PostOutput.texture(resized))
+        }
+        if tick == 8 { plane_release(mut r) }
+        if r.views.len() == 2 { r.views[1].input = plane_eye(true,tick) }
+        current[0].view_index = 0
+        if tick == 5 {
+            let away = r.views.pop() ?? fail .InvalidFrame
+            defer r.views.push(move away)
+            r.draw_many(mut s,.Warmup,mut current[0..1])?
+        } else if r.views.len() == 1 {
+            r.draw_many(mut s,.Warmup,mut current[0..1])?
+        } else {
+            // Two consecutive frames each in AB and BA order. Restore
+            // ownership order before any return or error.
+            let reverse = tick == 3 || tick == 4
+            if reverse { r.views.swap(0,1) }
+            defer { if reverse { r.views.swap(0,1) } }
+            for i in 0..4 { current[i].view_index = if reverse {1-i%2} else {i%2} }
+            if tick == 3 { plane_plan(mut r,mut s)? }
+            let n = if tick == 2 { 4u64 } else if tick == 7 { 1u64 } else { 2u64 }
+            r.draw_many(mut s,.Warmup,mut current[0..n])?
+            if tick == 2 && (!eye_motion(current[2],false) || !eye_motion(current[3],true)) { return false }
+            if tick != 7 && !same_view("B",tick,current[1],b[tick]) { return false }
+            let stats = r.views[current[1].view_index].view.stats()
+            if stats.antialiasing != aa || stats.history_valid != (tick > 1 && tick < 5) {
+                std.sys.Stdio.eprintln("B frame ${tick} changed mode or history at the wrong time")
+                return false
+            }
+        }
+        let stats = r.views[0].view.stats()
+        if stats.antialiasing != aa || stats.history_valid != (tick > 0) {
+            std.sys.Stdio.eprintln("A lost its AA mode or history at frame ${tick}")
+            return false
+        }
+        if !same_view("A",tick,current[0],a[tick]) { return false }
+    }
+    true
+}
+
+fn planar_views_taa(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { independent_eyes(mut r,mut s,.Taa)? }
+fn planar_views_fsr(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { independent_eyes(mut r,mut s,.Fsr3)? }
+
+fn planar_views_edit(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let cards = plane_cards(mut s)?
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].input = plane_eye(false,1)
+    plane_step(mut s,cards,1)?
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    {
+        let frames = std.mem.replace(mut r.views,Vec.new<sgl.r3d.ViewFrame>())
+        defer { let empty = std.mem.replace(mut r.views,move frames); sgl.r3d.release_views(move empty) }
+        if (try r.renderer.render(mut s,enc,mut frames)) is .Err(err) { sgl.host.Gpu.encoder_drop(enc); fail err }
+        if !r.host.encoder_submit(enc) {
+            let _ = r.renderer.discard_frame(mut s,mut frames)
+            fail .InvalidFrame
+        }
+        // Settlement must use what was drawn. Editing before finish must
+        // not turn either rigid or deformed object velocity into zero.
+        let edit = try plane_step(mut s,cards,2)
+        frames[0].input = plane_eye(false,2)
+        if !r.renderer.finish_frame(mut s,mut frames) { fail .InvalidFrame }
+        if edit is .Err(err) { fail err }
+    }
+    let motion = [CapturePlane {sample:.Motion}]
+    r.draw_many(mut s,.Warmup,mut motion)?
+    eye_motion(motion[0],false)
+}
+
+fn planar_views_shader(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mat = material(mut s,emitter([1.0,0.0,0.0]))?
+    let _ = quad(mut s,mat,math.Vec3.NEG_Z.scale(4.0),math.Vec3.X.scale(0.4),math.Vec3.Y,false,.Moving)?
+    r.views[0].settings.antialiasing = .Taa
+    r.draw(mut s,.Warmup)?
+    let field = s.add_shader_buffer(plane_words())?.id
+    let shader = s.add_shader(planar_wave(),[field])?
+    let m = emitter([1.0,0.0,0.0])
+    m.shader = .Some(sgl.r3d.MaterialShader {shader,displacement_bound:1.0})
+    plane_edit(mut s,mat,m)?
+    // A shader's first parameter block initializes both snapshots. Only
+    // the later edit from 1.0 m to 0.5 m should write motion.
+    let motion = [CapturePlane {sample:.Motion}]
+    for tick in 0..3 {
+        if tick != 1 { s.set_shader_parameters(mat,plane_words(if tick == 0 {1.0} else {0.5}))? }
+        r.draw_many(mut s,.Composite,mut motion)?
+        let center = if tick == 2 {72u64} else {80u64}
+        let dx = if tick == 2 {-0.0625f32} else {0.0f32}
+        for x in center-4..center+5 {
+            for y in 50..78 {
+                if !within("shader offset card",r.pixel(x,y),0.99,1.01) ||
+                    !within("offset velocity",motion[0].pixel(x,y),dx-0.00005,dx+0.00005) ||
+                    !within("vertical velocity",motion[0].pixel(x,y,1),-0.00005,0.00005) ||
+                    !within("depth velocity",motion[0].pixel(x,y,2),-0.001,0.001) { return false }
+            }
+        }
+    }
+    true
+}
+
+
+@derive(Copy,Eq,Show)
+enum PlaneEffect { Crystal, Velvet, World, RayQuery, RayShadow, Occlusion, Fog, Gi }
+
+priv fn eye_scene(mut s: sgl.r3d.Scene, effect: PlaneEffect) -> sgl.r3d.InstanceId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    // Each scene has one independently observable light path. Moving the
+    // source between frames exercises updates in addition to view setup.
+    if effect == .Crystal || effect == .Velvet {
+        let floor = material(mut s,mirror())?
+        let _ = quad(mut s,floor,math.Vec3.new(0.0,-1.5,-5.0),math.Vec3.X.scale(8.0),math.Vec3.NEG_Z.scale(6.0))?
+        let red = material(mut s,emitter([2.0,0.0,0.0]))?
+        return quad(mut s,red,math.Vec3.NEG_Z.scale(6.0),math.Vec3.X.scale(2.0),math.Vec3.Y,false,.Moving)?
+    }
+    if effect == .World || effect == .RayQuery || effect == .Gi {
+        if effect == .Gi { let _ = wall(mut s,diffuse(),-2.0)? }
+        else { let _ = wall(mut s,mirror())? }
+        let red = material(mut s,emitter([4.0,0.0,0.0]))?
+        return quad(mut s,red,math.Vec3.Z,math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(2.0),
+            false,if effect == .Gi { .Static } else { .Moving })?
+    }
+    if effect == .Fog {
+        let white = material(mut s,emitter([1.0;3]))?
+        return quad(mut s,white,math.Vec3.NEG_Z.scale(4.0),math.Vec3.X.scale(2.0),math.Vec3.Y,false,.Moving)?
+    }
+    let panel = wall(mut s,diffuse())?
+    if effect == .Occlusion {
+        return quad(mut s,panel,math.Vec3.NEG_Z.scale(3.8),math.Vec3.X,math.Vec3.Y,false,.Moving)?
+    }
+    let black = diffuse([0.0;3])
+    black.double_sided = true
+    let mat = material(mut s,black)?
+    quad(mut s,mat,math.Vec3.new(-2.0,0.0,-2.0),math.Vec3.X.scale(0.6),math.Vec3.Y,false,.Moving)?
+}
+
+priv fn eye_settings(effect: PlaneEffect) -> sgl.r3d.Settings {
+    let cfg = defaults()
+    cfg.antialiasing = .Taa
+    match effect {
+        .Crystal | .Velvet => {
+            cfg.screen_space_reflections = .Full
+            cfg.reflection_method = if effect == .Crystal { .Crystal } else { .Velvet }
+        }
+        .World | .RayQuery => {
+            cfg.screen_space_reflections = .Full
+            cfg.world_space_reflections = .All
+            cfg.hardware_ray_tracing = effect == .RayQuery
+        }
+        .RayShadow => { cfg.hardware_ray_tracing = true; cfg.ray_traced_shadows = true }
+        .Occlusion => { cfg.ambient_occlusion = .High }
+        .Fog => { cfg.atmosphere = true }
+        .Gi => { cfg.dynamic_gi = .Low; cfg.scene_resolution = .Half }
+    }
+    cfg
+}
+
+priv fn eye_light(effect: PlaneEffect, tick: u64) -> sgl.r3d.FrameInput {
+    let input = camera()
+    input.elapsed_seconds = tick.to_f64()/60.0
+    let look = math.Vec3.new(0.012*tick.to_f32(),0.0,-1.0)
+    input.camera.view = math.Mat4.look_to_rh(math.Vec3.ZERO,look.normalize_or_zero(),math.Vec3.Y)
+    if effect == .Fog {
+        input.atmosphere = true
+        input.fog.density = 0.1
+        input.fog.albedo = [0.0;3]
+        input.fog.length = 16.0
+    }
+    if effect == .Occlusion {
+        input.hemisphere_light = sgl.r3d.HemisphereLight {sky_color:[1.0;3],ground_color:[1.0;3],intensity:1.0}
+    }
+    if effect == .RayShadow {
+        let sun = sgl.r3d.DirectionalLight.default()
+        sun.direction = math.Vec3.new(1.0,0.0,-1.0).normalize_or_zero()
+        sun.shadow = .Some(sgl.r3d.DirectionalShadow {distance:16.0,cascades:2})
+        input.directional_lights[0] = .Some(sun)
+    }
+    move input
+}
+
+priv fn eye_response(effect: PlaneEffect, image: CapturePlane) -> bool needs { std.sys.Stdio } {
+    match effect {
+        // All light on the mirror is indirect, with no environment or
+        // direct lights. The red source is above the floor or offscreen.
+        .Crystal | .Velvet => within("red floor image",image.pixel(64,96),0.04,2.1)
+        .World | .RayQuery => within("offscreen source",image.pixel(64,64),0.1,4.1)
+        .Gi => within("red bounce",image.pixel(32,32),0.01,4.0) && within("unlit green",image.pixel(32,32,1),0.0,0.001)
+        .RayShadow => within("direct sunlight",image.pixel(96,64),0.29,0.42) && within("traced shadow",image.pixel(64,64),0.0,0.05)
+        // exp(-0.1 * 4), plus one quadratic fog slice at the wall.
+        .Fog => within("absorbing fog",image.pixel(64,64),0.64,0.70)
+        .Occlusion => {
+            // Equal-albedo walls under uniform fill. Only the portion
+            // adjacent to the protruding card should lose ambient light.
+            let far = image.pixel(104,64)
+            let dim = far
+            for x in 76..92 {
+                let light = image.pixel(x,64)
+                if light < dim { dim = light }
+            }
+            within("occluded / open ambient",dim/far,0.0,0.98)
+        }
+    }
+}
+
+priv fn lit_pair(mut r: Rig, mut s: sgl.r3d.Scene, effect: PlaneEffect) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let cfg = eye_settings(effect)
+    let lamp = eye_scene(mut s,effect)?
+    r.views[0].settings = cfg
+    let alone = Vec.new<CapturePlane>()
+    let t = display_target(r.gpu.device,[SIDE;2])?
+    defer release_target(t)
+    defer plane_release(mut r)
+    for together in [false,true] {
+        let b = if together {1u64} else {0u64}
+        if together {
+            plane_view(mut r,camera(),cfg,.External(sgl.r3d.PostOutput.texture(t)))?
+            r.views[0].settings = defaults()
+            if effect == .Gi {
+                // Only the primary steers GI. Require its atlas in a
+                // secondary view of the same scene at half resolution.
+                r.views[0].settings.dynamic_gi = .Low
+                r.views[1].settings.dynamic_gi = .Off
+            }
+        }
+        let image = [CapturePlane {sample:.Composite,view_index:b}]
+        for tick in 0..3 {
+            plane_place(mut s,lamp,math.Vec3.X.scale(tick.to_f32()*0.08))?
+            if together { r.views[0].input = if effect == .Gi { eye_light(effect,tick) } else { plane_eye(false,tick) } }
+            r.views[b].input = eye_light(effect,tick)
+            r.draw_many(mut s,.Warmup,mut image)?
+            if effect == .RayQuery || effect == .RayShadow {
+                let stats = s.ray_tracing_stats()
+                if stats.hardware == 0 || stats.left_out != 0 {
+                    std.sys.Stdio.eprintln("${effect} missing hardware coverage on frame ${tick}")
+                    return false
+                }
+            }
+            if together {
+                if !same_view("${effect}",tick,image[0],alone[tick]) { return false }
+            } else { alone.push(image[0].clone()) }
+        }
+        if !eye_response(effect,image[0]) { return false }
+    }
+    true
+}
+
+fn planar_eye_crystal(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.Crystal)? }
+fn planar_eye_velvet(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.Velvet)? }
+fn planar_eye_world(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.World)? }
+fn planar_eye_query(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.RayQuery)? }
+fn planar_eye_traced(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.RayShadow)? }
+fn planar_eye_ambient(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.Occlusion)? }
+fn planar_eye_fog(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.Fog)? }
+fn planar_eye_gi(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } { lit_pair(mut r,mut s,.Gi)? }
+
+fn planar_eye_shadows(mut r: Rig, mut s: sgl.r3d.Scene) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let t = plane_second(mut r,camera(math.Vec3.X.scale(32.0)),defaults())?
+    defer release_target(t)
+    defer plane_release(mut r)
+    let wall_id = material(mut s,diffuse())?
+    let lamp = sgl.r3d.Light.default()
+    lamp.intensity = 64.0
+    lamp.range = 12.0
+    lamp.casts_shadow = true
+    let lights = Vec.new<sgl.r3d.LightId>()
+    for x in [0.0f32,32.0] {
+        let _ = quad(mut s,wall_id,math.Vec3.new(x,0.0,-4.0),math.Vec3.X.scale(5.0),math.Vec3.Y.scale(5.0))?
+        blocker(mut s,x-1.0,-2.0,0.4)?
+        lamp.position.x = x-2.0
+        lights.push(s.add_light(lamp)?)
+    }
+    // At z=-2 the blocker is halfway to the wall. Only B's light moves
+    // two metres left, moving its shadow two metres right. A's cached
+    // shadow must stay at the origin while B's atlas is invalidated.
+    let b = [CapturePlane {sample:.Composite,view_index:1}]
+    for tick in 0..3 {
+        if tick == 2 { lamp.position.x = 28.0; s.set_light(lights[1],lamp)? }
+        r.draw_many(mut s,.Composite,mut b)?
+        let x = if tick == 2 {96u64} else {64u64}
+        if !within("A shadow",r.pixel(64,64),0.0,0.01) || !within("A open",r.pixel(96,64),0.05,1.0) ||
+            !within("B shadow",b[0].pixel(x,64),0.0,0.01) ||
+            !within("B open",b[0].pixel(160-x,64),0.05,1.0) { return false }
+    }
+    true
+}

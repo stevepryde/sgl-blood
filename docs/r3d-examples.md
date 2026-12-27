@@ -2,10 +2,11 @@
 
 Start with [host_smoke](../examples/host_smoke/main.blood) to open a
 device, render a lit scene and read a frame back. Use the
-[twenty image scenarios](../examples/gpu_scenarios/README.md) to
-isolate a particular effect. They share one device and renderer and
-give each case its own scene. No art assets or reference screenshots
-are required.
+[headless GPU suite](../examples/gpu_scenarios/README.md) to
+isolate a particular effect. The cases share one device and renderer.
+Each case uses its own scene. No art assets or reference screenshots
+are required. Run `out/gpu_scenarios --list` for the complete index and
+`out/gpu_scenarios --filter sunlight` to start with diffuse lighting.
 
 ## Choose a starting point
 

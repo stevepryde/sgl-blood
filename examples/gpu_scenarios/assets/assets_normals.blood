@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+fn asset_solid(texel: [u8;4], side: u32 = 4) -> sgl.r3d.Image {
+    let pixels = Vec.with_capacity<u8>(side.to_u64()*side.to_u64()*4)
+    for _ in 0..side.to_u64()*side.to_u64() { pixels.push_bytes(texel) }
+    .Rgba8(image.Image {w:side,h:side,pixels:move pixels})
+}
+
+fn authored_tilt(row: u64) -> math.Vec3 {
+    // Twice the signed RGB distance from the UNORM midpoint 127.5.
+    if row == 0 { math.Vec3.new(1.0,1.0,255.0).normalize_or_zero() }
+    else if row == 1 { math.Vec3.new(153.0,1.0,205.0).normalize_or_zero() }
+    else { math.Vec3.new(1.0,153.0,205.0).normalize_or_zero() }
+}
+
+fn asset_normal(r: Rig, x: u64, y: u64) -> math.Vec3 {
+    let i = (y*128+x)*3
+    math.Vec3.new(r.normals[i],r.normals[i+1],r.normals[i+2])
+}
+
+// A 3x3 sheet. Rows are flat, +X tilt and +Y tilt. Columns are UV
+// derivatives, an authored tangent, and an authored anisotropic frame.
+// In the control model the vertices supply the same directions directly.
+fn normal_sheet(mut scene: sgl.r3d.Scene, mapped: bool) -> sgl.r3d.ModelId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    let texels = [[128u8,128,255,255],[204,128,230,255],[128,204,230,255]]
+    for row in 0..3 {
+        let images = Vec.new<sgl.r3d.TextureId>()
+        if mapped { images.push(scene.add_texture(asset_solid(texels[row]))?) }
+        for col in 0..3 {
+            let a = sgl.r3d.AssetMaterial.default()
+            if mapped { a.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0)) }
+            let m = diffuse()
+            if col == 2 { m.anisotropy_strength = 0.2 }
+            let mat = scene.add_material(a,m,images)?
+            let center = math.Vec3.new(2.0*col.to_f32()-2.0,2.0-2.0*row.to_f32(),-4.0)
+            let mesh = quad_mesh(mat,center,math.Vec3.X,math.Vec3.Y)
+            for v in mut mesh.vertices {
+                v.uv[1] = 1.0-v.uv[1]
+                if col == 0 { v.tangent = [0.0;4] }
+                if !mapped {
+                    let n = authored_tilt(row)
+                    v.normal = [n.x,n.y,n.z]
+                }
+            }
+            meshes.push(move mesh)
+        }
+    }
+    scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+}
+
+fn assets_normals(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let mapped = normal_sheet(mut scene,true)?
+    let control = normal_sheet(mut scene,false)?
+    r.views[0].input.camera_cut = true
+    r.views[0].input.hemisphere_light = sgl.r3d.HemisphereLight {sky_color:[1.0;3],ground_color:[1.0;3],intensity:1.0}
+    for turned in [false,true] {
+        let pose = if turned {
+            math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(0.63).mul(math.Quat.from_rotation_z(0.37)),math.Vec3.ZERO)
+        } else { math.Mat4.IDENTITY }
+        r.views[0].input.camera.view = pose.transpose()
+        let sun = sgl.r3d.DirectionalLight.default()
+        sun.illuminance = 1.0
+        sun.direction = pose.transform_vector3(math.Vec3.new(-0.3,-0.4,-1.0).normalize_or_zero())
+        r.views[0].input.directional_lights[0] = .Some(sun)
+        for ao in [false,true] {
+            r.views[0].settings.ambient_occlusion = if ao { .Ultra } else { .Off }
+            let state = sgl.r3d.InstanceState.new(control)
+            state.pose = pose
+            let id = scene.add_instance(state,.Static)?
+            let reference = Vec.new<CapturePlane>()
+            if ao { reference.push(CapturePlane {sample:.AmbientOcclusion}) }
+            r.draw_many(mut scene,.Composite,mut reference)?
+            let lighting = asset_rgb(r)
+            scene.remove_instance(id)?
+            state.model = mapped
+            let next = scene.add_instance(state,.Static)?
+            let extra = Vec.new<CapturePlane>()
+            extra.push(CapturePlane {sample:.Composite})
+            if ao { extra.push(CapturePlane {sample:.AmbientOcclusion}) }
+            r.draw_many(mut scene,.Normal,mut extra)?
+            scene.remove_instance(next)?
+            // Central half of each tile. The original controls allow 0.015
+            // for UNORM sampling and packed normals, and 3/255 visibility.
+            let hdr = extra[0]
+            for row in 0..3 { for col in 0..3 {
+                let n = pose.transform_vector3(authored_tilt(row))
+                for y in 24+32*row..40+32*row { for x in 24+32*col..40+32*col {
+                    let error = asset_normal(r,x,y).distance(n)
+                    if !(error < 0.015) {
+                        std.sys.Stdio.eprintln("normal map at ${x},${y} turned=${turned} AO=${ao} normal error ${error}")
+                        return false
+                    }
+                    for c in 0..3 {
+                        let actual = color_pixel(hdr.raw,hdr.format,hdr.pitch,x,y,c)
+                        let base = lighting[128*y+x][c]
+                        if !(base > 0.0 && std.f32.abs(actual-base) < 0.015) {
+                            std.sys.Stdio.eprintln("HDR at ${x},${y} channel ${c} turned=${turned} AO=${ao} map ${actual} vertex ${base}")
+                            return false
+                        }
+                    }
+                    if ao {
+                        let a = std.bytes.load_u16_le(extra[1].raw,extra[1].pitch*y+x*4)
+                        let b = std.bytes.load_u16_le(reference[0].raw,reference[0].pitch*y+x*4)
+                        if std.f32.abs(a.to_f32()-b.to_f32()) > 3.0*257.0 {
+                            std.sys.Stdio.eprintln("AO at ${x},${y} turned=${turned} map ${a} vertex ${b}")
+                            return false
+                        }
+                    }
+                } }
+            } }
+        }
+    }
+    true
+}
+
+fn tangent_user(mut scene: sgl.r3d.Scene, material_id: sgl.r3d.MaterialId, tangent: [f32;4])
+    -> sgl.r3d.ModelId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mesh = quad_mesh(material_id,math.Vec3.Z.scale(-4.0),math.Vec3.X,math.Vec3.Y)
+    for v in mut mesh.vertices {
+        v.tangent = tangent
+        v.uv[1] = 1.0-v.uv[1]
+    }
+    scene.add_model(sgl.r3d.PreparedModel.new([move mesh])?)?
+}
+
+fn assets_frames(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // An authored +Y tangent disagrees with U along +X. Adding any
+    // untangented mesh using this material forces the UV frame until
+    // that mesh leaves, without editing the visible card or the map.
+    let a = sgl.r3d.AssetMaterial.default()
+    a.normal_texture = .Some(sgl.r3d.MaterialTexture.new(0))
+    let map = scene.add_texture(asset_solid([204,128,230,255]))?
+    let id = scene.add_material(a,diffuse(),[map])?
+    let framed = tangent_user(mut scene,id,[0.0,1.0,0.0,1.0])?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(framed),.Static)?
+    let uv = authored_tilt(1)
+    let vertex = math.Vec3.new(-uv.y,uv.x,uv.z)
+    r.draw(mut scene,.Normal)?
+    if !within("authored tangent error",asset_normal(r,64,64).distance(vertex),0.0,0.015) { return false }
+    let other = tangent_user(mut scene,id,[0.0;4])?
+    r.draw(mut scene,.Normal)?
+    if !within("shared UV frame error",asset_normal(r,64,64).distance(uv),0.0,0.015) { return false }
+    scene.remove_model(other)?
+    r.draw(mut scene,.Normal)?
+    within("restored tangent error",asset_normal(r,64,64).distance(vertex),0.0,0.015)
+}
