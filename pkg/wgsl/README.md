@@ -14,12 +14,13 @@ conventions of requiring a function, accepting module-level `let`, and allowing
 `discard` only directly in a fragment entry point. Comments are opaque to WGSL.
 Parse application-specific metadata separately. Single-component vector member
 writes (`v.x = 1.`) are allowed while multi-component swizzle writes (`v.xy = ...`)
-are rejected, matching WGSL and Naga.
+are rejected by this checker.
 
 This is an early check for shader assets. It uses ASCII identifiers, bounds
 nesting at 96, and does not fully resolve resource intrinsics, constant
-expressions, layout or uniformity. Use [Naga](../../tools/wgsl/README.md)
-for full backend validation. Validation allocates temporary parser state
+expressions, layout or uniformity. Use WebGPU shader compilation and pipeline creation
+for backend validation. This standalone package is independent of SGL’s
+[Slang game shaders](../../docs/r3d-examples.md#author-a-game-shader). Validation allocates temporary parser state
 and belongs on the load or reload path.
 
 The parser adapts the MIT OR Apache-2.0 Mycelium Blood asset checker

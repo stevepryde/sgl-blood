@@ -18,13 +18,16 @@ static uint64_t make_pipe(const char *src, uint64_t l0, uint64_t l1) {
 
 static void test_ray_maps(bool standalone) {
     const char *src =
-        "enable wgpu_binding_array;\n"
-        "@group(0) @binding(0) var<storage,read_write> pixels:array<u32,4>;\n"
-        "@group(1) @binding(0) var maps:binding_array<texture_2d<f32>>;\n"
-        "@group(1) @binding(1) var filters:binding_array<sampler>;\n"
-        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3u) {\n"
-        " let c=textureSampleLevel(maps[id.x/2u],filters[17u*(id.x%2u)],vec2f(1.25,0.5),0.0);\n"
-        " pixels[id.x]=pack4x8unorm(c); }";
+        "//sgl:slang\n"
+        "[[vk::binding(0, 0)]] RWStructuredBuffer<uint> pixels;\n"
+        "[[vk::binding(0, 1)]] Texture2D<float4> maps[];\n"
+        "[[vk::binding(1, 1)]] SamplerState filters[];\n"
+        "[shader(\"compute\")][numthreads(4, 1, 1)] void cs(uint i : SV_GroupIndex) {\n"
+        "  float4 c = maps[NonUniformResourceIndex(i / 2u)].SampleLevel(\n"
+        "      filters[NonUniformResourceIndex(17u * (i % 2u))], float2(1.25, 0.5), 0.0);\n"
+        "  uint4 rgba = uint4(round(c * 255.0));\n"
+        "  pixels[i] = rgba.x | rgba.y << 8 | rgba.z << 16 | rgba.w << 24;\n"
+        "}\n";
     uint64_t maps = sgl_layout_ray_maps(device, 1);
     uint64_t views[2], samplers[18];
     const uint8_t texels[][8] = {{255,0,0,255, 0,255,0,255}, {0,0,255,255, 99,33,77,255}};
@@ -48,11 +51,9 @@ static void test_ray_maps(bool standalone) {
     uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
     uint64_t pipe;
     if (standalone) {
-        // The no-layout ABI emits runtime descriptor arrays. Passing its
-        // binary through Vulkan catches missing capabilities even when the
-        // translator reports success and the specialized pipeline works.
+        // Exercise the raw binary path with Slang's runtime descriptor arrays.
         SglSpvResult spv = {0};
-        if (!sgl_wgsl_to_spv((const uint8_t *)src, strlen(src), 4, (const uint8_t *)"cs", 2, NULL, 0, &spv)) {
+        if (!sgl_slang_to_spv((const uint8_t *)src, strlen(src), 4, "cs", NULL, &spv)) {
             fprintf(stderr, "Standalone ray map translation failed: %s\n", spv.error ? spv.error : "unknown");
             sgl_spv_free(&spv);
             abort();
@@ -72,7 +73,7 @@ static void test_ray_maps(bool standalone) {
     sgl_set_compute_pipeline(cp, pipe);
     sgl_set_compute_group(cp, 0, group);
     sgl_set_compute_group(cp, 1, table);
-    sgl_dispatch(cp, 4, 1, 1);
+    sgl_dispatch(cp, 1, 1, 1);
     sgl_end_compute(cp);
     // Release bindless group before submit to prove encoder retains it!
     sgl_release(7, table);
@@ -89,7 +90,7 @@ static void test_ray_maps(bool standalone) {
     sgl_release(6, maps);
     sgl_release(1, dst);
     printf("PASS Vulkan bindless ray_maps (%s) released before submit, 4 exact RGBA pixels\n",
-           standalone ? "standalone SPIR-V" : "pipeline layout");
+           standalone ? "raw SPIR-V" : "runtime Slang");
 }
 
 static void test_hw_rt(void) {
@@ -98,16 +99,18 @@ static void test_hw_rt(void) {
         return;
     }
     const char *src =
-        "enable wgpu_ray_query;\n"
-        "@group(0) @binding(0) var scene:acceleration_structure;\n"
-        "@group(0) @binding(1) var<storage,read_write> hits:array<vec4u,3>;\n"
-        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3u) {\n"
-        " var q:ray_query; let mask=1u<<id.x;\n"
-        " rayQueryInitialize(&q,scene,RayDesc(0u,mask,0.01,10.0,vec3f(0,3.25,4.75),vec3f(1,0,0)));\n"
-        " while rayQueryProceed(&q) {} let hit=rayQueryGetCommittedIntersection(&q);\n"
-        " if hit.kind==RAY_QUERY_INTERSECTION_TRIANGLE {\n"
-        "  hits[id.x]=vec4u(1u,hit.instance_custom_data,u32(round(hit.t*100.0)),0u);\n"
-        " } else { hits[id.x]=vec4u(0u); } }";
+        "//sgl:slang\n"
+        "[[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;\n"
+        "[[vk::binding(1, 0)]] RWStructuredBuffer<uint4> hits;\n"
+        "[shader(\"compute\")][numthreads(1, 1, 1)] void cs(uint3 id : SV_DispatchThreadID) {\n"
+        "  RayQuery<RAY_FLAG_NONE> q;\n"
+        "  RayDesc ray = RayDesc(float3(0, 3.25, 4.75), 0.01, float3(1, 0, 0), 10.0);\n"
+        "  q.TraceRayInline(scene, RAY_FLAG_NONE, 1u << id.x, ray);\n"
+        "  while (q.Proceed()) {}\n"
+        "  if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {\n"
+        "    hits[id.x] = uint4(1u, q.CommittedInstanceID(), uint(round(q.CommittedRayT() * 100.0)), 0u);\n"
+        "  } else { hits[id.x] = uint4(0u); }\n"
+        "}\n";
 
     float vertices[] = {0,0,0, 0,1,0, 0,0,1};
     uint32_t indices[] = {0,1,2};

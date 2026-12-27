@@ -15,13 +15,21 @@ blood --version
 blood pkg fetch
 ```
 
-### 2. WGSL Validation and Translation
+### 2. Slang shaders
 
-Pure Blood packages and tests backed by `sgl.gpu_mock` need no Cargo.
-The native GPU build scripts use Rust and Cargo to build [`tools/wgsl`](../tools/wgsl/README.md).
-For Metal, Vulkan or Direct3D 12 you can instead set `SGL_WGSL_LIB` to the absolute path of a
-[prebuilt archive](../tools/wgsl/README.md#direct-native-backends) matching your SGL revision, OS, CPU and ABI.
-Browser builds still use Cargo.
+For native GPU builds or shader authoring, extract the platform archive
+from [Slang 2026.24.2](https://github.com/shader-slang/slang/releases/tag/v2026.24.2)
+into `.local/slang`. Keep its `bin`, `include` and library directories together.
+The native build scripts accept an alternate SDK path in `SGL_SLANG_ROOT`.
+
+For Direct3D 12, also extract the [SPIRV-Cross source archive](https://codeload.github.com/KhronosGroup/SPIRV-Cross/tar.gz/refs/tags/vulkan-sdk-1.4.357.0)
+into `.local/spirv-cross` or `SGL_SPIRV_CROSS_ROOT`. Put `spirv_hlsl.hpp` and
+the matching C++ sources directly in that directory. The backend builds
+them into its library. Vulkan and Metal use Slang directly.
+
+The [native workflow](../.github/workflows/native-backends.yml) includes
+the exact downloads and checksums. Pure Blood packages, mock tests and
+browser builds using the checked-in shaders need no shader SDK.
 
 ### 3. Native GPU Builds
 
@@ -29,9 +37,9 @@ Choose the row for your [`sgl.host`](../pkg/host/README.md) executable.
 
 | Platform | Default backend | Build and runtime requirements |
 | --- | --- | --- |
-| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK in `.local/slang` or `$SGL_SLANG_ROOT` |
-| Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Vulkan headers, loader and driver. A window also requires X11. |
-| Windows x64 | [Direct3D 12](../tools/d3d12/) | Native Windows Blood, PowerShell 7.4+, Visual Studio C++ Build Tools, Windows 11 SDK, LLVM on `PATH` and the Rust `x86_64-pc-windows-msvc` target or matching WGSL library |
+| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK |
+| Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Slang SDK, Vulkan headers, loader and driver. A window also requires X11. |
+| Windows x64 | [Direct3D 12](../tools/d3d12/) | Native Windows Blood, PowerShell 7.4+, Visual Studio C++ Build Tools, Windows 11 SDK, LLVM on `PATH`, Slang SDK and SPIRV-Cross sources |
 
 On macOS and Linux, set `BLOOD_CC="$PWD/scripts/sgl-cc"` on the native build command.
 The [shell wrapper](../scripts/sgl-cc) also supports MinGW on Windows with Direct3D 12
@@ -39,18 +47,13 @@ or `SGL_BACKEND=vulkan`.
 
 For native Windows Blood, leave `BLOOD_CC` unset and run
 [`tools/d3d12/build.ps1`](../tools/d3d12/build.ps1) in the same PowerShell session
-as the build and launch. It configures the MSVC library path and the SDK's DXC tools.
-Distribute the matching x64 `dxcompiler.dll` and `dxil.dll` with your executable.
+as the build and launch. It configures the MSVC library path, Slang and the SDK's DXC tools.
+Distribute the matching x64 `slang-compiler.dll`, `dxcompiler.dll` and `dxil.dll` with your executable.
 See [native examples](examples.md#native-3d-examples) for commands and validation options.
 
 ### 4. Browser WebAssembly + WebGPU Builds (Optional)
 
-Use LLVM Clang with WebAssembly support and LLD's `wasm-ld`, plus Rust's `wasm32-unknown-unknown` target.
-
-```sh
-rustup target add wasm32-unknown-unknown
-```
-
+Use LLVM Clang with WebAssembly support and LLD's `wasm-ld`.
 Set `BLOOD_CC` and `BLOOD_WASM_LD` to those executables for `scripts/build web`.
 On macOS use LLVM Clang with the Wasm target. For the automated
 [WebGPU examples](examples.md#browser-webgpu), install Google Chrome and uv.
@@ -87,11 +90,11 @@ blood lint sgl.r3d
 BLOOD_NO_VERDICT_CACHE=1 blood test sgl.r3d
 ```
 
-To build or test the Rust WGSL validator:
+To test the offline [game shader compiler](r3d-examples.md#author-a-game-shader)
+with the pinned Slang SDK installed, run
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/out/cargo"
-cargo test --manifest-path tools/wgsl/Cargo.toml --locked
+python3 -m unittest discover -s scripts/tests
 ```
 
 ---

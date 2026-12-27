@@ -2,9 +2,9 @@
 
 AMD FidelityFX Super Resolution 3.1.4 temporal upscaling for Blood. The package
 uses FP32 compute shaders and the Core WebGPU resource set through
-[sgl.gpu](../gpu/README.md). Direct Metal uses embedded MSL 3.1.
-WebGPU and the mock use embedded WGSL. Frame generation is outside this
-package.
+[sgl.gpu](../gpu/README.md). Vulkan and Direct3D 12 compile embedded Slang.
+Direct Metal uses generated MSL 3.1. WebGPU and the mock use generated WGSL.
+Frame generation is outside this package.
 
 Add `Dep { name: "fidelity", allow_ffi: true }` to the consumer. Request
 `float32-filterable` and at least six storage textures per shader stage when
@@ -49,17 +49,16 @@ including on error paths. Both owners are linear values.
 
 See the [integration contract](../../specs/fidelity.md) for input formats,
 reactive masks, tuning, reset and dynamic resolution. Run `blood test fidelity`
-for host math, generated shader verification and the recording driver tests. See
+for host math, shader variant selection and the recording driver tests. See
 [provenance](PROVENANCE.md) for source revisions and licensing.
 
 ## Shader development
 
 Edit the [Slang sources](shaders/slang) and run
 `scripts/compile-slang-fidelity.sh` with Slang 2026.24.2 installed under
-`.local/slang`. The script compiles the 12 FSR passes and two depth helpers,
-validates every WGSL variant with Naga and updates the Blood modules in
-`shaders/`. Both targets ship precompiled from Slang. Direct Metal needs
-neither Naga nor libslang to run these kernels.
+`.local/slang`. The script embeds the 12 FSR passes and two depth helpers in
+`shaders/` with the same flag combinations for all backends. Only Vulkan and
+Direct3D 12 need the Slang compiler at runtime.
 
 Direct Metal sorts layout entries by binding number before compacting resource
 indices within each Metal resource class, so keep resource declarations in

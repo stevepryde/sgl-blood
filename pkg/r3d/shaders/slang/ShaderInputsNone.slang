@@ -27,7 +27,7 @@ float4 material_instance(uint object,bool previous) {
 // GPU stores every varying of every vertex it bins (D-180);
 // shader_inputs_bound.wgsl's adds what a game's functions pass.
 struct Fragment {
- float4 clip : SV_Position;
+ SGL_INVARIANT float4 clip : SV_Position;
  float3 world : TEXCOORD0;
  float3 normal : TEXCOORD1;
  float2 uv : TEXCOORD2;

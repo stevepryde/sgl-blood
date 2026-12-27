@@ -28,13 +28,14 @@ static void dispatch(uint64_t enc, uint64_t pipe, uint64_t group, uint64_t maps,
 
 static void rayMaps(void) {
     const char *source =
-        "enable wgpu_binding_array;\n"
-        "@group(0) @binding(0) var<storage,read_write> pixels:array<u32,4>;\n"
-        "@group(1) @binding(0) var maps:binding_array<texture_2d<f32>>;\n"
-        "@group(1) @binding(1) var filters:binding_array<sampler>;\n"
-        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3u) {\n"
-        " let c=textureSampleLevel(maps[id.x/2u],filters[17u*(id.x%2u)],vec2f(1.25,0.5),0.0);\n"
-        " pixels[id.x]=pack4x8unorm(c); }";
+        "//sgl:slang metal\n"
+        "[[vk::binding(0,1)]] Texture2D<float4> ray_maps[];\n"
+        "[[vk::binding(1,1)]] SamplerState ray_samplers[];\n"
+        "[[vk::binding(0,0)]] RWStructuredBuffer<uint> pixels;\n"
+        "[shader(\"compute\")][numthreads(1,1,1)] void cs(uint3 id:SV_DispatchThreadID) {\n"
+        " let c=ray_maps[id.x/2].SampleLevel(ray_samplers[17*(id.x%2)],float2(1.25,0.5),0);\n"
+        " uint4 bytes=uint4(round(c*255));\n"
+        " pixels[id.x]=bytes.x | (bytes.y<<8) | (bytes.z<<16) | (bytes.w<<24); }";
     uint64_t maps = sgl_layout_ray_maps(device, 1);
     uint64_t views[2], samplers[18];
     const uint8_t texels[][8] = {{255,0,0,255, 0,255,0,255}, {0,0,255,255, 99,33,77,255}};
@@ -110,16 +111,16 @@ static uint64_t compactTriangle(void) {
 
 static void rays(void) {
     const char *source =
-        "enable wgpu_ray_query;\n"
-        "@group(0) @binding(0) var scene:acceleration_structure;\n"
-        "@group(0) @binding(1) var<storage,read_write> hits:array<vec4u,3>;\n"
-        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3u) {\n"
-        " var q:ray_query; let mask=1u<<id.x;\n"
-        " rayQueryInitialize(&q,scene,RayDesc(0u,mask,0.01,10.0,vec3f(0,3.25,4.75),vec3f(1,0,0)));\n"
-        " while rayQueryProceed(&q) {} let hit=rayQueryGetCommittedIntersection(&q);\n"
-        " if hit.kind==RAY_QUERY_INTERSECTION_TRIANGLE {\n"
-        " hits[id.x]=vec4u(1u,bitcast<u32>(hit.t),hit.instance_custom_data,hit.primitive_index);\n"
-        " } else { hits[id.x]=vec4u(2u); } }";
+        "//sgl:slang metal\n"
+        "[[vk::binding(0,0)]] RaytracingAccelerationStructure scene;\n"
+        "[[vk::binding(1,0)]] RWStructuredBuffer<uint4> hits;\n"
+        "[shader(\"compute\")][numthreads(1,1,1)] void cs(uint3 id:SV_DispatchThreadID) {\n"
+        " RayQuery<0> q;\n"
+        " RayDesc ray = {float3(0,3.25,4.75), 0.01, float3(1,0,0), 10.0};\n"
+        " q.TraceRayInline(scene,0,1u<<id.x,ray);\n"
+        " while(q.Proceed()){}\n"
+        " hits[id.x]=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT ?\n"
+        " uint4(1u,asuint(q.CommittedRayT()),q.CommittedInstanceID(),q.CommittedPrimitiveIndex()):uint4(2u); }";
     uint64_t blas = compactTriangle(), tlas = sgl_tlas_create(device, 2, 2);
     assert(tlas);
     uint64_t handles[] = {blas, blas};

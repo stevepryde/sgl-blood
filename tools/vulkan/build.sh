@@ -6,7 +6,6 @@ cd "$(dirname "$0")/../.."
 
 out="${SGL_VULKAN_OUT:-$PWD/out/sgl-vulkan}"
 mkdir -p "$out"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/out/cargo}"
 
 cc="${CC:-clang}"
 cxx="${CXX:-clang++}"
@@ -20,22 +19,29 @@ if [[ -n "$vk_inc" ]]; then
     inc_flags+=("-I$vk_inc")
 fi
 
-if [[ -z "${SGL_WGSL_LIB:-}" && "${SGL_SKIP_CARGO:-0}" != "1" ]]; then
-    cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
-fi
-
 cflags=(-O2 -std=c11 -Wall -Wextra -Werror "${inc_flags[@]}")
-cxxflags=(-O2 -std=c++17 -Wall -Wextra -Werror "${inc_flags[@]}")
+cxxflags=(-O2 -std=c++17 -Wall -Wextra -Werror -isystem "$slang/include")
 
 if [[ "$target_os" == Linux ]]; then
     cflags+=(-D_GNU_SOURCE)
     win_src="pkg/host/window_linux.c"
     link_libs=(-ldl -lpthread -lm -lstdc++)
-    slang_default="$slang/lib/libslang.so"
+    slang_default="$slang/lib/libslang-compiler.so"
+    if [[ ! -f "$slang_default" ]]; then slang_default="$slang/lib/libslang.so"; fi
 else
     win_src="pkg/host/window_win32.c"
-    link_libs=(-luser32 -lgdi32 -lkernel32 -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization -lstdc++)
-    slang_default="$slang/bin/slang.dll"
+    link_libs=(-luser32 -lgdi32 -lkernel32 -lstdc++)
+    slang_default="$slang/bin/slang-compiler.dll"
+    if [[ ! -f "$slang_default" ]]; then slang_default="$slang/bin/slang.dll"; fi
+fi
+
+if [[ -f "$slang_default" ]]; then
+    if [[ "$target_os" == Linux ]]; then
+        slang_default="$(cd "$(dirname "$slang_default")" && pwd -P)/$(basename "$slang_default")"
+    elif command -v cygpath >/dev/null; then
+        slang_default="$(cygpath -am "$slang_default")"
+    fi
+    cxxflags+=("-DSGL_SLANG_DEFAULT_LIB=\"$slang_default\"")
 fi
 
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
@@ -49,24 +55,15 @@ for src in tools/vulkan/vk_host.c tools/vulkan/vk_resources.c tools/vulkan/vk_pi
     objects+=("$obj")
 done
 
-slang_flags=()
-if [[ -f "$slang/include/slang.h" ]]; then
-    slang_flags+=("-I$slang/include")
-    if [[ -f "$slang_default" ]]; then
-        slang_flags+=("-DSGL_SLANG_DEFAULT_LIB=\"$(cd "$(dirname "$slang_default")" && pwd -P)/$(basename "$slang_default")\"")
-    fi
-fi
-"$cxx" "${cxxflags[@]}" "${slang_flags[@]}" \
-    -c tools/vulkan/slang_bridge.cpp -o "$tmp/slang_bridge.o"
-objects+=("$tmp/slang_bridge.o")
+"$cxx" "${cxxflags[@]}" -c tools/slang/spirv.cpp -o "$tmp/spirv.o"
+objects+=("$tmp/spirv.o")
 
 "$ar" rcs "$tmp/libsgl_vulkan.a" "${objects[@]}"
 mv -f "$tmp/libsgl_vulkan.a" "$out/libsgl_vulkan.a"
 
 if [[ ${1:-} == --lib-only ]]; then exit 0; fi
 
-wgsl_lib="${SGL_WGSL_LIB:-$CARGO_TARGET_DIR/release/libsgl_wgsl.a}"
 for test in vulkan_core_test vulkan_accel_test; do
-    "$cc" "${cflags[@]}" "tools/vulkan/$test.c" "$out/libsgl_vulkan.a" "$wgsl_lib" "${link_libs[@]}" \
+    "$cc" "${cflags[@]}" "tools/vulkan/$test.c" "$out/libsgl_vulkan.a" "${link_libs[@]}" \
         -o "$out/$test"
 done

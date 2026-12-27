@@ -67,14 +67,19 @@ static const float LEAST_PROJECTED_LENGTH= 1e-6;
 [[vk::binding(2, 0)]] Texture2D<float4> input_depth;
 // The working depth's mips: r32float as written here, r16float where the
 // device stores to it (`depth_format` in ambient_occlusion.rs).
-[[vk::binding(3, 0)]] [format("r32f")] WTexture2D<float4> output_depth0;
+#ifdef DEPTH_R16
+#define AO_DEPTH_FORMAT "r16f"
+#else
+#define AO_DEPTH_FORMAT "r32f"
+#endif
+[[vk::binding(3, 0)]] [format(AO_DEPTH_FORMAT)] WTexture2D<float4> output_depth0;
 [[vk::binding(4, 0)]] Texture2D<float4> normals;
 [[vk::binding(5, 0)]] [format("r32ui")] WTexture2D<uint4> output_ao;
 [[vk::binding(6, 0)]] Texture2D<uint4> input_ao;
-[[vk::binding(7, 0)]] [format("r32f")] WTexture2D<float4> output_depth1;
-[[vk::binding(8, 0)]] [format("r32f")] WTexture2D<float4> output_depth2;
-[[vk::binding(9, 0)]] [format("r32f")] WTexture2D<float4> output_depth3;
-[[vk::binding(10, 0)]] [format("r32f")] WTexture2D<float4> output_depth4;
+[[vk::binding(7, 0)]] [format(AO_DEPTH_FORMAT)] WTexture2D<float4> output_depth1;
+[[vk::binding(8, 0)]] [format(AO_DEPTH_FORMAT)] WTexture2D<float4> output_depth2;
+[[vk::binding(9, 0)]] [format(AO_DEPTH_FORMAT)] WTexture2D<float4> output_depth3;
+[[vk::binding(10, 0)]] [format(AO_DEPTH_FORMAT)] WTexture2D<float4> output_depth4;
 [[vk::binding(11, 0)]] Texture2D<uint4> hilbert_lut;
 [[vk::binding(12, 0)]] SamplerState depth_sampler;
 // The main pass's world-space bent normal (`pack4x8snorm`, 0 where none),

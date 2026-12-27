@@ -139,11 +139,6 @@ extern "C" void sgl_dxil_free(SglDxilResult *r) {
 
 extern "C" uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
                                      const char *entry, const char *overrides, SglDxilResult *out) {
-    return sgl_hlsl_to_dxil(hlsl_source, hlsl_len, stage, entry, overrides, out, false);
-}
-
-uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
-                          const char *entry, const char *overrides, SglDxilResult *out, bool from_naga) {
     if (!out) return 0;
     *out = {};
     if (!hlsl_source || !hlsl_len || !entry || !*entry) {
@@ -157,13 +152,12 @@ uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t sta
         return 0;
     }
 
-    // Naga 30 emits vector conditionals for WGSL select and integer division.
-    // HLSL 2021 requires scalar conditions. Preserve it for native and Slang sources.
-    const wchar_t *language = from_naga ? L"2018" : L"2021";
+    // DXC can otherwise leave invalid i8 pointer phis from inlined ray query lifetimes.
+    const wchar_t *flags[] = {L"-O3", L"-HV", L"2021", L"-disable-lifetime-markers"};
     uint64_t key = fnv1a_64(hlsl_source, hlsl_len);
-    key = fnv1a_64(language, std::wcslen(language) * sizeof(wchar_t), key);
-    key = fnv1a_64(&stage, sizeof(stage), key);
-    key = fnv1a_64(entry, std::strlen(entry), key);
+    for (auto flag : flags) key = fnv1a_64(flag, (std::wcslen(flag) + 1) * sizeof(wchar_t), key);
+    key = fnv1a_64(profile, std::wcslen(profile) * sizeof(wchar_t), key);
+    key = fnv1a_64(entry, std::strlen(entry) + 1, key);
     if (overrides && *overrides) key = fnv1a_64(overrides, std::strlen(overrides), key);
     std::string cpath = dxil_cache_path(key);
     if (!cpath.empty()) {
@@ -205,9 +199,7 @@ uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t sta
     owned_args.push_back(wentry);
     owned_args.push_back(L"-T");
     owned_args.push_back(profile);
-    owned_args.push_back(L"-O3");
-    owned_args.push_back(L"-HV");
-    owned_args.push_back(language);
+    for (auto flag : flags) owned_args.emplace_back(flag);
 
     if (overrides && *overrides) {
         const char *p = overrides;

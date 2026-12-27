@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
-fn mock_program(size: u32, buffer: bool) needs { sgl.gpu_mock.Record } {
-    let reply = Vec.new<u8>()
-    for word in [0u32,4,size,16,0] { reply.push_u32_le(word) }
-    if buffer {
-        for word in [1u32,4,4,1,1] { reply.push_u32_le(word) }
-    } else { reply.push_u32_le(0) }
-    reply.push_u32_le(0)
-    sgl.gpu_mock.Record.validation(reply)
+// The recording driver only consumes the asset's binding and parameter metadata.
+fn mock_shader(kind: ShaderKind) -> ShaderAsset {
+    ShaderAsset {kind,slang:"native callback",web:"web callback",
+        layout:ShaderParamsLayout {size:16,alignment:16,fields:[]}}
+}
+
+fn mock_vertex_buffer() -> ShaderAsset {
+    let asset = mock_shader(.Material)
+    asset.inputs.push(ShaderInput {kind:.Buffer,binding:4,stages:1,shades:true})
+    move asset
+}
+
+fn mock_hdr_buffer() -> ShaderAsset {
+    let asset = mock_shader(.Hdr)
+    asset.inputs.push(ShaderInput {kind:.Buffer,binding:0,stages:2,shades:true})
+    move asset
 }
 
 test "scene material groups follow the tier and pin texture, target and shader across edits" {
@@ -27,8 +35,7 @@ test "scene material groups follow the tier and pin texture, target and shader a
             let tex = src.textures.add(gpu,textures)?
             let map = src.textures.get_view(tex)?.srgb
             let target = src.targets.add(gpu,RenderTexture.new([32,32]))?
-            mock_program(16,false)
-            let shader = src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,layouts.tier,[])?
+            let shader = src.shaders.add(mut resources,gpu,mock_shader(.Material),layouts.tier,[])?
             let a = AssetMaterial.default()
             a.base_texture = .Some(MaterialTexture.new(0))
             a.specular_texture = a.base_texture
@@ -80,6 +87,91 @@ test "scene material groups follow the tier and pin texture, target and shader a
     }
 }
 
+test "material detail shares the fragment texture budget across shader and material edits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for limit in [16u64,17,48,49] {
+            sgl.gpu_mock.Record.reset(1048576)
+            sgl.gpu_mock.Record.limit(6,limit)
+            let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {ray_data:.Disabled})?
+            errdefer Scene.release(move s)
+            let image_id = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:Vec.filled(4,170u8)}))?
+            let input = s.add_shader_texture([1;3],[255u8;4])?
+            let asset = mock_shader(.Material)
+            let count = if limit >= 48 {13u64} else {1u64}
+            for i in 0..count {
+                asset.inputs.push(ShaderInput {kind:.Texture2D,binding:4+i.to_u32(),stages:2,shades:true})
+            }
+            let shader = s.add_shader(asset,Vec.filled(count,input.id))?
+            let a = AssetMaterial.default()
+            a.detail_image = .Some(0)
+            let v = SurfaceMaterial.default()
+            v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+            v.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:false}
+            let plain = s.add_material(a,v,[image_id])?
+            v.micro_detail = .Some(MicroDetail {projection:.Uv,scale:1.0,strength:0.7,fade_start:4.0,fade_end:8.0})
+            if limit == 16 || limit == 48 {
+                assert (try s.add_material(a,v,[image_id])) is .Err(.Shader(.Limit {..}))
+                assert (try s.set_material(plain,a,v,[image_id])) is .Err(.Shader(.Limit {..}))
+                // The last input now reads current and previous data only in the vertex stage.
+                let vertex = asset.clone()
+                vertex.inputs[count-1].stages = 1
+                s.replace_shader(shader,vertex)?
+            }
+            let detailed = s.add_material(a,v,[image_id])?
+            if limit == 16 || limit == 48 {
+                s.set_shader_parameters(plain,[7u8;16])?
+                let group = s.material(plain)?.group
+                let layout = s.sources.shaders.get_view(shader)?.layout
+                for size in [16u32,32] {
+                    asset.layout.size = size
+                    assert (try s.replace_shader(shader,asset)) is .Err(.Shader(.Limit {..}))
+                    assert s.sources.shaders.get_view(shader)?.layout == layout
+                    assert s.material(plain)?.group == group
+                    assert sgl.gpu_mock.Record.word(s.material(plain)?.this_frame,0) == 0x07070707
+                }
+            }
+            s.remove_material(detailed)?
+            s.remove_material(plain)?
+            s.remove_shader(shader)?
+            s.remove_shader_resource(input.id)?
+            Scene.release(move s)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "material detail checks the extra pass textures when an opaque draw fades or receives caustics" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = Scene.new(UploadContext {device:1,queue:1},SceneOptions {ray_data:.Disabled})?
+        errdefer Scene.release(move s)
+        let input = s.add_shader_texture([1;3],[255u8;4])?
+        let asset = mock_shader(.Material)
+        asset.inputs.push(ShaderInput {kind:.Texture2D,binding:4,stages:3,shades:true})
+        let shader = s.add_shader(asset,[input.id])?
+        let a = AssetMaterial.default()
+        a.detail_image = .Some(0)
+        let v = SurfaceMaterial.default()
+        v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        v.micro_detail = .Some(MicroDetail {projection:.Uv,scale:1.0,strength:0.7,fade_start:4.0,fade_end:8.0})
+        let tex = s.add_texture(.Rgba8(image.Image {w:1,h:1,pixels:Vec.filled(4,170u8)}))?
+        let id = s.add_material(a,v,[tex])?
+        let key = PipelineKey.for_draw(.Lighting,s.layouts.tier,raster_key(s,id,false)?,s.material(id)?,s.sources.shaders)?
+        let cache = GeometryPipelines {}
+        errdefer cache.release()
+        key.shadows = .ContactMask
+        let _ = cache.get(1,s.layouts,s.sources.shaders,key)?
+        key.shadows = .WaterContactMask
+        assert (try cache.get(1,s.layouts,s.sources.shaders,key)) is .Err(.Shader(.Limit {required:17,limit:16,..}))
+        key.shadows = .Maps
+        key.pass = .Blended
+        assert (try cache.get(1,s.layouts,s.sources.shaders,key)) is .Err(.Shader(.Limit {required:17,limit:16,..}))
+        cache.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
 test "scene shader bindings keep submitted vertex resources until the next submission" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(65536)
@@ -88,8 +180,7 @@ test "scene shader bindings keep submitted vertex resources until the next submi
         let a = r.add_buffer(gpu,[5u8;16])?.id
         let b = r.add_buffer(gpu,[9u8;16])?.id
         let shaders = Shaders {}
-        mock_program(0,true)
-        let shader = shaders.add(mut r,gpu,WGSL_SHADER_DEFAULT,.Basic,[a])?
+        let shader = shaders.add(mut r,gpu,mock_vertex_buffer(),.Basic,[a])?
         shaders.prepare_frame(shader,mut r)?
         shaders.set_inputs(shader,mut r,[b])?
         assert (try r.remove(a)).err() is .Some(.ShaderResourceInUse)
@@ -185,15 +276,15 @@ test "scene validated effects, sky, glow and environment lifetimes" {
         let sky = SkyLayers {}
         let hdr = HdrEffects {}
         let shaders = Shaders {}
-        sgl.gpu_mock.Record.validation([14,0,0,0,112,0,0,0,96,0,0,0])
-        assert (try sky.add(mut r,gpu,"invalid")).err() is .Some(.Shader(.ParamsTooLarge {..}))
-        mock_program(16,false)
-        let layer = sky.add(mut r,gpu,SKY_LAYER_IDENTITY)?
+        let too_large = mock_shader(.Sky)
+        too_large.layout.size = 112
+        assert (try sky.add(mut r,gpu,too_large)).err() is .Some(.Shader(.ParamsTooLarge {size:112,max:96}))
+        let layer = sky.add(mut r,gpu,mock_shader(.Sky))?
         assert (try sky.set_params(layer,1,[1u8;4])).err() is .Some(.SkyLayerParameters {..})
-        let effect = hdr.add(mut r,gpu,HDR_EFFECT_IDENTITY,[])?
+        let effect = hdr.add(mut r,gpu,mock_shader(.Hdr),[])?
         hdr.set_params(effect,1,[3u8;16])?
         assert sgl.gpu_mock.Record.word(hdr.get_view(effect)?.params,0) == 0x03030303
-        let glow = shaders.add_glow(mut r,gpu,"glow",.Basic,[])?
+        let glow = shaders.add_glow(mut r,gpu,mock_shader(.Glow),.Basic,[])?
         shaders.hold_glow(GlowShader {shader:glow,parameters:Vec.filled(16,0u8)})?
         assert (try shaders.remove_glow(glow,mut r)).err() is .Some(.GlowShaderInUse)
         shaders.retire_glow(glow)?
@@ -252,9 +343,8 @@ test "scene partial material and program failures roll back handles and resource
         let mats = Materials {}
         let resources = ShaderResources {}
         let field = resources.add_buffer(gpu,[0u8;16])?
-        mock_program(0,true)
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
-        assert (try src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,.Basic,[field.id])).err() is .Some(.GpuAllocation)
+        assert (try src.shaders.add(mut resources,gpu,mock_vertex_buffer(),.Basic,[field.id])).err() is .Some(.GpuAllocation)
         resources.remove(field.id)?
         // MaterialUniform fits. MaterialBindings does not. The first
         // allocation has to be released even though there is no live ID.
@@ -335,8 +425,7 @@ test "detaching the last submitted shader user unpins history and new users do n
         let resources = ShaderResources {}
         let x = resources.add_buffer(gpu,[1u8;16])?.id
         let y = resources.add_buffer(gpu,[2u8;16])?.id
-        mock_program(0,true)
-        let shader = src.shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,layouts.tier,[x])?
+        let shader = src.shaders.add(mut resources,gpu,mock_vertex_buffer(),layouts.tier,[x])?
         let mats = Materials {}
         let a = AssetMaterial.default()
         let v = SurfaceMaterial.default()

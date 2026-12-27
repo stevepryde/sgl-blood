@@ -59,7 +59,7 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
         case 0: return l->maxImageDimension2D;
         case 1: return d->max_buffer_size;
         case 2: return l->maxStorageBufferRange;
-        case 3: return 1;
+        case 3: return d->has_extended_storage_formats ? 1 : 0;
         case 4: return l->maxPerStageDescriptorStorageImages;
         case 5: return d->has_float32_filter ? 1 : 0;
         case 6: return l->maxPerStageDescriptorSampledImages;
@@ -79,7 +79,7 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
         case 27: return 0; // MetalFX is macOS-only
         case 28: return d->has_rg11b10_render ? 1 : 0;
         case 29: return d->cache != VK_NULL_HANDLE ? 1 : 0;
-        case 30: return 2; // Native SPIR-V (//sgl:spv)
+        case 30: return 2; // Slang or embedded SPIR-V
         default: return sgl_vk_rt_limits(d, which);
     }
 }
@@ -611,6 +611,11 @@ static void destroy_shader(void *p) {
 uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
     SglVkDevice *d = VK_OBJ(SglVkDevice, device);
     if (!d || !source || !len) return 0;
+    SglVkLang language;
+    if (len >= 11 && !memcmp(source, "//sgl:slang", 11)) language = SGL_VK_SLANG;
+    else if ((len >= 9 && !memcmp(source, "//sgl:spv", 9)) ||
+             (len >= 4 && !memcmp(source, "\x03\x02\x23\x07", 4))) language = SGL_VK_SPV;
+    else return 0;
     SglVkShader *s = calloc(1, sizeof(*s));
     if (!s) return 0;
     sgl_vk_obj_init(&s->hdr, 5, d, destroy_shader);
@@ -618,11 +623,7 @@ uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
     if (!s->source) { free(s); return 0; }
     memcpy(s->source, source, len);
     s->length = len;
-    if (len >= 9 && !memcmp(source, "//sgl:spv", 9)) s->language = SGL_VK_SPV;
-    else if (len >= 4 && source[0] == 0x03 && source[1] == 0x02 && source[2] == 0x23 && source[3] == 0x07)
-        s->language = SGL_VK_SPV;
-    else if (len >= 11 && !memcmp(source, "//sgl:slang", 11)) s->language = SGL_VK_SLANG;
-    else s->language = SGL_VK_WGSL;
+    s->language = language;
     return VK_HANDLE(s);
 }
 

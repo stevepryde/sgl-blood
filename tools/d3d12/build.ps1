@@ -17,27 +17,26 @@ if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $out = "$root\out\sgl-d3d12\msvc"
-$target = 'x86_64-pc-windows-msvc'
 New-Item -ItemType Directory -Force $out | Out-Null
-$wgsl = $env:SGL_WGSL_LIB
-if (!$wgsl) {
-    $cargo = "$root\out\cargo"
-    cargo build --manifest-path "$root\tools\wgsl\Cargo.toml" --target-dir $cargo --target $target --release --locked
-    $wgsl = "$cargo\$target\release\sgl_wgsl.lib"
-}
+$slang = (Resolve-Path ($env:SGL_SLANG_ROOT ?? "$root\.local\slang")).Path
+$cross = (Resolve-Path ($env:SGL_SPIRV_CROSS_ROOT ?? "$root\.local\spirv-cross")).Path
 
-# Use the compiler paired with the active Visual Studio C++ headers.
-$slang = $env:SGL_SLANG_ROOT ?? "$root\.local\slang"
-$sources = 'd3d12_host', 'd3d12_resources', 'd3d12_pipelines', 'd3d12_passes', 'd3d12_accel', 'dxc_bridge', 'slang_bridge'
-$objects = foreach ($name in $sources) {
-    $obj = "$out\$name.obj"
-    cl.exe /nologo /std:c++17 /EHsc /MD /O2 /utf-8 "/I$slang\include" /c "$PSScriptRoot\$name.cpp" "/Fo$obj" | Out-Host
-    $obj
-}
+# Compile SPIRV-Cross and the backend with the same C++ ABI and runtime.
+$sources = @(
+    "$cross\spirv_glsl.cpp", "$cross\spirv_hlsl.cpp", "$cross\spirv_cross.cpp",
+    "$cross\spirv_cfg.cpp", "$cross\spirv_parser.cpp", "$cross\spirv_cross_parsed_ir.cpp",
+    "$root\tools\slang\spirv.cpp", "$PSScriptRoot\slang_bridge.cpp", "$PSScriptRoot\dxc_bridge.cpp",
+    "$PSScriptRoot\d3d12_host.cpp", "$PSScriptRoot\d3d12_resources.cpp", "$PSScriptRoot\d3d12_pipelines.cpp",
+    "$PSScriptRoot\d3d12_passes.cpp", "$PSScriptRoot\d3d12_accel.cpp"
+)
+cl.exe /nologo /std:c++17 /EHsc /MD /O2 /utf-8 /MP4 "/I$slang\include" "/I$cross" /c @sources "/Fo$out/"
 
 # sgl.host already compiles window_win32.c and requests sgl_native.lib.
-lib.exe /nologo "/out:$out\sgl_native.lib" @objects $wgsl
+$objects = foreach ($source in $sources) {
+    Join-Path $out ([IO.Path]::GetFileNameWithoutExtension($source) + '.obj')
+}
+lib.exe /nologo "/out:$out\sgl_native.lib" @objects
 $env:LIB = "$out;$env:LIB"
-# dxc_bridge dynamically loads both dxcompiler.dll and dxil.dll.
+# The backend loads slang-compiler.dll, dxcompiler.dll and dxil.dll at run time.
 $sdk = Join-Path $env:WindowsSdkDir bin $env:WindowsSDKVersion x64
-$env:PATH = "$sdk;$env:PATH"
+$env:PATH = "$slang\bin;$sdk;$env:PATH"

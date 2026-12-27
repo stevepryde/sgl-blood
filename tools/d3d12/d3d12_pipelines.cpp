@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Direct3D 12 pipelines: HLSL/DXIL/Slang/WGSL compilation, Root Signatures, Graphics & Compute PSOs.
+// Direct3D 12 pipelines: HLSL/DXIL/Slang compilation, Root Signatures, Graphics & Compute PSOs.
 #include "d3d12_internal.h"
 #include <string>
 
@@ -7,66 +7,49 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
                                   const uint64_t *layouts, size_t layout_count,
                                   const uint8_t *entry, size_t entry_len,
                                   const uint8_t *ov, size_t ov_len,
-                                  std::vector<uint8_t> &out_dxil, bool &uses_naga_samplers) {
-    if (!sh || !entry || !entry_len) return false;
+                                  std::vector<uint8_t> &out_dxil, bool &uses_builtins) {
+    if (!sh || !entry || !entry_len || std::memchr(entry, 0, entry_len) ||
+        (ov_len && (!ov || std::memchr(ov, 0, ov_len)))) return false;
     std::string entry_str(reinterpret_cast<const char *>(entry), entry_len);
     std::string ov_str = (ov && ov_len) ? std::string(reinterpret_cast<const char *>(ov), ov_len) : std::string();
 
-    if (sh->language == SGL_D3D_DXIL && sh->length >= 4 && !std::memcmp(sh->source, "DXBC", 4)) {
+    if (sh->language == SGL_D3D_DXIL) {
         out_dxil.assign(sh->source, sh->source + sh->length);
         return true;
     }
 
     std::string hlsl;
-    std::string final_entry = entry_str;
     if (sh->language == SGL_D3D_HLSL) {
         hlsl.assign(reinterpret_cast<const char *>(sh->source), sh->length);
-    } else if (sh->language == SGL_D3D_SLANG) {
-        SglHlslResult r{};
-        if (!sgl_slang_to_hlsl(sh->source, sh->length, stage, entry_str.c_str(),
-                               ov_str.empty() ? nullptr : ov_str.c_str(), &r)) {
-            fprintf(stderr, "sgl.d3d12 slang error: %s\n", r.error ? r.error : "unknown");
-            sgl_hlsl_free(&r);
-            sgl_d3d_fail(d, "Slang -> HLSL failed");
-            return false;
-        }
-        hlsl.assign(r.hlsl_source, r.hlsl_len);
-        if (r.entry_name) final_entry = r.entry_name;
-        sgl_hlsl_free(&r);
-        ov_str.clear();
     } else {
-        uses_naga_samplers = true;
-        SglHlslResult r{};
-        // Specialize unsized WGSL binding arrays before the DXIL cache hashes the HLSL.
-        uint32_t bindings[D3D_MAX_GROUPS * D3D_MAX_ENTRIES][3];
-        size_t count = 0;
-        for (uint32_t group = 0; group < layout_count; ++group) {
-            const auto *layout = d3d_obj<SglD3dLayout>(layouts[group]);
-            for (uint32_t i = 0; i < layout->count; ++i) {
-                const auto &e = layout->entries[i];
-                if (!(e.visibility & stage)) continue;
-                bindings[count][0] = group;
-                bindings[count][1] = e.binding;
-                bindings[count][2] = e.array_count;
-                ++count;
-            }
-        }
-        if (!sgl_wgsl_to_hlsl_with_layout(sh->source, sh->length, stage, entry, entry_len, ov, ov_len,
-                                           bindings, count, &r)) {
-            fprintf(stderr, "sgl.d3d12 wgsl error: %s\n", r.error ? r.error : "unknown");
-            sgl_hlsl_free(&r);
-            sgl_d3d_fail(d, "WGSL -> HLSL failed");
+        SglSpvResult spv{};
+        if (!sgl_slang_to_spv(sh->source, sh->length, stage, entry_str.c_str(), ov_str.c_str(), &spv)) {
+            fprintf(stderr, "sgl.d3d12 Slang (%s): %s\n", entry_str.c_str(), spv.error ? spv.error : "unknown");
+            sgl_spv_free(&spv);
+            sgl_d3d_fail(d, "Slang -> SPIR-V failed");
             return false;
         }
-        hlsl.assign(r.hlsl_source, r.hlsl_len);
-        if (r.entry_name) final_entry = r.entry_name;
-        sgl_hlsl_free(&r);
-        ov_str.clear();
+        SglD3dRayLayout arrays[D3D_MAX_GROUPS]{};
+        for (size_t group = 0; group < layout_count; ++group) {
+            const auto *layout = d3d_obj<SglD3dLayout>(layouts[group]);
+            if (layout->is_ray_maps)
+                arrays[group] = {layout->entries[0].array_count, layout->entries[1].array_count};
+        }
+        bool auxiliary = false;
+        bool ok = sgl_spv_to_hlsl(spv, arrays, layout_count, hlsl, auxiliary);
+        sgl_spv_free(&spv);
+        if (!ok) {
+            sgl_d3d_fail(d, "SPIR-V -> HLSL failed");
+            return false;
+        }
+        uses_builtins |= auxiliary;
+        entry_str = "main";
+        ov_str.clear(); // Already specialized by Slang.
     }
 
     SglDxilResult dxil{};
-    if (!sgl_hlsl_to_dxil(hlsl.data(), hlsl.size(), stage, final_entry.c_str(),
-                          ov_str.empty() ? nullptr : ov_str.c_str(), &dxil, sh->language == SGL_D3D_WGSL)) {
+    if (!sgl_hlsl_to_dxil(hlsl.data(), hlsl.size(), stage, entry_str.c_str(),
+                          ov_str.empty() ? nullptr : ov_str.c_str(), &dxil)) {
         fprintf(stderr, "sgl.d3d12 dxc error: %s\n", dxil.error ? dxil.error : "unknown");
         sgl_dxil_free(&dxil);
         sgl_d3d_fail(d, "HLSL -> DXIL failed");
@@ -78,11 +61,20 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
 }
 
 static ID3D12RootSignature *build_root_signature(SglD3dDevice *d, const uint64_t *layouts, size_t count,
-                                                 bool allow_ia, bool uses_naga_samplers,
+                                                 bool allow_ia, UINT builtin_words,
                                                  std::vector<SglD3dRootBinding> &root_map) {
     std::vector<D3D12_ROOT_PARAMETER1> params;
     std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> range_storage;
-    range_storage.reserve(count * 3 + 4);
+    range_storage.reserve(count * 2);
+
+    // Reserve parameter zero for the SPIRV-Cross auxiliary buffer when present.
+    if (builtin_words) {
+        D3D12_ROOT_PARAMETER1 p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p.Constants = {0, SGL_D3D_BUILTIN_SPACE, builtin_words};
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
 
     for (size_t g = 0; g < count; ++g) {
         auto *l = d3d_obj<SglD3dLayout>(layouts[g]);
@@ -131,7 +123,7 @@ static ID3D12RootSignature *build_root_signature(SglD3dDevice *d, const uint64_t
             root_map.push_back({static_cast<uint8_t>(g), 1, 0, static_cast<uint8_t>(params.size())});
             params.push_back(p);
         }
-        if (!smp_ranges.empty() && !uses_naga_samplers) {
+        if (!smp_ranges.empty()) {
             range_storage.push_back(std::move(smp_ranges));
             D3D12_ROOT_PARAMETER1 p{};
             p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -139,44 +131,6 @@ static ID3D12RootSignature *build_root_signature(SglD3dDevice *d, const uint64_t
             p.DescriptorTable.pDescriptorRanges = range_storage.back().data();
             p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             root_map.push_back({static_cast<uint8_t>(g), 2, 0, static_cast<uint8_t>(params.size())});
-            params.push_back(p);
-        }
-        if (!smp_ranges.empty() && uses_naga_samplers) {
-            D3D12_DESCRIPTOR_RANGE1 r{};
-            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            r.NumDescriptors = 1;
-            r.BaseShaderRegister = static_cast<UINT>(g);
-            r.RegisterSpace = 253;
-            r.OffsetInDescriptorsFromTableStart = 0;
-            range_storage.push_back({r});
-            D3D12_ROOT_PARAMETER1 p{};
-            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            p.DescriptorTable.NumDescriptorRanges = 1;
-            p.DescriptorTable.pDescriptorRanges = range_storage.back().data();
-            p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            root_map.push_back({static_cast<uint8_t>(g), 4, 0, static_cast<uint8_t>(params.size())});
-            params.push_back(p);
-        }
-    }
-
-    if (uses_naga_samplers) {
-        for (UINT space = 254; space <= 255; ++space) {
-            D3D12_DESCRIPTOR_RANGE1 r{};
-            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-            r.NumDescriptors = D3D_SMP_HEAP_CAP;
-            // Naga indexes the entire heap. Other groups can still allocate
-            // or recycle slots while this table is bound.
-            r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
-            r.BaseShaderRegister = 0;
-            r.RegisterSpace = space;
-            r.OffsetInDescriptorsFromTableStart = 0;
-            range_storage.push_back({r});
-            D3D12_ROOT_PARAMETER1 p{};
-            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            p.DescriptorTable.NumDescriptorRanges = 1;
-            p.DescriptorTable.pDescriptorRanges = range_storage.back().data();
-            p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            root_map.push_back({0, 5, 0, static_cast<uint8_t>(params.size())});
             params.push_back(p);
         }
     }
@@ -290,8 +244,25 @@ static D3D12_RENDER_TARGET_BLEND_DESC blend_desc(uint32_t bl, uint32_t mask) {
     return b;
 }
 
+// ExecuteIndirect signatures that change root constants belong to the PSO's
+// root signature. The record starts with the offsets/grid, then the draw/dispatch.
+static bool builtin_signature(SglD3dDevice *d, ID3D12RootSignature *root, D3D12_INDIRECT_ARGUMENT_TYPE type,
+                              UINT command_size, UINT builtin_words, ID3D12CommandSignature **out) {
+    D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
+    args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    args[0].Constant.Num32BitValuesToSet = builtin_words;
+    args[1].Type = type;
+    D3D12_COMMAND_SIGNATURE_DESC desc{};
+    desc.NumArgumentDescs = 2;
+    desc.pArgumentDescs = args;
+    desc.ByteStride = command_size + builtin_words * sizeof(uint32_t);
+    return SUCCEEDED(d->device->CreateCommandSignature(&desc, root, IID_PPV_ARGS(out)));
+}
+
 static void destroy_rpipe(void *p) {
     auto *rp = static_cast<SglD3dRenderPipeline *>(p);
+    com_release(rp->draw_with_offsets);
+    com_release(rp->indexed_with_offsets);
     com_release(rp->pso);
     com_release(rp->root_sig);
 }
@@ -307,12 +278,12 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
         return 0;
 
     std::vector<uint8_t> vs_dxil, fs_dxil;
-    bool uses_naga = false;
-    if (!compile_stage_to_dxil(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_dxil, uses_naga)) return 0;
-    if (fs_len && !compile_stage_to_dxil(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_dxil, uses_naga)) return 0;
+    bool uses_builtins = false;
+    if (!compile_stage_to_dxil(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_dxil, uses_builtins)) return 0;
+    if (fs_len && !compile_stage_to_dxil(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_dxil, uses_builtins)) return 0;
 
     std::vector<SglD3dRootBinding> root_map;
-    ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, attribs_len > 0, uses_naga, root_map);
+    ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, attribs_len > 0, uses_builtins ? 2 : 0, root_map);
     if (!rs) return 0;
 
     D3D12_INPUT_ELEMENT_DESC elems[MAX_ATTRIBUTES]{};
@@ -323,7 +294,7 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
         uint32_t loc = attribs[i + 3], off = attribs[i + 4], fmt = attribs[i + 5];
         strides[slot] = stride;
         elems[elem_count++] = {
-            "LOC", loc, vertex_format(fmt), slot, off,
+            sh->language == SGL_D3D_SLANG ? "TEXCOORD" : "LOC", loc, vertex_format(fmt), slot, off,
             step ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             step ? 1u : 0u,
         };
@@ -382,6 +353,14 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
     sgl_d3d_obj_init(rp, 8, d, destroy_rpipe);
     rp->root_sig = rs;
     rp->pso = pso;
+    if (uses_builtins &&
+        (!builtin_signature(d, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                            sizeof(D3D12_DRAW_ARGUMENTS), 2, &rp->draw_with_offsets) ||
+         !builtin_signature(d, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                            sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 2, &rp->indexed_with_offsets))) {
+        sgl_d3d_release(rp);
+        return sgl_d3d_fail(d, "CreateCommandSignature for draw offsets failed");
+    }
     rp->topology = state[1] ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     std::memcpy(rp->strides, strides, sizeof(strides));
     rp->root_map = std::move(root_map);
@@ -434,6 +413,7 @@ extern "C" uint64_t sgl_pipeline(uint64_t d, uint64_t sh, uint64_t l0, uint64_t 
 
 static void destroy_cpipe(void *p) {
     auto *cp = static_cast<SglD3dComputePipeline *>(p);
+    com_release(cp->dispatch_with_grid);
     com_release(cp->pso);
     com_release(cp->root_sig);
 }
@@ -445,11 +425,11 @@ extern "C" uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, co
     if (!d || !sh || !valid_layouts(layouts, layouts_len) || !entry || !entry_len) return 0;
 
     std::vector<uint8_t> cs_dxil;
-    bool uses_naga = false;
-    if (!compile_stage_to_dxil(d, sh, 4, layouts, layouts_len, entry, entry_len, ov, ov_len, cs_dxil, uses_naga)) return 0;
+    bool uses_builtins = false;
+    if (!compile_stage_to_dxil(d, sh, 4, layouts, layouts_len, entry, entry_len, ov, ov_len, cs_dxil, uses_builtins)) return 0;
 
     std::vector<SglD3dRootBinding> root_map;
-    ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, false, uses_naga, root_map);
+    ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, false, uses_builtins ? 3 : 0, root_map);
     if (!rs) return 0;
 
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -466,6 +446,11 @@ extern "C" uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, co
     sgl_d3d_obj_init(cp, 9, d, destroy_cpipe);
     cp->root_sig = rs;
     cp->pso = pso;
+    if (uses_builtins && !builtin_signature(d, rs, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                                            sizeof(D3D12_DISPATCH_ARGUMENTS), 3, &cp->dispatch_with_grid)) {
+        sgl_d3d_release(cp);
+        return sgl_d3d_fail(d, "CreateCommandSignature for dispatch grid failed");
+    }
     cp->root_map = std::move(root_map);
     return d3d_handle(cp);
 }

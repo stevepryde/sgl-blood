@@ -68,25 +68,23 @@ int main(int argc, char **) {
             sgl_msl_free(&result);
             assert(!translate(1, "absent") && result.error);
             sgl_msl_free(&result);
-        }
-
-        const char *wgsl = R"(
-            enable wgpu_binding_array;
-            @group(2) @binding(0) var maps: binding_array<texture_2d<f32>>;
-            @group(2) @binding(1) var filters: binding_array<sampler>;
-            @group(0) @binding(0) var<storage,read_write> pixels: array<vec4f>;
-            @compute @workgroup_size(1) fn shade(@builtin(global_invocation_id) id: vec3u) {
-                pixels[id.x] = textureSampleLevel(maps[id.x],filters[id.y],vec2f(0.5),0.0);
-            }
-        )";
-        SglMslBinding bindings[] = {{2,0,4,5,0,0,8,64}, {2,1,4,6,0,0,9,18}, {0,0,4,1,1,0,1,0}};
-        sgl_wgsl_to_msl((const uint8_t *)wgsl, strlen(wgsl), 4, (const uint8_t *)"shade", 5,
-                        nullptr, 0, bindings, 3, 22, 0, &result);
-        auto shade = compile(device, result);
-        NSError *error = nil;
-        if (![device newComputePipelineStateWithFunction:shade error:&error]) {
-            NSLog(@"%@", error);
-            return 1;
+            assert(!sgl_slang_to_msl((const uint8_t *)slang, strlen(slang), 4, "main",
+                                     "RED=0.5\nWIDTH=8\nWIDTH=8\n", &result) && result.error);
+            sgl_msl_free(&result);
+            slang = R"(//sgl:slang metal
+                [[vk::binding(0,2)]] Texture2D<float4> ray_maps[];
+                [[vk::binding(1,2)]] SamplerState ray_samplers[];
+                [[vk::binding(0,0)]] RWStructuredBuffer<float4> pixels;
+                [shader("compute")][numthreads(1,1,1)] void shade(uint3 id : SV_DispatchThreadID) {
+                    pixels[id.x] = ray_maps[id.x].SampleLevel(ray_samplers[id.y],float2(0.5),0);
+                }
+            )";
+            translate(4, "shade");
+            auto shade = compile(device, result);
+            assert([device newComputePipelineStateWithFunction:shade error:&error]);
+            slang = "//sgl:slang\n[shader(\"compute\")][numthreads(1,1,1)] void main() { unknown(); }";
+            assert(!translate(4, "main") && result.error);
+            sgl_msl_free(&result);
         }
         puts("Metal shader bridge passed");
     }

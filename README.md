@@ -15,7 +15,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 - **Composable packages** — pick anything from deterministic fixed-step simulation and 2D/3D physics to a full PBR retained 3D renderer or standalone format parsers.
 - **Native and browser targets** — [`sgl.gpu`](pkg/gpu/README.md) exposes one driver interface for Metal 3, Vulkan 1.3, Direct3D 12 and browser WebGPU.
 - **Explicit contracts** — every major subsystem ships with a concise behavioral specification in [`specs/`](specs/README.md) covering ownership, determinism, wire formats, and resource lifetimes.
-- **Self-contained workspace** — builds independently with Blood `0.0.25`; no Rust SGL checkout is required.
+- **Self-contained workspace** — builds with Blood `0.0.25` and the [shader tools](docs/getting-started.md#2-slang-shaders) for your target.
 
 ---
 
@@ -27,7 +27,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | --- | --- | --- | --- |
 | `sgl.r3d` | [`pkg/r3d`](pkg/r3d/README.md) | Retained 3D PBR renderer: glTF scenes, animation, IK, spring bones, motion matching, bipeds, multi-view rendering, shadows, GI, reflections, water, fog, capture & readback | [`specs/r3d.md`](specs/r3d.md) |
 | `sgl.r2d` | [`pkg/r2d`](pkg/r2d/README.md) | 2D canvas renderer: sprites, Aseprite sheets, text, 2D lights & shadows, immediate-mode UI | [`specs/r2d.md`](specs/r2d.md) |
-| `sgl.velox` | [`pkg/velox`](pkg/velox/README.md) | Stylized forward renderer with customizable WGSL styles, ocean water, weather and sky | [`specs/velox.md`](specs/velox.md) |
+| `sgl.velox` | [`pkg/velox`](pkg/velox/README.md) | Stylized forward renderer with customizable Slang styles, ocean water, weather and sky | [`specs/velox.md`](specs/velox.md) |
 | `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared post-processing context, blue noise, screen-space reflections (SSR) and temporal antialiasing (TAA) | [`specs/post_fx.md`](specs/post_fx.md) |
 | `fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaling on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
 
@@ -68,9 +68,9 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 | `sgl.gpu_mock` | [`pkg/gpu_mock`](pkg/gpu_mock/README.md) | Self-contained, dynamically sized recording GPU driver mock for headless unit tests |
 | `sgl.host` | [`pkg/host`](pkg/host/README.md) | Blood-owned main loop with headless rendering or an AppKit, X11 or Win32 window |
 | `sgl-metal` | [`tools/metal`](tools/metal/) | Direct Objective-C Metal 3 backend (default on macOS) with offline Slang MSL 3.1 shaders, HW RT, bindless ray maps & MetalFX |
-| `sgl-vulkan` | [`tools/vulkan`](tools/vulkan/) | Direct Vulkan 1.3 backend for Linux (default) and Windows (MinGW) |
-| `sgl-d3d12` | [`tools/d3d12`](tools/d3d12/) | Direct3D 12 backend for Windows with [x64 MSVC setup](tools/d3d12/build.ps1) |
-| `sgl-wgsl` | [`tools/wgsl`](tools/wgsl/README.md) | Rust/Naga WGSL validation and translation, with a prebuilt library option for direct native builds |
+| `sgl-vulkan` | [`tools/vulkan`](tools/vulkan/) | Vulkan 1.3 with on-demand Slang to SPIR-V on Linux and Windows (MinGW) |
+| `sgl-d3d12` | [`tools/d3d12`](tools/d3d12/) | Direct3D 12 with Slang, SPIRV-Cross and DXC on Windows. See [x64 MSVC setup](tools/d3d12/build.ps1) |
+| Slang shaders | [Game shader guide](docs/r3d-examples.md#author-a-game-shader) | Compile custom R3D callbacks and [Velox styles](pkg/velox/README.md) for native and browser targets |
 
 ---
 

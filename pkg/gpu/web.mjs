@@ -62,7 +62,7 @@ const blends = [
   { color: {srcFactor:"constant",dstFactor:"zero"}, alpha:{srcFactor:"constant",dstFactor:"zero"} },
 ];
 
-export function webGPU(memory, validator) {
+export function webGPU(memory) {
   // Reuse handle slots and their i64 values even for short-lived render passes.
   const slots = [null];
   const free = [];
@@ -671,35 +671,6 @@ export function webGPU(memory, validator) {
         a.stencilClearValue = a.stencilReadOnly ? undefined : stencil >>> 0;
       }
       return beginPass(encoder, n, depth ? depth3d : undefined, query, start, end);
-    },
-    sgl_r3d_validate(kind,tier,...args) {
-      if (!validator) return 0;
-      const {memory:wasm,shader_alloc,shader_free,sgl_r3d_validate} = validator;
-      const host = memory().buffer;
-      let total = 0;
-      for (let i=0;i<10;i+=2) {
-        args[i] >>>= 0; args[i+1] >>>= 0;
-        if (args[i]+args[i+1]>host.byteLength) return 0;
-        total += args[i+1];
-      }
-      if (total>64*1024*1024) return 0;
-      let base;
-      try {
-        base = shader_alloc(total)>>>0;
-        let at = base;
-        const slices = [];
-        for (let i=0;i<10;i+=2) {
-          const len = args[i+1];
-          slices.push(at,len);
-          if (i<8) new Uint8Array(wasm.buffer,at,len).set(new Uint8Array(host,args[i],len));
-          at += len;
-        }
-        const used = sgl_r3d_validate(kind>>>0,tier>>>0,...slices)>>>0;
-        if (used && used<=args[9]) new Uint8Array(host,args[8],used).set(new Uint8Array(wasm.buffer,slices[8],used));
-        return used;
-      } catch {
-        return 0;
-      } finally { if (base !== undefined) shader_free(base,total); }
     },
     sgl_layout_ray_maps() { return 0n; },
     sgl_group_ray_maps() { return 0n; },

@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+#ifdef SGL_NATIVE_SPIRV
+// Slang has no semantic for the workgroup count. Offline targets remap
+// the grid parameter while SPIR-V can load the dispatch count directly.
+uint3 dispatch_grid() {
+    return spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };
+}
+#endif
 uint2 textureDimensions(Texture2D<float4> tex) {
     uint w, h;
     tex.GetDimensions(w, h);

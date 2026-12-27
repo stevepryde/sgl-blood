@@ -13,6 +13,7 @@
 // The least perceptual roughness a surface shades at: Filament's desktop
 // MIN_PERCEPTUAL_ROUGHNESS (surface_material.fs), at raster fragments and ray
 // hits alike.
+#include "ShaderFilter.slang"
 
 // Geometric and normal-map specular antialiasing (Kaplanyan 2016; Tokuyoshi
 // and Kaplanyan 2019). Ported from Filament ef1a133
@@ -174,8 +175,6 @@ float3 pbr_hemisphere(float3 n,float3 upper,float3 ground,float intensity) {
 float transmission_eta(float ior) {
  return select(ior==0., 0., 1./max(ior,1.));
 }
-
-static const float PBR_MIN_PERCEPTUAL_ROUGHNESS=.045;
 
 float3 pbr_view(float3 world,float3 eye,float3 backward,bool perspective) {
  if (perspective) {

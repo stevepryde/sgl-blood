@@ -686,7 +686,8 @@ void filter_froxels(uint3 id : SV_DispatchThreadID) {
  let t12=source_map[clamp(pos+offset*9,int3(0),last)];
  let t13=source_map[clamp(pos+offset*10,int3(0),last)];
  // The run stops at the volume's edge.
- let run=min(dot(last-pos,offset)+1,8);
+ let remaining=(last-pos)*offset;
+ let run=min(remaining.x+remaining.y+remaining.z+1,8);
  dest_map.Store(pos, filter_gauss(t0,t1,t2,t3,t4,t5,t6));
  if (run>1) {
   dest_map.Store(pos+offset, filter_gauss(t1,t2,t3,t4,t5,t6,t7));

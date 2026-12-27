@@ -83,8 +83,9 @@ true when the next complete edge cannot fit.
 Edit the [Slang sources](shaders/slang/) and run
 [`scripts/compile-slang-r2d.sh`](../../scripts/compile-slang-r2d.sh) with Slang
 2026.24.2 installed at `.local/slang`. Include the regenerated Blood files
-with the source changes. Games use the embedded MSL 3.1 on Direct Metal
-and WGSL on other drivers without installing Slang.
+with the source changes. Vulkan and Direct3D 12 compile the embedded Slang
+with column-major camera matrices. Direct Metal uses generated MSL 3.1
+and WebGPU uses generated WGSL.
 
 ## Immediate-mode UI
 

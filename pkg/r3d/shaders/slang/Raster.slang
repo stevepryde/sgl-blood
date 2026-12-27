@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #define SGL_RASTER
+// Depth equality across passes requires invariant clip positions. Slang's
+// vk::invariant applies to fields, so wrap even the position-only outputs.
+// The offline compilers apply the equivalent annotation after translation.
+#ifdef SGL_NATIVE_SPIRV
+#define SGL_INVARIANT [[vk::invariant]]
+struct RasterPosition { SGL_INVARIANT float4 clip : SV_Position; };
+#define SGL_POSITION_SEMANTIC
+#else
+#define SGL_INVARIANT
+typedef float4 RasterPosition;
+#define SGL_POSITION_SEMANTIC : SV_Position
+#endif
 // Include the shared ambient lighting helpers. deferred_gi_enabled selects the path.
 #define DEFERRED_GI
 #include "FogParameters.slang"
@@ -142,12 +154,20 @@
 #include "SceneColor.slang"
 #include "WaterOptics.slang"
 #include "WaterFog.slang"
+#ifdef SGL_GAME
+#include "Game.slang"
+#include "ShaderInputsBound.slang"
+#else
 #include "ShaderDefault.slang"
 #include "ShaderInputsNone.slang"
+#endif
 
 #ifdef SGL_PULL
 #include "BindCasterPositions.slang"
 #include "PulledCasterPosition.slang"
 #include "Caster.slang"
+#ifdef SGL_GAME
+#include "ShadedCaster.slang"
+#endif
 #include "DepthPrepass.slang"
 #endif

@@ -9,6 +9,7 @@
 
 #include "Uniforms.slang"
 #include "SkyCommon.slang"
+#include "SkyRadiance.slang"
 #include "ProbeSampling.slang"
 #include "PmremFilter.slang"
 
@@ -56,6 +57,9 @@ StepTexel step_texel(uint3 id) {
 [shader("compute")]
 [numthreads(8,8,1)]
 void sky_environment_capture(uint3 id : SV_DispatchThreadID,uint3 grid : SV_GroupThreadID) {
+#ifdef SGL_NATIVE_SPIRV
+ grid=dispatch_grid();
+#endif
  // A separate one-group dispatch integrates the current LUT and layer,
  // independent of the sharp capture and its multi-frame filter schedule.
  if (grid.x==1u) {
@@ -74,7 +78,7 @@ void sky_environment_capture(uint3 id : SV_DispatchThreadID,uint3 grid : SV_Grou
    let w=max(0.,dot(axis,d));
    if (w>0.) {
     let ins=sample_sky_view_lut(sky_view_lut_in,sky_lut_sampler,sky.camera_radius,d);
-    sum+=float4(ins,1.)*w;
+    sum+=float4(sky_radiance(ins,d),1.)*w;
    }
   }
   sky_axes[id.x]=float4(sum.rgb/sum.a,1.);
@@ -87,7 +91,7 @@ void sky_environment_capture(uint3 id : SV_DispatchThreadID,uint3 grid : SV_Grou
  let direction=pmrem_direction(t.direction,0.);
  // The same radiance as the full-resolution backdrop before sun discs.
  let inscattering=sample_sky_view_lut(sky_view_lut_in,sky_lut_sampler,sky.camera_radius,direction);
- atlas_out.Store(t.texel, float4(inscattering,1.));
+ atlas_out.Store(t.texel, float4(sky_radiance(inscattering,direction),1.));
 }
 
 [shader("compute")]

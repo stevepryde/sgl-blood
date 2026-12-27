@@ -23,7 +23,7 @@ linear HDR, depth, motion or the final sRGB image.
   cascade shadows, a point shadow and voxel GI from an offscreen emitter.
 - Crystal and Velvet screen reflections, world rays and a planar mirror.
 - Waterline transmission, cel-shaded and lava presets, and ocean displacement.
-- Weighted skinning, motion after a canceled pose and custom WGSL.
+- Weighted skinning, motion after a canceled pose and custom Slang.
 - TAA accumulation and reset, FSR 3 and MetalFX upscaling.
 
 Only unavailable adapter features for FSR or MetalFX produce a skip.

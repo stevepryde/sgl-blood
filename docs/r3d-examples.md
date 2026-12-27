@@ -22,9 +22,9 @@ are required.
 | World and planar reflections | [`rear_mirror`](../examples/gpu_scenarios/optics.blood#L29) | The green source is behind the camera. Only a path with access to the offscreen scene can see it. |
 | Transmission through a waterline | [`water`](../examples/gpu_scenarios/optics.blood#L52) | Red and green fade by different amounts along the submerged ray. The blue channel has zero extinction. |
 | Stylized water | [`water` with styles](../examples/gpu_scenarios/optics.blood#L71) | The same volume switches from cool cel shading to warm lava. Adjust the [preset controls](../pkg/r3d/water_style.blood) before setting the medium. |
-| Ocean displacement | [`ocean`](../examples/gpu_scenarios/optics.blood#L104) | Wave phase changes depth. Disabling the ocean restores the plane at four metres. |
+| Ocean displacement | [`ocean`](../examples/gpu_scenarios/optics.blood#L93) | Wave phase changes depth. Disabling the ocean restores the plane at four metres. |
 | Skinning and motion after cancellation | [`skin`](../examples/gpu_scenarios/geometry.blood#L70) | A joint with 75% weight moves two metres. The image shifts 24 pixels even if a different pose was recorded and discarded first. |
-| Game WGSL | [`custom`](../examples/gpu_scenarios/geometry.blood#L107) | Vertex varyings select opposite colour channels on the left and right. Supply parameter bytes in shader layout order. |
+| Game Slang | [`custom`](../examples/gpu_scenarios/geometry.blood#L93) | Vertex varyings select opposite colour channels on the left and right. Supply parameter bytes in shader layout order. |
 | TAA, FSR 3 and MetalFX | [`temporal`](../examples/gpu_scenarios/temporal.blood) | TAA resolves a slanted edge, then loses that history on reset. Each upscaler starts at lower resolution and puts the card in a different position. |
 
 ## Move one case into a game
@@ -53,11 +53,64 @@ the repeated image with the original. For skeletal clips and actions,
 [compile a local rig and run the CPU player](../scripts/motion_compiler/README.md#compile-the-included-example)
 before uploading its palette.
 
+## Author a game shader
+
+Write callbacks in Slang. Compile each file into a Blood factory with the
+[pinned SDK](getting-started.md#2-slang-shaders) and Python 3. The factory
+returns a `ShaderAsset` containing the native and browser code, parameter
+layout and resource bindings. Keep the source and generated asset together.
+
+From the SGL root, regenerate the [two-colour material](../examples/gpu_scenarios/color_shader.slang)
+and [ocean gauge](../examples/gpu_scenarios/gauge.slang) with
+
+```sh
+python3 scripts/compile-r3d-shader.py examples/gpu_scenarios/color_shader.slang \
+    --kind material --namespace gpu_scenarios --name color_shader \
+    -o examples/gpu_scenarios/color_shader.blood
+python3 scripts/compile-r3d-shader.py examples/gpu_scenarios/gauge.slang \
+    --kind material --input ocean --namespace gpu_scenarios --name gauge \
+    -o examples/gpu_scenarios/gauge.blood
+```
+
+For another game, set `--namespace` to its Blood namespace and write the
+output into that package. Use `--slangc` to select a compiler outside
+`.local/slang/bin`. Rebuild after changing the callbacks or renderer contract.
+
+| `--kind` | Slang callbacks | Parameter struct | Scene use |
+| --- | --- | --- | --- |
+| `material` | `material_vertex`, `material_surface` | `ShaderParams` | `scene.add_shader(asset, inputs)` |
+| `glow` | `glow_fragment` | `GlowParams` | `scene.add_glow_shader(asset, inputs)` |
+| `sky` | `sky_layer` | `SkyLayerParams` | `scene.add_sky_layer(asset)` |
+| `hdr` | `hdr_effect` | `EffectParams` | `scene.add_hdr_effect(asset, inputs)` |
+| `emission` | `ray_emission` | `RayEmissionParams` | `scene.add_ray_emission_shader(asset, size)` |
+| `displacement` | `material_vertex` | `ShaderParams` | `validate_displacement(gpu, asset)` for standalone validation |
+
+For ray displacement in a scene, use a material with a positive displacement
+bound and no external inputs. See [ray producers](r3d-pipeline.md) and
+[custom scene-ray passes](r3d-trace.md) for compute stages.
+
+Declare one `--input` per resource, in the order passed to the scene. Choose
+`texture2d`, `texture2d-array`, `texture3d`, `buffer` or `ocean`. For slot
+zero use `shader_input_0` in a fragment callback and `shader_vertex_0(ctx, ...)`
+in a vertex callback. The latter reads the correct snapshot for motion.
+Leave bindings and entry points to the compiler. Use bounded loops with
+at most 256 iterations of work across nested loops and helper calls.
+
+In the [material example](../examples/gpu_scenarios/geometry.blood#L93),
+`scene.add_shader(color_shader(), [])?` replaces a source string. Pack the
+tint into 16 bytes and pass it to `scene.set_shader_parameters`. For other
+layouts, use the field offsets in `asset.layout`. Use 32-bit float or integer
+fields and portable row-major matrices. The sky limit is 96 bytes, the HDR
+limit is 256 bytes and the other blocks allow 4,096 bytes. The asset is
+trusted build output. A scene checks the kind and device limits at registration.
+
+For [Velox styles](../pkg/velox/README.md), use `scripts/embed-velox.py`.
+
 ## Change a built-in shader
 
 Author the built-in stage in [Slang](../pkg/r3d/shaders/slang/).
 If the resources change, update the matching Blood bindings and
-[embedding layouts](../scripts/embed-r3d.py). On a Metal host with the
+[pass layouts](../scripts/r3d_passes.py). On a Metal host with the
 Slang 2026.24.2 SDK at `.local/slang`, run these commands from the repository root.
 
 ```sh
@@ -68,14 +121,12 @@ BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/g
 SGL_PIPELINE_CACHE=off out/gpu_scenarios
 ```
 
-The generator checks WGSL with Naga and compiles the Metal variants.
-Commit the resulting [generated modules](../pkg/r3d/shaders/generated/)
-alongside their source. A changed shared include can affect multiple
-pipelines. Regenerate from the source to resolve output conflicts.
+The generator compiles Metal variants, produces WebGPU modules and
+packs shared Slang fragments for native specialization. Commit the
+[generated modules](../pkg/r3d/shaders/generated/) alongside their source.
+A shared include can affect multiple pipelines. Regenerate from source
+to resolve output conflicts.
 
-The [public composition API](../pkg/r3d/shading_compose.blood) also
-serves editable WGSL fragments for callers that replace modules. For
-a stage exposed through that API, keep its [dependencies](../pkg/r3d/shading_modules.blood),
-uniform offsets and shader behaviour aligned. The built-in renderer
-selects its own precompiled variants. A passing image test exercises
-that route, so validate the composed module separately when it changes.
+WebGPU also uses [browser shader modules](../pkg/r3d/shading_modules.blood)
+to compose custom callbacks. When changing a provider used there, exercise
+its [browser pipeline](examples.md#browser-webgpu) as well as the native scene.

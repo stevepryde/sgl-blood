@@ -58,8 +58,16 @@ float3 dither(float3 color,float2 frag_coord) {
 // RGBA16F target holds them (within one 8-bit code of it; WGSL leaves the
 // conversion's rounding open), then dithered, without an otherwise
 // redundant full-resolution image.
+#ifdef SGL_NATIVE_SPIRV
+#include "Packing.slang"
+#endif
 float4 present_rounded(float3 color,float2 frag_coord) {
+#ifdef SGL_NATIVE_SPIRV
+ let rg=unpackHalf2(packHalf2(color.rg));
+ let ba=unpackHalf2(packHalf2(float2(color.b,1.)));
+#else
  let rg=f16tof32(f32tof16(color.rg));
  let ba=f16tof32(f32tof16(float2(color.b,1.)));
+#endif
  return float4(dither(float3(rg,ba.x),frag_coord),ba.y);
 }

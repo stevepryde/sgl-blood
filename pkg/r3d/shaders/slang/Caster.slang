@@ -22,6 +22,13 @@
 // so plain casters skip loading unused normals, tangents, UVs, colours and
 // shader data from the scene source.
 [[vk::constant_id(101)]] const bool caster_has_shader = false;
+// Anchor both inputs at zero. Otherwise Slang shifts the struct's member
+// locations 1..5 up by one or moves the unassigned position to slot 6.
+#if defined(SGL_NATIVE_SPIRV) || defined(SGL_NATIVE_METAL)
+#define INDEXED_BASE [[vk::location(0)]]
+#else
+#define INDEXED_BASE
+#endif
 float4 caster_clip(float3 position,DrawInstance drawn) {
  return mul(object_world_point(drawn.object,position),view.view_projection);
 }
@@ -48,8 +55,8 @@ float4 indexed_caster_clip(float3 position,DrawInstance drawn,uint index) {
  return caster_clip(caster_vertex(position,drawn,index-drawn.first_vertex).position,drawn);
 }
 [shader("vertex")]
-float4 shadow_vs(float3 position : TEXCOORD0,DrawInstance drawn,uint index : SV_VertexID) : SV_Position {
- return indexed_caster_clip(position,drawn,index);
+RasterPosition shadow_vs(INDEXED_BASE float3 position : TEXCOORD0,INDEXED_BASE DrawInstance drawn,uint index : SV_VertexID) SGL_POSITION_SEMANTIC {
+ return RasterPosition(indexed_caster_clip(position,drawn,index));
 }
 // A GPU-built cascade's caster: draw vertex `vertex` of the section `drawn`
 // names, or a dummy past its triangles.
@@ -65,8 +72,8 @@ float4 pulled_caster_clip(DrawInstance drawn,uint vertex) {
  return caster_clip(caster_vertex(position,drawn,vertex_index).position,drawn);
 }
 [shader("vertex")]
-float4 shadow_pulled_vs(uint vertex : SV_VertexID,DrawInstance drawn) : SV_Position {
- return pulled_caster_clip(drawn,vertex);
+RasterPosition shadow_pulled_vs(uint vertex : SV_VertexID,DrawInstance drawn) SGL_POSITION_SEMANTIC {
+ return RasterPosition(pulled_caster_clip(drawn,vertex));
 }
 // A paired draw's slot `slot` of the section `drawn` names (CULL_PAIRED in
 // culling.wgsl): its draw vertex, the corner of the section it stands for.
@@ -85,8 +92,8 @@ uint paired_corner(DrawInstance drawn,uint slot) {
  return pair*6u+select(corner==3u, 5u, corner);
 }
 [shader("vertex")]
-float4 shadow_paired_vs(uint slot : SV_VertexID,DrawInstance drawn) : SV_Position {
- return pulled_caster_clip(drawn,paired_corner(drawn,slot));
+RasterPosition shadow_paired_vs(uint slot : SV_VertexID,DrawInstance drawn) SGL_POSITION_SEMANTIC {
+ return RasterPosition(pulled_caster_clip(drawn,paired_corner(drawn,slot)));
 }
 // A directional cascade's caster where the device lacks DEPTH_CLIP_CONTROL:
 // Bevy 9d12036's UNCLIPPED_DEPTH_ORTHO_EMULATION
@@ -97,7 +104,7 @@ float4 shadow_paired_vs(uint slot : SV_VertexID,DrawInstance drawn) : SV_Positio
 // interpolates linearly. Changed: the fragment clamps it to the near plane's
 // depth as unclipped depth does, rather than leaving that to the viewport.
 struct UnclippedCaster {
- float4 position : SV_Position;
+ SGL_INVARIANT float4 position : SV_Position;
  float unclipped_depth : TEXCOORD0;
 };
 UnclippedCaster unclipped_caster(float4 clip) {
@@ -108,7 +115,7 @@ UnclippedCaster unclipped_caster(float4 clip) {
  return outValue;
 }
 [shader("vertex")]
-UnclippedCaster shadow_unclipped_vs(float3 position : TEXCOORD0,DrawInstance drawn,uint index : SV_VertexID) {
+UnclippedCaster shadow_unclipped_vs(INDEXED_BASE float3 position : TEXCOORD0,INDEXED_BASE DrawInstance drawn,uint index : SV_VertexID) {
  return unclipped_caster(indexed_caster_clip(position,drawn,index));
 }
 [shader("vertex")]
@@ -136,12 +143,12 @@ float shadow_unclipped_fs(UnclippedCaster inValue) : SV_Depth {
 // variants emulate unclipped depth as shadow_unclipped_vs and
 // shadow_unclipped_fs do.
 struct MaskedCaster {
- float4 position : SV_Position;
+ SGL_INVARIANT float4 position : SV_Position;
  float2 uv : TEXCOORD0;
  float alpha : TEXCOORD1;
 };
 struct MaskedUnclippedCaster {
- float4 position : SV_Position;
+ SGL_INVARIANT float4 position : SV_Position;
  float2 uv : TEXCOORD0;
  float alpha : TEXCOORD1;
  float unclipped_depth : TEXCOORD2;
@@ -195,11 +202,11 @@ MaskedCaster pulled_masked_caster(DrawInstance drawn,uint vertex) {
  return masked_caster_vertex(pulled_caster_position(drawn,vertex_index),drawn,vertex_index);
 }
 [shader("vertex")]
-MaskedCaster shadow_masked_vs(float3 position : TEXCOORD0,DrawInstance drawn,uint index : SV_VertexID) {
+MaskedCaster shadow_masked_vs(INDEXED_BASE float3 position : TEXCOORD0,INDEXED_BASE DrawInstance drawn,uint index : SV_VertexID) {
  return masked_caster(position,drawn,index);
 }
 [shader("vertex")]
-MaskedUnclippedCaster shadow_masked_unclipped_vs(float3 position : TEXCOORD0,DrawInstance drawn,uint index : SV_VertexID) {
+MaskedUnclippedCaster shadow_masked_unclipped_vs(INDEXED_BASE float3 position : TEXCOORD0,INDEXED_BASE DrawInstance drawn,uint index : SV_VertexID) {
  return masked_unclipped(masked_caster(position,drawn,index));
 }
 [shader("vertex")]

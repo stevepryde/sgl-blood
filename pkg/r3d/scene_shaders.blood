@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
-@derive(Copy, Eq)
-enum ProgramKind { Surface, Glow, Hdr, Sky }
 pub struct RegisteredShader {
     priv bindings: CachedGroup = CachedGroup {}, priv words: Vec<u64> = []
     priv displace: RayProgram = RayProgram {}
     validated: ValidatedShader, references: u64 = 0
     layout: u64 = 0, group: u64 = 0, initial_group: u64 = 0, params: u64 = 0
-    priv kind: ProgramKind, priv owned: Handles = Handles {}
+    priv kind: ShaderKind, priv owned: Handles = Handles {}
     priv current: Vec<ShaderResourceId> = [], priv previous: Vec<Option<InputSnapshot>> = []
     priv rendered: Vec<Option<InputSnapshot>> = [], input_revision: u64 = 0, source_revision: u64 = 0
     priv history_users: Set<MaterialId> = Set.new<MaterialId>()
@@ -24,24 +22,17 @@ pub struct SkyLayers { priv slots: Slots<RegisteredShader> = Slots {} }
 fn input_type(kind: ShaderInputKind) -> u32 {
     match kind { .Buffer | .Ocean => 2, .Texture2D => 10, .Texture2DArray => 19, .Texture3D => 29 }
 }
-fn RegisteredShader.create(ids: [ShaderResourceId], mut r: ShaderResources, gpu: UploadContext, source: str,
-    kind: ProgramKind, tier: BindingTier) -> RegisteredShader needs { sgl.gpu.Driver } fails { SceneError } {
+fn RegisteredShader.create(ids: [ShaderResourceId], mut r: ShaderResources, gpu: UploadContext, asset: ShaderAsset,
+    kind: ShaderKind, tier: BindingTier) -> RegisteredShader needs { sgl.gpu.Driver } fails { SceneError } {
+    if asset.inputs.len() != ids.len() { fail .ShaderInputCount {expected:asset.inputs.len(),given:ids.len()} }
     let kinds = Vec.new<ShaderInputKind>()
     for id in ids { kinds.push(r.get_view(id)?.kind) }
-    let validated = try {
-        match kind {
-            .Surface => validate_material_shader(source,tier,kinds)?
-            .Glow => validate_glow_shader(source,tier,kinds)?
-            .Hdr => validate_hdr_effect(source,kinds)?
-            .Sky => validate_sky_layer(source)?
-        }
-    } catch { e => fail .Shader(move e) }
-    if validated.inputs.len() != ids.len() { fail .ShaderInputCount {expected:validated.inputs.len(),given:ids.len()} }
+    let validated = try { validate_shader(gpu,asset,kind,tier,kinds)? } catch { e => fail .Shader(move e) }
     let p = RegisteredShader {validated:move validated,kind,current:ids.to_vec(),previous:Vec.filled(ids.len(),Option<InputSnapshot>.None)}
     errdefer p.owned.release()
     if ids.len() > 0 {
         let words = Vec.new<u32>()
-        if kind == .Surface {
+        if kind == .Material {
             bind_entry(mut words,GROUP1_OBJECTS,3,2)
             bind_entry(mut words,GROUP1_SCENE_SOURCE,1,2)
             bind_entry(mut words,GROUP1_OBJECT_SHADER_DATA,1,2)
@@ -156,7 +147,7 @@ fn RegisteredShader.build_group(mut p: RegisteredShader, r: ShaderResources, dev
 }
 fn RegisteredShader.group_words(p: RegisteredShader, r: ShaderResources, scene: [u64;4], use_history: bool, mut entries: Vec<u64>) fails { SceneError } {
     entries.clear()
-    if p.kind == .Surface {
+    if p.kind == .Material {
         for b in [GROUP1_OBJECTS,GROUP1_SCENE_SOURCE,GROUP1_OBJECT_SHADER_DATA] {
             if scene[b.to_u64()] == 0 { fail .InvalidShaderResource("missing scene buffer") }
             group_entry(mut entries,b,1,scene[b.to_u64()])
@@ -219,31 +210,25 @@ pub fn Shaders.get_view(s: Shaders, id: ShaderId) -> view RegisteredShader fails
     s.surfaces.values[s.resolve(id)?]
 }
 pub fn Shaders.add(mut s: Shaders, mut r: ShaderResources, gpu: UploadContext,
-    source: str, tier: BindingTier, inputs: [ShaderResourceId]) -> ShaderId needs { sgl.gpu.Driver } fails { SceneError } {
-    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Surface,tier)?
+    asset: ShaderAsset, tier: BindingTier, inputs: [ShaderResourceId]) -> ShaderId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,asset,.Material,tier)?
     let k = s.surfaces.insert(move p)
     ShaderId {index:k.index,generation:k.generation}
 }
-pub fn Scene.replace_shader(mut s: Scene, id: ShaderId, source: str) needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn Scene.replace_shader(mut s: Scene, id: ShaderId, asset: ShaderAsset) needs { sgl.gpu.Driver } fails { SceneError } {
     let i = s.sources.shaders.resolve(id)?
     let old = s.sources.shaders.surfaces.values[i]
-    let next = RegisteredShader.create(old.current,mut s.resources,s.gpu,source,.Surface,s.layouts.tier)?
+    let next = RegisteredShader.create(old.current,mut s.resources,s.gpu,asset,.Material,s.layouts.tier)?
     errdefer next.release(mut s.resources)
     next.references = old.references
     next.input_revision = old.input_revision
     next.source_revision = std.sync.next_unique_id()
-    for item in s.instances.slots.values {
-        if item.displaced is .Some(d) && d.uses_shader(id) {
-            let _ = try { validate_displacement(source)? } catch { e => fail .Shader(move e) }
-            break
-        }
-    }
-    s.materials.reload(s.gpu,id,next.validated)?
-    let same_inputs = next.validated.inputs.len() == s.sources.shaders.surfaces.values[i].validated.inputs.len()
+    // Admission preserves every input kind, so a displaced material still has no game bindings.
+    s.materials.reload(s.gpu,s.layouts.tier,id,next.validated)?
+    let same_inputs = true
     for j in 0..next.validated.inputs.len() {
         let old_inputs = s.sources.shaders.surfaces.values[i].validated.inputs
-        if j < old_inputs.len() && next.validated.inputs[j].kind == old_inputs[j].kind &&
-            (next.validated.inputs[j].stages & 1) == (old_inputs[j].stages & 1) {
+        if (next.validated.inputs[j].stages & 1) == (old_inputs[j].stages & 1) {
             next.previous[j] = std.mem.replace(mut s.sources.shaders.surfaces.values[i].previous[j],.None)
         } else { same_inputs = false }
     }
@@ -306,8 +291,8 @@ pub fn Shaders.get_glow_view(s: Shaders, id: GlowShaderId) -> view RegisteredSha
     s.glows.values[s.resolve_glow(id)?]
 }
 pub fn Shaders.add_glow(mut s: Shaders, mut r: ShaderResources, gpu: UploadContext,
-    source: str, tier: BindingTier, inputs: [ShaderResourceId]) -> GlowShaderId needs { sgl.gpu.Driver } fails { SceneError } {
-    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Glow,tier)?
+    asset: ShaderAsset, tier: BindingTier, inputs: [ShaderResourceId]) -> GlowShaderId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,asset,.Glow,tier)?
     let k = s.glows.insert(move p)
     GlowShaderId {index:k.index,generation:k.generation}
 }
@@ -353,8 +338,8 @@ pub fn HdrEffects.get_view(s: HdrEffects, id: HdrEffectId) -> view RegisteredSha
     s.slots.values[s.resolve(id)?]
 }
 pub fn HdrEffects.add(mut s: HdrEffects, mut r: ShaderResources, gpu: UploadContext,
-    source: str, inputs: [ShaderResourceId]) -> HdrEffectId needs { sgl.gpu.Driver } fails { SceneError } {
-    let p = RegisteredShader.create(inputs,mut r,gpu,source,.Hdr,.Basic)?
+    asset: ShaderAsset, inputs: [ShaderResourceId]) -> HdrEffectId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create(inputs,mut r,gpu,asset,.Hdr,.Basic)?
     let k = s.slots.insert(move p)
     HdrEffectId {index:k.index,generation:k.generation}
 }
@@ -387,8 +372,8 @@ pub fn SkyLayers.get_view(s: SkyLayers, id: SkyLayerId) -> view RegisteredShader
     s.slots.values[s.resolve(id)?]
 }
 pub fn SkyLayers.add(mut s: SkyLayers, mut r: ShaderResources, gpu: UploadContext,
-    source: str) -> SkyLayerId needs { sgl.gpu.Driver } fails { SceneError } {
-    let p = RegisteredShader.create([],mut r,gpu,source,.Sky,.Basic)?
+    asset: ShaderAsset) -> SkyLayerId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = RegisteredShader.create([],mut r,gpu,asset,.Sky,.Basic)?
     let k = s.slots.insert(move p)
     SkyLayerId {index:k.index,generation:k.generation}
 }

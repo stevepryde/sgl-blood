@@ -12,9 +12,12 @@ handles are borrowed, device-specific and valid for their declared lifetimes.
 
 1. Accept empty scenes, indexed textured geometry, instanced tints and
    placements, up to 64 point lights and 1,024 emitters, a sun, optional
-   spot and water, and optional game WGSL. Validate custom functions and
-   helpers with [Naga and the counted-loop checker](../tools/wgsl/)
-   before creating GPU resources. No new bindings or entry points.
+   spot and water, and an optional generated `Style`. Compile the default
+   and game [Slang callbacks](../pkg/velox/shaders/slang/style.slang) with
+   the [same generator](../scripts/embed-velox.py). Check each function,
+   including unused helpers, against a 256-iteration budget with nested
+   calls. Reject extra bindings, entry points and resource reads outside
+   the calling pass. Report style errors during generation.
 2. Snap four cascades, update changed shadow and flux maps, gather live
    irradiance, render reflections, draw the main view at native resolution
    with four samples, resolve water and sprites, then apply AO, atmosphere,

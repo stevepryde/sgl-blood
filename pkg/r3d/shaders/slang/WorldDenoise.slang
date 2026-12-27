@@ -352,8 +352,10 @@ bool world_axis_edge(int2 p,uint2 at,WorldSurface texel,int2 axis) {
   let center=temporal_pixels[at.y*TEMPORAL_TILE+at.x];
   let prev=temporal_pixels[left.y*TEMPORAL_TILE+left.x];
   let next=temporal_pixels[right.y*TEMPORAL_TILE+right.x];
-  let l=dot(center-prev,axis);
-  let r=dot(next-center,axis);
+  let left_delta=(center-prev)*axis;
+  let right_delta=(next-center)*axis;
+  let l=left_delta.x+left_delta.y;
+  let r=right_delta.x+right_delta.y;
   let za=world_aligned_depth(prev,a.depth,center-l*axis);
   let zb=world_aligned_depth(next,b.depth,center+r*axis);
   // Twice the residual preserves the original equal-spacing edge scale.

@@ -43,6 +43,9 @@
 [[vk::constant_id(0)]] const bool sprite_marks = false;
 
 struct SpriteFragment {
+#ifdef SGL_NATIVE_SPIRV
+ [[vk::invariant]]
+#endif
  precise float4 clip : SV_Position;
  float2 uv : TEXCOORD0;
  float4 tint : TEXCOORD1;

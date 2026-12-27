@@ -22,4 +22,14 @@
 #include "SceneColor.slang"
 #include "GlowCommon.slang"
 
+#ifdef SGL_GAME
+#include "GameColor.slang"
+#include "Game.slang"
+[[vk::binding(0, 2)]] ConstantBuffer<GlowParams> glow_params;
+float4 glow_shade(float4 color,GlowContext ctx) {
+ let rgba=glow_fragment(color,ctx,glow_params);
+ return float4(game_radiance(rgba.rgb),glow_coverage(rgba.a));
+}
+#else
 float4 glow_shade(float4 color,GlowContext ctx) {return color;}
+#endif

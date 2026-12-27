@@ -72,7 +72,7 @@ typedef struct {
 }
 @end
 
-typedef enum { WGSL, MSL, Slang } SglLanguage;
+typedef enum { MSL, Slang } SglLanguage;
 @interface SglShader : NSObject {
   @public
     NSData *source;
@@ -104,14 +104,16 @@ typedef struct {
     uint8_t entry, kind, index, dynamicIndex;
 } SglSlot;
 typedef struct {
-    uint8_t group, entry;
+    uint8_t groupPlusOne, entry; // zero denotes a hole in the shader's table
 } SglSizeRef;
+typedef struct {
+    uint8_t slot, count;
+    SglSizeRef refs[MaxEntries];
+} SglSizeTable;
 typedef struct {
     SglSlot slots[MaxGroups][MaxEntries];
     uint8_t count[MaxGroups];
-    uint8_t sizesSlot, sizesCount;
-    uint32_t sizesMask;
-    SglSizeRef sizes[MaxSizes];
+    SglSizeTable sizes, inputSizes;
 } SglPlan;
 @interface SglRenderPipeline : NSObject {
   @public
@@ -129,7 +131,6 @@ typedef struct {
   @public
     id<MTLComputePipelineState> state;
     MTLSize threads;
-    uint32_t sharedBytes[31], sharedMask;
     SglPlan plan;
 }
 @end

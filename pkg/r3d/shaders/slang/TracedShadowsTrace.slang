@@ -661,6 +661,9 @@ void traced_shadow_rays(uint3 id : SV_DispatchThreadID,uint3 tile : SV_GroupID,u
 [shader("compute")]
 [numthreads(8,4,1)]
 void traced_shadow_rays_observed(uint3 id : SV_DispatchThreadID,uint3 tile : SV_GroupID,uint3 grid : SV_GroupThreadID) {
+#ifdef SGL_NATIVE_SPIRV
+ grid=dispatch_grid();
+#endif
  // The grid semantic uses the local ID slot in both targets. Derive the
  // lane from the dispatch ID so Slang cannot reuse that slot for SV_GroupIndex.
  let lane=(id.y%4u)*8u+id.x%8u;

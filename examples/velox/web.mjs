@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { webGPU } from "../../pkg/gpu/web.mjs";
-import { validator } from "../../tools/wgsl/web.mjs";
 
 function solid(device, format, texel) {
   const texture = device.createTexture({
@@ -16,7 +15,6 @@ async function run(device) {
   const { env, hold, release } = webGPU(memory);
   env.sinf = Math.sin;
   env.cosf = Math.cos;
-  env.sgl_validate = await validator("/out/cargo/wasm32-unknown-unknown/release/sgl_wgsl.wasm", memory);
   const response = await fetch("/out/velox.wasm");
   if (!response.ok) throw new Error(`Velox Wasm download failed (HTTP ${response.status})`);
   ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { env }));

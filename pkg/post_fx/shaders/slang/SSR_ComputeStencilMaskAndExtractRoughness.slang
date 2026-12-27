@@ -127,7 +127,14 @@ void ComputeStencilMaskAndExtractRoughnessCS(uint3 WorkGroup : SV_GroupID,
     let Held = g_RayTilesHeld[RayTileIndex(WorkGroup.xy)];
 #endif
     let Pixel = int2(Invocation.xy);
-    if (all(Invocation.xy < dimensions(g_OutputMask))) {
+#if defined(SGL_NATIVE_SPIRV) && !SSR_OPTION_HALF_RESOLUTION
+    // The ray and mask sizes coincide here. Query only the ray image so
+    // SPIRV-Cross avoids duplicate size overloads for unorm and float UAVs.
+    let MaskSize = dimensions(g_OutputRadiance);
+#else
+    let MaskSize = dimensions(g_OutputMask);
+#endif
+    if (all(Invocation.xy < MaskSize)) {
         let Stored = LoadStoredRoughness(Pixel);
         var Roughness = max(Stored, 0.0);
         if (g_SSRAttribs.IsRoughnessPerceptual == 0u) {

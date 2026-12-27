@@ -67,8 +67,8 @@ frame or discontinuity. The context advances on successful recording.
 Velocity and per-frame accumulation clamp to [0,1], mask and shading scales
 to nonnegative values and minimum disocclusion accumulation to [-1,1].
 
-The SDK's 37 words occupy the first 148 bytes of a 160-byte aligned WGSL
-uniform. The device must enable float32 filtering, allow six storage textures
+The SDK's 37 words occupy the first 148 bytes of a 160-byte uniform buffer
+on every backend. The device must enable float32 filtering, allow six storage textures
 per stage and support a storage buffer of four bytes per maximum render pixel.
 Creation rejects unsupported devices. Invalid handles represented by zero,
 mismatched shared size and out-of-range active dimensions fail before recording.

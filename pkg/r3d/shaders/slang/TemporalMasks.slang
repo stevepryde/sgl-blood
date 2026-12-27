@@ -18,3 +18,12 @@ float4 temporal_reactive(float share) {
  let r=clamp(share,0.,TEMPORAL_REACTIVE_MAX);
  return float4(r,0.,0.,r/TEMPORAL_REACTIVE_MAX);
 }
+// A lone SV_Target1 would occupy slot 0 in SPIR-V. An explicit location
+// on the field keeps the reactive mask at slot 0 untouched.
+#ifdef SGL_NATIVE_SPIRV
+struct CompositionMask { [[vk::location(1)]] float composition : SV_Target1; };
+#define SGL_COMPOSITION_SEMANTIC
+#else
+typedef float CompositionMask;
+#define SGL_COMPOSITION_SEMANTIC : SV_Target1
+#endif

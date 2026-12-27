@@ -32,11 +32,13 @@ The perspective helper puts the near plane at 1 and infinity at 0.
   placements before committing. Lights and live and baked specular probes
   retain double-precision world anchors. Rebase the authored probe transform
   and the last captured center independently. Invalid shifts change nothing.
-- Register game WGSL through the scene. Declare ordered input kinds and
-  pass parameter bytes matching the validated layout. The driver validates
-  source, bindings and entry points through the WGSL adapter. Changes to
-  shader inputs invalidate dependent pipeline specializations.
-- `replace_shader(id,source)` validates against the current input kinds.
+- Author game callbacks in Slang and register the [compiled asset](../docs/r3d-examples.md#author-a-game-shader)
+  through the scene. The offline compiler checks signatures, parameter offsets,
+  resource access and bounded work. Supply the declared resources in order
+  and pack parameter bytes using the generated layout. The scene checks
+  the pass kind, selected backend payload, input kinds and binding budgets.
+  Changes to shader inputs invalidate dependent pipeline specializations.
+- `replace_shader(id,asset)` validates against the current input kinds.
   Equal parameter sizes preserve material values and history. Size changes
   stage zeroed current and previous buffers and groups for every user.
   A successful edit retains the ID and invalidates the shader’s raster and

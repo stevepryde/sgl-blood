@@ -33,7 +33,7 @@ static inline void sgl_mutex_unlock(SglMutex *m) { pthread_mutex_unlock(m); }
 #include "../../pkg/gpu/descriptors.h"
 #include "../../pkg/gpu/driver.h"
 #include "../../pkg/host/gpu_host.h"
-#include "shader_bridge.h"
+#include "../slang/spirv.h"
 
 // Platform WSI structs (stable Khronos ABI, avoids requiring X11/Wayland/Win32 headers everywhere).
 #ifndef VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR
@@ -294,6 +294,7 @@ struct SglVkDevice {
     bool has_timestamps;
     float timestamp_period;
     bool has_float32_filter;
+    bool has_extended_storage_formats;
     bool has_f16;
     bool has_bc;
     bool has_etc2;
@@ -409,7 +410,7 @@ struct SglVkSampler {
     VkSampler sampler;
 };
 
-typedef enum { SGL_VK_WGSL = 0, SGL_VK_SPV = 1, SGL_VK_SLANG = 2 } SglVkLang;
+typedef enum { SGL_VK_SPV, SGL_VK_SLANG } SglVkLang;
 
 struct SglVkShader {
     SglVkObj hdr;

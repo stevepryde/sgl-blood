@@ -127,6 +127,9 @@ float gbuffer_encode_motion_alpha(bool valid,uint payload) {
  let p=float(min(payload,MOTION_MASKED_SPRITE_PAYLOAD));
  return select(valid, 1.+p, select(payload!=0u, -p, 0.));
 }
+uint gbuffer_decode_motion_payload(float alpha) {
+ return uint(max(round(alpha>0. ? alpha-1. : -alpha),0.));
+}
 
 float4 gbuffer_encode_velocity(float4 current_clip,float4 previous_clip,uint payload) {
  let delta=previous_clip.w-current_clip.w;

@@ -37,12 +37,6 @@ float pbr_toksvig_variance(float3 raw,float scale) {
  let shortfall=max(PBR_TOKSVIG_LENGTH_FLOOR-len,0.);
  return min(2.*scale*scale*shortfall/len,PBR_TOKSVIG_MAX_VARIANCE);
 }
-float pbr_filtered_roughness(float rough,float kernel_roughness) {
- let perceptual=clamp(rough,PBR_MIN_PERCEPTUAL_ROUGHNESS,1.);
- let roughness=perceptual*perceptual;
- let square_roughness=saturate(roughness*roughness+kernel_roughness);
- return sqrt(sqrt(square_roughness));
-}
 // The UV steps of a bump map's forward samples at `uv`: one pixel along
 // GLSL's screen axes, whose dFdy is -dpdy on the WebGPU coordinate system
 // (three.js r185 BumpMapNode).

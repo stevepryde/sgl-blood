@@ -85,8 +85,6 @@ static _Thread_local struct {
     uint32_t offsets[64], offset_count;
     struct { uint8_t *source; size_t len; } expected[2];
     size_t pending;
-    uint8_t validation[4096];
-    size_t validation_len;
     Upload upload;
     Pass *pass;
     Pass3D *pass3d;
@@ -192,8 +190,6 @@ void record_reset(uint64_t max_buffer) {
     logbook.fail_at = 0;
     memset(logbook.offsets, 0, sizeof logbook.offsets);
     logbook.offset_count = 0;
-    memset(logbook.validation, 0, sizeof logbook.validation);
-    logbook.validation_len = 0;
     logbook.upload = (Upload){0};
     logbook.compute = (Dispatch){0};
     logbook.current = (Draw){0};
@@ -659,11 +655,6 @@ uint32_t record_binding_kind(uint64_t id, uint32_t binding) {
         if (layout->binding_nums[i] == binding) return layout->words[2*i];
     return 0;
 }
-void record_validation(const uint8_t *data, size_t n) {
-    if (n > sizeof logbook.validation || (!data && n)) { logbook.validation_len = 0; return; }
-    if (n) memcpy(logbook.validation,data,n);
-    logbook.validation_len = n;
-}
 static void indirect(uint64_t pass, uint64_t buffer, uint64_t offset, uint32_t indexed) {
     Resource *r = live(buffer,1);
     assert((r->usage & 256) && offset <= r->size && r->size-offset >= (indexed ? 20 : 16));
@@ -863,16 +854,6 @@ uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t vie
     extra->end = end;
     logbook.current = (Draw){0};
     return create(10);
-}
-
-// A scripted reply lets Blood tests exercise the ABI without linking Naga.
-uint32_t sgl_r3d_validate(uint32_t kind, uint32_t tier, const uint8_t *prefix, size_t prefix_len, const uint8_t *source, size_t source_len, const uint8_t *programs, size_t programs_len, const uint8_t *inputs, size_t inputs_len, uint8_t *out, size_t out_len) {
-    (void)kind; (void)tier;
-    if ((!prefix && prefix_len) || (!source && source_len) || (!programs && programs_len) ||
-        (!inputs && inputs_len) || (!out && out_len)) return 0;
-    if (logbook.validation_len && logbook.validation_len <= out_len)
-        memcpy(out,logbook.validation,logbook.validation_len);
-    return (uint32_t)logbook.validation_len;
 }
 
 uint64_t sgl_layout_ray_maps(uint64_t device, uint32_t slots) {

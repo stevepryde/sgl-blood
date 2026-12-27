@@ -339,6 +339,9 @@ void contact_shadows(
     uint3 local_invocation_id : SV_GroupThreadID,
     // embed-r3d.py maps this parameter to the dispatch grid size.
     uint3 num_workgroups : SV_DispatchThreadID) {
+#ifdef SGL_NATIVE_SPIRV
+    num_workgroups = spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };
+#endif
     let group_id = int(workgroup_id.x);
     let thread_id = int(local_invocation_id.x);
     let group_offset = int2(workgroup_id.yz);

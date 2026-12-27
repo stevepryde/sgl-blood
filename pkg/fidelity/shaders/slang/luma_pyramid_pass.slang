@@ -33,8 +33,13 @@
 [[vk::binding(65, 0)]] [format("r32f")] RWTexture2D<float4> rw_frame_info;
 
 #if SPD_PHASE == 2
-// Read-only storage in the tail. The embedder narrows Slang's RW type.
+// The tail only reads. Keep a typed image in SPIR-V. Slang rejects
+// read-write RGBA16Float for WGSL, so the embedder narrows that view.
+#ifdef SGL_NATIVE_SPIRV
+[[vk::binding(71, 0)]] [format("rgba16f")] RWTexture2D<float4> rw_spd_mip5;
+#else
 [[vk::binding(71, 0)]] RWTexture2D<float4> rw_spd_mip5;
+#endif
 #else
 [[vk::binding(71, 0)]] [format("rgba16f")] WTexture2D<float4> rw_spd_mip5;
 #endif

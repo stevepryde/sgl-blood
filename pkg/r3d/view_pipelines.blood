@@ -309,7 +309,17 @@ pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: Bin
     if k.shader.is_some() && k.source_revision != 0 { g.prune(shaders,false) }
     let (vs,fs) = k.entries()
     let shader: ProgramShader = match k.shader {
-        .Some(id) => .Game(shaders.get_view(id)?.validated.source.clone())
+        .Some(id) => {
+            let program = shaders.get_view(id)?.validated
+            // Instance fades can blend opaque materials. On Basic, caustics
+            // plus a shadow mask also use both extra texture slots.
+            let masked_water = k.tier == .Basic && (k.pass is .Lighting | .Fused) &&
+                (k.shadows is .WaterShadowMask | .WaterContactMask)
+            if k.modifiers.detail && (k.pass.blend() || k.pass == .VolumeSecondExit || masked_water) {
+                program.check_detail_layout(device,k.tier)?
+            }
+            .Game(program.source.clone())
+        }
         .None => .Default
     }
     let p = k.pass
@@ -344,19 +354,51 @@ pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: Bin
 // Group 3 belongs to the camera masks only in lighting and fused draws.
 // Keep the leading size records together, before Metal sees any directives.
 priv fn raster_pipeline_source(device: u64, k: PipelineKey, shader: ProgramShader, vs: str, fs: str) -> str needs { sgl.gpu.Driver } {
-    if k.shader.is_none() && sgl.gpu.Driver.limit(device,30) == 1 { return raster_msl(k,vs,fs) }
+    let target = sgl.gpu.Driver.limit(device,30)
+    if target != 0 {
+        if shader is .Game(source) { return native_raster(k.raster_defines(vs),source,target == 1) }
+        if target == 1 { return raster_msl(k,vs,fs) }
+        return native_raster(k.raster_defines(vs))
+    }
     if k.pass.caster() { caster_program(k.source,k.tier,shader,k.occlusion_specular,k.modifiers) }
     else { geometry_program(k.source,k.form(),k.tier,shader,k.occlusion_specular,k.modifiers) }
 }
 
-priv fn raster_msl(k: PipelineKey, vs: str, fs: str) -> str {
+priv fn PipelineKey.raster_profile(k: PipelineKey) -> u32 {
     let camera = k.pass is .Lighting | .Fused
     let fog = k.pass.blend() && k.water_fog
     let shadow = camera && (k.shadows is .ShadowMask | .WaterShadowMask)
     let contact = camera && (k.shadows is .ContactMask | .WaterContactMask)
     let caustics = camera && k.shadows.has_water()
-    let profile = flag(k.modifiers.detail,1) | flag(k.modifiers.wet,2) | flag(shadow,4) |
+    flag(k.modifiers.detail,1) | flag(k.modifiers.wet,2) | flag(shadow,4) |
         flag(contact,8) | flag(caustics,16) | flag(fog,32)
+}
+
+priv fn PipelineKey.raster_defines(k: PipelineKey, vs: str) -> str {
+    let source = ""
+    if k.source == .Scatter { source.push("#define SGL_SCATTER 1\n") }
+    if k.tier == .Extended && (vs == SOURCE_VS_ENTRY || k.shader.is_some()) {
+        source.push("#define SGL_EXTENDED 1\n")
+        if k.pass.blend() && k.shader.is_some() { source.push("#define SGL_SCENE_DEPTH 1\n") }
+    }
+    if k.pass.caster() || k.pulled_depth() { source.push("#define SGL_PULL 1\n") }
+    raster_settings(mut source,k.raster_profile())
+    move source
+}
+
+priv fn raster_settings(mut source: str, profile: u32) {
+    let detail = profile & 1
+    let wet = (profile >> 1) & 1
+    let mask = (profile >> 2) & 1
+    let screen = (profile >> 3) & 1
+    let water = (profile >> 4) & 1
+    let interval = (profile >> 5) & 1
+    source.push("#define SGL_DETAIL $detail\n#define MATERIAL_WET $wet\n#define SGL_SHADOW_MASK $mask\n")
+    source.push("#define SGL_CONTACT $screen\n#define SGL_CAUSTICS $water\n#define SGL_WATER_FOG $interval\n")
+}
+
+priv fn raster_msl(k: PipelineKey, vs: str, fs: str) -> str {
+    let profile = k.raster_profile()
     let source = "//sgl:msl\n"
     let defines = ""
     let scatter = k.source == .Scatter
@@ -364,14 +406,7 @@ priv fn raster_msl(k: PipelineKey, vs: str, fs: str) -> str {
     let vertex = raster_stage(mut source,mut defines,vs,scatter,extended,profile)
     let fragment = raster_stage(mut source,mut defines,fs,scatter,extended,profile)
     source.push(defines)
-    let detail = flag(k.modifiers.detail,1)
-    let wet = flag(k.modifiers.wet,1)
-    let mask = flag(shadow,1)
-    let screen = flag(contact,1)
-    let water = flag(caustics,1)
-    let interval = flag(fog,1)
-    source.push("#define SGL_DETAIL $detail\n#define MATERIAL_WET $wet\n#define SGL_SHADOW_MASK $mask\n")
-    source.push("#define SGL_CONTACT $screen\n#define SGL_CAUSTICS $water\n#define SGL_WATER_FOG $interval\n")
+    raster_settings(mut source,profile)
     source.push(MS_Raster_defaults)
     source.push(vertex)
     source.push(fragment)

@@ -2,7 +2,11 @@
 #pragma once
 // Group 0 only in transparent draws over a resolved water interval.
 [[vk::binding(31, 0)]] ConstantBuffer<Basin> basin;
+#ifdef SGL_NATIVE_METAL
+[[vk::binding(32, 0)]] Texture2D<float4> water_span;
+#else
 [[vk::binding(32, 0)]] [format("rg32f")] RWTexture2D<float4> water_span;
+#endif
 
 float3 frame_fog(float3 color,float2 pixel,float depth) {
  return frame_fog_premultiplied(color,float3(1.),pixel,depth);

@@ -27,7 +27,13 @@
 // texels a side; the mip count travels in a uniform, not an immediate, so
 // the browser runs it. Loops are bounded by constants
 // (AR-12): four quadrants, then a fixed number of levels a pass.
+#ifdef SGL_NATIVE_SPIRV
+// A raw depth gather has no comparison reference. Keep it a regular
+// sampled image so SPIRV-Cross emits GatherRed rather than GatherCmp.
+[[vk::binding(0, 0)]] Texture2D<float4> mip_0;
+#else
 [[vk::binding(0, 0)]] DepthTexture2D mip_0;
+#endif
 [[vk::binding(1, 0)]] [format("r32f")] WTexture2D<float4> mip_1;
 [[vk::binding(2, 0)]] [format("r32f")] WTexture2D<float4> mip_2;
 [[vk::binding(3, 0)]] [format("r32f")] WTexture2D<float4> mip_3;

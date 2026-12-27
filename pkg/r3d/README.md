@@ -3,8 +3,10 @@
 Retained 3D PBR renderer, glTF scene importer, animation/IK, spring bones,
 motion matching, and generated bipeds in Blood.
 
-Content, animation, WGSL composition, and record packing use pure Blood.
-GPU creation and shader validation use [`sgl.gpu.Driver`](../gpu/README.md).
+Content, animation, shader assembly and record packing use pure Blood.
+Compile [game callbacks](../../docs/r3d-examples.md#author-a-game-shader)
+and [custom ray passes](../../docs/r3d-trace.md) from Slang into Blood assets.
+GPU resource and pipeline creation use [`sgl.gpu.Driver`](../gpu/README.md).
 File entry points use `std.sys.Fs`; applications that already have bytes can
 import assets without providing a filesystem.
 
@@ -420,7 +422,7 @@ See the [sgl-tech](LICENSE-sgl-tech.txt) and
 
 For details on world content registries (lights, decals, light/probe grids,
 sprites, particles, specular probes, planar reflectors, water fields, ocean,
-scatter), custom game WGSL validation, portable two-level BVH scene rays,
+scatter), compiled game shader registration, portable two-level BVH scene rays,
 view caches, and individual render stages (Layers 2a–5c), see
 **[R3D Pipeline & Layer Internals](../../docs/r3d-pipeline.md)**.
 

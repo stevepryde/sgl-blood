@@ -29,9 +29,8 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
          │           sgl.gpu  (Driver FFI)             │
          ├────────────────────────┬────────────────────┤
          │ tools/metal (Metal 3)  │ web.mjs (WebGPU)   │
-         │ tools/vulkan (1.3)     │ + sgl_wgsl.wasm    │
-         │ tools/d3d12 (D3D12)    │   for custom WGSL  │
-         │ + tools/wgsl (Naga 30) │                    │
+         │ tools/vulkan (1.3)     │ generated WGSL     │
+         │ tools/d3d12 (D3D12)    │                    │
          ├────────────────────────┴────────────────────┤
          │    sgl.gpu_mock (recording host, tests)     │
          └─────────────────────────────────────────────┘
@@ -59,17 +58,24 @@ Every rendering package follows the same explicit ownership boundary:
 
 ---
 
-## Shaders & Custom WGSL Validation (`tools/wgsl`)
+## Shader compilation
 
-The [offline shader build](r3d-examples.md#change-a-built-in-shader) generates
-MSL 3.1 for Metal and WGSL for the other backends from Slang sources.
-WebGPU consumes WGSL directly. Vulkan translates it to SPIR-V,
-and Direct3D 12 translates it to HLSL and compiles it with DXC.
+Games supply [Slang callbacks](r3d-examples.md#author-a-game-shader),
+[Velox styles](../pkg/velox/README.md) or [custom trace stages](r3d-trace.md).
+The authoring tools turn these into Blood assets. Slang checks the callback
+contract and the tools compute resource bindings, parameter layout and stage
+usage. The scene validates the asset against the selected device and inputs.
 
-Custom Velox styles and `sgl.r3d` shaders go through [`tools/wgsl`](../tools/wgsl/README.md)
-before pipeline creation. Naga 30 and SGL check syntax, types, forbidden declarations,
-input binding budgets and loop bounds. Native hosts link this code statically.
-Browser hosts that use custom shaders load `sgl_wgsl.wasm`.
+| Backend | Pipeline source |
+| --- | --- |
+| WebGPU | Slang-generated WGSL. Custom R3D callbacks link with the browser's shader modules. |
+| Metal | Generated MSL 3.1 for built-ins and Velox. Slang compiles custom R3D programs on demand. |
+| Vulkan | The shared Slang compiler specializes the selected entry and produces SPIR-V. |
+| Direct3D 12 | SPIRV-Cross converts the specialized SPIR-V to HLSL. DXC produces shader model 6.6 DXIL. |
+
+The renderer caches the resulting pipelines. [Regenerate built-ins](r3d-examples.md#change-a-built-in-shader)
+after editing their Slang sources. The browser needs only the Blood Wasm
+module and [WebGPU bridge](../pkg/gpu/web.mjs).
 
 ---
 

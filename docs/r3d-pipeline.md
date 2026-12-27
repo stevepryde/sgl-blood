@@ -19,31 +19,17 @@ Low-level reference for the internal architecture and standalone building blocks
 
 ## Layer 2a · Shared shading library
 
-The shared files in [`pkg/r3d/shaders`](../pkg/r3d/shaders/) embed all 157 WGSL sources from
-`sgl-3d/src/shading`, including comments and license headers. The three
-reflection source completion shaders come from `stages/reflections`.
-[`shading_modules.blood`](../pkg/r3d/shading_modules.blood) lists the sources and their
-ordered dependencies. Some modules are fragments that need a stage's
-bindings or a provider supplied by the calling program.
+Author [built-in passes](r3d-examples.md#change-a-built-in-shader) in
+[Slang](../pkg/r3d/shaders/slang/). Metal uses generated MSL for built-ins.
+Vulkan and Direct3D 12 compile the selected entry with pipeline constants
+on demand. Metal also uses Slang for custom R3D programs.
 
-```blood
-let geometry = sgl.r3d.geometry_program(.Instance, .Camera(.ShadowMask),
-    .Extended, .Default, true, sgl.r3d.Modifiers { detail: true })
-let portable = sgl.r3d.compose_trace([sgl.r3d.ray_trace_root(.None)], false)
-```
-
-- `compose` emits each dependency once, before its first user, and moves
-  WGSL enable directives to the front. `compose_with` substitutes module
-  bodies. `compose_precision` specializes the low-precision alias.
-- `geometry_program` and `caster_program` choose material, shadow, water
-  and instance providers. Scatter materials do not render material outlines
-  (matching upstream `scatter.rs`); for WGSL composition hygiene, combining
-  `.Scatter` with outline modules routes `ink_vs` through `raster_object`
-  so group 1 binding 0 does not conflict.
-- The other builders cover portable and hardware rays, deferred GI,
-  sky layers, displacement, emission, glow and HDR effects. Game shader
-  text is supplied by the caller. These functions do not validate user
-  shaders or create GPU resources.
+WebGPU uses generated WGSL. For game callbacks, the browser assembler
+combines the generated functions with [renderer modules](../pkg/r3d/shaders/)
+and their [ordered dependencies](../pkg/r3d/shading_modules.blood).
+It emits each dependency once and moves enable directives before declarations.
+Geometry and caster programs select the material, shadow, water and instance
+providers for each pass. Applications register compiled assets through the scene.
 
 ### Uploads
 
@@ -64,7 +50,7 @@ upstream debug-build WGSL, where the Rust embed macro retains comments.
 ## Layer 2b · GPU bindings and shader registration
 
 Declare the package dependency with `allow_ffi: true`. Provide
-`sgl.gpu.Driver` when creating resources or validating game code.
+`sgl.gpu.Driver` when creating resources or registering a shader asset.
 `BindingTier.of(device)` selects Extended at 48 sampled textures per
 stage. `BindLayouts.new(device)` owns the selected tier's frame, scene,
 material, blended and caster layouts. Use `for_material(modifiers)` to
@@ -77,34 +63,23 @@ trilinear and nearest samplers. Release both owners exactly once with
 Standalone layout constructors and `Sampler.key(anisotropy).create(device)`
 return handles the caller releases separately.
 
-Validate before passing game WGSL to a program builder. For example, in a
-function with `needs { sgl.gpu.Driver } fails { ShaderError }`:
+Compile [game callbacks](r3d-examples.md#author-a-game-shader) offline.
+Slang checks the signatures against the renderer's isolated contract.
+The compiler derives resource access and the coat, volume, time, vertex-time
+and sun flags from the callback call graph. A vertex resource also needs
+a binding for the previous submitted frame.
 
 ```blood
-let checked = validate_material_shader(source, layouts.tier, [.Texture2D])
-let program = geometry_program(.Instance, .Plain, layouts.tier,
-    .Game(checked.source.clone()), false, Modifiers {})
+let shader = scene.add_shader(color_shader(), [])?
+let material = sgl.r3d.SurfaceMaterial.default()
+material.shader = .Some(sgl.r3d.MaterialShader {shader, displacement_bound: 0.0})
 ```
 
-- Material and glow take source, tier and ordered input kinds. HDR effects
-  take source and input kinds. Use `[]` for no inputs. Sky, emission and
-  displacement take source alone. The other functions are
-  `validate_glow_shader`, `validate_hdr_effect`, `validate_sky_layer`,
-  `validate_emission` and `validate_displacement`.
-- Write `shader_input_N` for fragment reads and `shader_vertex_N` for
-  material vertex reads. Kinds are Texture2D, Texture2DArray, Texture3D,
-  Buffer and Ocean. A vertex read reserves a second binding for previous
-  data. The validator rejects game-declared bindings.
-- Use the returned `ValidatedShader.source` for composition. It includes
-  generated resource accessors and any entry wrappers. The renderer calls
-  `glow_fragment`, `ray_emission` and `material_vertex` for displacement.
-  Registration also accepts `glow_surface`, `emission_surface` and
-  `displace_vertex` with the same signatures.
-- The result includes parameter size, alignment, ordered fields and byte
-  offsets, input bindings, stage visibility and the coat, volume, time,
-  vertex-time and sun flags. Failures use the typed `ShaderError` cases.
-  [Naga 30](../tools/wgsl/README.md) checks the isolated contract and
-  every composed program selected for the tier.
+The scene checks the shader kind, ordered input kinds, parameter size and
+per-stage device limits. The registry retains the active backend's callback,
+its resource metadata and its parameter layout. Use
+`scene.replace_shader(shader, next_asset)?` to update existing materials.
+Registration failures use the typed `ShaderError` cases.
 
 The [GPU bridge](../pkg/gpu/driver.h) supports 3D uploads, explicit views,
 per-axis sampling, ranged bindings, copies and indirect draws.
@@ -290,7 +265,7 @@ Scene.release(move scene)
 
 ## Layer 3c · Portable scene rays
 
-The portable WGSL walker uses the same two buffers on native GPUs and
+The portable walker uses the same two buffers on native GPUs and
 WebGPU. The source starts with the visibility mask and static and moving
 roots. It holds level-zero texture data, material and section records,
 indices and packed vertices. The second buffer holds inverse transforms,
@@ -370,7 +345,8 @@ with the submission result, including `false` for abandoned attempts.
   uses 10%, 20% or 50% of the range from the camera near plane to the
   shadow distance, in order. The final cascade ends at that distance.
 - `view_clusters` supports camera tile candidates, one culled list,
-  cubic world cells and logarithmic frustum slices. For the sliced path,
+  cubic world cells and logarithmic frustum slices. Slang passes read the
+  grid kind directly. For browser module composition with sliced grids,
   pass `frustum_cluster_module()` to `compose_with`. The grid precedes
   three-word headers and light then decal indices. The separate fog
   buffer uses two-word headers and dense retained then transient indices.
@@ -427,7 +403,7 @@ to that cache. Record their use before replacing or releasing them.
   outcome. `MotionTiles.encode` writes tile and neighbourhood maxima into
   the open compute pass. Call `ComputeGroups.finish` before reusing the
   encoder.
-- `TracePaths` composes a stage with the portable or hybrid provider and caches
+- [`TracePaths`](r3d-trace.md) composes a compiled Slang stage with the portable or hybrid provider and caches
   ordinary and observed entries. For diagnostics, call `RayObservation.begin`
   once per frame, `prepare` before tracing and `reduce` after the trace pass.
   Use `copy_totals` to stage the counters and `RayWork.read` on the bytes

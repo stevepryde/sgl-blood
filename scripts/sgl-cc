@@ -27,99 +27,87 @@ if [ "$needs_host" -eq 0 ]; then
     exec "$cc" "$@"
 fi
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
-sgl_root=$(cd "$script_dir/.." && pwd)
-cargo_target=${SGL_WGSL_TARGET:-"${CARGO_TARGET_DIR:-$sgl_root/out/cargo}"}
-case "$cargo_target" in /*) ;; *) cargo_target="$PWD/$cargo_target" ;; esac
-wgsl_lib=${SGL_WGSL_LIB:-"$cargo_target/release/libsgl_wgsl.a"}
-
-wgsl_needs_build() {
-    # Only the Cargo output follows the source tree. Link supplied archives as-is.
-    [ -z "${SGL_WGSL_LIB:-}" ] && [ "${SGL_SKIP_CARGO:-0}" != 1 ] || return 1
-    [ ! -f "$wgsl_lib" ] || [ -n "$(find "$sgl_root/tools/wgsl/src" "$sgl_root/tools/wgsl/Cargo.toml" \
-        "$sgl_root/tools/wgsl/Cargo.lock" -type f -newer "$wgsl_lib")" ]
-}
-
+sgl_root=$(cd "$(dirname "$0")/.." && pwd)
 os=$(uname -s)
 case "$os" in
-    Darwin) default_backend=metal ;;
-    Linux)  default_backend=vulkan ;;
-    MINGW*|MSYS*|CYGWIN*|Windows_NT) default_backend=d3d12 ;;
+    Darwin) default_backend=metal; window=window_macos.m ;;
+    Linux)  default_backend=vulkan; window=window_linux.c ;;
+    MINGW*|MSYS*|CYGWIN*|Windows_NT) default_backend=d3d12; window=window_win32.c ;;
     *) echo "sgl-cc: unsupported native platform $os" >&2; exit 2 ;;
 esac
 backend=${SGL_BACKEND:-$default_backend}
 
-SGL_SLANG_ROOT=${SGL_SLANG_ROOT:-"$sgl_root/.local/slang"}
-case "$SGL_SLANG_ROOT" in /*) ;; *) SGL_SLANG_ROOT="$PWD/$SGL_SLANG_ROOT" ;; esac
+# The backend build runs from the SGL checkout, even for an external game.
+absolute_path() {
+    case "$1" in
+        /*|?:/*) printf '%s\n' "$1" ;;
+        *) printf '%s\n' "$PWD/$1" ;;
+    esac
+}
+
+SGL_SLANG_ROOT=$(absolute_path "${SGL_SLANG_ROOT:-$sgl_root/.local/slang}")
 export SGL_SLANG_ROOT
+case "$default_backend:$backend" in
+    metal:metal)
+        SGL_METAL_OUT=$(absolute_path "${SGL_METAL_OUT:-$sgl_root/out/sgl-metal}")
+        export SGL_METAL_OUT
+        lib="$SGL_METAL_OUT/libsgl_metal.a"
+        ;;
+    vulkan:vulkan|d3d12:vulkan)
+        SGL_VULKAN_OUT=$(absolute_path "${SGL_VULKAN_OUT:-$sgl_root/out/sgl-vulkan}")
+        export SGL_VULKAN_OUT
+        lib="$SGL_VULKAN_OUT/libsgl_vulkan.a"
+        ;;
+    d3d12:d3d12)
+        SGL_D3D12_OUT=$(absolute_path "${SGL_D3D12_OUT:-$sgl_root/out/sgl-d3d12}")
+        SGL_SPIRV_CROSS_ROOT=$(absolute_path "${SGL_SPIRV_CROSS_ROOT:-$sgl_root/.local/spirv-cross}")
+        export SGL_D3D12_OUT SGL_SPIRV_CROSS_ROOT
+        lib="$SGL_D3D12_OUT/libsgl_d3d12.a"
+        ;;
+    *)
+        echo "sgl-cc: unsupported SGL_BACKEND=$backend on $os. Use $default_backend." >&2
+        exit 2
+        ;;
+esac
 
-if [ "$os" = Darwin ] && [ "$backend" = metal ]; then
-    SGL_METAL_OUT=${SGL_METAL_OUT:-"$sgl_root/out/sgl-metal"}
-    case "$SGL_METAL_OUT" in /*) ;; *) SGL_METAL_OUT="$PWD/$SGL_METAL_OUT" ;; esac
-    export SGL_METAL_OUT
-    metal_lib="$SGL_METAL_OUT/libsgl_metal.a"
-    if [ ! -f "$metal_lib" ] || wgsl_needs_build ||
-       [ -n "$(find "$sgl_root/tools/metal" "$sgl_root/pkg/host/window_macos.m" \
-                    "$sgl_root/pkg/host/gpu_host.h" "$sgl_root/pkg/gpu/driver.h" -type f -newer "$metal_lib")" ]; then
-        CARGO_TARGET_DIR="$cargo_target" "$sgl_root/tools/metal/build.sh" --lib-only >&2
+# The archives embed a fallback path to the SDK's compiler library.
+sdk_paths=$(cd "$SGL_SLANG_ROOT" && pwd -P)
+if [ "$backend" = d3d12 ]; then
+    sdk_paths="$sdk_paths
+$(cd "$SGL_SPIRV_CROSS_ROOT" && pwd -P)"
+fi
+needs_build() {
+    [ -f "$lib" ] || return 0
+    [ -f "$lib.sdks" ] && [ ! "$lib" -nt "$lib.sdks" ] && [ "$(cat "$lib.sdks")" = "$sdk_paths" ] || return 0
+    set -- "$sgl_root/tools/$backend" "$sgl_root/pkg/host/$window" \
+        "$sgl_root/pkg/host/gpu_host.h" "$sgl_root/pkg/gpu/"*.h
+    if [ "$backend" != metal ]; then
+        set -- "$@" "$sgl_root/tools/slang"
     fi
-    for arg in "$@"; do
-        shift
-        if [ "$arg" = -lsgl_native ]; then
-            set -- "$@" "$metal_lib" "$wgsl_lib" -lc++ -framework Metal -framework MetalFX \
-                -framework QuartzCore -framework Foundation -framework AppKit
-        else
-            set -- "$@" "$arg"
-        fi
-    done
-    exec "$cc" "$@"
+    if [ "$backend" = d3d12 ] && [ -d "$SGL_SPIRV_CROSS_ROOT" ]; then
+        set -- "$@" "$SGL_SPIRV_CROSS_ROOT/"*.cpp "$SGL_SPIRV_CROSS_ROOT/"*.h*
+    fi
+    [ -n "$(find "$@" -type f -newer "$lib")" ]
+}
+
+if needs_build; then
+    "$sgl_root/tools/$backend/build.sh" --lib-only >&2
+    printf '%s\n' "$sdk_paths" > "$lib.sdks"
 fi
 
-if [ "$backend" = vulkan ] && [ "$os" != Darwin ]; then
-    SGL_VULKAN_OUT=${SGL_VULKAN_OUT:-"$sgl_root/out/sgl-vulkan"}
-    case "$SGL_VULKAN_OUT" in /*) ;; *) SGL_VULKAN_OUT="$PWD/$SGL_VULKAN_OUT" ;; esac
-    export SGL_VULKAN_OUT
-    vk_lib="$SGL_VULKAN_OUT/libsgl_vulkan.a"
-    if [ ! -f "$vk_lib" ] || wgsl_needs_build ||
-       [ -n "$(find "$sgl_root/tools/vulkan" "$sgl_root/pkg/host/window_linux.c" "$sgl_root/pkg/host/window_win32.c" \
-                    "$sgl_root/pkg/host/gpu_host.h" "$sgl_root/pkg/gpu/driver.h" -type f -newer "$vk_lib")" ]; then
-        CARGO_TARGET_DIR="$cargo_target" "$sgl_root/tools/vulkan/build.sh" --lib-only >&2
+# Replace the link marker in place to preserve static library ordering.
+for arg in "$@"; do
+    shift
+    if [ "$arg" != -lsgl_native ]; then
+        set -- "$@" "$arg"
+        continue
     fi
-    for arg in "$@"; do
-        shift
-        if [ "$arg" = -lsgl_native ]; then
-            if [ "$os" = Linux ]; then
-                set -- "$@" "$vk_lib" "$wgsl_lib" -lstdc++ -ldl -lpthread -lm
-            else
-                set -- "$@" "$vk_lib" "$wgsl_lib" -lstdc++ -luser32 -lgdi32 -lkernel32 -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization
-            fi
-        else
-            set -- "$@" "$arg"
-        fi
-    done
-    exec "$cc" "$@"
-fi
-
-if [ "$backend" = d3d12 ] && [ "$default_backend" = d3d12 ]; then
-    SGL_D3D12_OUT=${SGL_D3D12_OUT:-"$sgl_root/out/sgl-d3d12"}
-    case "$SGL_D3D12_OUT" in /*) ;; *) SGL_D3D12_OUT="$PWD/$SGL_D3D12_OUT" ;; esac
-    export SGL_D3D12_OUT
-    d3d_lib="$SGL_D3D12_OUT/libsgl_d3d12.a"
-    if [ ! -f "$d3d_lib" ] || wgsl_needs_build ||
-       [ -n "$(find "$sgl_root/tools/d3d12" "$sgl_root/pkg/host/window_win32.c" \
-                    "$sgl_root/pkg/host/gpu_host.h" "$sgl_root/pkg/gpu/driver.h" -type f -newer "$d3d_lib")" ]; then
-        CARGO_TARGET_DIR="$cargo_target" "$sgl_root/tools/d3d12/build.sh" --lib-only >&2
-    fi
-    for arg in "$@"; do
-        shift
-        if [ "$arg" = -lsgl_native ]; then
-            set -- "$@" "$d3d_lib" "$wgsl_lib" -lstdc++ -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization
-        else
-            set -- "$@" "$arg"
-        fi
-    done
-    exec "$cc" "$@"
-fi
-
-echo "sgl-cc: unsupported SGL_BACKEND=$backend on $os. Use $default_backend." >&2
-exit 2
+    case "$backend:$os" in
+        metal:*) set -- "$@" "$lib" -lc++ -framework Metal -framework MetalFX \
+                     -framework QuartzCore -framework Foundation -framework AppKit ;;
+        vulkan:Linux) set -- "$@" "$lib" -lstdc++ -ldl -lpthread -lm ;;
+        vulkan:*) set -- "$@" "$lib" -lstdc++ -luser32 -lgdi32 -lkernel32 ;;
+        d3d12:*) set -- "$@" "$lib" -lstdc++ -ld3d12 -ldxgi -luser32 -lgdi32 -lkernel32 -lole32 ;;
+    esac
+done
+exec "$cc" "$@"

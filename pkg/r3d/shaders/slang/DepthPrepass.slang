@@ -20,9 +20,9 @@
 // (shader_default.wgsl), so its depth needs the position alone.
 [[vk::constant_id(103)]] const bool depth_has_shader = false;
 [shader("vertex")]
-float4 depth_vs(uint draw_vertex : SV_VertexID,DrawInstance drawn) : SV_Position {
+RasterPosition depth_vs(uint draw_vertex : SV_VertexID,DrawInstance drawn) SGL_POSITION_SEMANTIC {
  if (drawn_dummy(drawn,draw_vertex)) {
-  return SCENE_DUMMY_CLIP;
+  return RasterPosition(SCENE_DUMMY_CLIP);
  }
  let index=drawn_index(drawn,draw_vertex);
  float3 position = {};
@@ -33,5 +33,5 @@ float4 depth_vs(uint draw_vertex : SV_VertexID,DrawInstance drawn) : SV_Position
  } else {
   position=pulled_caster_position(drawn,scene_pulled_vertex(drawn.mesh,index));
  }
- return scene_raster_clip(object_world_point(drawn.object,position));
+ return RasterPosition(scene_raster_clip(object_world_point(drawn.object,position)));
 }

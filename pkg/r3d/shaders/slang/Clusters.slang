@@ -29,9 +29,9 @@ struct ClusterGrid {
  // z; 1 along an axis the clusters do not split.
  uint3 dimensions;
  // How a point finds its cluster: CLUSTER_LIST, CLUSTER_TILES or
- // CLUSTER_WORLD.
+ // CLUSTER_WORLD, or a depth-sliced camera (CLUSTER_FRUSTUM).
  uint kind;
- // A world grid's cells' origin, then one over their side; zero otherwise.
+ // World grid origin and inverse side, or near/far and log depth scale.
  float4 factors;
 };
 
@@ -40,6 +40,7 @@ static const uint CLUSTER_TILES=1u;
 // A world-space grid: its cells, x fastest, then one cluster for a point
 // outside them, which lists every light and decal that reaches their box.
 static const uint CLUSTER_WORLD=2u;
+static const uint CLUSTER_FRUSTUM=3u;
 // A view's clusters. `data` holds, for a list or a world grid, each
 // cluster's header of CLUSTER_HEADER_WORDS in grid order: the offset in
 // `data` of its first item, its light count and its decal count. The
@@ -140,6 +141,15 @@ ClusterRange cluster_range(float3 position,float2 pixel) {
  let grid=clusterGrid();
  if (grid.kind==CLUSTER_TILES) {
   return cluster_tile_range(position,pixel);
+ }
+ if (grid.kind==CLUSTER_FRUSTUM) {
+  let depth=-mul(float4(position,1.),view.view).z;
+  if (depth<grid.factors.x || depth>grid.factors.y) {
+   return ClusterRange(0u,0u,0u);
+  }
+  let tile=min(uint2(max(pixel,float2(0.))/float(CLUSTER_TILE_SIZE)),grid.dimensions.xy-1u);
+  let z=min(uint(log2(depth/grid.factors.x)*grid.factors.z),grid.dimensions.z-1u);
+  return cluster_header_range(((z*grid.dimensions.y+tile.y)*grid.dimensions.x+tile.x)*CLUSTER_HEADER_WORDS);
  }
  return cluster_volume_range(position);
 }

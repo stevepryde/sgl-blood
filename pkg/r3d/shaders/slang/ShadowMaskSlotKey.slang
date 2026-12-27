@@ -13,7 +13,13 @@ uint shadow_mask_slot_of(uint key) {
  for (var layer=0u;layer<SHADOW_MASK_LAYERS;layer++) {
   let found=shadow_mask_slots.lights[layer]==uint4(key);
   if (any(found)) {
+#ifdef SGL_NATIVE_SPIRV
+   // Avoid the optional integer dot-product capability on Vulkan 1.3.
+   let slots=select(found, shadow_mask_layer_slots(layer), uint4(0u));
+   return slots.x+slots.y+slots.z+slots.w;
+#else
    return dot(select(found, shadow_mask_layer_slots(layer), uint4(0u)),uint4(1u));
+#endif
   }
  }
  return RT_SHADOW_LIGHTS;

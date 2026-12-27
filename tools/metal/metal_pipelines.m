@@ -10,10 +10,42 @@ static NSString *utf8(const void *bytes, size_t len) {
 }
 
 static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint8_t stage,
-                      const SglMslResult *result) {
+                      const SglMslResult *result, int *sizesSlot) {
     bool buffers[31] = {0}, textures[128] = {0}, samplers[16] = {0};
     for (size_t j = 0; j < result->bindings_len; j++) {
         SglMslBinding b = result->bindings[j];
+        bool *used = b.resource_kind == 2 ? textures : b.resource_kind == 3 ? samplers : buffers;
+        unsigned limit = used == textures ? 128 : used == samplers ? 16 : stage == 1 ? 23 : 31;
+        if (b.metal_index >= limit || used[b.metal_index])
+            return false;
+        used[b.metal_index] = true;
+        // Group 7 binding 0 uses the entry's //sgl:sizes list. Game input
+        // binding 1+g gives byte lengths for group g indexed by binding.
+        if (result->engine_layout && b.group == 7 && b.resource_kind == 1) {
+            if (!b.binding) {
+                if (*sizesSlot >= 0)
+                    return false;
+                *sizesSlot = b.metal_index;
+            } else {
+                SglSizeTable *table = &plan->inputSizes;
+                if (b.binding > count || table->count)
+                    return false;
+                SglLayout *layout = SGL_OBJECT(SglLayout *, layouts[b.binding - 1]);
+                table->slot = b.metal_index;
+                for (unsigned i = 0; i < layout->count; i++) {
+                    SglEntry e = layout->entries[i];
+                    if (!(e.visibility & stage) || (e.kind != 2 && e.kind != 8))
+                        continue;
+                    if (e.binding >= MaxEntries)
+                        return false;
+                    table->refs[e.binding] = (SglSizeRef){b.binding, i};
+                    table->count = MAX(table->count, e.binding + 1);
+                }
+                if (!table->count)
+                    return false;
+            }
+            continue;
+        }
         if (b.group >= count)
             return false;
         SglLayout *layout = SGL_OBJECT(SglLayout *, layouts[b.group]);
@@ -25,11 +57,6 @@ static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint
         SglEntry e = layout->entries[i];
         if (!(e.visibility & stage) || e.resourceKind != b.resource_kind)
             return false;
-        bool *used = e.resourceKind == 2 ? textures : e.resourceKind == 3 ? samplers : buffers;
-        unsigned limit = used == textures ? 128 : used == samplers ? 16 : stage == 1 ? 23 : 31;
-        if (b.metal_index >= limit || used[b.metal_index])
-            return false;
-        used[b.metal_index] = true;
         SglSlot *slots = plan->slots[b.group];
         for (unsigned k = 0; k < plan->count[b.group]; k++)
             if (slots[k].entry == i)
@@ -68,13 +95,15 @@ static bool parsePosDec(const char **s, NSUInteger *value) {
     return parseDecimal(s, value) && *value && (!**s || **s == ' ' || **s == '\t');
 }
 
-// Offline size records list group:binding pairs in the shader's table order.
-// The driver numbers visible buffers contiguously from zero for each stage.
+// Offline records carry a slot after the entry name. Runtime Slang gets it
+// from reflection. Both list group:binding pairs in the shader's table order.
 static bool parseSizes(const char *s, SglPlan *plan, const uint64_t *layouts, size_t count,
-                       uint8_t stage, unsigned buffers) {
-    NSUInteger slot;
-    if (!parsePosDec(&s, &slot) || slot >= 31 ||
-        (plan && (plan->sizesCount || slot < buffers || (stage == 1 && slot >= 23))))
+                       uint8_t stage, unsigned buffers, int sizesSlot) {
+    NSUInteger slot = sizesSlot;
+    if (sizesSlot < 0 && (!parsePosDec(&s, &slot) || slot >= 31 ||
+        (plan && (slot < buffers || (stage == 1 && slot >= 23)))))
+        return false;
+    if (plan && plan->sizes.count)
         return false;
     unsigned n = 0;
     skipHorizontal(&s);
@@ -93,7 +122,7 @@ static bool parseSizes(const char *s, SglPlan *plan, const uint64_t *layouts, si
             if (i == layout->count || !(layout->entries[i].visibility & stage) ||
                 (layout->entries[i].kind != 2 && layout->entries[i].kind != 8))
                 return false;
-            plan->sizes[n] = (SglSizeRef){g, i};
+            plan->sizes.refs[n] = (SglSizeRef){g + 1, i};
         }
         n++;
         skipHorizontal(&s);
@@ -101,17 +130,16 @@ static bool parseSizes(const char *s, SglPlan *plan, const uint64_t *layouts, si
     if (!n)
         return false;
     if (plan) {
-        plan->sizesSlot = slot;
-        plan->sizesCount = n;
-        plan->sizesMask = UINT32_MAX >> (32 - n);
+        plan->sizes.slot = slot;
+        plan->sizes.count = n;
     }
     return true;
 }
 
 // MSL has no required local size. Offline compilers preserve numthreads
 // in the leading comment block, one record per compute entry.
-static bool offlineMetadata(NSString *source, NSString *entry, MTLSize *threads, SglPlan *plan,
-                            const uint64_t *layouts, size_t count, uint8_t stage, unsigned buffers) {
+static bool shaderMetadata(NSString *source, NSString *entry, MTLSize *threads, SglPlan *plan,
+                            const uint64_t *layouts, size_t count, uint8_t stage, unsigned buffers, int sizesSlot) {
     bool declared = false, found = false;
     if (threads)
         *threads = MTLSizeMake(1, 1, 1);
@@ -146,7 +174,7 @@ static bool offlineMetadata(NSString *source, NSString *entry, MTLSize *threads,
             return false;
         bool match = nameLen == wantLen && !memcmp(nameStart, want, wantLen);
         if (sizes) {
-            if (!parseSizes(s, match ? plan : NULL, layouts, count, stage, buffers))
+            if (!parseSizes(s, match ? plan : NULL, layouts, count, stage, buffers, sizesSlot))
                 return false;
             continue;
         }
@@ -162,7 +190,7 @@ static bool offlineMetadata(NSString *source, NSString *entry, MTLSize *threads,
             found = true;
         }
     }
-    return !declared || found;
+    return (!declared || found) && (sizesSlot < 0 || plan->sizes.count);
 }
 
 // Compile one independent argument table per stage. Slots 23..30 are
@@ -172,14 +200,7 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
                                 size_t bytes, SglPlan *plan, MTLSize *threads) {
     if (!shader || !len || !entry || (bytes && !overrides) || count > MaxGroups || (count && !layouts))
         return nil;
-    const char *disabled = getenv("SGL_DISABLE_WGSL_TRANSLATOR");
-    if (shader->language != MSL && disabled && strcmp(disabled, "1") == 0) {
-        NSLog(@"SGL_DISABLE_WGSL_TRANSLATOR=1 requires offline MSL for entry %@", utf8(entry, len));
-        return nil;
-    }
-    SglMslBinding map[MaxGroups * MaxEntries];
-    unsigned n = 0, buffers = 0, textures = 0, samplers = 0;
-    bool storage = false;
+    unsigned buffers = 0, textures = 0, samplers = 0;
     for (unsigned g = 0; g < count; g++) {
         SglLayout *l = SGL_OBJECT(SglLayout *, layouts[g]);
         if (!l)
@@ -191,14 +212,10 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
             if (!(e.visibility & stage))
                 continue;
             unsigned slot = e.resourceKind == 2 ? textures++ : e.resourceKind == 3 ? samplers++ : buffers++;
-            storage |= e.kind == 2 || e.kind == 8;
-            bool writable =
-                e.kind == 8 || e.kind == 13 || e.kind == 15 || e.kind == 24 || e.kind == 25 || e.kind == 27;
-            map[n++] = (SglMslBinding){g, e.binding, stage, e.resourceKind, writable, 0, slot, e.arrayCount};
             plan->slots[g][plan->count[g]++] = (SglSlot){i, e.resourceKind, slot, e.dynamicIndex};
         }
     }
-    if (buffers > (stage == 1 ? 22 : 31 - storage) || textures > 128 || samplers > 16)
+    if (buffers > (stage == 1 ? 23 : 31) || textures > 128 || samplers > 16)
         return nil;
     NSString *name = utf8(entry, len);
     NSString *defs = utf8(overrides, bytes);
@@ -223,44 +240,24 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
             }
             options.preprocessorMacros = macros;
         }
-        if (!offlineMetadata(source, name, threads, plan, layouts, count, stage, buffers))
+        if (!shaderMetadata(source, name, threads, plan, layouts, count, stage, buffers, -1))
             return nil;
     } else {
         SglMslResult result = {0};
-        bool ok = shader->language == Slang
-                      ? sgl_slang_to_msl(shader->source.bytes, shader->source.length, stage, name.UTF8String,
-                                         defs.UTF8String, &result)
-                      : sgl_wgsl_to_msl(shader->source.bytes, shader->source.length, stage, entry, len,
-                                        overrides, bytes, map, n, storage ? (int32_t)buffers : -1, 0, &result);
-        if (ok && shader->language == Slang)
-            ok = slangPlan(plan, layouts, count, stage, &result);
+        int sizesSlot = -1;
+        bool ok = sgl_slang_to_msl(shader->source.bytes, shader->source.length, stage, name.UTF8String,
+                                    defs.UTF8String, &result);
+        if (ok)
+            ok = slangPlan(plan, layouts, count, stage, &result, &sizesSlot);
+        if (ok && sizesSlot >= 0)
+            ok = shaderMetadata(utf8(shader->source.bytes, shader->source.length), name, NULL, plan,
+                                layouts, count, stage, 0, sizesSlot);
         if (ok) {
             source = utf8(result.msl_source, result.msl_len);
             name = @(result.entry_name);
             if (threads)
                 *threads =
                     MTLSizeMake(result.workgroup_size[0], result.workgroup_size[1], result.workgroup_size[2]);
-            plan->sizesCount = result.sizes_count;
-            plan->sizesMask = result.needs_sizes_mask;
-            plan->sizesSlot = result.sizes_buffer_slot;
-            for (unsigned k = 0; k < result.sizes_count; k++) {
-                if (!(result.needs_sizes_mask & (1u << k)))
-                    continue;
-                unsigned g = result.sizes_groups[k];
-                if (g >= count) {
-                    ok = false;
-                    break;
-                }
-                SglLayout *l = SGL_OBJECT(SglLayout *, layouts[g]);
-                unsigned i = 0;
-                while (i < l->count && l->entries[i].binding != result.sizes_bindings[k])
-                    i++;
-                if (i == l->count || result.sizes_buffer_slot < 0) {
-                    ok = false;
-                    break;
-                }
-                plan->sizes[k] = (SglSizeRef){g, i};
-            }
         } else if (result.error)
             NSLog(@"sgl.metal %@: %s", name, result.error);
         sgl_msl_free(&result);
@@ -293,8 +290,10 @@ static void markImmutable(MTLPipelineBufferDescriptorArray *buffers, const uint6
                 buffers[slot.index].mutability = MTLMutabilityImmutable;
         }
     }
-    if (plan->sizesMask && plan->sizesSlot < 31)
-        buffers[plan->sizesSlot].mutability = MTLMutabilityImmutable;
+    if (plan->sizes.count)
+        buffers[plan->sizes.slot].mutability = MTLMutabilityImmutable;
+    if (plan->inputSizes.count)
+        buffers[plan->inputSizes.slot].mutability = MTLMutabilityImmutable;
     for (size_t i = 0; i < an; i += 6) {
         uint32_t slot = attrs[i];
         if (slot < 8)
@@ -322,20 +321,10 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
                 NSLog(@"sgl.metal archive: %@", err);
             desc.binaryArchives = @[ d->archive ];
         }
-        MTLComputePipelineReflection *reflection = nil;
         p->state = [d->metal newComputePipelineStateWithDescriptor:desc
-                                                           options:MTLPipelineOptionBindingInfo
-                                                        reflection:&reflection
+                                                           options:MTLPipelineOptionNone
+                                                        reflection:nil
                                                              error:&err];
-        // Naga lowers WGSL workgroup variables to dynamic threadgroup arguments.
-        // Metal requires each allocation to be a multiple of 16 bytes.
-        for (id<MTLBinding> binding in reflection.bindings) {
-            if (binding.type != MTLBindingTypeThreadgroupMemory)
-                continue;
-            id<MTLThreadgroupBinding> memory = (id)binding;
-            p->sharedBytes[binding.index] = (memory.threadgroupMemoryDataSize + 15) & ~(NSUInteger)15;
-            p->sharedMask |= 1u << binding.index;
-        }
         if (!p->state)
             return fail(d, err.localizedDescription);
         MTLSize axis = d->metal.maxThreadsPerThreadgroup;

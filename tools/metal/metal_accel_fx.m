@@ -23,7 +23,6 @@ uint64_t sgl_metal_rt_limits(SglDevice *device, uint32_t which) {
     }
 }
 
-// Naga 30 emits constant NagaArgumentBufferWrapper<T>* with one member T.
 // On Metal 3 tier 2 each element is one GPU resource ID. Keep the objects
 // alive independently of the IDs and prepare the residency list just once.
 @interface SglMapTable : NSObject {

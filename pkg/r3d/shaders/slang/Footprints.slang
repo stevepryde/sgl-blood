@@ -32,8 +32,8 @@ float4 footprint_vs(uint vertex : SV_VertexID,DrawInstance drawn) : SV_Position 
 // Transparency and composition 1; the reactive target is not written
 // (view::targets::composition_targets).
 [shader("fragment")]
-float footprint_fs() : SV_Target1 {
- return 1.;
+CompositionMask footprint_fs() SGL_COMPOSITION_SEMANTIC {
+ return CompositionMask(1.);
 }
 
 // A full triangle in the projected viewport. Its farthest viewport

@@ -60,19 +60,12 @@ extern "C" uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const u
         g->refs.push_back(v);
         g->views.push_back({v, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
     }
-    // Naga looks up an array sampler by its binding (1) plus the array index.
-    uint32_t indices[1 + D3D_MAP_SAMPLERS]{};
     for (size_t i = 0; i < samplers_len; ++i) {
         auto *s = d3d_obj<SglD3dSampler>(samplers[i]);
         if (!s) { sgl_d3d_release(g); return 0; }
         d->device->CreateSampler(&s->desc, d->smp_heap.cpu(g->smp_base + static_cast<uint32_t>(i)));
-        indices[1 + i] = s->heap_idx;
         sgl_d3d_retain(s);
         g->refs.push_back(s);
-    }
-    if (!g->create_sampler_indices(indices, 1 + D3D_MAP_SAMPLERS)) {
-        sgl_d3d_release(g);
-        return sgl_d3d_fail(d, "ray_maps sampler index buffer creation failed");
     }
     return d3d_handle(g);
 }

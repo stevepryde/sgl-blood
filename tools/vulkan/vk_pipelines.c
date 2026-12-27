@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Direct Vulkan 1.3 pipelines: SPIR-V / Slang / WGSL shaders, graphics (dynamic rendering), compute.
+// Direct Vulkan 1.3 pipelines: Slang and embedded SPIR-V shaders, graphics (dynamic rendering), compute.
 #include "vk_internal.h"
 
 static bool decode_base64(const uint8_t *in, size_t len, uint8_t **out_bytes, size_t *out_len) {
@@ -86,84 +86,46 @@ static bool extract_embedded_spv(const uint8_t *src, size_t len, const char *ent
 }
 
 static VkShaderModule compile_stage(SglVkDevice *d, SglVkShader *shader, uint32_t stage,
-                                    const uint64_t *layouts, size_t layout_count,
                                     const uint8_t *entry, size_t entry_len,
                                     const uint8_t *ov, size_t ov_len,
                                     char *out_entry, size_t out_entry_cap) {
-    if (!shader || !entry || !entry_len || entry_len >= out_entry_cap) return VK_NULL_HANDLE;
+    if (!shader || !entry || !entry_len || entry_len >= out_entry_cap ||
+        memchr(entry, 0, entry_len) || (ov_len && (!ov || memchr(ov, 0, ov_len)))) return VK_NULL_HANDLE;
     memcpy(out_entry, entry, entry_len);
     out_entry[entry_len] = '\0';
 
-    uint32_t *words = NULL;
-    size_t word_count = 0;
-
+    SglSpvResult spv = {0};
     if (shader->language == SGL_VK_SPV) {
-        if (!extract_embedded_spv(shader->source, shader->length, out_entry, &words, &word_count)) {
+        if (!extract_embedded_spv(shader->source, shader->length, out_entry, &spv.spv_words, &spv.spv_len)) {
             sgl_vk_fail(d, "invalid embedded SPIR-V shader");
             return VK_NULL_HANDLE;
         }
-    } else if (shader->language == SGL_VK_SLANG) {
+    } else {
         char *ov_cstr = NULL;
-        if (ov && ov_len) {
+        if (ov_len) {
             ov_cstr = malloc(ov_len + 1);
             if (!ov_cstr) return VK_NULL_HANDLE;
             memcpy(ov_cstr, ov, ov_len);
             ov_cstr[ov_len] = '\0';
         }
-        SglSpvResult res = {0};
-        uint32_t ok = sgl_slang_to_spv(shader->source, shader->length, stage, out_entry, ov_cstr, &res);
+        uint32_t ok = sgl_slang_to_spv(shader->source, shader->length, stage, out_entry, ov_cstr, &spv);
         free(ov_cstr);
         if (!ok) {
-            fprintf(stderr, "sgl.vulkan slang error: %s\n", res.error ? res.error : "unknown");
-            sgl_spv_free(&res);
+            fprintf(stderr, "sgl.vulkan Slang (%s): %s\n", out_entry, spv.error ? spv.error : "unknown");
+            sgl_spv_free(&spv);
             sgl_vk_fail(d, "Slang -> SPIR-V failed");
             return VK_NULL_HANDLE;
         }
-        words = res.spv_words;
-        word_count = res.spv_len;
-        res.spv_words = NULL;
-        if (res.entry_name && strlen(res.entry_name) < out_entry_cap)
-            strcpy(out_entry, res.entry_name);
-        sgl_spv_free(&res);
-    } else {
-        SglSpvResult res = {0};
-        // Ray maps declare unsized WGSL binding arrays, but the descriptor
-        // layout provides the actual bounds for this pipeline.
-        uint32_t arrays[VK_MAX_GROUPS * VK_MAX_ENTRIES][3];
-        size_t array_count = 0;
-        for (uint32_t set = 0; set < layout_count; ++set) {
-            SglVkLayout *layout = VK_OBJ(SglVkLayout, layouts[set]);
-            for (uint32_t i = 0; i < layout->count; ++i) {
-                const SglVkEntry *e = &layout->entries[i];
-                arrays[array_count][0] = set;
-                arrays[array_count][1] = e->binding;
-                arrays[array_count][2] = e->array_count;
-                ++array_count;
-            }
-        }
-        if (!sgl_wgsl_to_spv_with_layout(shader->source, shader->length, stage, entry, entry_len, ov, ov_len,
-                                         arrays, array_count, &res)) {
-            fprintf(stderr, "sgl.vulkan wgsl error: %s\n", res.error ? res.error : "unknown");
-            sgl_spv_free(&res);
-            sgl_vk_fail(d, "WGSL -> SPIR-V failed");
-            return VK_NULL_HANDLE;
-        }
-        words = res.spv_words;
-        word_count = res.spv_len;
-        res.spv_words = NULL;
-        if (res.entry_name && strlen(res.entry_name) < out_entry_cap)
-            strcpy(out_entry, res.entry_name);
-        sgl_spv_free(&res);
     }
 
     VkShaderModuleCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = word_count * sizeof(uint32_t),
-        .pCode = words,
+        .codeSize = spv.spv_len * sizeof(uint32_t),
+        .pCode = spv.spv_words,
     };
     VkShaderModule mod = VK_NULL_HANDLE;
     VkResult vr = d->vk.CreateShaderModule(d->device, &ci, NULL, &mod);
-    free(words);
+    sgl_spv_free(&spv);
     if (vr != VK_SUCCESS) {
         sgl_vk_fail(d, "vkCreateShaderModule failed");
         return VK_NULL_HANDLE;
@@ -334,11 +296,11 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         return 0;
 
     char vs_name[260], fs_name[260];
-    VkShaderModule vs_mod = compile_stage(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_name, sizeof(vs_name));
+    VkShaderModule vs_mod = compile_stage(d, sh, 1, vs, vs_len, ov, ov_len, vs_name, sizeof(vs_name));
     if (!vs_mod) return 0;
     VkShaderModule fs_mod = VK_NULL_HANDLE;
     if (fs_len) {
-        fs_mod = compile_stage(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_name, sizeof(fs_name));
+        fs_mod = compile_stage(d, sh, 2, fs, fs_len, ov, ov_len, fs_name, sizeof(fs_name));
         if (!fs_mod) {
             d->vk.DestroyShaderModule(d->device, vs_mod, NULL);
             return 0;
@@ -597,7 +559,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     if (!d || !sh || !valid_layouts(layouts, layouts_len) || !entry || !entry_len) return 0;
 
     char cs_name[260];
-    VkShaderModule mod = compile_stage(d, sh, 4, layouts, layouts_len, entry, entry_len, ov, ov_len, cs_name, sizeof(cs_name));
+    VkShaderModule mod = compile_stage(d, sh, 4, entry, entry_len, ov, ov_len, cs_name, sizeof(cs_name));
     if (!mod) return 0;
     VkPipelineLayout pl = create_pipeline_layout(d, layouts, layouts_len);
     if (!pl) {

@@ -1,46 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Scene constants come from shader.blood. Emit references to those globals
-// without allocating a GPU binding or baking a scene into the offline build.
-#define STRINGIFY(x) #x
-#define SCENE(type, name) \
-    __target_intrinsic(metal, STRINGIFY((name))) \
-    __target_intrinsic(wgsl, STRINGIFY((name))) type get_##name();
-SCENE(uint, GRID_WIDTH)
-SCENE(uint, SHADOW_SIZE)
-SCENE(uint, MAX_LIGHTS)
-SCENE(uint, MAX_EMITTERS)
-SCENE(uint, LIGHT_COUNT)
-SCENE(uint, EMITTER_COUNT)
-SCENE(bool, HAS_WATER)
-SCENE(bool, HAS_SPOT)
-SCENE(bool, OUTPUT_SRGB)
-SCENE(float2, water_origin)
-SCENE(float3, sun)
-SCENE(float3, solar)
-SCENE(float3, sx)
-SCENE(float3, sy)
-SCENE(float3, spot)
-SCENE(float3, axis)
-SCENE(float3, side)
-SCENE(float3, vertical)
-SCENE(float3, spot_color)
-SCENE(float, spot_power)
-SCENE(float, spot_range)
+#include "style_api.slang"
 
 typedef float4 Sprite[3];
-
-struct Frame
-{
-    float4 eye;
-    float4 right;
-    float4 up;
-    float4 fwd;
-    float4 viewport;
-    // Pass number, reflection height, second mirror. The scene clock is in eye.w.
-    float4 mode;
-    float4 shadow[4];
-    float4 probe;
-};
 
 struct Lamp
 {
@@ -49,14 +10,6 @@ struct Lamp
     float4 shape;
 };
 
-struct Emitter
-{
-    float4 pos;
-    float4 color;
-};
-
-[[vk::binding(0, 0)]] ConstantBuffer<Frame> cam;
-[[vk::binding(1, 0)]] SamplerState linear_sampler;
 [[vk::binding(2, 0)]] DepthTexture2DArray shadow_map;
 [[vk::binding(3, 0)]] SamplerComparisonState cmp;
 [[vk::binding(4, 0)]] StructuredBuffer<Lamp> lamps;
@@ -64,7 +17,6 @@ struct Emitter
 [[vk::binding(6, 0)]] Texture2D<float4> planar;
 [[vk::binding(7, 0)]] Texture2D<float4> secondary;
 [[vk::binding(8, 0)]] Texture2D<float4> scene;
-[[vk::binding(9, 0)]] Texture2D<float4> coast;
 [[vk::binding(10, 0)]] Texture2DArray<float4> flux;
 [[vk::binding(11, 0)]] StructuredBuffer<Emitter> emitters;
 [[vk::binding(12, 0)]] StructuredBuffer<Sprite> sprites;

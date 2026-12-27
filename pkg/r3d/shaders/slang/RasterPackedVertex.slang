@@ -23,5 +23,9 @@ float2 unpack2x16snorm(uint word) {
  return max(float2(int2(word<<16u,word)>>16)/32767.,-1.);
 }
 float4 quantizeToF16(float4 v) {
+#ifdef SGL_NATIVE_SPIRV
+ return float4(unpackHalf2(packHalf2(v.xy)),unpackHalf2(packHalf2(v.zw)));
+#else
  return f16tof32(f32tof16(v));
+#endif
 }

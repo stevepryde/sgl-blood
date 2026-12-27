@@ -6,7 +6,5 @@ cd "$(dirname "$0")/.."
 dir=pkg/fidelity/shaders
 tmp=$(mktemp -d "$dir/.slang.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/out/cargo}"
-cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
-python3 scripts/embed-fidelity.py "$tmp" "$CARGO_TARGET_DIR/release"
+python3 scripts/embed-fidelity.py "$tmp"
 mv "$tmp"/*.blood "$dir/"

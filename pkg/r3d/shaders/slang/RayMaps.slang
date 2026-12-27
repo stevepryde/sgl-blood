@@ -26,7 +26,11 @@ float4 scene_sample_image(uint image,float2 uv,uint state,bool srgb,uint2 size,f
  } else if (mip==SAMPLER_MIP_NEAREST) {
   level=ceil(level+.5)-1.;
  }
+#ifdef SGL_NATIVE_SPIRV
+ return ray_maps[NonUniformResourceIndex(view)].SampleLevel(ray_samplers[NonUniformResourceIndex(index)], uv, level);
+#else
  return ray_maps[view].SampleLevel(ray_samplers[index], uv, level);
+#endif
 #else
  return scene_sample_software(image,uv,state,srgb,size,lod);
 #endif

@@ -61,7 +61,11 @@ float RoundToBinary16(float x)
     if (abs(x) < 6.103515625e-5) {
         return round(x * 16777216.0) * (1.0 / 16777216.0);
     }
+#ifdef SGL_NATIVE_SPIRV
+    return RoundToBinary16Pair(float2(x, 0.0)).x;
+#else
     return f16tof32(f32tof16(x));
+#endif
 }
 
 #endif // _SSR_COMMON_FXH_

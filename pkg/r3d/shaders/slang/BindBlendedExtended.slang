@@ -14,7 +14,8 @@
 // reads its volume path, 0 where there is none, whatever opaque surface
 // lies in front: front faces (entry), back faces (exit), and back faces
 // behind the exit layer's (second exit); the opaque depth in their place
-// where BlendedTrace.volumes is 0. A game's shader reads them through scene_volume_path
-// (shader_scene_depth.wgsl), and the second exit's pass the exit layer.
-
+// where BlendedTrace.volumes is 0. A game's shader reads them through
+// scene_volume_path. The second exit pass also reads the exit layer.
+[[vk::binding(5, 3)]] DepthTexture2D blended_volume_entry;
 [[vk::binding(6, 3)]] DepthTexture2D blended_volume_exit;
+[[vk::binding(7, 3)]] DepthTexture2D blended_volume_second_exit;

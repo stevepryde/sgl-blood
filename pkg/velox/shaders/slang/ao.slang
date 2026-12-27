@@ -100,15 +100,6 @@ float3 nearer(float3 a, float3 b)
     return (abs(b.z) < abs(a.z) ? b : a);
 }
 
-struct EffectContext
-{
-    float3 eye;
-    float3 ray;
-    float distance;
-    float time;
-    float2 pixel;
-};
-
 [shader("fragment")]
 float4 gtao(Screen s) : SV_Target0
 {

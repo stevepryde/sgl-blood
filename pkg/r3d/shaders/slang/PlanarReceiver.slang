@@ -126,7 +126,11 @@ ScreenPicture receiver_screen_fs(float4 position : SV_Position) {
  let light=receiver_picture(position);
  // A fully covered footprint can sum to just below one. Classify in
  // the same binary16 precision that stores its confidence.
+#ifdef SGL_NATIVE_SPIRV
+ let covered=unpackHalf2(packHalf2(light.aa)).x>=1. || !gbuffer_under_receiver(surface_depth[p],planar_depth[p]);
+#else
  let covered=f16tof32(f32tof16(light.a))>=1. || !gbuffer_under_receiver(surface_depth[p],planar_depth[p]);
+#endif
  return ScreenPicture(light,select(covered, float(place)/255., 0.));
 }
 

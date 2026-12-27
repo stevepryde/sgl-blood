@@ -45,16 +45,33 @@ and queue throughout. See [host handles](../gpu/README.md) before integrating.
 - Ocean water lies at Y = 0. Its dense grid spans 96 m from the supplied XZ
   origin. White shoreline data means open water. An optional second view
   reflects across the height set by the frame. See [the example](../../examples/velox/demo.blood).
-- Replace [DEFAULT_STYLE](shaders/style.blood) with a complete set of WGSL
-  callbacks matching those signatures. Velox owns entry points, global
-  variables and bindings. The [validator](../../tools/wgsl/) checks each
-  supplied helper against a 256-iteration budget including nested calls.
-  Construction reports invalid scenes or custom styles through `Error`.
 
-Edit built-ins in [shaders/slang](shaders/slang) and run
-[`scripts/compile-slang-velox.sh`](../../scripts/compile-slang-velox.sh) with Slang
-2026.24.2 under `.local/slang`. It embeds Metal 3.1 and WGSL and validates
-the default and Thalassa styles with Naga. Direct Metal uses the embedded MSL
-for the default style. Custom styles and other backends use WGSL.
+## Game styles
+
+Omit `Scene.style` for the default renderer. To customize it, copy
+[style.slang](shaders/slang/style.slang) and implement the full set of
+callbacks. Use the types and scene getters in [style_api.slang](shaders/slang/style_api.slang)
+and the [weather helpers](shaders/slang/weather.slang). Velox owns entry
+points and bindings. All callbacks can read `cam`. Material callbacks can
+read `mat`. Only water fragment callbacks can sample `coast`.
+
+Run the [style compiler](../../scripts/embed-velox.py) with Slang 2026.24.2
+under `.local/slang`, or pass `--slangc` with the path to that compiler.
+
+```sh
+python3 scripts/embed-velox.py game/style.slang --namespace game --name MY_STYLE -o game/style.blood
+```
+
+Set `style: .Some(MY_STYLE)` in the scene. The generated `Style` contains
+WGSL for WebGPU, Metal 3.1 source for Metal and a complete Slang module for
+Vulkan and Direct3D 12. Treat it as compiled game code. The generator checks
+types, pass resource visibility and the 256-iteration budget for each
+function, including nested calls and unused helpers. Renderer construction
+specializes the selected module for the scene.
+
+Regenerate styles whenever the renderer shaders or game callbacks change.
+[`scripts/compile-slang-velox.sh`](../../scripts/compile-slang-velox.sh)
+builds both the default and [Thalassa](../../examples/velox/thalassa.slang)
+styles using the same command.
 
 See the [contract](../../specs/velox.md) and [source history](PROVENANCE.md).

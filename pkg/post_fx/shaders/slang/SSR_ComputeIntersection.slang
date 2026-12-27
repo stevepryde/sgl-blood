@@ -230,7 +230,7 @@ float3 HierarchicalRaymarch(float3 Origin, float3 Direction, float3 RayDirection
 
     // Offset to the bounding boxes uv space to intersect the ray with the center of the next pixel.
     // This means we ever so slightly over shoot into the next region.
-    var UVOffset = 0.005 * float(1 << uint(MostDetailedMip)) / ScreenSize;
+    var UVOffset = 0.005 * float(1u << uint(MostDetailedMip)) / ScreenSize;
     UVOffset.x = (Direction.x < 0.0f ? -UVOffset.x : UVOffset.x);
     UVOffset.y = (Direction.y < 0.0f ? -UVOffset.y : UVOffset.y);
 

@@ -1,53 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-[[vk::binding(0, 1)]] ConstantBuffer<float4> mat;
 [[vk::binding(1, 1)]] Texture2D<float4> albedo;
 [[vk::binding(2, 1)]] SamplerState repeat_map;
 [[vk::binding(3, 1)]] Texture2D<float4> bump;
 [[vk::binding(4, 1)]] Texture2D<float4> orm;
 
-struct SurfaceContext
-{
-    float3 position;
-    float3 geometry_normal;
-    float3 view;
-    float4 color;
-    float2 uv;
-    float4 instance;
-    float time;
-    float view_depth;
-    float world_pixel_size;
-    float3 position_dx;
-    float3 position_dy;
-};
-
-struct MaterialSurface
-{
-    float4 base_color;
-    float3 normal;
-    float3 emission;
-    float roughness;
-    float occlusion;
-    float specular;
-    float ior;
-    float clearcoat;
-    float coat_roughness;
-};
-
 [[vk::constant_id(0)]] const bool alpha_blend = false;
-
-struct Vertex
-{
-    float3 p : TEXCOORD0;
-    float3 n : TEXCOORD1;
-    float2 uv : TEXCOORD2;
-    float4 tangent : TEXCOORD3;
-    float4 color : TEXCOORD4;
-    float4 x : TEXCOORD5;
-    float4 y : TEXCOORD6;
-    float4 z : TEXCOORD7;
-    float4 w : TEXCOORD8;
-    float4 tint : TEXCOORD9;
-};
 
 struct Vary
 {

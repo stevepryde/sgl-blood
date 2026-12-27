@@ -74,15 +74,16 @@ renders without opening a window:
 ## Building native binaries
 
 Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`.
-For direct backends, [supply a matching GPU shader archive](../../tools/wgsl/README.md#direct-native-backends)
-with `SGL_WGSL_LIB` to build without Cargo on the game machine.
+Install the [shader dependencies](../../docs/getting-started.md#2-slang-shaders)
+for the selected backend. Native games load the Slang compiler when they
+create pipelines from Slang. Set `SGL_SLANG_LIB` to the compiler library's
+absolute path if it is installed outside the default search locations.
 
 ### Windows x64 with Direct3D 12
 
 Use the native Windows Blood release, PowerShell 7.4+, Visual Studio C++
-Build Tools with a Windows 11 SDK, LLVM on `PATH`, and either the Rust
-`x86_64-pc-windows-msvc` target or a matching `sgl_wgsl.lib` selected
-with `SGL_WGSL_LIB`. Run these commands from the SGL checkout
+Build Tools with a Windows 11 SDK, LLVM on `PATH`, Slang and SPIRV-Cross.
+Run these commands from the SGL checkout
 in the same PowerShell session.
 
 ```powershell
@@ -92,11 +93,11 @@ blood build host_smoke.main --release -o out\host_smoke.exe
 ```
 
 [`build.ps1`](../../tools/d3d12/build.ps1) loads the x64 developer environment,
-builds the Direct3D 12 backend and WGSL translator into `sgl_native.lib`, and
-adds the library to `LIB` and the SDK's DXC tools to `PATH`. For a game in
+builds Direct3D 12 and SPIRV-Cross into `sgl_native.lib`, adds it to `LIB`,
+and puts the Slang and DXC libraries on `PATH`. For a game in
 another checkout, run the script by path, then build your game's entry point
 with `blood build`. Leave `BLOOD_CC` unset. When distributing the executable,
-include the matching x64 `dxcompiler.dll` and `dxil.dll` beside it.
+include the matching x64 `slang-compiler.dll`, `dxcompiler.dll` and `dxil.dll` beside it.
 Set `SGL_D3D12_WARP=1` to request Microsoft's software adapter directly.
 Set `SGL_D3D12_VALIDATION=1` to require the debug layer supplied by
 Windows Graphics Tools. Both switches are read when the host opens.
@@ -111,8 +112,8 @@ the Khronos validation layer and report validation errors through the host.
 BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build my_game.main --release -o out/my_game
 ```
 
-On macOS, `scripts/sgl-cc` defaults to Direct Metal (`libsgl_metal.a` and
-`libsgl_wgsl.a`). The build expects the Slang SDK in `$SGL_BLOOD/.local/slang`
+On macOS, `scripts/sgl-cc` defaults to Direct Metal (`libsgl_metal.a`).
+Both backends build with the Slang SDK in `$SGL_BLOOD/.local/slang`
 or `$SGL_SLANG_ROOT`.
 
 Run the event tests with `BLOOD_CC="$PWD/scripts/sgl-cc" blood test sgl.host`

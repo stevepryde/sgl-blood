@@ -113,14 +113,6 @@ float4 water(Ocean v) : SV_Target0
     return float4(lerp(fog(rgb, dist, ray), float3(.68, .76, .79), .76 * horizon), depth);
 }
 
-struct Particle
-{
-    float4 clip : SV_Position;
-    float2 uv : TEXCOORD0;
-    float4 color : TEXCOORD1;
-    nointerpolation uint kind : TEXCOORD2;
-};
-
 [shader("vertex")]
 Particle billboard(uint i : SV_VertexID, uint j : SV_VulkanInstanceID)
 {

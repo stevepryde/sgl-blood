@@ -33,7 +33,12 @@ static void check_ray_map_pixels(const char *source) {
 
     assert(dst && layout && group);
     uint64_t sh = sgl_shader(device, reinterpret_cast<const uint8_t *>(source), std::strlen(source));
-    uint64_t pipe = sgl_compute_pipeline(device, sh, layout, maps, reinterpret_cast<const uint8_t *>("cs"), 2, nullptr, 0);
+    // The renderer binds both arrays in group two.
+    uint64_t empty = sgl_layout_ex(device, nullptr, 0);
+    const uint64_t layouts[] = {layout, empty, maps};
+    uint64_t pipe = sgl_compute_pipeline_ex(device, sh, layouts, COUNT(layouts),
+                                            reinterpret_cast<const uint8_t *>("cs"), 2, nullptr, 0);
+    sgl_release(6, empty);
     assert(pipe);
     sgl_release(5, sh);
 
@@ -42,8 +47,8 @@ static void check_ray_map_pixels(const char *source) {
     assert(cp);
     sgl_set_compute_pipeline(cp, pipe);
     sgl_set_compute_group(cp, 0, group);
-    sgl_set_compute_group(cp, 1, table);
-    sgl_dispatch(cp, 4, 1, 1);
+    sgl_set_compute_group(cp, 2, table);
+    sgl_dispatch(cp, 1, 1, 1);
     sgl_end_compute(cp);
     sgl_release(7, table);
     assert(sgl_host_encoder_submit(host, enc));
@@ -68,25 +73,52 @@ static void test_ray_maps() {
     check_ray_map_pixels(
         "//sgl:hlsl\n"
         "RWByteAddressBuffer pixels : register(u0, space0);\n"
-        "Texture2D<float4> maps[2] : register(t0, space1);\n"
-        "SamplerState filters[18] : register(s1, space1);\n"
-        "[numthreads(1,1,1)]\n"
+        "Texture2D<float4> maps[2] : register(t0, space2);\n"
+        "SamplerState filters[18] : register(s1, space2);\n"
+        "[numthreads(4,1,1)]\n"
         "void cs(uint3 id : SV_DispatchThreadID) {\n"
-        "  float4 c = maps[id.x / 2u].SampleLevel(filters[17u * (id.x % 2u)], float2(1.25, 0.5), 0.0);\n"
+        "  float4 c = maps[NonUniformResourceIndex(id.x / 2u)].SampleLevel(filters[NonUniformResourceIndex(17u * (id.x % 2u))], float2(1.25, 0.5), 0.0);\n"
         "  uint4 q = uint4(round(saturate(c) * 255.0));\n"
         "  pixels.Store(id.x * 4, q.x | (q.y << 8) | (q.z << 16) | (q.w << 24));\n"
         "}\n");
     puts("PASS D3D12 HLSL bindless ray_maps released before submit");
     check_ray_map_pixels(
-        "enable wgpu_binding_array;\n"
-        "@group(0) @binding(0) var<storage, read_write> pixels: array<u32, 4>;\n"
-        "@group(1) @binding(0) var maps: binding_array<texture_2d<f32>>;\n"
-        "@group(1) @binding(1) var filters: binding_array<sampler>;\n"
-        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3u) {\n"
-        "  let c = textureSampleLevel(maps[id.x / 2u], filters[17u * (id.x % 2u)], vec2f(1.25, 0.5), 0.0);\n"
-        "  pixels[id.x] = pack4x8unorm(c);\n"
+        "//sgl:slang\n"
+        "[[vk::binding(0,0)]] RWStructuredBuffer<uint> pixels;\n"
+        "[[vk::binding(0,2)]] Texture2D<float4> maps[];\n"
+        "[[vk::binding(1,2)]] SamplerState filters[];\n"
+        "[numthreads(4,1,1)]\n"
+        "void cs(uint3 id : SV_DispatchThreadID) {\n"
+        "  float4 c = maps[NonUniformResourceIndex(id.x / 2u)].SampleLevel(\n"
+        "      filters[NonUniformResourceIndex(17u * (id.x % 2u))], float2(1.25, 0.5), 0.0);\n"
+        "  uint4 q = uint4(round(saturate(c) * 255.0));\n"
+        "  pixels[id.x] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);\n"
         "}\n");
-    puts("PASS D3D12 WGSL bindless ray_maps released before submit");
+    puts("PASS D3D12 Slang bindless ray_maps released before submit");
+
+    // Slang shares a type for these two arrays. Pipeline creation rejects a
+    // shader that uses group 2's four descriptors for group 3's two slots.
+    static const char source[] =
+        "//sgl:slang\n"
+        "[[vk::binding(0,0)]] RWStructuredBuffer<float4> pixels;\n"
+        "[[vk::binding(0,2)]] Texture2D<float4> maps[];\n"
+        "[[vk::binding(0,3)]] Texture2D<float4> other[];\n"
+        "[numthreads(2,1,1)]\n"
+        "void cs(uint3 id : SV_DispatchThreadID) {\n"
+        "  pixels[id.x] = maps[NonUniformResourceIndex(id.x)].Load(int3(0,0,0)) +\n"
+        "                 other[NonUniformResourceIndex(id.x)].Load(int3(0,0,0));\n"
+        "}\n";
+    uint64_t shader = sgl_shader(device, reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1);
+    const uint32_t words[] = {0, 4, 8, 0};
+    const uint64_t layouts[] = {sgl_layout_ex(device, words, COUNT(words)), sgl_layout_ex(device, nullptr, 0),
+                                sgl_layout_ray_maps(device, 2), sgl_layout_ray_maps(device, 1)};
+    uint64_t pipe = sgl_compute_pipeline_ex(device, shader, layouts, COUNT(layouts),
+                                            reinterpret_cast<const uint8_t *>("cs"), 2, nullptr, 0);
+    assert(pipe);
+    sgl_release(9, pipe);
+    for (uint64_t layout : layouts) sgl_release(6, layout);
+    sgl_release(5, shader);
+    puts("PASS D3D12 Slang ray map arrays with different lengths");
 }
 
 int main() {

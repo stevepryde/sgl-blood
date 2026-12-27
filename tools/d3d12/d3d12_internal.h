@@ -203,6 +203,7 @@ struct SglD3dDevice {
     ID3D12CommandSignature *draw_indexed_sig = nullptr;
     ID3D12CommandSignature *dispatch_sig = nullptr;
     SglD3dBuffer *zero_upload = nullptr;
+    SglD3dBuffer *indirect_scratch = nullptr;
     ID3D12Resource *accel_scratch = nullptr;
     uint64_t accel_scratch_size = 0;
     std::atomic<bool> failed{false};
@@ -326,16 +327,14 @@ struct SglD3dView : SglD3dObj {
 
 struct SglD3dSampler : SglD3dObj {
     D3D12_SAMPLER_DESC desc{};
-    uint32_t heap_idx = UINT32_MAX;
-    bool is_comparison = false;
 };
 
-enum SglD3dLang { SGL_D3D_WGSL = 0, SGL_D3D_HLSL = 1, SGL_D3D_DXIL = 2, SGL_D3D_SLANG = 3 };
+enum SglD3dLang { SGL_D3D_HLSL, SGL_D3D_DXIL, SGL_D3D_SLANG };
 
 struct SglD3dShader : SglD3dObj {
     uint8_t *source = nullptr;
     size_t length = 0;
-    SglD3dLang language = SGL_D3D_WGSL;
+    SglD3dLang language;
 };
 
 struct SglD3dEntry {
@@ -368,10 +367,6 @@ struct SglD3dGroup : SglD3dObj {
     // Dynamic uniform buffers stored directly by GPU virtual address
     D3D12_GPU_VIRTUAL_ADDRESS dyn_addrs[D3D_MAX_ENTRIES]{};
     uint32_t dyn_count = 0;
-    // Per-group sampler index buffer for Naga-translated WGSL (t<g>, space253)
-    ID3D12Resource *smp_idx_buf = nullptr;
-    uint32_t smp_idx_srv = UINT32_MAX;
-    bool create_sampler_indices(const uint32_t *indices, uint32_t count);
     std::vector<SglD3dObj *> refs;
     struct ViewBinding { SglD3dView *view; D3D12_RESOURCE_STATES state; };
     std::vector<ViewBinding> views;
@@ -381,7 +376,7 @@ struct SglD3dGroup : SglD3dObj {
 
 struct SglD3dRootBinding {
     uint8_t group = 0;
-    uint8_t kind = 0; // 1 = csu table, 2 = smp table, 3 = dyn root CBV, 4 = naga smp idx SRV, 5 = naga smp heap
+    uint8_t kind = 0; // 1 = csu table, 2 = smp table, 3 = dyn root CBV
     uint8_t dyn_index = 0;
     uint8_t root_param = 0;
 };
@@ -389,12 +384,15 @@ struct SglD3dRootBinding {
 struct SglD3dRenderPipeline : SglD3dObj {
     ID3D12RootSignature *root_sig = nullptr;
     ID3D12PipelineState *pso = nullptr;
+    ID3D12CommandSignature *draw_with_offsets = nullptr;
+    ID3D12CommandSignature *indexed_with_offsets = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     uint32_t strides[MAX_SLOTS]{};
     std::vector<SglD3dRootBinding> root_map;
 };
 
 struct SglD3dComputePipeline : SglD3dObj {
+    ID3D12CommandSignature *dispatch_with_grid = nullptr;
     ID3D12RootSignature *root_sig = nullptr;
     ID3D12PipelineState *pso = nullptr;
     std::vector<SglD3dRootBinding> root_map;
@@ -407,6 +405,7 @@ struct SglD3dPass {
     uint32_t width = 0, height = 0;
     SglD3dRenderPipeline *rpipe = nullptr;
     SglD3dComputePipeline *cpipe = nullptr;
+    D3D12_VERTEX_BUFFER_VIEW vertices[MAX_SLOTS]{};
     SglD3dGroup *groups[D3D_MAX_GROUPS]{};
     uint32_t dyn_offsets[D3D_MAX_GROUPS][D3D_MAX_ENTRIES]{};
     uint32_t dyn_counts[D3D_MAX_GROUPS]{};

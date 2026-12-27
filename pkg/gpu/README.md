@@ -18,12 +18,12 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 - [Native hosts](../host/README.md#building-native-binaries) use
   [Metal](../../tools/metal/) on macOS, [Vulkan](../../tools/vulkan/) on
   Linux and [Direct3D 12](../../tools/d3d12/) on Windows. These backends
-  link a [WGSL translator](../../tools/wgsl/README.md) built locally or
-  supplied as a matching static archive.
+  use [Slang](../../docs/getting-started.md#2-slang-shaders).
+  Driver limit 30 selects WebGPU (0), Metal (1), Vulkan (2) or D3D12 (3).
   Query adapter limits before opting into ray queries, binding arrays,
   subgroups or MetalFX.
 - Browser hosts create one [webGPU](web.mjs) bridge per Wasm instance.
-  Pass its env imports when instantiating Blood. Velox also needs the shader validator.
+  Pass its env imports when instantiating Blood.
   Call hold(object) to get a BigInt handle and release(id) after its last use.
   See the [Velox host](../../examples/velox/web.mjs) for custom shaders
   and the [retained renderer](../../examples/r3d_web/web.mjs) for

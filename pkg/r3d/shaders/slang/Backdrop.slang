@@ -12,6 +12,7 @@
 #include "SceneColor.slang"
 #include "SkyBruneton.slang"
 #include "Sky.slang"
+#include "SkyRadiance.slang"
 
 struct Backdrop {
  float4 clip : SV_Position;
@@ -54,11 +55,11 @@ float3 sample_sun_radiance(float3 ray_dir_ws) {
 // The procedural sky (FRAME_BACKDROP_SKY) toward direction: the sky stage's
 // sky-view table, which backdrop_map holds, from the camera's radius, plus
 // the lights' discs (Bevy's render_sky.wesl, its sky branch). No yaw turns
-// it. Custom layers use the composed WGSL path.
+// it. A custom layer shades the sky before adding the lights' discs.
 // Scene colour is scene-referred, so Bevy's view.exposure factor goes.
 float3 sky_backdrop(float3 direction) {
  let inscattering=sample_sky_view_lut(backdrop_map,environment_sampler,frame.sky_camera_radius,direction);
- return inscattering+sample_sun_radiance(direction);
+ return sky_radiance(inscattering,direction)+sample_sun_radiance(direction);
 }
 float4 backdrop_color(Backdrop i) {
  let world=mul(float4(i.uv*2.-float2(1.),1.,1.), view.inverse_view_projection);
@@ -116,17 +117,23 @@ float2 sky_motion(Backdrop i) {
 float4 backdrop_fs(Backdrop i) : SV_Target0 {
  return backdrop_color(i);
 }
+// Slang packs SPIR-V outputs consecutively unless the gaps are explicit.
+#ifdef SGL_NATIVE_SPIRV
+#define BACKDROP_SLOT(i) [[vk::location(i)]]
+#else
+#define BACKDROP_SLOT(i)
+#endif
 struct BackdropLightingOutput {
- float4 color : SV_Target0;
- float4 motion : SV_Target2;
+ BACKDROP_SLOT(0) float4 color : SV_Target0;
+ BACKDROP_SLOT(2) float4 motion : SV_Target2;
 };
 [shader("fragment")]
 BackdropLightingOutput backdrop_lighting_fs(Backdrop i) {
  return BackdropLightingOutput(backdrop_color(i),float4(sky_motion(i),0.,0.));
 }
 struct BackdropFusedOutput {
- float4 motion : SV_Target2;
- float4 color : SV_Target4;
+ BACKDROP_SLOT(2) float4 motion : SV_Target2;
+ BACKDROP_SLOT(4) float4 color : SV_Target4;
 };
 [shader("fragment")]
 BackdropFusedOutput backdrop_fused_fs(Backdrop i) {

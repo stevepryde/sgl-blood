@@ -324,6 +324,17 @@ extern "C" void sgl_set_blend_constant(uint64_t p, float r, float g, float b, fl
     pass->enc->list->OMSetBlendFactor(c);
 }
 
+// SGL allows binding a stream before its pipeline. D3D12 takes the
+// pipeline's stride on the vertex view, so rebind when that stride changes.
+static void bind_vertex_stream(SglD3dPass *pass, UINT slot) {
+    auto &view = pass->vertices[slot];
+    if (!view.BufferLocation || !pass->rpipe) return;
+    UINT stride = pass->rpipe->strides[slot];
+    if (!stride || view.StrideInBytes == stride) return;
+    view.StrideInBytes = stride;
+    pass->enc->list->IASetVertexBuffers(slot, 1, &view);
+}
+
 extern "C" void sgl_set_pipeline(uint64_t p, uint64_t pipe_h) {
     auto *pass = d3d_obj<SglD3dPass>(p);
     auto *rp = d3d_obj<SglD3dRenderPipeline>(pipe_h);
@@ -333,6 +344,7 @@ extern "C" void sgl_set_pipeline(uint64_t p, uint64_t pipe_h) {
     pass->enc->list->SetGraphicsRootSignature(rp->root_sig);
     pass->enc->list->SetPipelineState(rp->pso);
     pass->enc->list->IASetPrimitiveTopology(rp->topology);
+    for (UINT slot = 0; slot < MAX_SLOTS; ++slot) bind_vertex_stream(pass, slot);
     sgl_d3d_encoder_ref(pass->enc, rp);
 }
 
@@ -359,12 +371,6 @@ static void flush_groups(SglD3dPass *pass) {
     // can require a transition, even if an old group still names the resource.
     uint32_t transitioned = 0;
     for (const SglD3dRootBinding &rb : rmap) {
-        if (rb.kind == 5) {
-            D3D12_GPU_DESCRIPTOR_HANDLE h = d->smp_heap.gpu(0);
-            if (pass->is_compute) list->SetComputeRootDescriptorTable(rb.root_param, h);
-            else list->SetGraphicsRootDescriptorTable(rb.root_param, h);
-            continue;
-        }
         SglD3dGroup *g = pass->groups[rb.group];
         const uint32_t bit = 1u << rb.group;
         if (!g || !(pass->dirty_groups & bit)) continue;
@@ -388,10 +394,6 @@ static void flush_groups(SglD3dPass *pass) {
             D3D12_GPU_VIRTUAL_ADDRESS va = g->dyn_addrs[rb.dyn_index] + off;
             if (pass->is_compute) list->SetComputeRootConstantBufferView(rb.root_param, va);
             else list->SetGraphicsRootConstantBufferView(rb.root_param, va);
-        } else if (rb.kind == 4 && g->smp_idx_srv != UINT32_MAX) {
-            D3D12_GPU_DESCRIPTOR_HANDLE h = d->csu_heap.gpu(g->smp_idx_srv);
-            if (pass->is_compute) list->SetComputeRootDescriptorTable(rb.root_param, h);
-            else list->SetGraphicsRootDescriptorTable(rb.root_param, h);
         }
     }
     pass->dirty_groups = 0;
@@ -402,11 +404,8 @@ extern "C" void sgl_vertex_ex(uint64_t p, uint32_t slot, uint64_t buf_h, uint64_
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !b || slot >= MAX_SLOTS) return;
     sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-    D3D12_VERTEX_BUFFER_VIEW vbv{};
-    vbv.BufferLocation = b->gpu_addr + offset;
-    vbv.SizeInBytes = static_cast<UINT>(size ? size : (b->size - offset));
-    vbv.StrideInBytes = pass->rpipe ? pass->rpipe->strides[slot] : 0;
-    pass->enc->list->IASetVertexBuffers(slot, 1, &vbv);
+    pass->vertices[slot] = {b->gpu_addr + offset, static_cast<UINT>(size ? size : b->size - offset), 0};
+    bind_vertex_stream(pass, slot);
     sgl_d3d_encoder_ref(pass->enc, b);
 }
 
@@ -427,10 +426,17 @@ extern "C" void sgl_index_ex(uint64_t p, uint64_t buf_h, uint64_t offset, uint64
 
 extern "C" void sgl_index(uint64_t p, uint64_t buf_h) { sgl_index_ex(p, buf_h, 0, 0, 1); }
 
+static void draw_offsets(SglD3dPass *pass, uint32_t vertex, uint32_t instance) {
+    if (!pass->rpipe->draw_with_offsets) return;
+    const uint32_t offsets[] = {vertex, instance};
+    pass->enc->list->SetGraphicsRoot32BitConstants(0, 2, offsets, 0);
+}
+
 extern "C" void sgl_draw_vertices(uint64_t p, uint32_t first, uint32_t count) {
     auto *pass = d3d_obj<SglD3dPass>(p);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe) return;
     flush_groups(pass);
+    draw_offsets(pass, first, 0);
     pass->enc->list->DrawInstanced(count, 1, first, 0);
 }
 
@@ -438,6 +444,7 @@ extern "C" void sgl_draw(uint64_t p, uint32_t indexed, uint32_t count, uint32_t 
     auto *pass = d3d_obj<SglD3dPass>(p);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe) return;
     flush_groups(pass);
+    draw_offsets(pass, 0, first_instance);
     if (indexed) pass->enc->list->DrawIndexedInstanced(count, instances, 0, 0, first_instance);
     else pass->enc->list->DrawInstanced(count, instances, 0, first_instance);
 }
@@ -447,7 +454,54 @@ extern "C" void sgl_draw_indexed(uint64_t p, uint32_t count, uint32_t instances,
     auto *pass = d3d_obj<SglD3dPass>(p);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe) return;
     flush_groups(pass);
+    draw_offsets(pass, static_cast<uint32_t>(base_vertex), first_instance);
     pass->enc->list->DrawIndexedInstanced(count, instances, first_index, base_vertex, first_instance);
+}
+
+static void execute_indirect(SglD3dEncoder *enc, SglD3dBuffer *args, uint64_t offset, uint32_t count,
+                             ID3D12CommandSignature *plain, ID3D12CommandSignature *with_builtins,
+                             UINT command_bytes, UINT builtin_words) {
+    if ((offset & 3) || offset > args->size || count > (args->size - offset) / command_bytes) {
+        sgl_d3d_fail(enc->dev, "invalid indirect command range");
+        return;
+    }
+    sgl_d3d_encoder_ref(enc, args);
+    // The argument buffer can also supply shader data or vertex/index input
+    // for this command. Preserve those reads, never a previous write state.
+    const auto reads = args->first.owner == enc
+        ? args->first.pending & D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+    const auto use = with_builtins ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    sgl_d3d_transition(enc, args, reads | use);
+    if (!with_builtins) {
+        enc->list->ExecuteIndirect(plain, count, args->res, offset, nullptr, 0);
+        return;
+    }
+
+    // SM 6.6 cannot read draw offsets or dispatch dimensions. ExecuteIndirect
+    // consumes root constants *before* each command. Copy the final two draw
+    // words (or all three grid words) as the prefix without reading back to CPU.
+    auto *&scratch = enc->dev->indirect_scratch;
+    if (!scratch) {
+        scratch = d3d_obj<SglD3dBuffer>(sgl_buffer(d3d_handle(enc->dev), 65536, 256u | 8u));
+        if (!scratch) return;
+    }
+    const UINT prefix = builtin_words * sizeof(uint32_t);
+    const UINT stride = prefix + command_bytes;
+    while (count) {
+        const UINT batch = std::min(count, static_cast<UINT>(scratch->size / stride));
+        // The single queue serializes this private buffer. Every batch ends in
+        // INDIRECT_ARGUMENT, a valid before-state also when the buffer is COMMON
+        // (creation or decay). No pending encoder needs to own it.
+        scratch->barrier(enc->list, 0, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT i = 0; i < batch; ++i) {
+            enc->list->CopyBufferRegion(scratch->res, i * stride, args->res, offset + command_bytes - prefix, prefix);
+            enc->list->CopyBufferRegion(scratch->res, i * stride + prefix, args->res, offset, command_bytes);
+            offset += command_bytes;
+        }
+        scratch->barrier(enc->list, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        enc->list->ExecuteIndirect(with_builtins, batch, scratch->res, 0, nullptr, 0);
+        count -= batch;
+    }
 }
 
 extern "C" void sgl_multi_draw_indirect(uint64_t p, uint64_t buf_h, uint64_t offset, uint32_t count) {
@@ -455,9 +509,8 @@ extern "C" void sgl_multi_draw_indirect(uint64_t p, uint64_t buf_h, uint64_t off
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe || !b || !count) return;
     flush_groups(pass);
-    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    pass->enc->list->ExecuteIndirect(pass->enc->dev->draw_sig, count, b->res, offset, nullptr, 0);
-    sgl_d3d_encoder_ref(pass->enc, b);
+    execute_indirect(pass->enc, b, offset, count, pass->enc->dev->draw_sig,
+                     pass->rpipe->draw_with_offsets, sizeof(D3D12_DRAW_ARGUMENTS), 2);
 }
 
 extern "C" void sgl_multi_draw_indexed_indirect(uint64_t p, uint64_t buf_h, uint64_t offset, uint32_t count) {
@@ -465,9 +518,8 @@ extern "C" void sgl_multi_draw_indexed_indirect(uint64_t p, uint64_t buf_h, uint
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe || !b || !count) return;
     flush_groups(pass);
-    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    pass->enc->list->ExecuteIndirect(pass->enc->dev->draw_indexed_sig, count, b->res, offset, nullptr, 0);
-    sgl_d3d_encoder_ref(pass->enc, b);
+    execute_indirect(pass->enc, b, offset, count, pass->enc->dev->draw_indexed_sig,
+                     pass->rpipe->indexed_with_offsets, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 2);
 }
 
 extern "C" void sgl_draw_indirect(uint64_t p, uint64_t b, uint64_t o) { sgl_multi_draw_indirect(p, b, o, 1); }
@@ -524,6 +576,10 @@ extern "C" void sgl_dispatch(uint64_t p, uint32_t x, uint32_t y, uint32_t z) {
     auto *pass = d3d_obj<SglD3dPass>(p);
     if (!pass || !pass->active || !pass->is_compute || !pass->cpipe) return;
     flush_groups(pass);
+    if (pass->cpipe->dispatch_with_grid) {
+        const uint32_t grid[] = {x, y, z};
+        pass->enc->list->SetComputeRoot32BitConstants(0, 3, grid, 0);
+    }
     pass->enc->list->Dispatch(x, y, z);
     sgl_d3d_uav_barrier(pass->enc->list);
 }
@@ -533,10 +589,9 @@ extern "C" void sgl_dispatch_indirect(uint64_t p, uint64_t buf_h, uint64_t offse
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || !pass->is_compute || !pass->cpipe || !b) return;
     flush_groups(pass);
-    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    pass->enc->list->ExecuteIndirect(pass->enc->dev->dispatch_sig, 1, b->res, offset, nullptr, 0);
+    execute_indirect(pass->enc, b, offset, 1, pass->enc->dev->dispatch_sig,
+                     pass->cpipe->dispatch_with_grid, sizeof(D3D12_DISPATCH_ARGUMENTS), 3);
     sgl_d3d_uav_barrier(pass->enc->list);
-    sgl_d3d_encoder_ref(pass->enc, b);
 }
 
 extern "C" void sgl_end_compute(uint64_t p) {

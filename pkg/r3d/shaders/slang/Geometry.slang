@@ -546,9 +546,9 @@ BlendedMasked blended_masked_fs(Fragment i,bool front : SV_IsFrontFace) {
 // pass (view::pipelines::GeometryPass::TemporalComposition), which compiles
 // the discard out.
 [shader("fragment")]
-float temporal_composition_fs(Fragment i,bool raster_front : SV_IsFrontFace) : SV_Target1 {
+CompositionMask temporal_composition_fs(Fragment i,bool raster_front : SV_IsFrontFace) SGL_COMPOSITION_SEMANTIC {
  material_alpha_discard(raster_material(i,object_front_face(i,raster_front)).base_color.a);
- return 1.;
+ return CompositionMask(1.);
 }
 // The planar coverage mask over an opaque or masked surface whose material
 // names a planar reflector the view shows (shading/planar_coverage.rs;

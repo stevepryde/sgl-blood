@@ -9,7 +9,7 @@ Outputs go into the git-ignored `out/` directory.
 
 Start with [host_smoke](../examples/host_smoke/main.blood) to render a scene, read back pixels
 and report GPU timing when available. Then run [20 GPU scenarios](r3d-examples.md)
-for lighting, shadows, reflections, water, skinning, motion, custom WGSL and antialiasing.
+for lighting, shadows, reflections, water, skinning, motion, custom Slang and antialiasing.
 Only unsupported FSR 3 and MetalFX cases can skip. A missing device, unexpected fallback,
 rendering error or pixel mismatch fails the run.
 
@@ -95,8 +95,8 @@ out/velox out/card.rgba out/sky.rgba
 The offscreen example checks a red panel, a warmed frame, and the sky after moving the panel. Output file paths are optional; each output is tightly packed 256×192 RGBA8 with no row padding.
 
 This C host uses [`scripts/sgl-cc`](../scripts/sgl-cc) to link Metal on macOS, Vulkan on Linux
-and Direct3D 12 on Windows with MinGW. Use the [GNU translator archive](../tools/wgsl/README.md#direct-native-backends)
-for MinGW and put the Windows SDK's `dxcompiler.dll` and `dxil.dll` on `PATH` for Direct3D 12.
+and Direct3D 12 on Windows with MinGW. Install the [shader SDKs](getting-started.md#2-slang-shaders)
+and put `slang-compiler.dll`, `dxcompiler.dll` and `dxil.dll` on `PATH` for Direct3D 12.
 For Vulkan on Windows, use `SGL_BACKEND=vulkan scripts/build native`.
 
 ---
@@ -154,11 +154,10 @@ The six 1080p BGRA8 captures are written separately. Because shadows can stay ca
 
 ## Browser WebGPU
 
-With [the Wasm toolchain](getting-started.md) on `PATH`, build `out/r3d_web.wasm`,
-`out/velox.wasm` and the WGSL validator together.
+With [the Wasm toolchain](getting-started.md) on `PATH`, build `out/r3d_web.wasm`
+and `out/velox.wasm` together.
 
 ```sh
-rustup target add wasm32-unknown-unknown
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld scripts/build web
 ```
 

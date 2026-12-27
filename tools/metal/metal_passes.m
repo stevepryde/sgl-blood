@@ -289,10 +289,6 @@ void sgl_set_compute_pipeline(uint64_t h, uint64_t pipeline) {
     p->pipeline = r;
     p->bound.dirty = 0xf;
     [p->metal setComputePipelineState:r->state];
-    for (uint32_t mask = r->sharedMask; mask; mask &= mask - 1) {
-        unsigned i = __builtin_ctz(mask);
-        [p->metal setThreadgroupMemoryLength:r->sharedBytes[i] atIndex:i];
-    }
 }
 
 static void bindGroup(SglBindings *b, uint32_t slot, uint64_t group, const uint32_t *offsets, size_t count) {
@@ -340,8 +336,30 @@ void sgl_set_compute_group(uint64_t h, uint32_t slot, uint64_t group) {
     sgl_set_compute_group_dynamic(h, slot, group, NULL, 0);
 }
 
+static inline void flushSizes(SglBindings *bound, const SglSizeTable *table, unsigned stage,
+                              id<MTLRenderCommandEncoder> r, id<MTLComputeCommandEncoder> c) {
+    if (!table->count)
+        return;
+    uint32_t sizes[MaxEntries] = {0};
+    for (unsigned k = 0; k < table->count; k++) {
+        SglSizeRef ref = table->refs[k];
+        if (!ref.groupPlusOne)
+            continue;
+        SglGroup *group = bound->groups[ref.groupPlusOne - 1];
+        if (group)
+            sizes[k] = (uint32_t)group->bindings[ref.entry].length;
+    }
+    NSUInteger bytes = sizeof(*sizes) * table->count;
+    if (stage == 1)
+        [r setVertexBytes:sizes length:bytes atIndex:table->slot];
+    else if (stage == 2)
+        [r setFragmentBytes:sizes length:bytes atIndex:table->slot];
+    else
+        [c setBytes:sizes length:bytes atIndex:table->slot];
+}
+
 // The plan maps compact group entries to separate argument tables. Only the
-// sizes payload uses Naga's declaration order, including any inactive holes.
+// sizes payload follows the shader's declared list of storage bindings.
 static inline void flush(SglBindings *bound, const SglPlan *plan, unsigned stage, id<MTLRenderCommandEncoder> r,
                          id<MTLComputeCommandEncoder> c) {
     for (unsigned g = 0; g < MaxGroups; g++) {
@@ -385,24 +403,8 @@ static inline void flush(SglBindings *bound, const SglPlan *plan, unsigned stage
             }
         }
     }
-    if (!plan->sizesMask)
-        return;
-    uint32_t sizes[MaxSizes] = {0};
-    for (unsigned k = 0; k < plan->sizesCount; k++) {
-        if (!(plan->sizesMask & (1u << k)))
-            continue;
-        SglSizeRef ref = plan->sizes[k];
-        SglGroup *group = bound->groups[ref.group];
-        if (group)
-            sizes[k] = (uint32_t)group->bindings[ref.entry].length;
-    }
-    NSUInteger bytes = sizeof(*sizes) * plan->sizesCount;
-    if (stage == 1)
-        [r setVertexBytes:sizes length:bytes atIndex:plan->sizesSlot];
-    else if (stage == 2)
-        [r setFragmentBytes:sizes length:bytes atIndex:plan->sizesSlot];
-    else
-        [c setBytes:sizes length:bytes atIndex:plan->sizesSlot];
+    flushSizes(bound, &plan->sizes, stage, r, c);
+    flushSizes(bound, &plan->inputSizes, stage, r, c);
 }
 
 static bool renderReady(SglRenderPass *p) {

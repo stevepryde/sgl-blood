@@ -488,6 +488,7 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
     }
 
     dev->has_f16 = f12.shaderFloat16 != 0;
+    dev->has_extended_storage_formats = f2.features.shaderStorageImageExtendedFormats != 0;
     dev->has_bc = f2.features.textureCompressionBC != 0;
     dev->has_etc2 = f2.features.textureCompressionETC2 != 0;
     dev->has_astc = f2.features.textureCompressionASTC_LDR != 0;

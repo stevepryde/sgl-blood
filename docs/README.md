@@ -18,8 +18,8 @@ For conceptual documentation and background on SGL's design, also see **[sgl.ins
 | **[Getting Started](getting-started.md)** | Installing Blood 0.0.25, running workspace checks/tests, native & Wasm toolchains, and adding SGL packages to a game |
 | **[Building & Examples](examples.md)** | Native 3D rendering, motion playback, both WebGPU examples, Velox, Thalassa and the GPU benchmark |
 | **[R3D Examples](r3d-examples.md)** | Explore 20 headless GPU scenarios, generate shaders and debug rendering |
-| **[Architecture](architecture.md)** | Package dependency layering, host ownership model, `sgl.gpu` native/browser/mock adapters, WGSL validation, and platform support status |
-| **[R3D Pipeline Internals](r3d-pipeline.md)** | Low-level reference for `sgl.r3d` Layers 2a–5c: WGSL module composition, bindings, registries, portable BVH rays, view caches, and individual render stages |
+| **[Architecture](architecture.md)** | Package dependency layering, host ownership model, `sgl.gpu` native/browser/mock adapters, Slang compilation, and platform support status |
+| **[R3D Pipeline Internals](r3d-pipeline.md)** | Low-level reference for `sgl.r3d` Layers 2a–5c: shader composition, bindings, registries, portable BVH rays, view caches, and individual render stages |
 
 ---
 
@@ -29,5 +29,5 @@ For conceptual documentation and background on SGL's design, also see **[sgl.ins
 - **[Specifications Index](../specs/README.md)** — All 11 subsystem contracts
 - **[Examples Overview](../examples/README.md)** — Summary of the example apps in `examples/`
 - **[Motion Compiler](../scripts/motion_compiler/README.md)** — Compile local GLB and BVH clips for playback in Blood
-- **[WGSL Shader Validator](../tools/wgsl/README.md)** — Rust/Naga ABI for custom Velox and `sgl.r3d` shaders
+- **[R3D game shaders](r3d-examples.md#author-a-game-shader)** and **[custom trace stages](r3d-trace.md)** — compile Slang for desktop and WebGPU
 - **[Licensing](../LICENSE)** & **[Third-Party Notices](../THIRD_PARTY_NOTICES.txt)** — Dual MIT/Apache-2.0 license and upstream attributions

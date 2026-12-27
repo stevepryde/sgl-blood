@@ -82,17 +82,19 @@ static void test_texture_self_copy(void) {
 
 static void test_render_and_winding(void) {
     // Fullscreen CCW triangle in NDC Y-up; back-face culling must keep it visible!
-    static const char wgsl[] =
-        "override gain: f32 = 1.0;\n"
-        "@group(0) @binding(0) var<uniform> color: vec4f;\n"
-        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
-        "  let x = f32((i & 1u) << 2u) - 1.0;\n"
-        "  let y = f32((i & 2u) << 1u) - 1.0;\n"
-        "  return vec4f(x, y, 0.0, 1.0);\n"
+    static const char slang[] =
+        "//sgl:slang\n"
+        "#ifndef gain\n#define gain 1.0\n#endif\n"
+        "[[vk::binding(0, 0)]] ConstantBuffer<float4> color;\n"
+        "struct Vertex { float4 pos : SV_Position; nointerpolation uint batch : TEXCOORD0; };\n"
+        "[shader(\"vertex\")] Vertex vs(uint i : SV_VulkanVertexID) {\n"
+        "  float x = float((i & 1u) << 2u) - 1.0;\n"
+        "  float y = float((i & 2u) << 1u) - 1.0;\n"
+        "  return Vertex(float4(x, y, 0.0, 1.0), i / 4u);\n"
         "}\n"
-        "@fragment fn fs() -> @location(0) vec4f { return color * gain; }\n";
+        "[shader(\"fragment\")] float4 fs(Vertex v) : SV_Target0 { return color * gain * v.batch; }\n";
 
-    uint64_t shader = sgl_shader(device, STR(wgsl));
+    uint64_t shader = sgl_shader(device, STR(slang));
     uint32_t lwords[] = {0, 2, 1, 0};
     uint64_t layout = sgl_layout_ex(device, lwords, COUNT(lwords));
     uint64_t ubuf = sgl_buffer(device, 16, Uniform | CopyDst);
@@ -121,7 +123,8 @@ static void test_render_and_winding(void) {
     assert(pass);
     sgl_set_pipeline(pass, pipe);
     sgl_set_group(pass, 0, group);
-    sgl_draw_vertices(pass, 0, 3);
+    // The second batch needs absolute vertex indices 4..6 across the stage boundary.
+    sgl_draw_vertices(pass, 4, 3);
     sgl_end(pass);
     sgl_copy_texture_to_buffer(enc, tex, 0, 0, 0, 0, 4, 4, readback, 0, 256, 4);
     assert(sgl_host_encoder_submit(host, enc));
@@ -153,27 +156,25 @@ static void test_render_and_winding(void) {
 static void test_compute_and_timings(void) {
     // Both arrays cross workgroup and storage layouts. Each of four bins
     // receives two invocations, and the workgroup sums start at zero.
-    static const char wgsl[] =
-        "struct Bucket { sum: u32, id: u32 }\n"
-        "struct Output { counts: array<atomic<u32>, 4>, bins: array<Bucket, 4> }\n"
-        "@group(0) @binding(0) var<storage, read_write> data: Output;\n"
-        "var<workgroup> sums: array<atomic<u32>, 4>;\n"
-        "var<workgroup> bins: array<Bucket, 4>;\n"
-        "@compute @workgroup_size(8) fn cs(@builtin(local_invocation_index) i: u32) {\n"
-        "  atomicAdd(&sums[i % 4u], i);\n"
-        "  atomicAdd(&data.counts[i % 4u], 1u);\n"
-        "  workgroupBarrier();\n"
-        "  if (i < 4u) {\n"
-        "    var bin: Bucket;\n"
-        "    bin.id = i;\n"
-        "    bin.sum = atomicLoad(&sums[i]);\n"
-        "    bins[i] = bin;\n"
-        "  }\n"
-        "  workgroupBarrier();\n"
-        "  if (i == 0u) { data.bins = bins; }\n"
+    static const char slang[] =
+        "//sgl:slang\n"
+        "struct Bucket { uint sum; uint id; };\n"
+        "struct Output { uint counts[4]; Bucket bins[4]; };\n"
+        "[[vk::binding(0, 0)]] RWStructuredBuffer<Output> data;\n"
+        "groupshared uint sums[4];\n"
+        "groupshared Bucket bins[4];\n"
+        "[shader(\"compute\")][numthreads(8, 1, 1)] void cs(uint i : SV_GroupIndex) {\n"
+        "  if (i < 4u) sums[i] = 0;\n"
+        "  GroupMemoryBarrierWithGroupSync();\n"
+        "  InterlockedAdd(sums[i % 4u], i);\n"
+        "  InterlockedAdd(data[0].counts[i % 4u], 1u);\n"
+        "  GroupMemoryBarrierWithGroupSync();\n"
+        "  if (i < 4u) bins[i] = Bucket(sums[i], i);\n"
+        "  GroupMemoryBarrierWithGroupSync();\n"
+        "  if (i == 0u) data[0].bins = bins;\n"
         "}\n";
     const uint32_t expected[] = {2, 2, 2, 2, 4, 0, 6, 1, 8, 2, 10, 3};
-    uint64_t shader = sgl_shader(device, STR(wgsl));
+    uint64_t shader = sgl_shader(device, STR(slang));
     uint32_t lwords[] = {0, 4, 8, 0};
     uint64_t layout = sgl_layout_ex(device, lwords, COUNT(lwords));
     uint64_t buf = sgl_buffer(device, sizeof(expected), Storage | CopySrc | CopyDst);
@@ -295,10 +296,6 @@ static void test_embedded_slang_spv(void) {
 }
 
 static void test_slang_runtime(void) {
-    if (!sgl_slang_vk_available()) {
-        puts("SKIP Slang runtime test (SGL_SLANG_LIB not loaded)");
-        return;
-    }
     static const char slang[] =
         "//sgl:slang\n"
         "[[vk::binding(0, 0)]] RWStructuredBuffer<uint> dst;\n"

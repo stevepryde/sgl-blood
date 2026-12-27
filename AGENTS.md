@@ -17,10 +17,10 @@ This file is the primary entry point for AI coding agents working **with** or **
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
-| `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with offline Slang MSL 3.1 shaders, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
-| `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`) + Naga WGSL→SPIR-V, dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
-| `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Naga WGSL→HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
-| `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for custom game WGSL validation and WGSL→MSL/SPIR-V/HLSL translation |
+| `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with offline MSL 3.1 shaders and runtime Slang for custom passes, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
+| `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`), dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
+| `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Slang → SPIR-V → SPIRV-Cross → HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
+| `tools/slang/` | Shared Slang compiler for native Vulkan and D3D12 pipeline specialization |
 | `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), `test-web.py`, [motion compiler](scripts/motion_compiler/README.md) |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
@@ -41,18 +41,15 @@ blood test <package-name>                      # Run one package's tests (e.g. s
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>      # Bypass Blood test verdict cache when needed
 ```
 
-Use the relevant commands for your platform. Direct backends build the WGSL translator with Cargo by default or accept a [matching archive via `SGL_WGSL_LIB`](tools/wgsl/README.md#direct-native-backends).
+Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
 
 ```sh
 # macOS
 tools/metal/build.sh && out/sgl-metal/shader_bridge_test && out/sgl-metal/metal_core_test && out/sgl-metal/metal_accel_test
 # Linux
 tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulkan_accel_test
-# Rust WGSL validator
-export CARGO_TARGET_DIR="$PWD/out/cargo"
-cargo test --manifest-path tools/wgsl/Cargo.toml --locked
-cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
-cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
+# Slang authoring and callback tests
+python3 -m unittest discover -s scripts/tests
 ```
 
 For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands.
@@ -95,7 +92,7 @@ scripts/build native        # Offscreen readback binary -> out/velox
 scripts/build window        # macOS Metal window app  -> out/Velox.app
 scripts/build thalassa      # macOS Thalassa tour app -> out/Thalassa.app
 scripts/build benchmark     # Offscreen GPU benchmark -> out/benchmark
-scripts/build web           # out/velox.wasm, out/r3d_web.wasm and WGSL validator
+scripts/build web           # out/velox.wasm and out/r3d_web.wasm
 uv run scripts/test-web.py  # Both readbacks in Chrome, add --swiftshader for software rendering
 ```
 
@@ -118,7 +115,7 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS/Linux/Windows native window + headless GPU (`tools/metal` on macOS, `tools/vulkan` on Linux & Windows, `tools/d3d12` on Windows), MetalFX, capture & 4-slot timing host |
 | `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
 | `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
-| `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom WGSL styles |
+| `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom Slang styles |
 | `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared post context, blue noise, SSR and TAA |
 | `fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 upscaler (note package name is `fidelity`, not `sgl.fidelity`) |
 | `gltf` | `pkg/gltf` | [README](pkg/gltf/README.md) | — | None | Pure Blood glTF 2.0 / GLB v2 reader |
@@ -146,7 +143,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
    - `make_*` is treated as a constructor naming convention by Blood 0.0.25 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
-6. **Shader validation.** Built-in shaders compile offline via Slang to MSL 3.1 (Direct Metal) and WGSL (WebGPU and translation to SPIR-V or HLSL). Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `tools/metal/`, `tools/vulkan/`, `tools/d3d12/`, `pkg/gpu/web.mjs`, `pkg/gpu_mock/record.c`, `tools/wgsl/src/`, and Blood callers.
+6. **Shader compilation.** Author game shaders in Slang. Use [the R3D compiler](scripts/compile-r3d-shader.py), [custom trace compiler](scripts/compile-r3d-trace.py) or [Velox style compiler](scripts/embed-velox.py). Check in generated Blood assets alongside their source. WebGPU consumes WGSL output. Metal uses offline MSL 3.1 and compiles custom R3D passes on demand. Vulkan and D3D12 specialize Slang at pipeline creation via `tools/slang/`. D3D12 then uses SPIRV-Cross and DXC. Keep ABI changes synced across `pkg/gpu/driver.h`, the three native backends, `pkg/gpu/web.mjs`, `pkg/gpu_mock/` and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path.
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. In `sgl.r3d`, use `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 

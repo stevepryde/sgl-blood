@@ -19,7 +19,7 @@ uint64_t sgl_limit(uint64_t device, uint32_t which) {
         case 1:
             return d->metal.maxBufferLength;
         case 2:
-            return MIN(d->metal.maxBufferLength, UINT32_MAX); // Naga sizes are u32
+            return MIN(d->metal.maxBufferLength, UINT32_MAX); // Storage byte lengths are u32
         case 3:
         case 9:
         case 11:
@@ -398,11 +398,16 @@ uint64_t sgl_sampler_material(uint64_t d, uint32_t mag, uint32_t min, uint32_t m
 uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
     if (!device || !source || !len)
         return 0;
+    SglLanguage language;
+    if (len >= 9 && !memcmp(source, "//sgl:msl", 9))
+        language = MSL;
+    else if (len >= 11 && !memcmp(source, "//sgl:slang", 11))
+        language = Slang;
+    else
+        return 0;
     SglShader *shader = [SglShader new];
     shader->source = [[NSData alloc] initWithBytes:source length:len];
-    shader->language = len >= 9 && !memcmp(source, "//sgl:msl", 9)       ? MSL
-                       : len >= 11 && !memcmp(source, "//sgl:slang", 11) ? Slang
-                                                                         : WGSL;
+    shader->language = language;
     return owned(shader);
 }
 

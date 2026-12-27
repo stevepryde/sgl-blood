@@ -58,7 +58,8 @@ float LoadDepth(int2 PixelCoord)
 // 4, 5 and 8 are its entries 0 to 5.
 float SpatialWeight(int2 Offset)
 {
-    let DistanceSq = dot(Offset, Offset);
+    // Integer dot would require a packed 4x8-bit operation on D3D12.
+    let DistanceSq = Offset.x * Offset.x + Offset.y * Offset.y;
     let Entry = DistanceSq - (DistanceSq >= 4 ? 1 : 0) - (DistanceSq >= 8 ? 2 : 0);
     return g_SSR.BilateralSpatialWeights[Entry / 4][Entry % 4];
 }

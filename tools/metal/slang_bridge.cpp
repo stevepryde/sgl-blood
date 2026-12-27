@@ -3,12 +3,16 @@
 #include <slang.h>
 #include <slang-com-ptr.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <regex>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -87,12 +91,11 @@ uint32_t fail(SglMslResult *out, const char *message, slang::IBlob *diag = nullp
 // Slang lays out the same linked parameters in declaration order per target.
 // The SPIR-V layout gives us descriptor sets and unified bindings (including
 // vk::binding); no SPIR-V code is generated. Metal has three independent tables.
-bool reflectBindings(Compiler &api, slang::IComponentType *linked, SlangReflection *metal,
-                     uint8_t stage, SglMslResult *out) {
+bool reflectBindings(Compiler &api, slang::IComponentType *linked, SlangReflection *metal, bool rayTables,
+                     std::vector<SglMslBinding> &bindings) {
     auto unified = reinterpret_cast<SlangReflection *>(linked->getLayout(1));
     ComPtr<slang::IMetadata> metadata;
     if (!unified || SLANG_FAILED(linked->getEntryPointMetadata(0, 0, metadata.writeRef()))) return false;
-    std::vector<SglMslBinding> bindings;
     auto reflect = [&](SlangReflectionParameter *m, SlangReflectionParameter *u) {
         if (!m || !u) return false;
         auto type = api.typeLayout(m);
@@ -112,11 +115,15 @@ bool reflectBindings(Compiler &api, slang::IComponentType *linked, SlangReflecti
             if (!used) continue;
             constexpr auto descriptor = SLANG_PARAMETER_CATEGORY_DESCRIPTOR_TABLE_SLOT;
             auto binding = api.offset(u, descriptor), group = api.space(u, descriptor);
-            if (size != 1 || api.typeSize(api.typeLayout(u), descriptor) != 1 ||
+            if (api.typeSize(api.typeLayout(u), descriptor) != 1 ||
                 binding > UINT32_MAX || group > UINT32_MAX) return false;
             uint8_t kind = k + 1;
             if (api.shape(api.type(type)) == SLANG_ACCELERATION_STRUCTURE) kind = 4;
-            bindings.push_back({uint32_t(group), uint32_t(binding), stage, kind, 0, 0, uint32_t(index), 0});
+            if (size != 1) {
+                if (!rayTables || size != SLANG_UNBOUNDED_SIZE || (kind != 2 && kind != 3)) return false;
+                kind += 3;
+            }
+            bindings.push_back({uint32_t(group), uint32_t(binding), kind, uint32_t(index)});
         }
         return true;
     };
@@ -127,12 +134,126 @@ bool reflectBindings(Compiler &api, slang::IComponentType *linked, SlangReflecti
         if (!reflect(api.globalParam(metal, i), api.globalParam(unified, i))) return false;
     for (unsigned i = 0; i < api.entryCount(me); ++i)
         if (!reflect(api.entryParam(me, i), api.entryParam(ue, i))) return false;
-    if (!bindings.empty()) {
-        size_t bytes = bindings.size() * sizeof(SglMslBinding);
-        out->bindings = static_cast<SglMslBinding *>(std::malloc(bytes));
-        if (!out->bindings) return false;
-        std::memcpy(out->bindings, bindings.data(), bytes);
-        out->bindings_len = bindings.size();
+    return true;
+}
+
+// Slang emits unbounded texture and sampler arrays with no Metal attribute.
+// Tier 2 ray maps use a pointer to one resource ID per element. Convert the
+// context and kernel arguments and unwrap each load, as for offline MSL.
+bool rayTable(std::string &msl, const SglMslBinding &b) {
+    std::string type = b.resource_kind == 5 ? "texture2d<float, access::sample>" : "sampler";
+    std::string name = b.resource_kind == 5 ? "ray_maps" : "ray_samplers";
+    std::string declaration = type + "  " + name + "_";
+    bool found = false;
+    for (auto at = msl.find(declaration); at != std::string::npos; at = msl.find(declaration, at)) {
+        auto end = msl.find_first_not_of("0123456789", at + declaration.size());
+        if (end == std::string::npos || msl.compare(end, 2, "[]")) return false;
+        auto start = at + type.size() + 2;
+        std::string pointer = "constant SglRayEntry<" + type + ">* " + msl.substr(start, end - start);
+        if (msl[end + 2] != ';') {
+            if (found) return false;
+            pointer += " [[buffer(" + std::to_string(b.metal_index) + ")]]";
+            found = true;
+        }
+        msl.replace(at, end + 2 - at, pointer);
+    }
+    if (!found) return false;
+    std::regex index("\\b(" + name + R"(_\d+\[[^\]\n]+\]))");
+    msl = std::regex_replace(msl, index, "$1.inner");
+    return true;
+}
+
+// Match the offline metal_layout ABI. Walk the definitions backwards:
+// a nested record precedes its parent in MSL. Temporary vectors must
+// stay native for matrix construction and arithmetic overloads.
+bool alignBufferRecords(std::string &msl, size_t begin, const std::string &signature) {
+    static const std::regex pointer(R"(\b(\w+) (?:constant|device)\*)");
+    static const std::regex field(R"(\n    (?:array<)*(\w+))");
+    static const std::regex triple(R"(\n    (?:packed_)?((?:float|uint|int)3 \w+;))");
+    static const std::regex pair(R"(\n    (packed_(?:float|uint|int)2 \w+;))");
+    static const std::regex quad(R"(\n    (packed_(?:float|uint|int)4 \w+;))");
+    std::unordered_set<std::string> records;
+    for (std::sregex_iterator i(signature.begin(), signature.end(), pointer); i != std::sregex_iterator(); ++i)
+        records.insert((*i)[1]);
+    constexpr std::string_view declaration = "\nstruct ";
+    for (auto at = begin; at && (at = msl.rfind(declaration, at - 1)) != std::string::npos;) {
+        auto name = at + declaration.size();
+        if (!records.count(msl.substr(name, msl.find_first_of(" \t\r\n{", name) - name))) continue;
+        auto last = msl.find("};", name);
+        if (last == std::string::npos) return false;
+        std::string body = msl.substr(name, last - name);
+        for (std::sregex_iterator i(body.begin(), body.end(), field); i != std::sregex_iterator(); ++i)
+            records.insert((*i)[1]);
+        body = std::regex_replace(body, triple, "\n    alignas(16) packed_$1");
+        body = std::regex_replace(body, pair, "\n    alignas(8) $1");
+        body = std::regex_replace(body, quad, "\n    alignas(16) $1");
+        msl.replace(name, last - name, body);
+    }
+    // A triple followed by a scalar shares one 16-byte slot, but a triple
+    // in a storage array needs the entire slot. Use native element types in
+    // array/matrix wrappers and their temporaries, as well as in both the
+    // kernel signature and context. Keep Slang's explicit value conversions.
+    static const std::regex array(R"(\barray<packed_((?:float|half|uint|int)[234]),)");
+    static const std::regex buffer(R"(\bpacked_((?:float|half|uint|int)3 device\*))");
+    if (msl.find("array<packed_") != std::string::npos)
+        msl = std::regex_replace(msl, array, "array<$1,");
+    if (std::regex_search(signature, buffer))
+        msl = std::regex_replace(msl, buffer, "$1");
+    return true;
+}
+
+// Slang 2026.24.2 assigns Metal slots across the entire module, including
+// globals unused by this stage. Move only the reflected arguments down to
+// consecutive slots so e.g. a vertex uniform never aliases a vertex stream.
+bool engineLayout(std::string &msl, SlangStage stage, bool gridCount, std::vector<SglMslBinding> &bindings) {
+    auto begin = msl.find(stage == SLANG_STAGE_VERTEX ? "[[vertex]]" :
+                          stage == SLANG_STAGE_FRAGMENT ? "[[fragment]]" : "[[kernel]]");
+    auto end = msl.find('{', begin);
+    if (end == std::string::npos) return false;
+    std::string signature = msl.substr(begin, end - begin);
+    std::sort(bindings.begin(), bindings.end(), [](const auto &a, const auto &b) {
+        return a.metal_index < b.metal_index;
+    });
+    uint32_t next[3] = {};
+    for (auto &b : bindings) {
+        if (b.resource_kind >= 5) continue;
+        unsigned table = b.resource_kind == 2 ? 1 : b.resource_kind == 3 ? 2 : 0;
+        const char *prefix = table == 1 ? "[[texture(" : table == 2 ? "[[sampler(" : "[[buffer(";
+        std::string attribute = prefix + std::to_string(b.metal_index) + ")]]";
+        auto at = signature.find(attribute);
+        if (at == std::string::npos || next[table] > b.metal_index) return false;
+        b.metal_index = next[table]++;
+        signature.replace(at, attribute.size(), prefix + std::to_string(b.metal_index) + ")]]");
+    }
+    // Slang lacks a workgroup count semantic. Only opt-in engine modules
+    // reserve the local ID named grid. Game stages keep their local IDs.
+    if (stage == SLANG_STAGE_COMPUTE && gridCount) {
+        static const std::regex grid(R"((uint3 grid_\d+ )\[\[thread_position_in_threadgroup\]\])");
+        signature = std::regex_replace(signature, grid, "$1[[threadgroups_per_grid]]");
+    }
+    msl.replace(begin, end - begin, signature);
+
+    if (!alignBufferRecords(msl, begin, signature)) return false;
+    if (stage == SLANG_STAGE_VERTEX) {
+        constexpr std::string_view position = "[[position]];";
+        auto at = msl.find(position);
+        if (at == std::string::npos) return false;
+        msl.replace(at, position.size(), "[[position, invariant]];");
+    }
+    if (stage == SLANG_STAGE_COMPUTE) {
+        bool tables = false;
+        for (auto &b : bindings) {
+            if (b.resource_kind < 5) continue;
+            b.metal_index = next[0]++;
+            if (!rayTable(msl, b)) return false;
+            tables = true;
+        }
+        if (tables) msl.insert(0, "template<typename T> struct SglRayEntry { T inner; };\n");
+        // Slang's helper maps the opacity flags but omits ACCEPT_FIRST_HIT.
+        constexpr std::string_view params = "raytracing::intersection_params params;";
+        auto at = msl.find(params);
+        if (at != std::string::npos)
+            msl.insert(at + params.size(), "\n                params.accept_any_intersection((flags & 4u) != 0u);");
     }
     return true;
 }
@@ -162,6 +283,15 @@ bool macros(std::string &lines, std::vector<slang::PreprocessorMacroDesc> &defs)
 }
 } // namespace
 
+extern "C" void sgl_msl_free(SglMslResult *result) {
+    if (!result) return;
+    std::free(result->msl_source);
+    std::free(result->entry_name);
+    std::free(result->error);
+    std::free(result->bindings);
+    *result = {};
+}
+
 extern "C" uint32_t sgl_slang_available() {
     return compiler().global.get() != nullptr;
 }
@@ -170,7 +300,6 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
                                      const char *entry, const char *overrides, SglMslResult *out) {
     if (!out) return 0;
     *out = {};
-    out->sizes_buffer_slot = -1;
     try {
         if (!src || !len || !entry || !*entry || std::memchr(src, 0, len))
             return fail(out, "invalid Slang source or entry point");
@@ -183,6 +312,12 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         }
         if (!sgl_slang_available()) return fail(out, "Slang compiler unavailable (set SGL_SLANG_LIB)");
         std::string source(reinterpret_cast<const char *>(src), len);
+        auto header = std::string_view(source).substr(0, source.find_first_of("\r\n"));
+        bool columnMajor = header == "//sgl:slang column-major";
+        bool gridCount = header == "//sgl:slang metal grid";
+        out->engine_layout = gridCount || header == "//sgl:slang metal";
+        if (!columnMajor && header != "//sgl:slang" && !out->engine_layout)
+            return fail(out, "invalid Slang source header");
         std::string lines(overrides ? overrides : "");
         std::vector<slang::PreprocessorMacroDesc> defs;
         if (!macros(lines, defs)) return fail(out, "invalid Slang overrides");
@@ -199,6 +334,7 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         targets[0].compilerOptionEntryCount = 1;
         targets[1].format = SLANG_SPIRV;
         slang::SessionDesc desc{};
+        if (columnMajor) desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
         desc.targets = targets;
         desc.targetCount = 2;
         desc.preprocessorMacros = defs.data();
@@ -229,14 +365,25 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         if (api.entryStage(reflected) != kind) return fail(out, "Slang entry point stage mismatch");
         if (SLANG_FAILED(linked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef())))
             return fail(out, "cannot generate Metal source", diag);
-        if (!reflectBindings(api, linked, layout, stage, out))
+        std::vector<SglMslBinding> bindings;
+        if (!reflectBindings(api, linked, layout, out->engine_layout && stage == 4, bindings))
             return fail(out, "unsupported Slang resource layout");
+        std::string msl(static_cast<const char *>(code->getBufferPointer()), code->getBufferSize());
+        if (out->engine_layout && !engineLayout(msl, kind, gridCount, bindings))
+            return fail(out, "unsupported engine Metal layout");
+        if (!bindings.empty()) {
+            size_t bytes = bindings.size() * sizeof(SglMslBinding);
+            out->bindings = static_cast<SglMslBinding *>(std::malloc(bytes));
+            if (!out->bindings) return fail(out, "allocation failed");
+            std::memcpy(out->bindings, bindings.data(), bytes);
+            out->bindings_len = bindings.size();
+        }
         if (stage == 4) {
             SlangUInt size[3] = {};
             api.groupSize(reflected, 3, size);
             for (int i = 0; i < 3; ++i) out->workgroup_size[i] = static_cast<uint32_t>(size[i]);
         }
-        out->msl_source = strndup(static_cast<const char *>(code->getBufferPointer()), code->getBufferSize());
+        out->msl_source = strdup(msl.c_str());
         out->entry_name = strdup(name);
         if (!out->msl_source || !out->entry_name) return fail(out, "allocation failed");
         out->msl_len = std::strlen(out->msl_source);

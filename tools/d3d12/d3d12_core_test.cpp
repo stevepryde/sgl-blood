@@ -9,7 +9,7 @@
 #define STR(s) reinterpret_cast<const uint8_t *>(s), sizeof(s) - 1
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static uint64_t host, device, queue;
-enum { CopySrc = 4, CopyDst = 8, Vertex = 32, Uniform = 64, Storage = 128, Readback = 9, Target = 17 };
+enum { CopySrc = 4, CopyDst = 8, Index = 16, Vertex = 32, Uniform = 64, Storage = 128, Indirect = 256, Readback = 9, Target = 17 };
 
 static void test_headless_frames() {
     uint64_t src = sgl_buffer(device, 4, CopySrc | CopyDst);
@@ -99,20 +99,109 @@ static void test_render_hlsl() {
     puts("PASS D3D12 HLSL render pass + array mip copy + readback");
 }
 
+static void test_slang_draw_offsets() {
+    static const char slang[] =
+        "//sgl:slang\n"
+        "struct V { float4 position : SV_Position; nointerpolation uint2 ids : TEXCOORD0; };\n"
+        "[shader(\"vertex\")] V vs(float2 p : TEXCOORD0, uint v : SV_VulkanVertexID, uint i : SV_VulkanInstanceID) {\n"
+        "  V result = {float4(p, 0, 1), uint2(v / 3u, i)}; return result;\n"
+        "}\n"
+        "[shader(\"fragment\")] uint2 fs(V input) : SV_Target0 { return input.ids; }\n";
+    uint64_t shader = sgl_shader(device, STR(slang));
+    const uint32_t attr[] = {0, 8, 0, 0, 0, 1};
+    uint64_t pipe = sgl_pipeline(device, shader, 0, 0, STR("vs"), STR("fs"), 20, 1, 0, 0,
+                                 nullptr, 0, attr, COUNT(attr));
+    assert(pipe);
+    sgl_release(5, shader);
+
+    // Each full-screen triangle reports its vertex stream position and instance.
+    const float positions[] = {-1,-1, 3,-1, -1,3, -1,-1, 3,-1, -1,3, -1,-1, 3,-1, -1,3};
+    const uint32_t indices[] = {0, 1, 2, 9, 10, 11};
+    const uint32_t args[] = {0, 3,1,0,4, 3,1,3,7, 3,1,3,uint32_t(-3),9};
+    uint64_t vb = sgl_buffer(device, sizeof(positions), Vertex | CopyDst);
+    uint64_t ib = sgl_buffer(device, sizeof(indices), Index | CopyDst);
+    uint64_t ab = sgl_buffer(device, sizeof(args), Indirect | CopyDst);
+    sgl_write(queue, vb, reinterpret_cast<const uint8_t *>(positions), sizeof(positions));
+    sgl_write(queue, ib, reinterpret_cast<const uint8_t *>(indices), sizeof(indices));
+    sgl_write(queue, ab, reinterpret_cast<const uint8_t *>(args), sizeof(args));
+
+    uint64_t tex = sgl_texture(device, 4, 1, 1, 20, 1, Target);
+    uint64_t view = sgl_view(tex, 0, 1);
+    uint64_t rb = sgl_buffer(device, 256, Readback);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint64_t pass = sgl_begin(enc, view, 0, 0, 0, 1, 0, UINT32_MAX, UINT32_MAX);
+    assert(pass && rb && vb && ib && ab);
+    // The retained renderer binds caster streams before selecting the PSO.
+    sgl_vertex(pass, 0, vb);
+    sgl_index(pass, ib);
+    sgl_set_pipeline(pass, pipe);
+    sgl_set_scissor(pass, 0, 0, 1, 1);
+    sgl_draw_vertices(pass, 6, 3);
+    sgl_set_scissor(pass, 1, 0, 1, 1);
+    sgl_multi_draw_indirect(pass, ab, 4, 2);
+    sgl_set_scissor(pass, 2, 0, 1, 1);
+    sgl_draw_indexed_indirect(pass, ab, 36);
+    sgl_set_scissor(pass, 3, 0, 1, 1);
+    sgl_draw_indexed(pass, 3, 1, 0, 3, 5);
+    sgl_end(pass);
+    sgl_copy_texture_to_buffer(enc, tex, 0, 0, 0, 0, 4, 1, rb, 0, 256, 1);
+    sgl_release(8, pipe);
+    sgl_release(1, ab);
+    sgl_release(1, ib);
+    sgl_release(1, vb);
+    sgl_release(3, view);
+    sgl_release(4, tex);
+    assert(sgl_host_encoder_submit(host, enc));
+    uint32_t pixels[8];
+    assert(sgl_host_read_buffer(host, rb, sizeof(pixels), reinterpret_cast<uint8_t *>(pixels), sizeof(pixels)));
+    const uint32_t expected[] = {2,0, 1,7, 2,9, 1,5};
+    assert(!std::memcmp(pixels, expected, sizeof(expected)));
+    sgl_release(1, rb);
+    puts("PASS D3D12 Slang direct and indirect vertex and instance offsets");
+}
+
 static void test_compute_and_timings() {
-    static const char hlsl[] =
-        "//sgl:hlsl\n"
-        "RWByteAddressBuffer data : register(u0, space0);\n"
+    static const char slang[] =
+        "//sgl:slang\n"
+        "[[vk::binding(0,0)]] RWStructuredBuffer<uint4> data;\n"
+        "[[vk::binding(1,0)]] StructuredBuffer<uint> metadata;\n"
         "[numthreads(8, 1, 1)]\n"
-        "void cs(uint3 id : SV_DispatchThreadID) { data.Store(id.x * 4, (id.x + 1u) * 11u); }\n";
-    uint64_t shader = sgl_shader(device, STR(hlsl));
-    uint32_t lwords[] = {0, 4, 8, 0};
+        "void cs(uint3 id : SV_DispatchThreadID) {\n"
+        "  uint3 grid = spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };\n"
+        "  if (all(id == 0)) data[SLOT] = uint4(grid, metadata[0]);\n"
+        "}\n";
+    uint64_t shader = sgl_shader(device, STR(slang));
+    uint32_t lwords[] = {0, 4, 8, 0, 1, 4, 2, 0};
     uint64_t layout = sgl_layout_ex(device, lwords, COUNT(lwords));
     uint64_t buf = sgl_buffer(device, 32, Storage | CopySrc);
-    uint64_t gwords[] = {0, 1, buf, 0, 32};
+    // The first word is shader metadata, followed by three indirect counts.
+    uint64_t args = sgl_buffer(device, 16, Indirect | Storage | CopyDst);
+    uint64_t gwords[] = {0, 1, buf, 0, 32, 1, 1, args, 0, 16};
     uint64_t group = sgl_group_ex(device, layout, gwords, COUNT(gwords));
-    uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), nullptr, 0);
-    assert(pipe);
+    uint64_t direct = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), STR("SLOT=0"));
+    uint64_t indirect = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), STR("SLOT=1"));
+    const uint32_t counts[] = {42, 1, 2, 3};
+    sgl_write(queue, args, reinterpret_cast<const uint8_t *>(counts), sizeof(counts));
+    assert(direct && indirect && args && group);
+
+    // Keep a second indirect dispatch pending on disjoint buffers. Recording
+    // the live dispatch below must not conflict over the device's scratch.
+    const uint32_t dropped_counts[] = {13, 4, 1, 1};
+    uint64_t dropped_args = sgl_buffer(device, sizeof(dropped_counts), Indirect | Storage | CopyDst);
+    sgl_write(queue, dropped_args, reinterpret_cast<const uint8_t *>(dropped_counts), sizeof(dropped_counts));
+    uint64_t dropped_buf = sgl_buffer(device, 32, Storage);
+    uint64_t dropped_words[] = {0, 1, dropped_buf, 0, 32, 1, 1, dropped_args, 0, 16};
+    uint64_t dropped_group = sgl_group_ex(device, layout, dropped_words, COUNT(dropped_words));
+    uint64_t dropped = sgl_host_encoder_new(host);
+    uint64_t pass = sgl_begin_compute(dropped, 0, UINT32_MAX, UINT32_MAX);
+    assert(pass && dropped_args && dropped_group);
+    sgl_set_compute_pipeline(pass, indirect);
+    sgl_set_compute_group(pass, 0, dropped_group);
+    sgl_dispatch_indirect(pass, dropped_args, 4);
+    sgl_end_compute(pass);
+    sgl_release(7, dropped_group);
+    sgl_release(1, dropped_buf);
+    sgl_release(1, dropped_args);
 
     uint64_t qpool = 0;
     uint32_t qslot = 0;
@@ -121,16 +210,21 @@ static void test_compute_and_timings() {
 
     uint64_t enc = sgl_host_encoder_new(host);
     uint64_t cp = sgl_begin_compute(enc, qpool, timed ? 0 : UINT32_MAX, timed ? 1 : UINT32_MAX);
-    sgl_set_compute_pipeline(cp, pipe);
+    sgl_set_compute_pipeline(cp, direct);
     sgl_set_compute_group(cp, 0, group);
-    sgl_dispatch(cp, 1, 1, 1);
+    sgl_dispatch(cp, 2, 1, 1);
+    sgl_set_compute_pipeline(cp, indirect);
+    sgl_dispatch_indirect(cp, args, 4);
+    sgl_release(1, args);
     sgl_end_compute(cp);
+    sgl_host_encoder_drop(dropped);
     assert(sgl_host_encoder_submit(host, enc));
     if (timed) sgl_host_timing_mark_submitted(host, qslot, 2);
 
     uint32_t out[8] = {0};
     assert(sgl_host_read_buffer(host, buf, sizeof(out), reinterpret_cast<uint8_t *>(out), sizeof(out)));
-    for (uint32_t i = 0; i < 8; ++i) assert(out[i] == (i + 1u) * 11u);
+    const uint32_t expected[] = {2, 1, 1, 42, 1, 2, 3, 42};
+    assert(!std::memcmp(out, expected, sizeof(expected)));
 
     if (timed) {
         uint32_t rslot = 99;
@@ -139,12 +233,13 @@ static void test_compute_and_timings() {
         assert(got == 2 && rslot == qslot && ticks[1] >= ticks[0]);
     }
 
-    sgl_release(9, pipe);
+    sgl_release(9, indirect);
+    sgl_release(9, direct);
     sgl_release(7, group);
     sgl_release(1, buf);
     sgl_release(6, layout);
     sgl_release(5, shader);
-    puts("PASS D3D12 compute + GPU timestamp ring");
+    puts("PASS D3D12 Slang dispatch dimensions, overrides and GPU timestamps");
 }
 
 int main() {
@@ -157,6 +252,7 @@ int main() {
 
     test_headless_frames();
     test_render_hlsl();
+    test_slang_draw_offsets();
     test_diagnostic_readback(host, device, queue);
     test_compute_and_timings();
 

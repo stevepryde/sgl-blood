@@ -39,8 +39,15 @@ struct Params
 [[vk::binding(0, 0)]] ConstantBuffer<Params> params;
 [[vk::binding(1, 0)]] Texture2D<float4> scene;
 [[vk::binding(2, 0)]] Texture2D<float4> motion;
+#ifdef SGL_NATIVE_SPIRV
+// Raw depth gathers use the scalar SRV. A depth-comparison image makes
+// SPIRV-Cross emit GatherCmp, which would also require a comparison value.
+[[vk::binding(3, 0)]] Texture2D<float> depth;
+[[vk::binding(4, 0)]] Texture2D<float> previous_depth;
+#else
 [[vk::binding(3, 0)]] DepthTexture2D depth;
 [[vk::binding(4, 0)]] DepthTexture2D previous_depth;
+#endif
 [[vk::binding(5, 0)]] Texture2D<float4> history;
 [[vk::binding(6, 0)]] SamplerState point_sampler;
 #if MASKS > 0
@@ -410,5 +417,9 @@ float3 karis_blend(float3 a, float3 b, float t) {
 
 // Round to nearest before Metal's attachment conversion (see PROVENANCE).
 float4 store_color(float3 colorOut, float out_conf) {
+#ifdef SGL_NATIVE_SPIRV
+    return float4(RoundToBinary16Pair(colorOut.xy), RoundToBinary16Pair(float2(colorOut.z, out_conf)));
+#else
     return f16tof32(f32tof16(float4(colorOut, out_conf)));
+#endif
 }

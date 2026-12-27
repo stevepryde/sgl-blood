@@ -117,11 +117,21 @@ static void checkPixels(uint64_t readback, const uint8_t *expected, size_t count
 }
 
 static void render(void) {
+    // Slang assigns register b30 to the vertex-stream slot before compaction.
+    // The depth after rgb occupies byte 12, including inside a nested record.
     static const char source[] =
-        "@group(0) @binding(7) var<uniform> color:vec4f;\n"
-        "@vertex fn vs(@location(0) pos:vec2f)->@builtin(position) vec4f {return vec4f(pos,color.w,1);}\n"
-        "struct Colors {@location(0) a:vec4f,@location(2) b:vec4f}\n"
-        "@fragment fn fs()->Colors {return Colors(vec4f(color.xyz,1),vec4f(color.yzx,1));}";
+        "//sgl:slang metal\n"
+        "struct Tint { float3 rgb; float z; };\n"
+        "struct Params { Tint tint; };\n"
+        "[[vk::binding(7,0)]] ConstantBuffer<Params> params : register(b30);\n"
+        "[shader(\"vertex\")] float4 vs(float2 pos : POSITION) : SV_Position {\n"
+        "    return float4(pos,params.tint.z,1);\n"
+        "}\n"
+        "struct Colors { float4 a : SV_Target0; float4 b : SV_Target2; };\n"
+        "[shader(\"fragment\")] Colors fs() {\n"
+        "    float3 rgb = params.tint.rgb;\n"
+        "    return {float4(rgb,1),float4(rgb.yzx,1)};\n"
+        "}";
     uint32_t words[] = {7, 3, 28, 0};
     uint64_t layout = sgl_layout_ex(device, words, COUNT(words));
     uint64_t uniform = sgl_buffer(device, 768, Uniform | CopyDst);
@@ -200,23 +210,8 @@ static void offlineWorkgroup(void) {
         "if (all(p == 0)) { out[0] = size.x; out[1] = size.y; out[2] = size.z; } }";
     uint64_t shader = sgl_shader(device, TEXT(source));
     uint64_t layout = sgl_layout_ex(device, (uint32_t[]){0, 4, 8, 0}, 4);
-    const char *key = "SGL_DISABLE_WGSL_TRANSLATOR";
-    NSString *saved = NSProcessInfo.processInfo.environment[@"SGL_DISABLE_WGSL_TRANSLATOR"];
-    uint64_t wgsl = sgl_shader(device, TEXT("@compute @workgroup_size(1) fn grid() {}"));
-    uint64_t slang = sgl_shader(device, TEXT("//sgl:slang\n[shader(\"compute\")][numthreads(1,1,1)] void grid() {}"));
-    assert(wgsl && slang && setenv(key, "1", 1) == 0);
-    assert(!sgl_compute_pipeline(device, wgsl, layout, 0, TEXT("grid"), TEXT("")));
-    sgl_host_gpu_clear_error(host);
-    assert(!sgl_compute_pipeline(device, slang, layout, 0, TEXT("grid"), TEXT("")));
-    sgl_host_gpu_clear_error(host);
+    assert(!sgl_shader(device, TEXT("[shader(\"compute\")][numthreads(1,1,1)] void grid() {}")));
     uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, TEXT("grid"), TEXT(""));
-    assert(setenv(key, "0", 1) == 0);
-    uint64_t wgsl_pipe = sgl_compute_pipeline(device, wgsl, layout, 0, TEXT("grid"), TEXT(""));
-    assert(wgsl_pipe);
-    sgl_release(7, wgsl_pipe);
-    assert((saved ? setenv(key, saved.UTF8String, 1) : unsetenv(key)) == 0);
-    sgl_release(5, slang);
-    sgl_release(5, wgsl);
     uint64_t output = sgl_buffer(device, 12, Storage | CopySrc);
     uint64_t group = sgl_group(device, layout, (uint64_t[]){0, 1, output}, 3);
     assert(pipe && group);
@@ -309,15 +304,75 @@ static void offlineSizes(void) {
     sgl_release(5, shader);
 }
 
+static void traceStorage(void) {
+    // A game kernel may call its local thread ID grid. Both records and
+    // standalone triples use std430, including a scalar at byte 12.
+    static const char source[] =
+        "//sgl:slang metal\n"
+        "struct Row { float3 color; float gain; float3 taps[2]; float2x3 basis; };\n"
+        "[[vk::binding(0,3)]] StructuredBuffer<Row> rows;\n"
+        "[[vk::binding(1,3)]] StructuredBuffer<float3> vectors;\n"
+        "[[vk::binding(2,3)]] RWStructuredBuffer<float3> results;\n"
+        "void store(uint i, uint lane) {\n"
+        " let r = rows[i/2];\n"
+        " results[i] = float3(lane, r.taps[1].y*r.gain, r.basis[1][2]+vectors[1].x);\n"
+        "}\n"
+        "[shader(\"compute\")][numthreads(2,1,1)]\n"
+        "void trace(uint3 id:SV_DispatchThreadID, uint3 grid:SV_GroupThreadID) { store(id.x,grid.x); }";
+    uint32_t words[] = {0,4,2,0, 1,4,2,0, 2,4,8,0};
+    uint64_t empty = sgl_layout_ex(device, NULL, 0), layout = sgl_layout_ex(device, words, COUNT(words));
+    uint64_t layouts[] = {empty, empty, empty, layout};
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t pipe = sgl_compute_pipeline_ex(device, shader, layouts, COUNT(layouts), TEXT("trace"), TEXT(""));
+    const float rows[][4] = {
+        {1,2,3,4}, {5}, {0,6}, {0}, {0,0,7},
+        {8,9,10,11}, {12}, {0,13}, {0}, {0,0,14},
+    };
+    float result[4][4];
+    uint64_t input = sgl_buffer(device, sizeof(rows), Storage | CopyDst);
+    uint64_t output = sgl_buffer(device, sizeof(result), Storage | CopySrc);
+    sgl_write(queue, input, (const uint8_t *)rows, sizeof(rows));
+    uint64_t bindings[] = {0,1,input, 1,1,input, 2,1,output};
+    uint64_t group = sgl_group(device, layout, bindings, COUNT(bindings));
+    assert(pipe && group);
+    uint64_t enc = sgl_host_encoder_new(host), pass = sgl_begin_compute(enc, 0, 0, 0);
+    sgl_set_compute_pipeline(pass, pipe);
+    sgl_set_compute_group(pass, 3, group);
+    sgl_dispatch(pass, 2, 1, 1);
+    sgl_end_compute(pass);
+    assert(sgl_host_encoder_submit(host, enc));
+    assert(sgl_host_read_buffer(host, output, sizeof(result), (uint8_t *)result, sizeof(result)));
+    for (unsigned i = 0; i < COUNT(result); ++i) {
+        assert(result[i][0] == i % 2);
+        assert(result[i][1] == (i < 2 ? 24 : 143));
+        assert(result[i][2] == (i < 2 ? 12 : 19));
+    }
+    sgl_release(7, group);
+    sgl_release(1, input);
+    sgl_release(1, output);
+    sgl_release(9, pipe);
+    sgl_release(5, shader);
+    sgl_release(6, layout);
+    sgl_release(6, empty);
+    puts("PASS trace local IDs, float3 storage strides, record fields, arrays and matrices");
+}
+
 static void computeAndTiming(void) {
     static const char source[] =
-        "enable subgroups;\nenable f16;\n"
-        "var<workgroup> shared_values:array<u32,8>;override WIDTH:u32=4;\n"
-        "@group(0) @binding(9) var<storage,read> input:array<u32>;\n"
-        "@group(0) @binding(1) var<storage,read_write> result:array<u32>;\n"
-        "@compute @workgroup_size(WIDTH) fn cs(@builtin(local_invocation_index) i:u32) {\n"
-        "shared_values[i]=input[i]; workgroupBarrier(); let total=subgroupAdd(u32(f16(shared_values[7-i])));\n"
-        "if(i==0){ result[0]=arrayLength(&input); result[1]=arrayLength(&result); result[2]=total; } }";
+        "//sgl:slang metal\n"
+        "//sgl:sizes cs 0:1\n"
+        "[[vk::binding(0,7)]] StructuredBuffer<uint> sizes;\n"
+        "[[vk::binding(1,7)]] StructuredBuffer<uint> input_sizes;\n"
+        "#ifndef WIDTH\n"
+        "#define WIDTH 4\n"
+        "#endif\n"
+        "groupshared uint shared_values[8];\n"
+        "[[vk::binding(9,0)]] StructuredBuffer<uint> input;\n"
+        "[[vk::binding(1,0)]] RWStructuredBuffer<uint> result;\n"
+        "[shader(\"compute\")][numthreads(WIDTH,1,1)] void cs(uint i:SV_GroupIndex) {\n"
+        " shared_values[i]=input[i]; GroupMemoryBarrierWithGroupSync();\n"
+        " let total=WaveActiveSum(uint(half(shared_values[7-i])));\n"
+        " if(i==0){ result[0]=input_sizes[9]/4; result[1]=sizes[0]/4; result[2]=total; } }";
     uint32_t words[] = {9, 4, 2, 0, 1, 4, 8, 0};
     uint64_t layout = sgl_layout_ex(device, words, COUNT(words));
     uint64_t shader = sgl_shader(device, TEXT(source));
@@ -464,6 +519,7 @@ int main(void) {
         render();
         offlineWorkgroup();
         offlineSizes();
+        traceStorage();
         computeAndTiming();
         slang();
         assert(!sgl_host_gpu_error(host));

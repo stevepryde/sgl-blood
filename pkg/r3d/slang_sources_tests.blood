@@ -203,11 +203,11 @@ test "shadow and reflection stages select offline backends and reuse only matchi
     }
 }
 
-test "raster pipelines cache built-ins and registered materials on both backends" {
-    for metal in [0u64,1u64] {
+test "raster pipelines cache built-ins and registered materials across shader targets" {
+    for backend in [0u64,1u64,2u64,3u64] {
         provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
             sgl.gpu_mock.Record.reset(1048576)
-            sgl.gpu_mock.Record.limit(30,metal)
+            sgl.gpu_mock.Record.limit(30,backend)
             let gpu = UploadContext {device:1,queue:2}
             let shaders = Shaders {}
             let resources = ShaderResources {}
@@ -217,8 +217,7 @@ test "raster pipelines cache built-ins and registered materials on both backends
                 let layouts = BindLayouts.new(gpu.device)?
                 errdefer BindLayouts.release(move layouts)
                 let tier = layouts.tier
-                mock_program(16,false)
-                let id = shaders.add(mut resources,gpu,WGSL_SHADER_DEFAULT,tier,[])?
+                let id = shaders.add(mut resources,gpu,mock_shader(.Material),tier,[])?
                 let mods = Modifiers {detail:true,wet:true}
                 for key in [
                     PipelineKey {pass:.Depth,tier}, PipelineKey {pass:.Depth,tier,class:.Masked},
@@ -231,23 +230,6 @@ test "raster pipelines cache built-ins and registered materials on both backends
                     PipelineKey {pass:.Opaque,tier}, PipelineKey {pass:.Opaque,tier,shader:.Some(id)},
                     PipelineKey {pass:.CaptureShadow,tier,class:.Masked,shader:.Some(id)}
                 ] {
-                    let (vs,fs) = key.entries()
-                    let shader: ProgramShader = match key.shader {
-                        .Some(sid) => .Game(shaders.get_view(sid)?.validated.source.clone())
-                        .None => .Default
-                    }
-                    let selected = raster_pipeline_source(gpu.device,key,shader,vs,fs)
-                    let wgsl = if key.pass.caster() {
-                        caster_program(key.source,key.tier,shader,key.occlusion_specular,key.modifiers)
-                    } else {
-                        geometry_program(key.source,key.form(),key.tier,shader,key.occlusion_specular,key.modifiers)
-                    }
-                    if metal != 0 && key.shader.is_none() {
-                        assert selected == raster_msl(key,vs,fs) && selected != wgsl
-                    } else {
-                        assert selected == wgsl
-                        if key.shader.is_none() { assert selected != raster_msl(key,vs,fs) }
-                    }
                     let before = pipelines.count()
                     let handle = pipelines.get(gpu.device,layouts,shaders,key)?
                     assert pipelines.count() == before+1
@@ -284,8 +266,12 @@ test "GI and ray observation submit offline modules to the selected backend" {
             sgl.gpu_mock.Record.expect_shader(if metal { MS_Voxelize_voxelize_large } else { WG_Voxelize_voxelize_large })
             let packed = programs.select(1,.Voxelize,"voxelize_large",bindings,options)?
             options.maps = StageSet {layout:maps}
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_VoxelizeMaps_voxelize_large } else { WG_VoxelizeMaps_voxelize_large })
-            assert programs.select(1,.Voxelize,"voxelize_large",bindings,options)? != packed
+            if metal {
+                sgl.gpu_mock.Record.expect_shader(MS_VoxelizeMaps_voxelize_large)
+                assert programs.select(1,.Voxelize,"voxelize_large",bindings,options)? != packed
+            } else {
+                assert (try programs.select(1,.Voxelize,"voxelize_large",bindings,options)) is .Err(.DeviceLimit)
+            }
             let inputs = voxel_inputs_layout(1,true)
             let direct = [input_binding(1,2,0),input_binding(2,8,0),input_binding(3,18,0),input_binding(4,2,0),input_binding(5,2,0)]
             sgl.gpu_mock.Record.expect_shader(if metal { MS_VoxelDirect_direct } else { WG_VoxelDirect_direct })
@@ -313,7 +299,6 @@ test "trace paths specialize by traversal, material tables and observation and p
             let metal = backend != 0
             let layouts = BindLayouts.new(1)?
             errdefer BindLayouts.release(move layouts)
-            let maps = sgl.gpu.Driver.layout_ray_maps(1,1)
             let shadow = TracePaths.stage(1,layouts.lit,layouts.scene,0,.TracedShadowsTrace,[])?
             errdefer TracePaths.release(move shadow)
             sgl.gpu_mock.Record.expect_shader(if metal { MS_TracedShadowsTracePortable_traced_shadow_rays } else { WG_TracedShadowsTracePortable_traced_shadow_rays })
@@ -321,8 +306,6 @@ test "trace paths specialize by traversal, material tables and observation and p
             sgl.gpu_mock.Record.expect_shader(if metal { MS_TracedShadowsTracePortable_traced_shadow_rays_observed } else { WG_TracedShadowsTracePortable_traced_shadow_rays_observed })
             assert shadow.pipeline("traced_shadow_rays_observed","",true)? != regular
             assert shadow.pipeline("traced_shadow_rays","",false)? == regular
-            sgl.gpu_mock.Record.limit(23,0)
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_TracedShadowsTraceBaseline_traced_shadow_rays } else { WG_TracedShadowsTraceBaseline_traced_shadow_rays })
             let handles = Handles {}
             let tlas = handles.keep(sgl.gpu.TLAS,sgl.gpu.Driver.tlas_create(1,1,0))?
             let empty = handles.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(1,[]))?
@@ -330,83 +313,90 @@ test "trace paths specialize by traversal, material tables and observation and p
             let groups = ComputeGroups {encoder:1}
             let pass = groups.group(0,0)?
             let d = TraceDispatch {entry:"traced_shadow_rays",lit:group,scene:group,tlas,resources:[],grid:[1,1]}
-            shadow.dispatch(pass,d)?
+            if metal {
+                sgl.gpu_mock.Record.limit(23,0)
+                sgl.gpu_mock.Record.expect_shader(MS_TracedShadowsTraceBaseline_traced_shadow_rays)
+                shadow.dispatch(pass,d)?
 
-            sgl.gpu_mock.Record.limit(23,1)
-            let world = TracePaths.stage(1,layouts.lit,layouts.scene,maps,.WorldTrace,[])?
-            errdefer TracePaths.release(move world)
-            let obs = RayObservation.new()
-            let costs = obs.prepare(1,[1,1])?
-            let sampler = handles.keep(sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler(1,0,0,1))?
-            d.maps = handles.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ray_maps(1,maps,[costs,costs],[sampler;18]))?
-            d.entry = "world_trace_observed"
-            d.costs = costs
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_WorldTraceCandidatesMaps_world_trace_observed } else { WG_WorldTraceCandidatesMaps_world_trace_observed })
-            world.dispatch(pass,d)?
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_WorldTraceCandidatesMaps_world_trace } else { WG_WorldTraceCandidatesMaps_world_trace })
-            d.entry = "world_trace"
-            d.costs = 0
-            world.dispatch(pass,d)?
-            let observed = sgl.gpu_mock.Dispatch {}
-            sgl.gpu_mock.Record.dispatch(1,mut observed)
-            assert observed.group2 == d.maps
-            assert sgl.gpu_mock.Record.bound(observed.group3,16) == tlas
-            assert sgl.gpu_mock.Record.bound(observed.group3,17) == costs
-            let direct = TracePaths.stage(1,layouts.lit,layouts.scene,maps,.VoxelDirect,[])?
-            errdefer TracePaths.release(move direct)
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_VoxelDirectPortableMaps_direct } else { WG_VoxelDirectPortableMaps_direct })
-            let _ = direct.pipeline("direct","",false)?
-            sgl.gpu_mock.Record.expect_shader(if metal { MS_VoxelDirectCandidatesMaps_direct } else { WG_VoxelDirectCandidatesMaps_direct })
-            d.entry = "direct"
-            direct.dispatch(pass,d)?
-            groups.finish()
+                sgl.gpu_mock.Record.limit(23,1)
+                let maps = handles.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ray_maps(1,1))?
+                let world = TracePaths.stage(1,layouts.lit,layouts.scene,maps,.WorldTrace,[])?
+                errdefer TracePaths.release(move world)
+                let obs = RayObservation.new()
+                let costs = obs.prepare(1,[1,1])?
+                let sampler = handles.keep(sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler(1,0,0,1))?
+                d.maps = handles.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ray_maps(1,maps,[costs,costs],[sampler;18]))?
+                d.entry = "world_trace_observed"
+                d.costs = costs
+                sgl.gpu_mock.Record.expect_shader(MS_WorldTraceCandidatesMaps_world_trace_observed)
+                world.dispatch(pass,d)?
+                sgl.gpu_mock.Record.expect_shader(MS_WorldTraceCandidatesMaps_world_trace)
+                d.entry = "world_trace"
+                d.costs = 0
+                world.dispatch(pass,d)?
+                let observed = sgl.gpu_mock.Dispatch {}
+                sgl.gpu_mock.Record.dispatch(1,mut observed)
+                assert observed.group2 == d.maps
+                assert sgl.gpu_mock.Record.bound(observed.group3,16) == tlas
+                assert sgl.gpu_mock.Record.bound(observed.group3,17) == costs
+                let direct = TracePaths.stage(1,layouts.lit,layouts.scene,maps,.VoxelDirect,[])?
+                errdefer TracePaths.release(move direct)
+                sgl.gpu_mock.Record.expect_shader(MS_VoxelDirectPortableMaps_direct)
+                let _ = direct.pipeline("direct","",false)?
+                sgl.gpu_mock.Record.expect_shader(MS_VoxelDirectCandidatesMaps_direct)
+                d.entry = "direct"
+                direct.dispatch(pass,d)?
+                groups.finish()
+                TracePaths.release(move direct)
+                TracePaths.release(move world)
+                obs.release()
+            } else {
+                assert (try shadow.dispatch(pass,d)) is .Err(.DeviceLimit)
+                groups.finish()
+                assert sgl.gpu_mock.Record.dispatches() == 0
+            }
 
-            let custom = "@compute @workgroup_size(1) fn custom() {}"
-            let trace = TracePaths.new(1,layouts,custom,[])?
-            errdefer TracePaths.release(move trace)
-            let expected = compose([.SceneRaysPortable,.SceneRayCosts])
-            expected.push(custom)
-            sgl.gpu_mock.Record.expect_shader(expected)
-            let _ = trace.pipeline("custom","",false)?
             assert sgl.gpu_mock.Record.shader_received() != 0
+            let custom = mock_trace_stage()
+            if metal { custom.slang = "" } else { custom.web = "" }
+            assert (try TracePaths.new(1,layouts,custom,[])) is .Err(.Shader(.Validate {..}))
+            custom = mock_trace_stage()
+            if metal { custom.web = "" } else { custom.slang = "" }
+            let trace = TracePaths.new(1,layouts,custom,[0,4,13,5])?
+            errdefer TracePaths.release(move trace)
+            let _ = trace.pipeline("trace","",false)?
             TracePaths.release(move trace)
-            TracePaths.release(move direct)
-            TracePaths.release(move world)
             TracePaths.release(move shadow)
             handles.release()
-            obs.release()
-            sgl.gpu.Driver.release(sgl.gpu.LAYOUT,maps)
             BindLayouts.release(move layouts)
             assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
         }
     }
 }
 
-test "ray producers run custom WGSL displacement and backend-specific leaves" {
-    for backend in [0u64,1u64] {
+test "ray producers dispatch custom displacement before the dependent leaf update" {
+    for backend in [0u64,1u64,2u64,3u64] {
         provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
             sgl.gpu_mock.Record.reset(16777216)
             sgl.gpu_mock.Record.limit(30,backend)
             let gpu = UploadContext {device:1,queue:1}
             let s = Scene.new(gpu,SceneOptions {})?
             errdefer Scene.release(move s)
-            mock_program(16,false)
-            let shader = s.add_shader(WGSL_SHADER_DEFAULT,[])?
+            let shader = s.add_shader(mock_shader(.Material),[])?
             let material = SurfaceMaterial.default()
             material.shader = .Some(MaterialShader {shader,displacement_bound:0.25})
             let mat = s.add_material(AssetMaterial.default(),material,[])?
             let model = s.add_model(PreparedModel.with_ray_displacement(ray_tetrahedron(mat)?)?)?
             let item = view_place(mut s,model,-3.0)?
-            mock_program(16,false)
             s.use_material_ray_displacement(item)?
             let p = RayProducersStage.new()
             let attempt = s.begin_frame()
             s.prepare_frame()?
-            let validated = s.sources.shaders.get_view(shader)?.validated.source.clone()
-            sgl.gpu_mock.Record.expect_shader(displacement_program(.Some(move validated)))
-            sgl.gpu_mock.Record.expect_shader(if backend != 0 { MS_Leaves_sgl_leaves } else { WG_Leaves_sgl_leaves })
             let _ = p.encode(mut s,1)?
-            assert sgl.gpu_mock.Record.shader_received() != 0
+            let k = s.sources.shaders.resolve(shader)?
+            assert sgl.gpu_mock.Record.dispatches() == 2
+            assert stage_dispatch(0).pipeline == s.sources.shaders.surfaces.values[k].displace.pipeline
+            assert stage_dispatch(1).pipeline == s.models.geometry.rays.leaves.pipeline
             assert s.discard_frame(attempt)
             p.release()
             Scene.release(move s)

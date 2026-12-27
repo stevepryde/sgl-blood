@@ -53,12 +53,19 @@ Paths and test names in the copied notes refer to that checkout.
 
 Edit the 23 [Slang modules](shaders/slang/) and run
 `scripts/compile-slang-post-fx.sh` with Slang 2026.24.2 in `.local/slang`.
-It specializes SSR and TAA options offline, validates each WGSL variant with
-Naga and embeds both WGSL and Metal 3.1 in [shaders](shaders/). Direct Metal
-uses the MSL modules without a runtime translator. Declare resources in
-binding order within each kind so Metal slots follow the pass layout.
-The public `shader_source` function returns WGSL. The original `.fxh`
-snippets remain available to callers composing custom modules.
+It embeds each SSR and TAA variant in [shaders](shaders/). Vulkan and
+Direct3D 12 compile Slang at pipeline creation. Direct Metal uses generated
+MSL 3.1 and WebGPU uses generated WGSL. Declare resources in binding order
+within each kind so Metal slots follow the pass layout.
+
+Pass `shader_source_for(device, file_name, macros)` to `PostFxTechnique.graphics`
+or `.kernel` to select the device's format. The copy pass uses vertex entry
+`screen` and fragment entry `copyColor` on native devices or `main` on WebGPU.
+Use `shader_source(file_name, macros)` for a complete WebGPU pass. For an
+upstream `.fxh` include, switch to `slang_snippet(file_name, macros)` and
+compose the calling shader in Slang. The snippet includes its dependencies
+and forwards the supplied macros to Slang. For `SSR_TileLists`, define
+`SSR_TILE_SIZE` and provide `g_TileList` and, when writing, `g_TileDispatch`.
 
 The two binary tables are byte literals in [blue_noise.blood](blue_noise.blood).
 The upstream DiligentFX licence is copied from `vendor/DiligentFX/License.txt`.

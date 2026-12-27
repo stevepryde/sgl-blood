@@ -19,6 +19,9 @@ void sgl_store(uint at,float3 v) {
 [shader("compute")]
 [numthreads(64,1,1)]
 void sgl_leaves(uint3 id : SV_DispatchThreadID,uint3 grid : SV_GroupThreadID) {
+#ifdef SGL_NATIVE_SPIRV
+ grid=dispatch_grid();
+#endif
  let i=id.x+id.y*grid.x*64u;
  if (i>=sgl_job.triangles) {
   return;

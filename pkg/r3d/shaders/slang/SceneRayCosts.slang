@@ -16,14 +16,22 @@ static const uint SCENE_COST_LANES=32u;
 static const uint SCENE_COST_LANES=64u;
 #endif
 groupshared SceneRayWork scene_lane_costs[SCENE_COST_LANES];
+#ifdef CUSTOM_COSTS
+// Native threadgroup memory is uninitialized. Custom entries supply
+// the number of lanes in their workgroup so we read only written records.
+void scene_store_costs(uint index,uint lane,uint slot,SceneRayWork work,uint lanes) {
+ let count=min(lanes,SCENE_COST_LANES);
+#else
 void scene_store_costs(uint index,uint lane,uint slot,SceneRayWork work) {
+ let count=SCENE_COST_LANES;
+#endif
  if (lane<SCENE_COST_LANES) {
   scene_lane_costs[lane]=work;
  }
  GroupMemoryBarrierWithGroupSync();
  if (lane==0u) {
   var total=SceneRayWork();
-  for (var i=0u;i<SCENE_COST_LANES;i++) {
+  for (var i=0u;i<count;i++) {
    let w=scene_lane_costs[i];
    total.rays+=w.rays;
    total.hardware_queries+=w.hardware_queries;

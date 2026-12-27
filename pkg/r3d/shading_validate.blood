@@ -2,6 +2,9 @@
 namespace sgl.r3d
 
 @derive(Copy, Eq)
+pub enum ShaderKind { Material, Glow, Sky, Hdr, Emission, Displacement }
+
+@derive(Copy, Eq)
 pub enum ShaderInputKind { Texture2D, Texture2DArray, Texture3D, Buffer, Ocean }
 
 @derive(Copy, Eq)
@@ -9,157 +12,119 @@ pub struct ShaderInput {
     kind: ShaderInputKind, binding: u32, stages: u32, shades: bool
 }
 
+// Generated offline from one Slang module. The compiler checks callback signatures,
+// parameter offsets and stage usage. Registration checks the selected scene's limits.
+pub struct ShaderAsset {
+    kind: ShaderKind, slang: str, web: str, layout: ShaderParamsLayout
+    inputs: Vec<ShaderInput> = []
+    may_coat: bool = false, reads_volume_path: bool = false, reads_time: bool = false
+    vertex_reads_time: bool = false, reads_sun: bool = false
+}
+
 pub struct ValidatedShader {
     source: str, layout: ShaderParamsLayout, inputs: Vec<ShaderInput>
     may_coat: bool, reads_volume_path: bool, reads_time: bool, vertex_reads_time: bool, reads_sun: bool
 }
 
-priv const SLOT: str = "// SGL game module here"
-priv const NEXT_PROGRAM: str = "\n// SGL next program\n"
+fn ShaderInput.storage(input: ShaderInput) -> bool { input.kind is .Buffer | .Ocean }
 
-priv fn shader_prefix(kind: u32) -> str {
-    match kind {
-        1 => compose([.GlowContext])
-        2 => compose([.SkyLayerContext])
-        3 => compose([.HdrEffectInputsNone])
-        4 => EMISSION_CONTEXT.clone()
-        _ => {
-            let prefix = compose([.ShaderSceneDepthNone])
-            prefix.push("fn sgl_filter_roughness(r:f32,v:f32)->f32{return r;}\n")
-            move prefix
+// Lit frame + material maps + blended inputs. Micro-detail is optional
+// and can only be budgeted once a material is paired with the shader.
+fn BindingTier.blended_textures(tier: BindingTier) -> u32 {
+    if tier == .Extended { 9 + 19 + 7 } else { 9 + 4 + 2 }
+}
+
+fn ValidatedShader.check_detail_layout(shader: ValidatedShader, device: u64, tier: BindingTier) needs { sgl.gpu.Driver } fails { SceneError } {
+    let required = tier.blended_textures() + 1
+    for input in shader.inputs {
+        if (input.stages & 2) != 0 && !input.storage() { required += 1 }
+    }
+    let limit = sgl.gpu.Driver.limit(device,6)
+    if required.to_u64() > limit {
+        fail .Shader(.Limit {resource:"sampled textures per stage",required,limit:limit.to_u32()})
+    }
+}
+
+priv fn validate_inputs(kind: ShaderKind, tier: BindingTier, inputs: [ShaderInput], kinds: [ShaderInputKind]) fails { ShaderError } {
+    if inputs.len() != kinds.len() {
+        fail .Input {slot:std.num.min(inputs.len(),kinds.len()),reason:"shader input count mismatch"}
+    }
+    if inputs.is_empty() { return }
+    // Reserve the renderer's shared resources for each stage. A vertex input
+    // uses two bindings for motion, but the fragment sees only the current one.
+    let material = kind == .Material
+    let binding = if material { 4u32 } else { 0u32 }
+    let vertex_textures = 0u32
+    let vertex_buffers = if material { 4u32 } else { 0u32 }
+    let fragment_textures = match kind {
+        .Material => tier.blended_textures()
+        .Glow => 5u32
+        .Hdr => 7u32
+        _ => fail .Input {slot:0,reason:"this shader does not accept resources"}
+    }
+    let fragment_buffers = if material { 6u32 } else { 0u32 }
+    for slot in 0..inputs.len() {
+        let input = inputs[slot]
+        if input.kind != kinds[slot] { fail .Input {slot,reason:"shader input kind mismatch"} }
+        if input.binding != binding { fail .Input {slot,reason:"unexpected shader input binding"} }
+        if input.stages == 0 || input.stages > 3 || (!material && input.stages != 2) {
+            fail .Input {slot,reason:"invalid shader input stages"}
         }
-    }
-}
-
-priv fn shader_programs(kind: u32, tier: BindingTier) -> str {
-    if kind == 3 { return hdr_effect_program(SLOT) }
-    if kind == 4 { return emission_program(SLOT) }
-    if kind == 5 { return displacement_program(.Some(SLOT)) }
-    let p = ""
-    if kind == 1 {
-        p.push(glow_program(.Some(SLOT),false))
-        p.push(NEXT_PROGRAM)
-        p.push(glow_program(.Some(SLOT),true))
-    } else if kind == 2 {
-        p.push(sky_layer_program(.Backdrop,SLOT))
-        p.push(NEXT_PROGRAM)
-        p.push(sky_layer_program(.SkyEnvironment,SLOT))
-    } else {
-        let shader = ProgramShader.Game(SLOT)
-        for form in [GeometryForm.Plain,.Outline,.Camera(.ShadowMask),.Camera(.WaterContactMask),.Blended,.WaterBlended,.Depth] {
-            if form == .Blended && tier == .Basic { continue }
-            let mods = Modifiers {detail:form == .Plain,wet:form == .Plain}
-            p.push(geometry_program(.Instance,form,tier,shader,false,mods))
-            p.push(NEXT_PROGRAM)
+        let storage = input.storage()
+        binding += 1
+        if (input.stages & 1) != 0 {
+            binding += 1
+            if storage { vertex_buffers += 2 } else { vertex_textures += 2 }
         }
-        p.push(caster_program(.Instance,tier,shader,false,Modifiers {}))
-        // Reserve scatter entry points and the other tier's provider names too.
-        p.push(NEXT_PROGRAM)
-        p.push("// SGL names only\n")
-        p.push(caster_program(.Scatter,.Basic,shader,false,Modifiers {}))
-        let other = if tier == .Basic { BindingTier.Extended } else { BindingTier.Basic }
-        p.push(geometry_program(.Instance,.Blended,other,shader,false,Modifiers {}))
-    }
-    move p
-}
-
-priv fn validation_word(mut r: std.bytes.Reader) -> u32 fails { ShaderError } {
-    let .Some(value) = r.u32_le() else { fail .Validate { message:"truncated shader result" } }
-    value
-}
-
-priv fn validation_text(mut r: std.bytes.Reader) -> str fails { ShaderError } {
-    let size = validation_word(mut r)?
-    let .Some(bytes) = r.take(size.to_u64()) else { fail .Validate {message:"truncated shader string"} }
-    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .Validate {message:"invalid shader string"} }
-}
-
-priv fn decode_shader(data: [u8]) -> ValidatedShader fails { ShaderError } {
-    let r = std.bytes.Reader.new(data)
-    let status = validation_word(mut r)?
-    match status {
-        0 => {}
-        1 => fail .Input { slot: validation_word(mut r)?.to_u64(), reason: validation_text(mut r)? }
-        2 => fail .Limit { resource: validation_text(mut r)?, required: validation_word(mut r)?, limit: validation_word(mut r)? }
-        3 => fail .Parse { message: validation_text(mut r)?, line: validation_word(mut r)?, column: validation_word(mut r)? }
-        4 => fail .Validate { message: validation_text(mut r)? }
-        5 => fail .MissingFunction { name: validation_text(mut r)? }
-        6 => fail .Signature { name: validation_text(mut r)?, expected: validation_text(mut r)? }
-        7 => {
-            let item: ForbiddenItem = match validation_word(mut r)? {
-                0 => ForbiddenItem.Variable, 1 => .Override, 2 => .Binding, 3 => .EntryPoint, 4 => .Directive, 5 => .Assertion
-                _ => fail .Validate {message:"unknown forbidden shader item"}
-            }
-            fail .Forbidden { item, name: validation_text(mut r)? }
+        if (input.stages & 2) != 0 {
+            if storage { fragment_buffers += 1 } else { fragment_textures += 1 }
         }
-        8 => fail .Discard { function: validation_text(mut r)? }
-        9 => fail .UnboundedLoop { function: validation_text(mut r)? }
-        10 => {
-            let function = validation_text(mut r)?
-            let .Some(iterations) = r.u64_le() else { fail .Validate { message:"missing loop count" } }
-            fail .LoopBudget { function:move function, iterations }
-        }
-        11 => fail .SceneDepthInVertex { function: validation_text(mut r)? }
-        12 => fail .NonUniformDerivative { function: validation_text(mut r)? }
-        13 => fail .NameTaken { name: validation_text(mut r)? }
-        14 => fail .ParamsTooLarge { size: validation_word(mut r)?, max: validation_word(mut r)? }
-        _ => fail .Validate {message:"unknown shader status"}
+        if binding > 64 { fail .Limit {resource:"input bindings",required:binding,limit:64} }
     }
-    let flags = validation_word(mut r)?
-    let size = validation_word(mut r)?
-    let alignment = validation_word(mut r)?
-    let fields = Vec.new<ShaderParamField>()
-    let count = validation_word(mut r)?
-    for _ in 0..count {
-        fields.push(ShaderParamField { name: validation_text(mut r)?, offset: validation_word(mut r)?, size: validation_word(mut r)? })
+    let textures = std.num.max(vertex_textures,fragment_textures)
+    let buffers = std.num.max(vertex_buffers,fragment_buffers)
+    if textures > tier.sampled_textures() {
+        fail .Limit {resource:"sampled textures per stage",required:textures,limit:tier.sampled_textures()}
     }
-    let inputs = Vec.new<ShaderInput>()
-    let n = validation_word(mut r)?
-    for _ in 0..n {
-        let kind: ShaderInputKind = match validation_word(mut r)? {
-            1 => ShaderInputKind.Texture2D, 2 => .Texture2DArray, 3 => .Texture3D, 4 => .Buffer, 5 => .Ocean
-            _ => fail .Validate {message:"unknown shader input"}
-        }
-        inputs.push(ShaderInput { kind, binding: validation_word(mut r)?, stages: validation_word(mut r)?, shades: validation_word(mut r)? != 0 })
-    }
-    ValidatedShader { source: validation_text(mut r)?, layout: ShaderParamsLayout { size, alignment, fields:move fields },
-        inputs:move inputs, may_coat: (flags & 1) != 0, reads_volume_path: (flags & 2) != 0,
-        reads_time: (flags & 4) != 0, vertex_reads_time: (flags & 8) != 0, reads_sun: (flags & 16) != 0 }
+    if buffers > 8 { fail .Limit {resource:"storage buffers per stage",required:buffers,limit:8} }
 }
 
-priv fn validate_shader(kind: u32, tier: BindingTier, source: str, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    let prefix = shader_prefix(kind)
-    let programs = shader_programs(kind,tier)
-    let codes = Vec.new<u8>()
-    for input in inputs {
-        codes.push(match input { .Texture2D => 1, .Texture2DArray => 2, .Texture3D => 3, .Buffer => 4, .Ocean => 5 })
+fn validate_shader(gpu: UploadContext, asset: ShaderAsset, kind: ShaderKind, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    // Every compiled material supplies material_vertex. The ray pass has no game bindings.
+    if asset.kind != kind && !(kind == .Displacement && asset.kind == .Material) {
+        fail .Validate {message:"shader asset does not match this pass"}
     }
-    let result = Vec.filled(source.len()+4096,0u8)
-    let extended = flag(tier == .Extended,1)
-    let n = sgl.gpu.Driver.validate_r3d(kind,extended,prefix,source,programs,codes,mut result)
-    if n.to_u64() > result.len() && n <= 16777216 {
-        result = Vec.filled(n.to_u64(),0u8)
-        n = sgl.gpu.Driver.validate_r3d(kind,extended,prefix,source,programs,codes,mut result)
+    let max = match kind {
+        .Sky => SKY_LAYER_PARAMS_MAX_BYTES
+        .Hdr => HDR_EFFECT_PARAMS_MAX_BYTES
+        _ => SHADER_PARAMS_MAX_BYTES
     }
-    if n == 0 || n.to_u64() > result.len() { fail .Validate {message:"shader validator unavailable or input exceeds ABI limits"} }
-    decode_shader(result[0..n.to_u64()])?
+    let size = asset.layout.size
+    if size > max { fail .ParamsTooLarge {size,max} }
+    if size%4 != 0 { fail .Validate {message:"shader parameter size must be a multiple of four bytes"} }
+    validate_inputs(kind,tier,asset.inputs,inputs)?
+    let source = if sgl.gpu.Driver.limit(gpu.device,30) == 0 { asset.web.clone() } else { asset.slang.clone() }
+    if source.is_empty() { fail .Validate {message:"missing shader callback for this backend"} }
+    ValidatedShader {source:move source,layout:asset.layout.clone(),inputs:asset.inputs.clone(),
+        may_coat:asset.may_coat,reads_volume_path:asset.reads_volume_path,reads_time:asset.reads_time,
+        vertex_reads_time:asset.vertex_reads_time,reads_sun:asset.reads_sun}
 }
 
-pub fn validate_material_shader(source: str, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(0,tier,source,inputs)?
+pub fn validate_material_shader(gpu: UploadContext, asset: ShaderAsset, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Material,tier,inputs)?
 }
-pub fn validate_glow_shader(source: str, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(1,tier,source,inputs)?
+pub fn validate_glow_shader(gpu: UploadContext, asset: ShaderAsset, tier: BindingTier, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Glow,tier,inputs)?
 }
-pub fn validate_sky_layer(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(2,.Basic,source,[])?
+pub fn validate_sky_layer(gpu: UploadContext, asset: ShaderAsset) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Sky,.Basic,[])?
 }
-pub fn validate_hdr_effect(source: str, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(3,.Basic,source,inputs)?
+pub fn validate_hdr_effect(gpu: UploadContext, asset: ShaderAsset, inputs: [ShaderInputKind]) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Hdr,.Basic,inputs)?
 }
-pub fn validate_emission(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(4,.Basic,source,[])?
+pub fn validate_emission(gpu: UploadContext, asset: ShaderAsset) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Emission,.Basic,[])?
 }
-pub fn validate_displacement(source: str) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
-    validate_shader(5,.Basic,source,[])?
+pub fn validate_displacement(gpu: UploadContext, asset: ShaderAsset) -> ValidatedShader needs { sgl.gpu.Driver } fails { ShaderError } {
+    validate_shader(gpu,asset,.Displacement,.Basic,[])?
 }

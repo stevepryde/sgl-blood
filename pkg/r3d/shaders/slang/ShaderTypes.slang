@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-// The shader contract (the package README's "Programmable surfaces";
-// specs/sgl3d-architecture.md, Shader contract): what a game's WGSL module
-// (Scene::add_shader) receives and returns. A game's module defines
-// `struct ShaderParams`, `material_vertex` and `material_surface` over these
-// structs, and from material_surface may call the scene depth functions its
-// program's provider declares (shader_scene_depth_none.wgsl,
-// shader_scene_depth.wgsl): scene_depth_available, scene_depth,
-// scene_depth_behind and scene_volume_path, which return SCENE_DEPTH_FAR at
-// the sky (view_depth.wgsl, with projected_view_depth, the view depth of a
-// device depth under a projection). sgl_filter_roughness(roughness,
-// normal_variance) filters perceptual roughness (shader_filter.wgsl).
-// Nothing else SGL3D declares is the
-// contract. SGL3D's own programs compose shader_default.wgsl in its
-// place, whose functions return their argument.
+// A game's material defines ShaderParams, material_vertex and
+// material_surface over these types. Its surface may call the depth
+// helpers in ShaderSceneDepth.slang. ShaderFilter.slang filters perceptual
+// roughness in either stage. ShaderDefault.slang supplies identity
+// callbacks for built-in materials.
 // The pattern is Filament ef1a133's materialVertex() and material()
 // (shaders/src/surface_main.vs, surface_main.fs,
 // surface_material_inputs.vs and .fs) and Godot b130438's vertex() and
@@ -129,3 +120,16 @@ struct SurfaceContext {
  float3 sun_dir;
  float3 sun_color;
 };
+
+// Distance along the view ray inside a volume, in metres. The bound
+// identifies the surface at the other end of the path.
+struct VolumePath {
+ float length;
+ uint bound;
+};
+static const uint VOLUME_NONE=0u;   // No layers available, length zero.
+static const uint VOLUME_EXIT=1u;   // Front face to nearest exit.
+static const uint VOLUME_OPAQUE=2u; // Front face to opaque surface.
+static const uint VOLUME_HIDDEN=3u; // Another volume hides the end, upper bound only.
+static const uint VOLUME_ENTRY=4u;  // Back face to nearest entry.
+static const uint VOLUME_EYE=5u;    // Back face to camera inside the volume.

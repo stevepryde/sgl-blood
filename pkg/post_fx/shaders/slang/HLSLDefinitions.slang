@@ -18,6 +18,16 @@
 
 static const float3 F3NDC_XYZ_TO_UVD_SCALE = float3(0.5, -0.5, 1.0);
 
+#ifdef SGL_NATIVE_SPIRV
+// Slang's f32tof16 uses optional 16-bit arithmetic. Pack and unpack via
+// 32-bit operands so the same rounding works on baseline Vulkan devices.
+float2 RoundToBinary16Pair(float2 value)
+{
+    uint bits = spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $value; };
+    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $bits; };
+}
+#endif
+
 float2 NormalizedDeviceXYToTexUV(float2 f2ProjSpaceXY)
 {
     return float2(0.5,0.5) + float2(0.5,-0.5) * f2ProjSpaceXY.xy;

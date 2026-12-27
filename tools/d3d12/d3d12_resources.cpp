@@ -534,11 +534,6 @@ extern "C" uint64_t sgl_view_mip(uint64_t tex, uint32_t bl, uint32_t l, uint32_t
     return sgl_view_ex(tex, l == 0 ? 2 : (l > 1 ? 2 : 1), bl, l ? l : 1, bm, m, fmt, 0);
 }
 
-static void destroy_sampler(void *p) {
-    auto *s = static_cast<SglD3dSampler *>(p);
-    s->dev->smp_heap.free_range(s->heap_idx);
-}
-
 static D3D12_TEXTURE_ADDRESS_MODE d3d_addr(uint32_t a) {
     return a == 1 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP
          : a == 2 ? D3D12_TEXTURE_ADDRESS_MODE_MIRROR
@@ -550,8 +545,7 @@ static uint64_t create_sampler_full(uint64_t device, uint32_t mag, uint32_t min,
     auto *d = d3d_obj<SglD3dDevice>(device);
     if (!d) return 0;
     auto *s = new SglD3dSampler();
-    sgl_d3d_obj_init(s, 2, d, destroy_sampler);
-    s->is_comparison = compare != 0;
+    sgl_d3d_obj_init(s, 2, d, nullptr);
     D3D12_SAMPLER_DESC sd{};
     if (aniso > 1) {
         sd.Filter = compare ? D3D12_FILTER_COMPARISON_ANISOTROPIC : D3D12_FILTER_ANISOTROPIC;
@@ -571,12 +565,6 @@ static uint64_t create_sampler_full(uint64_t device, uint32_t mag, uint32_t min,
     sd.MinLOD = 0.0f;
     sd.MaxLOD = max_lod;
     s->desc = sd;
-    s->heap_idx = d->smp_heap.alloc_range(1);
-    if (s->heap_idx == UINT32_MAX) {
-        delete s;
-        return sgl_d3d_fail(d, "sampler heap exhausted");
-    }
-    d->device->CreateSampler(&sd, d->smp_heap.cpu(s->heap_idx));
     return d3d_handle(s);
 }
 
@@ -604,17 +592,24 @@ static void destroy_shader(void *p) { std::free(static_cast<SglD3dShader *>(p)->
 extern "C" uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
     auto *d = d3d_obj<SglD3dDevice>(device);
     if (!d || !source || !len) return 0;
+    SglD3dLang language;
+    if (len >= 11 && !std::memcmp(source, "//sgl:slang", 11)) language = SGL_D3D_SLANG;
+    else if (len >= 10 && !std::memcmp(source, "//sgl:hlsl", 10)) language = SGL_D3D_HLSL;
+    else {
+        if (len >= 11 && !std::memcmp(source, "//sgl:dxil\n", 11)) {
+            source += 11;
+            len -= 11;
+        }
+        if (len < 4 || std::memcmp(source, "DXBC", 4)) return 0;
+        language = SGL_D3D_DXIL;
+    }
     auto *s = new SglD3dShader();
     sgl_d3d_obj_init(s, 5, d, destroy_shader);
     s->source = static_cast<uint8_t *>(std::malloc(len));
     if (!s->source) { delete s; return 0; }
     std::memcpy(s->source, source, len);
     s->length = len;
-    if (len >= 4 && !std::memcmp(source, "DXBC", 4)) s->language = SGL_D3D_DXIL;
-    else if (len >= 10 && !std::memcmp(source, "//sgl:dxil", 10)) s->language = SGL_D3D_DXIL;
-    else if (len >= 10 && !std::memcmp(source, "//sgl:hlsl", 10)) s->language = SGL_D3D_HLSL;
-    else if (len >= 11 && !std::memcmp(source, "//sgl:slang", 11)) s->language = SGL_D3D_SLANG;
-    else s->language = SGL_D3D_WGSL;
+    s->language = language;
     return d3d_handle(s);
 }
 
@@ -634,7 +629,7 @@ extern "C" uint64_t sgl_layout_ex(uint64_t device, const uint32_t *words, size_t
         e.is_dynamic = (k == 28);
         e.is_cbv = (k == 1 || k == 28);
         e.is_sampler = (k == 3 || k == 4 || k == 9);
-        // Naga emits RWTexture (u-register) even for read-only storage textures.
+        // All storage textures, including read-only ones, use u-registers.
         e.is_uav = k == 8 || storage_kind(k);
         if (e.is_dynamic) l->dynamics++;
     }
@@ -659,8 +654,6 @@ SglD3dGroup::~SglD3dGroup() {
     // Encoders and submitted lists retain the group until drop or retirement.
     dev->csu_heap.free_range(csu_base, csu_count);
     dev->smp_heap.free_range(smp_base, smp_count);
-    dev->csu_heap.free_range(smp_idx_srv);
-    com_release(smp_idx_buf);
     for (SglD3dObj *o : refs) sgl_d3d_release(o);
     sgl_d3d_release(layout);
 }
@@ -675,15 +668,11 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
     sgl_d3d_retain(l);
     g->layout = l;
 
-    uint32_t csu_n = 0, smp_n = 0, max_smp_binding = 0;
+    uint32_t csu_n = 0, smp_n = 0;
     for (uint32_t i = 0; i < l->count; ++i) {
         if (l->entries[i].is_dynamic) continue;
-        if (l->entries[i].is_sampler) {
-            smp_n++;
-            if (l->entries[i].binding + 1 > max_smp_binding) max_smp_binding = l->entries[i].binding + 1;
-        } else {
-            csu_n++;
-        }
+        if (l->entries[i].is_sampler) smp_n++;
+        else csu_n++;
     }
     if (csu_n) {
         g->csu_base = d->csu_heap.alloc_range(csu_n);
@@ -697,7 +686,6 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
     }
 
     g->refs.reserve(l->count);
-    std::vector<uint32_t> smp_indices(max_smp_binding, 0);
     uint32_t csu_cur = 0, smp_cur = 0, dyn_cur = 0;
     for (uint32_t li = 0; li < l->count; ++li) {
         const SglD3dEntry &e = l->entries[li];
@@ -724,7 +712,6 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
             auto *s = d3d_obj<SglD3dSampler>(handle);
             if (!s) { sgl_d3d_release(g); return 0; }
             d->device->CreateSampler(&s->desc, d->smp_heap.cpu(g->smp_base + smp_cur));
-            smp_indices[e.binding] = s->heap_idx;
             smp_cur++;
             sgl_d3d_retain(s);
             g->refs.push_back(s);
@@ -796,39 +783,7 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
     }
     g->dyn_count = dyn_cur;
 
-    if (smp_n && !g->create_sampler_indices(smp_indices.data(), max_smp_binding)) {
-        sgl_d3d_release(g);
-        return sgl_d3d_fail(d, "sampler index buffer creation failed");
-    }
     return d3d_handle(g);
-}
-
-bool SglD3dGroup::create_sampler_indices(const uint32_t *indices, uint32_t count) {
-    size_t bytes = count * sizeof(uint32_t);
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = (bytes + 255) & ~size_t(255);
-    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    void *p = nullptr;
-    D3D12_RANGE empty{0, 0};
-    smp_idx_srv = dev->csu_heap.alloc_range(1);
-    if (smp_idx_srv == UINT32_MAX ||
-        FAILED(dev->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                    IID_PPV_ARGS(&smp_idx_buf))) ||
-        FAILED(smp_idx_buf->Map(0, &empty, &p))) return false;
-    std::memcpy(p, indices, bytes);
-    smp_idx_buf->Unmap(0, nullptr);
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer.NumElements = count;
-    srv.Buffer.StructureByteStride = sizeof(uint32_t);
-    dev->device->CreateShaderResourceView(smp_idx_buf, &srv, dev->csu_heap.cpu(smp_idx_srv));
-    return true;
 }
 
 extern "C" uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t count) {
