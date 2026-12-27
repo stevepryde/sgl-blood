@@ -13,20 +13,51 @@ fn ocean_footprint(camera: Camera, size: [u32;2], quality: OceanQuality) -> Ocea
 
 // The scene owns the two shader resources. Only finish_frame exchanges
 // them, so a queued write to the next header can never clobber history.
-pub struct OceanStage { priv programs: StagePrograms = StagePrograms {} }
+pub struct OceanStage {
+    priv programs: StagePrograms = StagePrograms {},
+    priv owned: Handles = Handles {},
+    priv groups: Vec<CachedGroup> = [],
+    priv targets: Vec<u64> = [],
+    priv input_buf: u64 = 0,
+    priv rows_buf: u64 = 0,
+    priv scratch_device: u64 = 0,
+    priv scratch_bands: u32 = 0,
+    priv spectrum: Vec<OceanMode> = [],
+    priv modes: Vec<[f32;4]> = [],
+}
 pub fn OceanStage.new() -> OceanStage { OceanStage {} }
-pub fn OceanStage.release(mut s: OceanStage) needs { sgl.gpu.Driver } { s.programs.release() }
+fn OceanStage.clear_scratch(mut s: OceanStage) needs { sgl.gpu.Driver } {
+    for g in mut s.groups { g.release() }
+    s.groups.clear()
+    s.targets.clear()
+    s.owned.release()
+    s.input_buf = 0
+    s.rows_buf = 0
+    s.scratch_device = 0
+    s.scratch_bands = 0
+}
+pub fn OceanStage.release(mut s: OceanStage) needs { sgl.gpu.Driver } {
+    s.clear_scratch()
+    s.programs.release()
+}
 pub fn OceanStage.encode(mut s: OceanStage, mut scene: Scene, encoder: u64, camera: Camera, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
     if scene.frame.open.is_none() || scene.frame.prepared { fail .InvalidFrame }
     let f = ocean_footprint(camera,size,scene.options.ocean)?
     let gpu = scene.gpu
-    if scene.oceans.fields.is_empty() { s.programs.forget() }
+    if scene.oceans.fields.is_empty() {
+        s.programs.forget()
+        s.clear_scratch()
+    } else if s.targets.len() > scene.oceans.fields.len()*2 {
+        for g in mut s.groups { g.release() }
+        s.groups.clear()
+        s.targets.clear()
+    }
     if f.bands > 0 && !scene.oceans.fields.is_empty() && sgl.gpu.Driver.limit(gpu.device,8) < 64 { fail .DeviceLimit }
     for o in mut scene.oceans.fields {
         if o.trial.is_some() { fail .InvalidFrame }
         let field = scene.resources.get_view(o.id.id)?
-        let header = ocean_header(o.sea,scene.instances.origin,f)
-        sgl.gpu.Driver.write(gpu.queue,field.handle,header)
+        write_ocean_header(mut o.current,o.sea,scene.instances.origin,f)
+        sgl.gpu.Driver.write(gpu.queue,field.handle,o.current)
         if !o.previous.is_empty() { sgl.gpu.Driver.write(gpu.queue,field.history,o.previous) }
         if f.bands != 0 {
             let old = o.previous_sea
@@ -38,28 +69,50 @@ pub fn OceanStage.encode(mut s: OceanStage, mut scene: Scene, encoder: u64, came
             }
         }
         o.gpu_trial = true
-        o.current = move header
         o.trial = .Some(f)
         o.trial_sea = o.sea
     }
 }
+fn OceanStage.ensure_scratch(mut s: OceanStage, device: u64, bands: u32) needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.input_buf != 0 && s.rows_buf != 0 && s.scratch_device == device && s.scratch_bands >= bands { return }
+    s.clear_scratch()
+    let max_bands = std.num.max(bands,4)
+    errdefer s.clear_scratch()
+    s.input_buf = s.owned.stage_buffer(device,max_bands.to_u64()*256*16,136)?
+    s.rows_buf = s.owned.stage_buffer(device,max_bands.to_u64()*64*64*32,128)?
+    s.scratch_device = device
+    s.scratch_bands = max_bands
+}
+fn OceanStage.group_slot(mut s: OceanStage, target: u64) -> u64 {
+    for i in 0..s.targets.len() {
+        if s.targets[i] == target { return i }
+    }
+    let idx = s.targets.len()
+    s.targets.push(target)
+    idx
+}
 fn OceanStage.synthesize(mut s: OceanStage, gpu: UploadContext, encoder: u64, sea: Ocean, bands: u32, target: u64) needs { sgl.gpu.Driver } fails { SceneError } {
-    let h = Handles {}
-    defer h.release()
     let d = gpu.device
-    let modes = Vec.filled(bands.to_u64()*256,[0.0f32;4])
-    for m in sea.spectrum(bands) {
+    s.ensure_scratch(d,bands)?
+    let mode_count = bands.to_u64()*256
+    if s.modes.len() < mode_count {
+        s.modes.reserve(mode_count-s.modes.len())
+        while s.modes.len() < mode_count { s.modes.push([0.0f32;4]) }
+    }
+    for i in 0..mode_count { s.modes[i] = [0.0f32;4] }
+    sea.fill_spectrum(bands,mut s.spectrum)
+    for m in s.spectrum {
         let scale = m.k/std.f64.sqrt((m.x*m.x+m.z*m.z).to_f64())
         let (sn,cs) = std.f64.sin_cos(m.phase)
         let i = m.band*256+((m.z+16)%16).to_u64()*16+((m.x+16)%16).to_u64()
-        modes[i] = [(cs*m.amplitude).to_f32(),(sn*m.amplitude).to_f32(),(scale*m.x.to_f64()).to_f32(),(scale*m.z.to_f64()).to_f32()]
+        s.modes[i] = [(cs*m.amplitude).to_f32(),(sn*m.amplitude).to_f32(),(scale*m.x.to_f64()).to_f32(),(scale*m.z.to_f64()).to_f32()]
     }
-    let input = h.stage_buffer(d,modes.len()*16,136)?
-    sgl.gpu.Driver.write_rows(gpu.queue,input,modes)
-    let rows = h.stage_buffer(d,bands.to_u64()*64*64*32,128)?
-    let bindings = [input_binding(0,2,input),input_binding(1,8,rows),input_binding(2,8,target)]
+    sgl.gpu.Driver.write_rows(gpu.queue,s.input_buf,s.modes[0..mode_count])
+    let bindings = [input_binding(0,2,s.input_buf),input_binding(1,8,s.rows_buf),input_binding(2,8,target)]
+    let slot_base = s.group_slot(target)*2
     let passes = ComputeGroups.new(encoder,0)
     defer passes.finish()
     let pass = passes.group(0,0)?
-    for entry in ["horizontal","vertical"] { s.programs.run(d,pass,.OceanSynthesis,entry,bindings,[64,bands])? }
+    s.programs.run_slot(d,pass,.OceanSynthesis,"horizontal",bindings,[64,bands],"",mut s.groups,slot_base)?
+    s.programs.run_slot(d,pass,.OceanSynthesis,"vertical",bindings,[64,bands],"",mut s.groups,slot_base+1)?
 }
