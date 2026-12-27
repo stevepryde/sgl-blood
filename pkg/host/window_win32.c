@@ -37,6 +37,7 @@ typedef struct {
     float last_y;
     uint32_t buttons;
     uint16_t high_surrogate;
+    bool altgr;
     WINDOWPLACEMENT saved_placement;
     DWORD saved_style;
     SglHostEvent events[EVENT_QUEUE_CAP];
@@ -117,17 +118,32 @@ int32_t sgl_host_window_cursor_locked(uint64_t handle) {
     return w && w->cursor_locked;
 }
 
-static uint32_t current_modifiers(void) {
+// Windows sends a synthetic left Ctrl immediately before each AltGr edge.
+// Require the same time, window and transition so ordinary Ctrl still works.
+static bool altgr_control(const SglWindowHost *w, const MSG *msg) {
+    if (msg->wParam != VK_CONTROL || (msg->lParam & (1LL << 24))) return false;
+    bool down = msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN;
+    if (!down && (!w->altgr || (msg->message != WM_KEYUP && msg->message != WM_SYSKEYUP))) return false;
+    MSG next;
+    if (!PeekMessageW(&next, NULL, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) ||
+        next.hwnd != msg->hwnd || next.time != msg->time ||
+        next.wParam != VK_MENU || !(next.lParam & (1LL << 24))) return false;
+    return down ? (next.message == WM_KEYDOWN || next.message == WM_SYSKEYDOWN)
+                : (next.message == WM_KEYUP || next.message == WM_SYSKEYUP);
+}
+
+static uint32_t current_modifiers(const SglWindowHost *w) {
     uint32_t m = 0;
     if (GetKeyState(VK_SHIFT) & 0x8000) m |= 0x20000u;
-    if (GetKeyState(VK_CONTROL) & 0x8000) m |= 0x40000u;
+    if (GetKeyState(w->altgr ? VK_RCONTROL : VK_CONTROL) & 0x8000) m |= 0x40000u;
     if (GetKeyState(VK_MENU) & 0x8000) m |= 0x80000u;
     if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) m |= 0x100000u;
     return m;
 }
 
 // Map Win32 virtual keys to SGL's canonical key codes (matching sgl.host.KEY_*).
-static uint32_t map_vk(WPARAM vk) {
+static uint32_t map_vk(WPARAM vk, LPARAM lp) {
+    bool extended = (lp & (1LL << 24)) != 0;
     switch (vk) {
         case 'A': return 0;
         case 'S': return 1;
@@ -135,12 +151,16 @@ static uint32_t map_vk(WPARAM vk) {
         case 'F': return 3;
         case 'H': return 4;
         case 'G': return 5;
+        case 'Z': return 6;
+        case 'X': return 7;
         case 'C': return 8;
         case 'V': return 9;
+        case 'B': return 11;
         case 'Q': return 12;
         case 'W': return 13;
         case 'E': return 14;
         case 'R': return 15;
+        case 'Y': return 16;
         case 'T': return 17;
         case '1': return 18;
         case '2': return 19;
@@ -148,23 +168,68 @@ static uint32_t map_vk(WPARAM vk) {
         case '4': return 21;
         case '6': return 22;
         case '5': return 23;
+        case VK_OEM_PLUS: return 24;
+        case '9': return 25;
         case '7': return 26;
+        case VK_OEM_MINUS: return 27;
         case '8': return 28;
+        case '0': return 29;
+        case VK_OEM_6: return 30; // ]
+        case 'O': return 31;
+        case 'U': return 32;
+        case VK_OEM_4: return 33; // [
         case 'I': return 34;
         case 'P': return 35;
-        case VK_RETURN: return 36;
+        case VK_RETURN: return extended ? 76 : 36;
+        case 'L': return 37;
         case 'J': return 38;
+        case VK_OEM_7: return 39; // quote
+        case 'K': return 40;
+        case VK_OEM_1: return 41; // semicolon
+        case VK_OEM_5: return 42; // backslash
+        case VK_OEM_COMMA: return 43;
+        case VK_OEM_2: return 44; // slash
+        case 'N': return 45;
         case 'M': return 46;
+        case VK_OEM_PERIOD: return 47;
         case VK_TAB: return 48;
         case VK_SPACE: return 49;
+        case VK_OEM_3: return 50; // backquote
         case VK_BACK: return 51;
         case VK_ESCAPE: return 53;
+        case VK_RWIN: return 54;
+        case VK_LWIN: return 55;
+        case VK_SHIFT: return MapVirtualKeyW((UINT)((lp >> 16) & 0xff), MAPVK_VSC_TO_VK_EX) == VK_RSHIFT ? 60 : 56;
+        case VK_MENU: return extended ? 61 : 58;
+        case VK_CONTROL: return extended ? 62 : 59;
+        case VK_LSHIFT: return 56;
+        case VK_LMENU: return 58;
+        case VK_LCONTROL: return 59;
+        case VK_RSHIFT: return 60;
+        case VK_RMENU: return 61;
+        case VK_RCONTROL: return 62;
+        case VK_F1: return 122;
+        case VK_F2: return 120;
+        case VK_F3: return 99;
+        case VK_F4: return 118;
+        case VK_F5: return 96;
+        case VK_F6: return 97;
+        case VK_F7: return 98;
+        case VK_F8: return 100;
+        case VK_F9: return 101;
+        case VK_F10: return 109;
         case VK_F11: return 103;
+        case VK_F12: return 111;
+        case VK_HOME: return 115;
+        case VK_PRIOR: return 116;
+        case VK_DELETE: return 117;
+        case VK_END: return 119;
+        case VK_NEXT: return 121;
         case VK_LEFT: return 123;
         case VK_RIGHT: return 124;
         case VK_DOWN: return 125;
         case VK_UP: return 126;
-        default: return (uint32_t)(vk & 0xffffu);
+        default: return UINT32_MAX;
     }
 }
 
@@ -236,13 +301,16 @@ static LRESULT CALLBACK sgl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SYSKEYDOWN:
         case WM_KEYUP:
         case WM_SYSKEYUP: {
+            uint32_t code = map_vk(wp, lp);
+            if (code == UINT32_MAX) return DefWindowProcW(hwnd, msg, wp, lp);
             bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            if (!down && wp == VK_MENU && (lp & (1LL << 24))) w->altgr = false;
             bool repeat = down && ((lp & (1LL << 30)) != 0);
             push_event(w, (SglHostEvent){
                 .kind = SGL_HOST_EVENT_KEY,
-                .a = map_vk(wp),
+                .a = code,
                 .b = (down ? 1u : 0u) | (repeat ? 2u : 0u),
-                .c = current_modifiers(),
+                .c = current_modifiers(w),
             });
             return 0;
         }
@@ -333,6 +401,7 @@ static LRESULT CALLBACK sgl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_KILLFOCUS:
             w->focused = false;
+            w->altgr = false;
             sgl_host_window_set_cursor_locked((uint64_t)(uintptr_t)w, 0);
             w->buttons = 0;
             push_event(w, (SglHostEvent){.kind = SGL_HOST_EVENT_FOCUS, .a = 0});
@@ -483,7 +552,14 @@ uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_eve
         MsgWaitForMultipleObjects(0, NULL, FALSE, ms, QS_ALLINPUT);
     }
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&msg);
+        if (msg.hwnd == w->hwnd && altgr_control(w, &msg)) {
+            w->altgr = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+            continue;
+        }
+        // Don't turn shortcuts into WM_CHAR.
+        bool shortcut = msg.hwnd == w->hwnd && msg.message == WM_KEYDOWN &&
+                        (current_modifiers(w) & (0x40000u | 0x100000u));
+        if (!shortcut) TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     uint32_t n = 0;
