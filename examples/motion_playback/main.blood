@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+namespace motion_playback
+
+// This GLB contains no mesh. Only the rest transforms and hierarchy are needed for playback.
+priv fn rest_rig(bytes: [u8]) -> sgl.r3d.Rig fails { gltf.Error } {
+    let (doc,_) = gltf.parse_ranges(bytes)?
+    let rig = sgl.r3d.Rig.default()
+    for node in doc.nodes {
+        let .Decomposed { translation: t,rotation: q,scale: s } = node.transform else { fail .InvalidField }
+        let rest = sgl.r3d.Transform {
+            translation: math.Vec3.new(t[0],t[1],t[2]), rotation: math.Quat.from_xyzw(q[0],q[1],q[2],q[3]),
+            scale: math.Vec3.new(s[0],s[1],s[2])
+        }
+        rig.nodes.push(sgl.r3d.Node { name: node.name.clone(),parent: .None,rest })
+    }
+    for i in 0..doc.nodes.len() {
+        for child in doc.nodes[i].children { rig.nodes[child].parent = .Some(i) }
+    }
+    move rig
+}
+
+// The Kaze fixture stores the 22 motion joints in recipe order, then Root.
+priv fn foot(thigh: u64) -> sgl.r3d.MotionFoot {
+    sgl.r3d.MotionFoot {
+        leg: sgl.r3d.TwoBoneIk.new(thigh,thigh+1,thigh+2),
+        knee_axis: math.Vec3.X, ankle_from_shoe: math.Quat.IDENTITY,
+        sole: [math.Vec3.new(0.0,-0.1165,-0.044),math.Vec3.new(0.0,-0.1333,0.125),math.Vec3.new(0.0,-0.1246,0.154)],
+        half_width: 0.043, margin: 0.003
+    }
+}
+
+@derive(Copy)
+priv struct Destination { root: sgl.r3d.MotionRoot }
+impl sgl.r3d.CharacterHooks for Destination {
+    fn path_height(mut h: Destination,p: math.Vec3) -> f32 { p.y }
+    fn warp_target(mut h: Destination,prev: sgl.r3d.MotionRoot,frame: u64) -> Option<sgl.r3d.MotionWarpTarget> {
+        .Some(sgl.r3d.MotionWarpTarget { root: h.root })
+    }
+    fn resolve(mut h: Destination,prev: sgl.r3d.MotionRoot,s: sgl.r3d.MotionStep) -> sgl.r3d.MotionRoot { s.root }
+    fn floor_height(mut h: Destination,foot: u64,p: math.Vec3) -> Option<f32> { .Some(0.0) }
+    fn hands(mut h: Destination,s: sgl.r3d.MotionStep) -> [Option<sgl.r3d.HandTarget>;2] { [.None,.None] }
+    fn layers(mut h: Destination,r: sgl.r3d.Rig,mut p: sgl.r3d.Pose,s: sgl.r3d.MotionStep) {}
+    fn secondary(mut h: Destination,r: sgl.r3d.Rig,mut p: sgl.r3d.Pose,prev: sgl.r3d.MotionRoot,s: sgl.r3d.MotionStep) {}
+}
+
+priv fn cast_matches(step: sgl.r3d.MotionStep,tick: u64,target: sgl.r3d.MotionRoot) -> bool {
+    let .Action { frame,.. } = step.source else { return false }
+    frame == tick && step.contacts.is_none() == (tick >= 5 && tick < 15) &&
+        (tick != 20 || step.root.pos.distance(target.pos) < 0.00001)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, gltf.Error, sgl.r3d.MotionError } {
+    let transition: Option<str> = .None
+    let biped: Option<str> = .None
+    for path in std.os.args() {
+        if path.ends_with(".sgtn") && transition.is_none() { transition = .Some(path.clone()) }
+        else if path.ends_with(".sgbp") && biped.is_none() { biped = .Some(path.clone()) }
+        else { std.sys.Stdio.eprintln("Usage: motion_playback [transition.sgtn] [biped.sgbp]"); return 2 }
+    }
+
+    let rig = rest_rig(std.sys.Fs.read("scripts/motion_compiler/fixtures/kaze.glb")?)?
+    let joints = [0u64;22]
+    for i in 0..22 { joints[i] = i }
+    let db = sgl.r3d.MotionDatabase.from_bytes(std.sys.Fs.read("out/motion/kaze/locomotion.sgmm")?,22)?
+    let cast = sgl.r3d.MotionTake.from_bytes(std.sys.Fs.read("out/motion/kaze/cast.sgmt")?,22)?
+    let base = sgl.r3d.CharacterAnimator.new(db,rig,joints,[foot(14),foot(18)])?
+    let actor = if transition is .Some(path) {
+        let model = sgl.r3d.MotionTransitionModel.from_bytes(std.sys.Fs.read(path)?)?
+        base.with_transition_model(model)?
+    } else { move base }
+
+    let root = sgl.r3d.MotionRoot {}
+    let world = Destination { root }
+    let intent = sgl.r3d.MotionIntent.new(root.yaw)
+    let first = actor.tick(rig,root,intent.update(root,math.Vec3.Z,1.0,.None),mut world)?
+    if !(first.source is .Locomotion(_)) { std.sys.Stdio.eprintln("Expected locomotion"); return 1 }
+    root = first.root
+    world.root = root
+    world.root.pos.x += 0.5
+    actor.play(cast)?
+    // Frame zero aligns to the outgoing pose. Advance one frame per 60 Hz tick.
+    for tick in 1..21 {
+        let path = intent.update(root,math.Vec3.ZERO,0.0,.None)
+        let step = actor.tick(rig,root,path,mut world)?
+        if !cast_matches(step,tick,world.root) || (step.root.pos.x > root.pos.x) != (tick > 2) {
+            std.sys.Stdio.eprintln("Cast diverged at tick ${tick}")
+            return 1
+        }
+        root = step.root
+    }
+    std.sys.Stdio.write_out("Cast reached X=${root.pos.x} m at tick 20 with flight on ticks 5–14.\n")?
+
+    if biped is .Some(path) {
+        let model = sgl.r3d.biped.Model.from_bytes(std.sys.Fs.read(path)?)?
+        let body = sgl.r3d.biped.Controller.new(model,rig,first.root)?
+        let floor = sgl.r3d.FlatFloor {}
+        body.move_towards(math.Vec3.Z,1.0)
+        if body.tick(rig,floor)?.source != .Generated { std.sys.Stdio.eprintln("Expected generated gait"); return 1 }
+        body.perform_at("cast",.Some(world.root))?
+        for tick in 1..21 {
+            let step = body.tick(rig,floor)?
+            if !cast_matches(step,tick,world.root) { std.sys.Stdio.eprintln("Generated Cast diverged at tick ${tick}"); return 1 }
+        }
+        std.sys.Stdio.write_out("Generated Cast reached the same target.\n")?
+    }
+    0
+}
