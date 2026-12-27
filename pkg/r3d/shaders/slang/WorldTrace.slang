@@ -3,6 +3,10 @@
 #define DEFERRED_GI
 #define WORLD_TRACE
 [[vk::constant_id(207)]] const bool ray_textures_enabled = true;
+[[vk::constant_id(208)]] const bool ray_directional_lights_enabled = true;
+[[vk::constant_id(209)]] const bool ray_voxel_gi_enabled = true;
+[[vk::constant_id(210)]] const bool ray_probes_enabled = true;
+[[vk::constant_id(211)]] const bool ray_bvh_interiors_enabled = true;
 #define INSTANCE_SIZE_INDEX 3
 #include "Trace.slang"
 #include "Depth.slang"

@@ -27,6 +27,11 @@ int probe_grid_cell(float3 world) {
 }
 EnvironmentSpecular collection_environment(float3 world,float3 direction,float rough,float scale,Texture2DArray<float4> sky,SamplerState filter_sampler,float rotation,float strength) {
  var sum=ProbeSum(float3(0.),0.);
+#ifdef WORLD_TRACE
+ if (!ray_probes_enabled) {
+  return collection_resolve(sum,direction,rough,scale,sky,filter_sampler,rotation,strength);
+ }
+#endif
  let cell=probe_grid_cell(world);
  if (cell>=0) {
   let record=uint(cell);

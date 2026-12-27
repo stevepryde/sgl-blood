@@ -878,7 +878,10 @@ Shaded shade_visible(Surface s,ShadeContext context,SurfaceReflectance reflectan
  {
   // The transmitted lobe takes each light's shadow at its own point; the
   // light's direction and fall-off are the surface's.
-  let dir_count=select(frame.directional_lights[1].color_illuminance.w>0., FRAME_DIRECTIONAL_LIGHTS, select(frame.directional_lights[0].color_illuminance.w>0., 1u, 0u));
+  var dir_count=select(frame.directional_lights[1].color_illuminance.w>0., FRAME_DIRECTIONAL_LIGHTS, select(frame.directional_lights[0].color_illuminance.w>0., 1u, 0u));
+#ifdef WORLD_TRACE
+  if (!ray_directional_lights_enabled) { dir_count=0u; }
+#endif
   var first_sun=true;
   var tint=float3(1.);
   for (var dir_i=0u;dir_i<dir_count;dir_i++) {

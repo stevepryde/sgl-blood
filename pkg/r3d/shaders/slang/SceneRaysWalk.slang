@@ -425,6 +425,9 @@ RawSceneHit scene_trace_model(
  for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
   var leaf_ref=0u;
   if (curr==0u) {
+#ifdef WORLD_TRACE
+   if (!ray_bvh_interiors_enabled) { break; }
+#endif
    if (ov.leaf_mask!=0u || ov.next!=0u) {
     leaf_ref=scene_bvh_overflow_step(ov,slabs,t_min,maximum,visits,length);
     if (scene_bvh_exhausted(visits)) {
@@ -452,7 +455,11 @@ RawSceneHit scene_trace_model(
      break;
     }
    } else {
-    if (length<SCENE_BVH_NODE_WORDS || curr>max(length,SCENE_BVH_NODE_WORDS)-SCENE_BVH_NODE_WORDS) {
+    if (
+#ifdef WORLD_TRACE
+        !ray_bvh_interiors_enabled ||
+#endif
+        length<SCENE_BVH_NODE_WORDS || curr>max(length,SCENE_BVH_NODE_WORDS)-SCENE_BVH_NODE_WORDS) {
      visits=SCENE_BVH_MOST_VISITS+1u;
      break;
     }
@@ -575,6 +582,9 @@ RawSceneHit scene_trace_instances(
  for(var turns=0u;turns<SCENE_BVH_MOST_VISITS;turns++) {
   var leaf_ref=0u;
   if (curr==0u) {
+#ifdef WORLD_TRACE
+   if (!ray_bvh_interiors_enabled) { break; }
+#endif
    if (ov.leaf_mask!=0u || ov.next!=0u) {
     leaf_ref=scene_bvh_overflow_step(ov,slabs,ray.origin.w,maximum,visits,length);
     if (scene_bvh_exhausted(visits)) {
@@ -602,7 +612,11 @@ RawSceneHit scene_trace_instances(
      break;
     }
    } else {
-    if (length<SCENE_BVH_NODE_WORDS || curr>max(length,SCENE_BVH_NODE_WORDS)-SCENE_BVH_NODE_WORDS) {
+    if (
+#ifdef WORLD_TRACE
+        !ray_bvh_interiors_enabled ||
+#endif
+        length<SCENE_BVH_NODE_WORDS || curr>max(length,SCENE_BVH_NODE_WORDS)-SCENE_BVH_NODE_WORDS) {
      visits=SCENE_BVH_MOST_VISITS+1u;
      break;
     }

@@ -240,6 +240,7 @@ def ray_overrides(module, flags):
             instance_emission_enabled world_reach_all normal_maps_enabled bump_maps_enabled
             anisotropy_enabled occlusion_specular_maps_enabled diffuse_transmission_enabled
             local_lights_enabled ray_toon_enabled ray_textures_enabled deferred_gi_enabled soft_shadows_enabled
+            ray_directional_lights_enabled ray_voxel_gi_enabled ray_probes_enabled ray_bvh_interiors_enabled
         """.split())
     if module == "TracedShadowsTrace":
         return local | trace | {"trace_directional_only"}

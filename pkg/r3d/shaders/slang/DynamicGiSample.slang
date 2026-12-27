@@ -7,6 +7,9 @@ struct GiTransport {
  float visibility;
 };
 float gi_coverage(float3 p) {
+#ifdef WORLD_TRACE
+ if (!ray_voxel_gi_enabled) { return 0.; }
+#endif
  let g=frame.dynamic_gi;
  if (g.count==0u) { return 0.; }
  return voxel_share(g,voxel_radius(g,p),g.cascades[g.count-1u].origin_cell.w);
