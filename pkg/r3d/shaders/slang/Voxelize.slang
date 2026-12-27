@@ -27,7 +27,12 @@ void add_term64(uint i,float x) {
 struct VoxelPaint {
  float3 albedo; float3 emission; bool both; bool caster; bool lit;
 };
-void accumulate(uint i,VoxelPaint t,float w,float2 bounds) {
+void accumulate(uint i,VoxelPaint t,float coverage,float2 bounds) {
+ // At a shared plane both cells cast shadows. Deposit the emission
+ // once per signed face, in the cell behind the face. The cell in
+ // front sees only contact at its near boundary.
+ let emits=any(t.emission>float3(0.));
+ let w=select(emits && bounds.y<=-.5,1.,coverage);
  add_term(i,uint(w));
  if (t.lit && (sums[i+3u].load()&0x80000000u)==0u) {
   sums[i+3u].or(0x80000000u);
@@ -36,7 +41,7 @@ void accumulate(uint i,VoxelPaint t,float w,float2 bounds) {
  if (a.x!=0u) { add_term(i+4u,a.x); }
  if (a.y!=0u) { add_term(i+6u,a.y); }
  if (a.z!=0u) { add_term(i+8u,a.z); }
- if (any(t.emission>float3(0.))) {
+ if (emits) {
   let e=round_even(clamp(t.emission,float3(0.),float3(65408.))*w*256.);
   if (e.x>0.) { add_term64(i+10u,e.x); }
   if (e.y>0.) { add_term64(i+12u,e.y); }
@@ -81,6 +86,20 @@ float3 voxel_position(SectionRef s,uint vertex) {
   position=scene_vertex_position(s.displaced+vertex*PACKED_VERTEX_WORDS);
  }
  return (mul(float4(position,1.),objects[s.object].model)).xyz;
+}
+void voxel_triangle(SectionRef sref,uint3 tri,float4 origin_cell,uint3 base,out float3 a,out float3 b,out float3 c) {
+ a=(voxel_position(sref,tri.x)-origin_cell.xyz)/origin_cell.w-float3(base);
+ b=(voxel_position(sref,tri.y)-origin_cell.xyz)/origin_cell.w-float3(base);
+ c=(voxel_position(sref,tri.z)-origin_cell.xyz)/origin_cell.w-float3(base);
+ // A sheet on a cell plane covers both neighbours. Transform roundoff
+ // can otherwise leave one with just edge coverage. Correct only a
+ // constant coordinate so thin triangles keep their area and normal.
+ let plane=round_even(a);
+ let flat=(a==b)&(a==c);
+ let snap=flat&(abs(a-plane)<=VOXEL_EPS*float(asuint(grid.eye_n.w)));
+ a=select(snap,plane,a);
+ b=select(snap,plane,b);
+ c=select(snap,plane,c);
 }
 // For each edge test the three separating axes edge x coordinate axis.
 bool separated(float3 p,float3 q,float3 other) {
@@ -264,9 +283,8 @@ void voxelize(uint3 id : SV_GroupID,uint3 lane : SV_GroupThreadID) {
  let tri=scene_triangle_at(first+3u*tri_idx);
  let brick=bricks[brick_idx];
  let g=grid.cascades[brick.cascade];
- let a=(voxel_position(sref,tri.x)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
- let b=(voxel_position(sref,tri.y)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
- let c=(voxel_position(sref,tri.z)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
+ float3 a,b,c;
+ voxel_triangle(sref,tri,g.origin_cell,brick.base,a,b,c);
  let scale=max(abs(a),max(abs(b),abs(c)))+float3(float(asuint(grid.eye_n.w)));
  let lo=min(a,min(b,c))-VOXEL_EPS*scale;
  let hi=max(a,max(b,c))+VOXEL_EPS*scale;
@@ -365,9 +383,8 @@ void voxelize_large(uint3 id : SV_GroupID,uint3 lane : SV_GroupThreadID) {
    let tri=scene_triangle_at(first+3u*tri_idx);
    let brick=bricks[brick_idx];
    let g=grid.cascades[brick.cascade];
-   let a=(voxel_position(sref,tri.x)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
-   let b=(voxel_position(sref,tri.y)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
-   let c=(voxel_position(sref,tri.z)-g.origin_cell.xyz)/g.origin_cell.w-float3(brick.base);
+   float3 a,b,c;
+   voxel_triangle(sref,tri,g.origin_cell,brick.base,a,b,c);
    let scale=max(abs(a),max(abs(b),abs(c)))+float3(float(asuint(grid.eye_n.w)));
    let lo=min(a,min(b,c))-VOXEL_EPS*scale;
    let hi=max(a,max(b,c))+VOXEL_EPS*scale;

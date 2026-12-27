@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Duplicate scene work can produce identical pixels. Count actual GPU
+// submissions of the skin job, the occupied-cell GI work and the TLAS.
+// A new bone transform and sun intensity require new work every frame.
+test "renderer multiview shares pose, GI and acceleration builds with a secondary tracer" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let rigid = view_model(mut s,false)?
+        let _ = view_place(mut s,rigid,-4.0)?
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let id = s.add_instance(InstanceState.new(model),.Moving)?
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,ray_settings(),51)?)
+        let solo_gi = 0u32
+        // Solo hardware, both hardware, only B hardware, both portable.
+        for frame in 0..4 {
+            if frame == 1 { views.push(test_frame(r,ray_settings(),52)?) }
+            if frame == 2 { views[0].settings.hardware_ray_tracing = false }
+            if frame == 3 { views[1].settings.hardware_ray_tracing = false }
+            let sun = DirectionalLight.default()
+            sun.illuminance = 1.0+frame.to_f32()
+            views[0].input.directional_lights[0] = .Some(sun)
+            let pose = math.Mat4.from_translation(math.Vec3.new(0.1*frame.to_f32(),0.0,-2.0))
+            s.set_instance_deformation(id,[pose],[])?
+            let before = sgl.gpu_mock.Record.dispatches()
+            let builds = sgl.gpu_mock.Record.accel_builds()
+            r.render(mut s,1,mut views)?
+            let .Some(gi) = r.gi else { fail SceneError.InvalidFrame }
+            let skins = 0u32
+            let lights = 0u32
+            for i in before.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
+                let d = stage_dispatch(i.to_u32())
+                if sgl.gpu_mock.Record.recorded_binding(d.group,1) == s.instances.work.dispatches.buffer { skins += 1 }
+                if d.indirect == gi.indirect { lights += 1 }
+            }
+            assert r.finish_frame(mut s,mut views)
+            if frame == 0 { solo_gi = lights }
+            assert skins == 1 && lights > 0 && lights == solo_gi
+            let expected = if frame == 3 {0u32} else {1u32}
+            assert sgl.gpu_mock.Record.accel_builds()-builds == expected
+        }
+    }
+}
+
+test "renderer multiview only redraws the local atlas whose visible lamp moved" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let cfg = Settings.default()
+        cfg.preset = .Low
+        cfg.antialiasing = .Off
+        let model = view_model(mut s,false)?
+        let lamp = Light.default()
+        lamp.casts_shadow = true
+        lamp.range = 2.0
+        let ids = Vec.new<LightId>()
+        // Each 90-degree frustum intersects only its own light sphere.
+        for i in 0..2 {
+            let eye = math.Vec3.X.scale(12.0*i.to_f32())
+            views.push(test_frame(r,cfg,51+i)?)
+            views[i].input.camera = test_camera(eye)
+            lamp.position = eye.add(math.Vec3.NEG_Z)
+            ids.push(s.add_light(lamp)?)
+            let state = InstanceState.new(model)
+            state.pose = math.Mat4.from_translation(eye.add(math.Vec3.new(-0.5,-0.5,-2.0)))
+            let _ = s.add_instance(state,.Static)?
+        }
+        for frame in 0..3 {
+            if frame == 2 { lamp.position.y = 0.25; s.set_light(ids[1],lamp)? }
+            let start = sgl.gpu_mock.Record.passes()
+            r.render(mut s,1,mut views)?
+            for i in 0..2 {
+                let atlas = views[i].view.raster.shadows
+                let written = false
+                for p in start.to_u64()..sgl.gpu_mock.Record.passes().to_u64() {
+                    let pass = sgl.gpu_mock.Pass3D {}
+                    sgl.gpu_mock.Record.pass_3d(p.to_u32(),mut pass)
+                    if pass.depth == atlas.static_view || pass.depth == atlas.attachment { written = true }
+                }
+                assert written == (frame == 0 || (i == 1 && frame == 2))
+            }
+            assert r.finish_frame(mut s,mut views)
+        }
+    }
+}
