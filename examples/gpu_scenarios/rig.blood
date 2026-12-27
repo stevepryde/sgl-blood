@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+// With a square 90 degree lens each metre at z = -4 spans 16 pixels.
+// Both the four and eight byte attachments have whole 256 byte rows.
+const SIDE: u32 = 128
+const NEAR: f32 = 0.1
+
+fn camera(eye: math.Vec3 = math.Vec3.ZERO) -> sgl.r3d.FrameInput {
+    let input = sgl.r3d.FrameInput.new(sgl.r3d.Camera {
+        eye, view: math.Mat4.from_translation(eye.scale(-1.0)),
+        projection: sgl.r3d.perspective(1.570796327, 1.0, NEAR)
+    })
+    input.backdrop = .Color([0.0;3])
+    move input
+}
+
+fn defaults() -> sgl.r3d.Settings {
+    let settings = sgl.r3d.Settings.default()
+    settings.scene_resolution = .Full
+    settings.antialiasing = .Off
+    settings.sharpening = .Off
+    settings.bloom = .Off
+    settings.shadow_quality = .Low
+    settings.atmosphere = false
+    settings
+}
+
+linear struct Rig {
+    host: sgl.host.Gpu, gpu: sgl.r3d.UploadContext, renderer: sgl.r3d.Renderer,
+    target: sgl.r3d.ViewTarget, views: Vec<sgl.r3d.ViewFrame>,
+    ring: sgl.r3d.ReadbackRing, raw: Vec<u8>, depths: Vec<f32> = []
+}
+
+fn Rig.new() -> Rig needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let host = sgl.host.Gpu.open_headless() ?? fail .GpuAllocation
+    errdefer sgl.host.Gpu.release(move host)
+    let gpu = sgl.r3d.UploadContext { device: host.device(), queue: host.queue() }
+    let renderer = sgl.r3d.Renderer.new(gpu)?
+    errdefer sgl.r3d.Renderer.release(move renderer)
+    let format = sgl.gpu.TextureFormat.Rgba8UnormSrgb
+    let texture = sgl.gpu.Driver.texture(gpu.device, SIDE, SIDE, 1, format.code(), 1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+    let view_id = sgl.gpu.Driver.view(texture, 0, 1)
+    if view_id == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.VIEW, view_id)
+    let target = sgl.r3d.ViewTarget { texture, view_id, format, size: [SIDE;2] }
+    let settings = defaults()
+    let view = sgl.r3d.View.new(renderer, gpu, format, target.size, 1.0, settings)?
+    let views = Vec.new<sgl.r3d.ViewFrame>()
+    views.push(sgl.r3d.ViewFrame.new(move view, camera(), settings, .External(sgl.r3d.PostOutput.texture(target))))
+    Rig { host: move host, gpu, renderer: move renderer, target, views: move views,
+        ring: sgl.r3d.ReadbackRing.new(1), raw: Vec.filled(8*SIDE.to_u64()*SIDE.to_u64(), 0u8) }
+}
+
+fn Rig.release(move rig: Rig) needs { sgl.host.Native, sgl.gpu.Driver } {
+    let Rig {host, renderer, views, ring, target, ..} = move rig
+    sgl.r3d.ReadbackRing.release(move ring)
+    sgl.r3d.release_views(move views)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, target.view_id)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, target.texture)
+    sgl.r3d.Renderer.release(move renderer)
+    sgl.host.Gpu.release(move host)
+}
+
+@derive(Copy, Eq)
+enum Sample { Composite, Depth, Motion, Display, Warmup, Cancel }
+
+fn Rig.draw(mut r: Rig, mut scene: sgl.r3d.Scene, sample: Sample = .Composite)
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let enc = r.host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+    // As in CaptureSession, take the linear view list for this attempt.
+    let frames = std.mem.replace(mut r.views, Vec.new<sgl.r3d.ViewFrame>())
+    defer {
+        let empty = std.mem.replace(mut r.views, move frames)
+        sgl.r3d.release_views(move empty)
+    }
+    if (try r.renderer.render(mut scene, enc, mut frames)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        std.sys.Stdio.eprintln("Renderer.render failed")
+        fail err
+    }
+    if sample == .Cancel {
+        sgl.host.Gpu.encoder_drop(enc)
+        if !r.renderer.discard_frame(mut scene, mut frames) { fail .InvalidFrame }
+        return
+    }
+    let buffer = 0u64
+    let bytes = 0u64
+    if sample != .Warmup {
+        let target = match sample {
+            .Composite => frames[0].view.diagnostic_target(.Composite)
+            .Depth => frames[0].view.diagnostic_target(.Depth)
+            .Motion => frames[0].view.diagnostic_target(.Motion)
+            _ => Option<sgl.r3d.ViewTarget>.Some(r.target)
+        }
+        let .Ok((slot, size, _)) = try r.ring.encode(r.gpu.device, enc, target.unwrap_or(sgl.r3d.ViewTarget {})) else {
+            sgl.host.Gpu.encoder_drop(enc)
+            r.renderer.discard_frame(mut scene, mut frames)
+            std.sys.Stdio.eprintln("Could not copy the render target")
+            fail .InvalidFrame
+        }
+        buffer = slot
+        bytes = size
+    }
+    if !r.host.encoder_submit(enc) {
+        r.renderer.discard_frame(mut scene, mut frames)
+        std.sys.Stdio.eprintln("GPU submission failed")
+        fail .InvalidFrame
+    }
+    if !r.renderer.finish_frame(mut scene, mut frames) { fail .InvalidFrame }
+    if buffer != 0 && !r.host.read_buffer(buffer, bytes, mut r.raw) {
+        std.sys.Stdio.eprintln("GPU readback failed")
+        fail .InvalidFrame
+    }
+    if r.host.has_error() {
+        std.sys.Stdio.eprintln("GPU reported a device or validation error")
+        fail .InvalidFrame
+    }
+    if sample == .Depth {
+        sgl.r3d.decode_diagnostic_depth(r.raw, [SIDE;2], NEAR, 0.0, false, mut r.depths) ?? fail .InvalidFrame
+    }
+    frames[0].input.elapsed_seconds += 1.0 / 60.0
+}
+
+// Mean linear component of a square patch on the HDR composite or motion attachment.
+fn Rig.mean(r: Rig, x: u64, y: u64, channel: u64 = 0, radius: u64 = 2) -> f32 {
+    let sum = 0.0f32
+    for row in y-radius..y+radius+1 {
+        for col in x-radius..x+radius+1 {
+            let i = (row*SIDE.to_u64()+col)*8 + channel*2
+            sum += sgl.r3d.f16_to_f32(std.bytes.load_u16_le(r.raw, i))
+        }
+    }
+    sum / ((2*radius+1)*(2*radius+1)).to_f32()
+}
+
+fn within(label: str, measured: f32, low: f32, high: f32) -> bool needs { std.sys.Stdio } {
+    if measured >= low && measured <= high { return true }
+    std.sys.Stdio.eprintln("${label} measured ${measured}, expected ${low} to ${high}")
+    false
+}

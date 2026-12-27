@@ -44,3 +44,28 @@ Box3D also credits Dirk Gregorius for portions of `src/distance.c`.
 
 The seeded surface drive and planar pile-up in the tests use SGL's
 `tests/sgl-physics/tests/parity.rs` scenes and frozen digests.
+
+## Independent collision checks
+
+The test cases follow SGL revision `db552817`, under `tests/sgl-physics/tests/`.
+`property_tests.blood` adapts the box sweeps and projectile steps from
+`properties.rs`. The fixed seeds drive Blood's SplitMix64. The checks use
+box edges in world coordinates and sample missed paths at 65 points.
+
+To reproduce the fixed references in `oracle_tests.blood` and the turned
+boxes in `planar_tests.blood`, use the inputs in each test with Parry
+0.31.1 (`parry2d` and `parry3d`, Apache-2.0). Only the results are stored.
+
+- As in `oracle_parry.rs`, replace capsules with centre segments for
+  `query::distance` and subtract the capsule radii. Use the full shapes
+  for `cast_ray_and_get_normal` and `query::cast_shapes`, with the target
+  stationary and first, the given displacement and a time limit of 1.
+  The two cast limits use `target_distance` of 1.25 times the contact
+  tolerance (0.009375 for the capsules, 0.003125 for the ball) and zero.
+  A ray has no contact tolerance.
+- As in `oracle_parry_surfaces.rs`, make a `TriMesh` from the triangles of
+  a Parry `HeightField` with the given row-major samples, scale (3, 1, 1.5)
+  and centre (0.5, 0.5, -0.25). Query the mesh from both sides.
+- For the planar pair, use `query::contact` with zero prediction. For
+  impact, bisect `query::distance` for the 1.25 and 0.75 tolerance gaps
+  using the heading interpolation in `oracle_parry_planar.rs` (`angle_at`).

@@ -86,6 +86,62 @@ export function webGPU(memory, validator) {
     }
   }
   const get = id => slots[u64(id)].value;
+
+  // Blood caches handles synchronously. Limit the dry run to the callback,
+  // then wait for every job (even after a callback or pipeline failure).
+  let planning = false, jobs = null;
+  async function compilePipelines(plan) {
+    if (jobs) throw new Error("Pipeline compilation already in progress");
+    jobs = [];
+    planning = true;
+    let result, outcomes;
+    try {
+      result = plan();
+      if (typeof result?.then === "function") {
+        // Observe a late rejection, but an unsupported callback must not
+        // hold the bridge hostage while it awaits unrelated work.
+        Promise.resolve(result).catch(() => {});
+        throw new TypeError("Pipeline planning requires a synchronous callback");
+      }
+    } finally {
+      planning = false;
+      outcomes = await Promise.allSettled(jobs);
+      jobs = null;
+    }
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") throw outcome.reason;
+    }
+    return result;
+  }
+
+  const failedPipeline = Symbol("failed pipeline");
+  function createPipeline(gpu, descriptor) {
+    if (planning) {
+      const create = descriptor.compute ? gpu.createComputePipelineAsync : gpu.createRenderPipelineAsync;
+      if (typeof create === "function") {
+        const promise = create.call(gpu, descriptor);
+        // Release may recycle this slot before the device finishes.
+        const token = Symbol("pending pipeline");
+        const id = hold(token), slot = slots[u64(id)];
+        jobs.push(promise.then(pipeline => {
+          if (slot.value === token) slot.value = pipeline;
+        }, error => {
+          if (slot.value === token) slot.value = failedPipeline;
+          throw error;
+        }));
+        return id;
+      }
+    }
+    return hold(descriptor.compute ? gpu.createComputePipeline(descriptor) : gpu.createRenderPipeline(descriptor));
+  }
+  function setPipeline(pass, pipeline) {
+    const value = get(pipeline);
+    if (value === failedPipeline) throw new Error("Discard the failed pipeline before retrying");
+    if (planning) return;
+    if (typeof value === "symbol") throw new Error("Await compilePipelines before recording");
+    get(pass).setPipeline(value);
+  }
+
   const decoder = new TextDecoder();
   const text = (ptr, length) => decoder.decode(new Uint8Array(memory().buffer, ptr >>> 0, length));
   const words = (ptr, count) => count ? new Uint32Array(memory().buffer, ptr >>> 0, count >>> 0) : [];
@@ -107,12 +163,113 @@ export function webGPU(memory, validator) {
     }));
   }
 
-  // beginRenderPass consumes its descriptor synchronously. Reuse it across
-  // passes without holding on to old attachments after a resize.
-  const color = { clearValue: { r: 0, g: 0, b: 0, a: 0 } };
-  const depth = { depthClearValue: 1 };
+  // Keep views over aligned Blood slices, refreshing them after memory.grow.
+  let u32, f32, handles;
+  function refreshViews() {
+    const buffer = memory().buffer;
+    if (u32?.buffer === buffer) return;
+    u32 = new Uint32Array(buffer);
+    f32 = new Float32Array(buffer);
+    handles = new BigUint64Array(buffer);
+  }
+  function setGroupDynamic(pass, slot, group, ptr, count) {
+    if ((count >>> 0) > 64 || (!ptr && count)) return;
+    if (!count) return get(pass).setBindGroup(slot >>> 0, get(group));
+    refreshViews();
+    get(pass).setBindGroup(slot >>> 0, get(group), u32, ptr >>> 2, count);
+  }
+
+  // WebGPU consumes descriptors synchronously. Keep a list per attachment
+  // count so switching to a depth-only pass doesn't shrink the color array.
+  const colors = Array.from({ length: 8 }, () => ({ clearValue: {} }));
+  const attachments = Array.from({ length: 9 }, (_, n) => new Array(n));
+  const depth = { depthClearValue: 1 }, depth3d = {};
   const stamps = {};
-  const passDesc = { colorAttachments: [color] };
+  const passDesc = {}, computeDesc = {}, blendColor = {};
+  function timestampWrites(query, start, end) {
+    if (!query) return undefined;
+    stamps.querySet = get(query);
+    stamps.beginningOfPassWriteIndex = (start >>> 0) === 0xffffffff ? undefined : start >>> 0;
+    stamps.endOfPassWriteIndex = (end >>> 0) === 0xffffffff ? undefined : end >>> 0;
+    return stamps;
+  }
+  function setRGBA(color, r, g, b, a) {
+    color.r = r;
+    color.g = g;
+    color.b = b;
+    color.a = a;
+  }
+  function setColor(i, view, resolve, load, store) {
+    const color = colors[i];
+    color.view = get(view);
+    color.resolveTarget = resolve ? get(resolve) : undefined;
+    color.loadOp = load ? "load" : "clear";
+    color.storeOp = store ? "store" : "discard";
+    return color;
+  }
+  function setColors(vp, n, rp, nr, op, cp) {
+    let any = false;
+    for (let i = 0; i < n; ++i) {
+      const view = handles[(vp >>> 3) + i];
+      if (!view) {
+        attachments[n][i] = null;
+        continue;
+      }
+      any = true;
+      const resolve = nr ? handles[(rp >>> 3) + i] : 0n;
+      const flags = (op >>> 2) + 2 * i, c = (cp >>> 2) + 4 * i;
+      const color = setColor(i, view, resolve, u32[flags], u32[flags + 1]);
+      setRGBA(color.clearValue, f32[c], f32[c + 1], f32[c + 2], f32[c + 3]);
+      attachments[n][i] = color;
+    }
+    return any;
+  }
+  function depthAttachment(view, load, store) {
+    if (!view) return undefined;
+    depth.view = get(view);
+    depth.depthLoadOp = load ? "load" : "clear";
+    depth.depthStoreOp = store ? "store" : "discard";
+    return depth;
+  }
+  function beginPass(encoder, n, z, query, start, end) {
+    passDesc.colorAttachments = attachments[n];
+    passDesc.depthStencilAttachment = z;
+    passDesc.timestampWrites = timestampWrites(query, start, end);
+    try {
+      return hold(get(encoder).beginRenderPass(passDesc));
+    } finally {
+      for (let i = 0; i < n; ++i) colors[i].view = colors[i].resolveTarget = undefined;
+      if (z) z.view = undefined;
+      stamps.querySet = undefined;
+    }
+  }
+
+  const copySrc = { origin: [0, 0, 0] }, copyDst = { origin: [0, 0, 0] };
+  const copyBuffer = {}, uploadLayout = {}, extent = [0, 0, 0];
+  // Keep a bounded pair of views for ping-pong uploads. A map keyed by
+  // every source address would grow with the lifetime of the Wasm heap.
+  let upload, priorUpload;
+  function uploadView(buffer, offset, length) {
+    if (upload?.buffer === buffer && upload.byteOffset === offset && upload.byteLength === length) return upload;
+    const previous = priorUpload;
+    priorUpload = upload;
+    upload = previous?.buffer === buffer && previous.byteOffset === offset && previous.byteLength === length
+      ? previous : new Uint8Array(buffer, offset, length);
+    return upload;
+  }
+  function setTextureCopy(desc, texture, mip, x, y, z) {
+    desc.texture = texture;
+    desc.mipLevel = mip >>> 0;
+    desc.origin[0] = x >>> 0;
+    desc.origin[1] = y >>> 0;
+    desc.origin[2] = z >>> 0;
+  }
+  function copySize(width, height, layers) {
+    extent[0] = width >>> 0;
+    extent[1] = height >>> 0;
+    extent[2] = layers >>> 0;
+    return extent;
+  }
 
   const decimalNumber = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
@@ -159,7 +316,7 @@ export function webGPU(memory, validator) {
       };
     }
     if (layout1) bindGroupLayouts.push(get(layout1));
-    return hold(gpu.createRenderPipeline({
+    return createPipeline(gpu, {
       label: text(fs, fsLen),
       layout: gpu.createPipelineLayout({ bindGroupLayouts }),
       primitive,
@@ -173,7 +330,7 @@ export function webGPU(memory, validator) {
         format: "depth32float", depthWriteEnabled: z >= 2, depthCompare: "less-equal",
         depthBias: z === 3 ? 1 : 0, depthBiasSlopeScale: z === 3 ? 1.2 : 0,
       } : undefined,
-    }));
+    });
   }
 
   function parseOverrides(overrides, length, strict = false) {
@@ -314,64 +471,33 @@ export function webGPU(memory, validator) {
     },
     sgl_begin_mrt(encoder, views, n, ops, opCount, clears, clearCount, z, load, store) {
       if (n < 1 || n > 4 || opCount !== n * 2 || clearCount !== n * 4) return 0n;
-      const ids = new BigUint64Array(memory().buffer, views >>> 0, n);
-      const flags = words(ops, opCount);
-      const rgba = new Float32Array(memory().buffer, clears >>> 0, clearCount);
-      const colorAttachments = Array.from(ids, (id, i) => ({
-        view: get(id), loadOp: flags[2 * i] ? "load" : "clear",
-        storeOp: flags[2 * i + 1] ? "store" : "discard", clearValue: rgba.subarray(i * 4, i * 4 + 4),
-      }));
-      return hold(get(encoder).beginRenderPass({
-        colorAttachments,
-        depthStencilAttachment: z ? {
-          view: get(z), depthClearValue: 1, depthLoadOp: load ? "load" : "clear",
-          depthStoreOp: store ? "store" : "discard",
-        } : undefined,
-      }));
+      refreshViews();
+      setColors(views, n, 0, 0, ops, clears);
+      return beginPass(encoder, n, depthAttachment(z, load, store));
     },
     sgl_set_viewport(pass, x, y, w, h, min, max) { get(pass).setViewport(x, y, w, h, min, max); },
     sgl_set_scissor(pass, x, y, w, h) { get(pass).setScissorRect(x, y, w, h); },
     sgl_draw_vertices(pass, first, count) {
-      get(pass).draw(count >>> 0, 1, first >>> 0);
+      if (!planning) get(pass).draw(count >>> 0, 1, first >>> 0);
     },
     sgl_begin(encoder, target, z, resolve, load, store, query, start, end) {
-      color.view = get(target);
-      color.resolveTarget = resolve ? get(resolve) : undefined;
-      color.loadOp = load ? "load" : "clear";
-      color.storeOp = store ? "store" : "discard";
-      if (z) {
-        depth.view = get(z);
-        depth.depthLoadOp = color.loadOp;
-        depth.depthStoreOp = color.storeOp;
-      }
-      passDesc.depthStencilAttachment = z ? depth : undefined;
-      if (query) {
-        stamps.querySet = get(query);
-        // Wasm i32 carries the missing index UINT32_MAX as -1.
-        stamps.beginningOfPassWriteIndex = start === -1 ? undefined : start >>> 0;
-        stamps.endOfPassWriteIndex = end === -1 ? undefined : end >>> 0;
-      }
-      passDesc.timestampWrites = query ? stamps : undefined;
-      try {
-        return hold(get(encoder).beginRenderPass(passDesc));
-      } finally {
-        color.view = color.resolveTarget = depth.view = stamps.querySet = undefined;
-      }
+      const color = setColor(0, target, resolve, load, store);
+      setRGBA(color.clearValue, 0, 0, 0, 0);
+      attachments[1][0] = color;
+      return beginPass(encoder, 1, depthAttachment(z, load, store), query, start, end);
     },
-    sgl_set_pipeline(pass, pipeline) { get(pass).setPipeline(get(pipeline)); },
+    sgl_set_pipeline: setPipeline,
     sgl_set_group(pass, slot, group) { get(pass).setBindGroup(slot, get(group)); },
-    sgl_set_group_dynamic(pass, slot, group, ptr, count) {
-      if ((count >>> 0) > 64 || (!ptr && count)) return;
-      get(pass).setBindGroup(slot >>> 0, get(group), words(ptr, count));
-    },
+    sgl_set_group_dynamic: setGroupDynamic,
     sgl_vertex(pass, slot, buffer) { get(pass).setVertexBuffer(slot, get(buffer)); },
     sgl_index(pass, buffer) { get(pass).setIndexBuffer(get(buffer), "uint32"); },
     sgl_draw(pass, indexed, count, instances, first) {
+      if (planning) return;
       if (indexed) get(pass).drawIndexed(count >>> 0, instances >>> 0, 0, 0, first >>> 0);
       else get(pass).draw(count >>> 0, instances >>> 0, 0, first >>> 0);
     },
     sgl_draw_indexed(pass, count, instances, first_index, base_vertex, first_instance) {
-      get(pass).drawIndexed(count >>> 0, instances >>> 0, first_index >>> 0, base_vertex | 0, first_instance >>> 0);
+      if (!planning) get(pass).drawIndexed(count >>> 0, instances >>> 0, first_index >>> 0, base_vertex | 0, first_instance >>> 0);
     },
     sgl_end(pass) {
       get(pass).end();
@@ -384,34 +510,34 @@ export function webGPU(memory, validator) {
       const bindGroupLayouts = [get(layout0)];
       if (layout1) bindGroupLayouts.push(get(layout1));
       const entryPoint = text(entry, len);
-      return hold(gpu.createComputePipeline({
+      return createPipeline(gpu, {
         label: entryPoint, layout: gpu.createPipelineLayout({ bindGroupLayouts }),
         compute: { module: get(shader), entryPoint, constants },
-      }));
+      });
     },
     sgl_begin_compute(encoder, query, start, end) {
-      return hold(get(encoder).beginComputePass({
-        timestampWrites: query ? {
-          querySet: get(query),
-          beginningOfPassWriteIndex: start === -1 ? undefined : start >>> 0,
-          endOfPassWriteIndex: end === -1 ? undefined : end >>> 0,
-        } : undefined,
-      }));
+      computeDesc.timestampWrites = timestampWrites(query, start, end);
+      try {
+        return hold(get(encoder).beginComputePass(computeDesc));
+      } finally {
+        stamps.querySet = undefined;
+      }
     },
-    sgl_set_compute_pipeline(pass, pipeline) { get(pass).setPipeline(get(pipeline)); },
+    sgl_set_compute_pipeline: setPipeline,
     sgl_set_compute_group(pass, slot, group) { get(pass).setBindGroup(slot >>> 0, get(group)); },
-    sgl_set_compute_group_dynamic(pass, slot, group, ptr, count) {
-      if ((count >>> 0) > 64 || (!ptr && count)) return;
-      get(pass).setBindGroup(slot >>> 0, get(group), words(ptr, count));
-    },
-    sgl_dispatch(pass, x, y, z) { get(pass).dispatchWorkgroups(x >>> 0, y >>> 0, z >>> 0); },
-    sgl_dispatch_indirect(pass, buffer, offset) { get(pass).dispatchWorkgroupsIndirect(get(buffer), u64(offset)); },
+    sgl_set_compute_group_dynamic: setGroupDynamic,
+    sgl_dispatch(pass, x, y, z) { if (!planning) get(pass).dispatchWorkgroups(x >>> 0, y >>> 0, z >>> 0); },
+    sgl_dispatch_indirect(pass, buffer, offset) { if (!planning) get(pass).dispatchWorkgroupsIndirect(get(buffer), u64(offset)); },
     sgl_end_compute(pass) { env.sgl_end(pass); },
     sgl_copy_texture(encoder, src, sm, sl, dst, dm, dl, w, h, layers) {
-      const ew = w >>> 0, eh = h >>> 0, el = layers >>> 0;
-      if (!ew || !eh || !el) return;
-      get(encoder).copyTextureToTexture({ texture: get(src), mipLevel: sm >>> 0, origin: [0, 0, sl >>> 0] },
-        { texture: get(dst), mipLevel: dm >>> 0, origin: [0, 0, dl >>> 0] }, [ew, eh, el]);
+      if (!w || !h || !layers) return;
+      setTextureCopy(copySrc, get(src), sm, 0, 0, sl);
+      setTextureCopy(copyDst, get(dst), dm, 0, 0, dl);
+      try {
+        get(encoder).copyTextureToTexture(copySrc, copyDst, copySize(w, h, layers));
+      } finally {
+        copySrc.texture = copyDst.texture = undefined;
+      }
     },
     sgl_clear_buffer(encoder, buffer, offset, size) {
       const len = BigInt.asUintN(64, size);
@@ -444,8 +570,17 @@ export function webGPU(memory, validator) {
       const row = Math.ceil((w>>>0)/block) * (texelBytes[code] ?? 4), height = Math.ceil((h>>>0)/block);
       pitch >>>= 0; rows >>>= 0; d >>>= 0;
       if (pitch < row || (d>1 && rows<height) || (length>>>0)<((d-1)*rows+height-1)*pitch+row) return;
-      get(queue).writeTexture({texture:dst,origin:[x>>>0,y>>>0,z>>>0],mipLevel:mip>>>0},
-        new Uint8Array(memory().buffer,ptr>>>0,length>>>0),{bytesPerRow:pitch,rowsPerImage:rows||undefined},[w>>>0,h>>>0,d]);
+      // Keep writeTexture's data source bounded to the upload, even for
+      // small, repeated writes (e.g. a camera's exposure texel).
+      const data = uploadView(memory().buffer, ptr >>> 0, length >>> 0);
+      setTextureCopy(copyDst, dst, mip, x, y, z);
+      uploadLayout.bytesPerRow = pitch;
+      uploadLayout.rowsPerImage = rows || undefined;
+      try {
+        get(queue).writeTexture(copyDst, data, uploadLayout, copySize(w, h, d));
+      } finally {
+        copyDst.texture = undefined;
+      }
     },
     sgl_write_offset(queue,buffer,offset,ptr,length) {
       if (length) get(queue).writeBuffer(get(buffer),u64(offset),memory().buffer,ptr>>>0,length>>>0);
@@ -454,11 +589,20 @@ export function webGPU(memory, validator) {
       if (size) get(encoder).copyBufferToBuffer(get(src),u64(so),get(dst),u64(to),u64(size));
     },
     sgl_copy_texture_to_buffer(encoder,src,mip,layer,x,y,w,h,dst,offset,pitch,rows) {
-      if (w && h) get(encoder).copyTextureToBuffer({texture:get(src),mipLevel:mip>>>0,origin:[x>>>0,y>>>0,layer>>>0]},
-        {buffer:get(dst),offset:u64(offset),bytesPerRow:pitch>>>0,rowsPerImage:(rows>>>0)||undefined},[w>>>0,h>>>0,1]);
+      if (!w || !h) return;
+      setTextureCopy(copySrc, get(src), mip, x, y, layer);
+      copyBuffer.buffer = get(dst);
+      copyBuffer.offset = u64(offset);
+      copyBuffer.bytesPerRow = pitch >>> 0;
+      copyBuffer.rowsPerImage = (rows >>> 0) || undefined;
+      try {
+        get(encoder).copyTextureToBuffer(copySrc, copyBuffer, copySize(w, h, 1));
+      } finally {
+        copySrc.texture = copyBuffer.buffer = undefined;
+      }
     },
-    sgl_draw_indexed_indirect(pass,buffer,offset) { get(pass).drawIndexedIndirect(get(buffer),u64(offset)); },
-    sgl_draw_indirect(pass,buffer,offset) { get(pass).drawIndirect(get(buffer),u64(offset)); },
+    sgl_draw_indexed_indirect(pass,buffer,offset) { if (!planning) get(pass).drawIndexedIndirect(get(buffer),u64(offset)); },
+    sgl_draw_indirect(pass,buffer,offset) { if (!planning) get(pass).drawIndirect(get(buffer),u64(offset)); },
     sgl_index_ex(pass,buffer,offset,size,wide) {
       get(pass).setIndexBuffer(get(buffer),wide?"uint32":"uint16",u64(offset),size?u64(size):undefined);
     },
@@ -466,7 +610,10 @@ export function webGPU(memory, validator) {
       get(pass).setVertexBuffer(slot>>>0,get(buffer),u64(offset),size?u64(size):undefined);
     },
     sgl_set_stencil_ref(pass,value) { get(pass).setStencilReference(value>>>0); },
-    sgl_set_blend_constant(pass,r,g,b,a) { get(pass).setBlendConstant({r,g,b,a}); },
+    sgl_set_blend_constant(pass,r,g,b,a) {
+      setRGBA(blendColor, r, g, b, a);
+      get(pass).setBlendConstant(blendColor);
+    },
     sgl_group_ex(device,layout,ptr,n) {
       if (n%5 || (n>>>0)>320) return 0n;
       const data = ids(ptr,n), entries = [];
@@ -483,8 +630,8 @@ export function webGPU(memory, validator) {
       const bindGroupLayouts = layouts(lp,n), constants = parseOverrides(op,ol,true);
       if (!bindGroupLayouts || !constants || !len || (len>>>0)>256) return 0n;
       const gpu = get(device), entryPoint = text(entry,len);
-      return hold(gpu.createComputePipeline({label:entryPoint,layout:gpu.createPipelineLayout({bindGroupLayouts}),
-        compute:{module:get(shader),entryPoint,constants}}));
+      return createPipeline(gpu, {label:entryPoint,layout:gpu.createPipelineLayout({bindGroupLayouts}),
+        compute:{module:get(shader),entryPoint,constants}});
     },
     sgl_pipeline_3d(device,shader,lp,n,vs,nv,fs,nf,tp,nt,sp,ns,op,ol,ap,na) {
       if (!nv || (nv>>>0)>256 || (nf>>>0)>256 || (nt>>>0)>24 || nt%3 || (nt && !nf) ||
@@ -505,23 +652,25 @@ export function webGPU(memory, validator) {
     sgl_begin_render_3d(encoder,vp,n,rp,nr,op,no,cp,nc,depth,zp,nz,clear,stencil,query,start,end) {
       if ((n>>>0)>8 || (nr && nr!==n) || no!==n*2 || nc!==n*4 ||
           (depth ? nz!==3 && nz!==6 : nz!==0)) return 0n;
-      const views = ids(vp,n), resolves = ids(rp,nr), ops = words(op,no), z = words(zp,nz);
-      if ((!depth && !views.some(Boolean)) || ops.some(x=>x>1) || z.some(x=>x>1) ||
-          (depth && !z[2] && !z[0] && !(clear>=0 && clear<=1))) return 0n;
-      const load = x=>x?"load":"clear", store = x=>x?"store":"discard";
-      const colorAttachments = Array.from(views,(v,i)=>!v?null:({
-        view:get(v), resolveTarget:resolves[i]?get(resolves[i]):undefined,
-        loadOp:load(ops[i*2]),storeOp:store(ops[i*2+1]),clearValue:new Float32Array(memory().buffer,(cp>>>0)+16*i,4)
-      }));
-      let depthStencilAttachment;
+      refreshViews();
+      const z = zp >>> 2;
+      for (let i = 0; i < no; ++i) if (u32[(op >>> 2) + i] > 1) return 0n;
+      for (let i = 0; i < nz; ++i) if (u32[z + i] > 1) return 0n;
+      if (depth && !u32[z + 2] && !u32[z] && !(clear >= 0 && clear <= 1)) return 0n;
+      if (!setColors(vp, n, rp, nr, op, cp) && !depth) return 0n;
       if (depth) {
-        const a = depthStencilAttachment = {view:get(depth),depthReadOnly:!!z[2],stencilReadOnly:nz===3 || !!z[5]};
-        if (!a.depthReadOnly) Object.assign(a,{depthLoadOp:load(z[0]),depthStoreOp:store(z[1]),depthClearValue:clear});
-        if (!a.stencilReadOnly) Object.assign(a,{stencilLoadOp:load(z[3]),stencilStoreOp:store(z[4]),stencilClearValue:stencil>>>0});
+        const a = depth3d;
+        a.view = get(depth);
+        a.depthReadOnly = !!u32[z + 2];
+        a.stencilReadOnly = nz === 3 || !!u32[z + 5];
+        a.depthLoadOp = a.depthReadOnly ? undefined : u32[z] ? "load" : "clear";
+        a.depthStoreOp = a.depthReadOnly ? undefined : u32[z + 1] ? "store" : "discard";
+        a.depthClearValue = a.depthReadOnly ? undefined : clear;
+        a.stencilLoadOp = a.stencilReadOnly ? undefined : u32[z + 3] ? "load" : "clear";
+        a.stencilStoreOp = a.stencilReadOnly ? undefined : u32[z + 4] ? "store" : "discard";
+        a.stencilClearValue = a.stencilReadOnly ? undefined : stencil >>> 0;
       }
-      const index = x=>(x>>>0)===0xffffffff?undefined:x>>>0;
-      return hold(get(encoder).beginRenderPass({colorAttachments,depthStencilAttachment,
-        timestampWrites:query?{querySet:get(query),beginningOfPassWriteIndex:index(start),endOfPassWriteIndex:index(end)}:undefined}));
+      return beginPass(encoder, n, depth ? depth3d : undefined, query, start, end);
     },
     sgl_r3d_validate(kind,tier,...args) {
       if (!validator) return 0;
@@ -568,5 +717,5 @@ export function webGPU(memory, validator) {
     sgl_retain(_kind, handle) { if (handle) slots[u64(handle)].refs++; },
     sgl_retain_view(view) { slots[u64(view)].refs++; },
   };
-  return { env, hold, release };
+  return { env, hold, release, compilePipelines };
 }

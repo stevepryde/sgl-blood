@@ -148,6 +148,32 @@ dirty. Scene lighting, sky parameters, static or GI edits and origin changes
 invalidate captures. Local lights affect direct lighting even when
 `emits_into_gi` is false. Signal frame-input changes with `invalidate_live_probes()`.
 
+## Water appearance
+
+`WaterMedium.style` defaults to realistic. A preset supplies a surface
+style, per-metre RGB extinction and linear RGB in-scattering. Replacing
+only the style preserves the basin's optics, field and ocean. Validate
+all style fields before changing the scene, including inactive controls.
+Invalid values return `InvalidWaterMedium` and leave the old medium attached.
+
+- All values must be finite. Linear RGB colours, strengths, emission,
+  speed, depth bands, warp, glow, caustic base, patches and under-depth,
+  cover roughness and sheen are nonnegative.
+- Caustic scale, sharpness and spread, contour step, ripple softness
+  and cover scale must be positive. Caustic jitter is in 0..0.5,
+  rotation in −180..180 degrees and ripple reach in −1..1.
+  Transmission, cutouts and the remaining blend controls are in 0..1.
+- Only the air-facing top receives the style. Use basin-local XZ and
+  height relative to the surface so moving the render origin preserves
+  the pattern. Pattern time is elapsed seconds times flow speed.
+  Use a projected pixel footprint, a 3×3 cell neighbourhood, up to three
+  sparkle and four grit octaves, and six crack-wall steps.
+- Both waterline variants retain one 256-byte style uniform per stage.
+  Realistic water skips style packing, uploads and procedural shading.
+  With valid temporal history, switching style marks entering rays as
+  changed for one submitted frame. A discarded render preserves the
+  prior style and path history even when queue writes already occurred.
+
 ## Capture, inspection and readback
 
 - `CaptureSession` owns a dedicated scene and renderer. Evaluate samples

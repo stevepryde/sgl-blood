@@ -18,6 +18,33 @@ fn water_in_view(scene: Scene, view: math.Mat4, projection: math.Mat4, w: f32, h
     f.planes[5] = view.transpose().z_axis.scale(-1.0)
     if f.reaches(bounds) { .Some(m.surface) } else { .None }
 }
+// WaterStyle.slang pairs each RGB triple with a scalar, then eight more 16-byte lanes.
+fn WaterStyle.write_bytes(s: WaterStyle, mut out: Vec<u8>) {
+    write_floats(mut out,s.surface_color)
+    out.push_u32_le(s.transmission.to_bits())
+    write_floats(mut out,s.foam_color)
+    out.push_u32_le(s.reflection_strength.to_bits())
+    write_floats(mut out,s.caustic_color)
+    out.push_u32_le(s.surface_caustics.to_bits())
+    write_floats(mut out,s.caustic_core_color)
+    out.push_u32_le(s.caustic_jitter.to_bits())
+    write_floats(mut out,s.caustic_under_color)
+    out.push_u32_le(s.caustic_strength.to_bits())
+    write_floats(mut out,s.contour_color)
+    out.push_u32_le(s.contour_lines.to_bits())
+    write_floats(mut out,s.emission_color)
+    out.push_u32_le(s.emission.to_bits())
+    write_floats(mut out,s.cover_color)
+    out.push_u32_le(s.floating_cover.to_bits())
+    write_floats(mut out,[s.depth_bands,s.flow_speed,s.foam_emission,s.foam_cutout,
+        s.caustic_scale,s.caustic_sharpness,s.caustic_glow,s.caustic_spread,
+        s.caustic_warp,s.caustic_roughness,s.caustic_turn_degrees*(std.f32.PI/180.0),s.caustic_base,
+        s.caustic_patches,s.caustic_fine,s.caustic_cutout,s.caustic_under,
+        s.caustic_walls,s.caustic_under_depth,s.cell_plates,s.contour_step,
+        s.contour_taper,s.contour_highlight,s.ripple_paint,s.ripple_softness,
+        s.ripple_reach,s.ripple_sparkle,s.cover_scale,s.cover_roughness,
+        s.cover_stretch,s.cover_pieces,s.cover_split,s.cover_sheen])
+}
 fn TransparentStage.waterline(mut s: TransparentStage, scene: Scene, encoder: u64, frame: FrameContext, input: FrameInput,
     t: ViewTargets, f: FrameBindings, picture: u64, receivers: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let .Some(m) = scene.water.medium else { fail .InvalidFrame }
@@ -29,6 +56,8 @@ fn TransparentStage.waterline(mut s: TransparentStage, scene: Scene, encoder: u6
     let targets = effect_signature([5,0,15,12,0,15])
     let valid = false
     let previous = 0u64
+    let active: Option<WaterStyle> = if m.style.is_stylized() { .Some(m.style.clone()) } else { .None }
+    let style_changed = false
     if masks {
         if s.paths.size != size {
             if s.old.is_some() { fail .InvalidFrame }
@@ -41,16 +70,30 @@ fn TransparentStage.waterline(mut s: TransparentStage, scene: Scene, encoder: u6
             s.old = .Some(std.mem.replace(mut s.paths,move paths))
         }
         let next = s.paths.history.begin(frame.history,false)
-        previous = s.paths.images[1-next.current.to_u64()]
+        let current = next.current.to_u64()
+        previous = s.paths.images[1-current]
         valid = next.count > 0
-        views[4] = s.paths.images[next.current.to_u64()]
+        style_changed = valid && s.paths.styles[1-current] != active
+        s.paths.styles[current] = active.clone()
+        views[4] = s.paths.images[current]
         targets.add(7,6,1); targets.add(7,7,1); targets.add(17,0,15)
+    }
+    if s.style_buffer == 0 { s.style_buffer = s.owned.stage_buffer(gpu.device,256,72)? }
+    // Queue writes survive discards. Compare against the buffer's contents,
+    // independently of which path image was last submitted.
+    if active is .Some(style) && s.written_style != active {
+        s.bytes.clear()
+        style.write_bytes(mut s.bytes)
+        sgl.gpu.Driver.write(gpu.queue,s.style_buffer,s.bytes)
+        s.written_style = active.clone()
     }
     s.bytes.clear()
     s.bytes.push_bytes(scene.water.optics.bytes)
     let sky = std.num.clamp(input.fog.sky_affect,0.0,1.0).to_bits()
     for i in 0..4 { s.bytes[44+i] = ((sky>>(8*i.to_u32())) & 255).to_u8() }
     if valid { s.bytes[60] |= 2 }
+    if active.is_some() { s.bytes[61] |= 1 } // BASIN_STYLIZED
+    if style_changed { s.bytes[61] |= 2 } // BASIN_STYLE_CHANGED
     s.basin.replace_slice(gpu,s.bytes,192,16)?
     let basin = s.basin.buffer
     let snapshot = s.effect_snapshot(gpu,encoder,t.composite)?
@@ -68,8 +111,8 @@ fn TransparentStage.waterline(mut s: TransparentStage, scene: Scene, encoder: u6
         input_binding(4,11,t.depth.view_id),input_binding(5,11,depth),input_binding(6,5,normal),
         input_binding(7,5,snapshot),input_binding(8,5,picture),input_binding(9,18,f.fog),input_binding(10,3,scene.samplers.linear),
         input_binding(11,6,f.environment),input_binding(14,2,sea),input_binding(15,10,shore),
-        input_binding(12,12,previous),input_binding(13,5,t.motion.view_id)]
-    let set = s.effects.effect_set(gpu.device,2,entries[..if masks {16u64} else {14u64}])?
+        input_binding(16,1,s.style_buffer),input_binding(12,12,previous),input_binding(13,5,t.motion.view_id)]
+    let set = s.effects.effect_set(gpu.device,2,entries[..if masks {17u64} else {15u64}])?
     let pass = effect_pass(encoder,views[..if masks {5u64} else {2u64}],12,0,false,false)?
     defer sgl.gpu.Driver.end(pass)
     s.effects.bind(scene,pass,EffectKey {root:.Waterline,vs:"fullscreen_vs",fs:if masks {"water_temporal_fs"} else {"water_fs"},
