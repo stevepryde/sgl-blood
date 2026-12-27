@@ -5,30 +5,44 @@ pub struct HdrEffectStage {
     priv screen: Fullscreen = Fullscreen {}, priv owned: Handles = Handles {}, priv snapshot: CachedGroup = CachedGroup {},
     priv packer: BytePacker = BytePacker {}, priv words: Vec<u64> = [], priv parameters: Mirror = Mirror {},
     priv effect: Option<HdrEffectId> = .None, priv user: StageSet = StageSet {}, priv source: str = "",
+    priv input_revision: u64 = 0,
     priv output: ViewTarget = ViewTarget {}, priv uniform: u64 = 0, priv sampler: u64 = 0,
     priv prepared: bool = false
 }
 pub fn HdrEffectStage.new() -> HdrEffectStage { HdrEffectStage {} }
+priv fn HdrEffectStage.refresh_inputs(mut s: HdrEffectStage, revision: u64) needs { sgl.gpu.Driver } {
+    if s.input_revision != revision { s.snapshot.release(); s.input_revision = revision }
+}
 // Freeze both the resource group and the parameter block before scene edits
 // can replace the registered inputs or remove their owner.
 pub fn HdrEffectStage.prepare(mut s: HdrEffectStage, scene: Scene, effect: Option<HdrEffect>) needs { sgl.gpu.Driver } fails { SceneError } {
     if s.prepared { s.settle(false) }
-    let .Some(e) = effect else { s.release(); return }
+    let .Some(e) = effect else {
+        // A disabled but still registered effect can reuse its targets and bindings.
+        if s.effect is .Some(id) && scene.effects.slots.find(id.index,id.generation) is .Some(slot) {
+            s.refresh_inputs(scene.effects.slots.values[slot].input_revision)
+            return
+        }
+        s.release()
+        return
+    }
     let p = scene.effects.get_view(e.effect)?
     let expected = p.validated.layout.size
     if e.parameters.len() != expected.to_u64() { fail .HdrEffectParameters {expected,given:e.parameters.len().to_u32()} }
     let gpu = scene.gpu
+    if s.effect != .Some(e.effect) {
+        s.screen.release()
+        s.snapshot.release()
+        s.source = hdr_effect_program(p.validated.source)
+        s.effect = .Some(e.effect)
+        s.input_revision = p.input_revision
+    } else { s.refresh_inputs(p.input_revision) }
     let user = StageSet {layout:p.layout}
     if p.layout != 0 {
         p.group_words(scene.resources,[0;4],false,mut s.words)?
         user.group = s.snapshot.get(gpu.device,p.layout,s.words)?
     }
     s.parameters.replace_slice(gpu,e.parameters,64,16)?
-    if s.effect != .Some(e.effect) {
-        s.screen.release()
-        s.source = hdr_effect_program(p.validated.source)
-        s.effect = .Some(e.effect)
-    }
     s.prepared = true; s.user = user
 }
 pub fn HdrEffectStage.encode(mut s: HdrEffectStage, gpu: UploadContext, encoder: u64, t: ViewTargets, frame: ViewTarget,
@@ -52,13 +66,28 @@ pub fn HdrEffectStage.encode(mut s: HdrEffectStage, gpu: UploadContext, encoder:
     s.packer.reset()
     values.write_bytes(mut s.packer.buf)
     s.packer.upload(gpu.queue,s.uniform)
-    let surface = t.surface(receivers)
     let pass = ScreenPass {root:.HdrEffectPass,vs:FULLSCREEN_VS_ENTRY,fs:FRAGMENT_ENTRY,user:s.user,source:std.mem.replace(mut s.source,"")}
     defer s.source = move pass.source
-    s.screen.draw(gpu.device,encoder,s.output,pass,[input_binding(0,1,s.uniform),input_binding(1,1,s.parameters.buffer),input_binding(2,5,frame.view_id),
-        input_binding(3,11,surface.0),input_binding(4,10,exposure),input_binding(5,3,s.sampler),input_binding(6,10,t.normal.view_id),
-        input_binding(7,11,t.depth.view_id),input_binding(8,10,surface.2),input_binding(9,10,t.motion.view_id)],[])?
+    let inputs = s.inputs(t,frame,receivers,exposure,false)
+    s.screen.draw(gpu.device,encoder,s.output,pass,inputs,[])?
     s.output
+}
+priv fn HdrEffectStage.inputs(s: HdrEffectStage, t: ViewTargets, frame: ViewTarget, receivers: bool, exposure: u64,
+    alternate: bool) -> [StageBinding;10] {
+    let surface = t.surface(receivers)
+    let previous = alternate && t.options.history
+    [input_binding(0,1,s.uniform),input_binding(1,1,s.parameters.buffer),input_binding(2,5,frame.view_id),
+        input_binding(3,11,if previous {surface.1} else {surface.0}),input_binding(4,10,exposure),input_binding(5,3,s.sampler),
+        input_binding(6,10,t.normal.view_id),input_binding(7,11,if previous {t.previous_depth.view_id} else {t.depth.view_id}),
+        input_binding(8,10,surface.2),input_binding(9,10,t.motion.view_id)]
+}
+// Depth and exposure rotate on submission. During compilation prepare the
+// other pair against the same HDR program, without encoding a second draw.
+fn HdrEffectStage.warm_alternate(mut s: HdrEffectStage, device: u64, t: ViewTargets, frame: ViewTarget,
+    receivers: bool, exposure: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let inputs = s.inputs(t,frame,receivers,exposure,true)
+    write_stage_words(mut s.screen.scratch_a,inputs)
+    let _ = s.screen.programs[0].a.get(device,s.screen.programs[0].first,s.screen.scratch_a)?
 }
 pub fn HdrEffectStage.settle(mut s: HdrEffectStage, submitted: bool) needs { sgl.gpu.Driver } {
     if !submitted { s.screen.forget() }
