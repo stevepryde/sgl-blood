@@ -22,19 +22,21 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+[[vk::constant_id(0)]] const bool LOW_RESOLUTION_MOTION_VECTORS = true;
+[[vk::constant_id(1)]] const bool JITTERED_MOTION_VECTORS = false;
+[[vk::constant_id(2)]] const bool HDR_COLOR_INPUT = false;
+
 [[vk::binding(193, 0)]] SamplerState s_LinearClamp;
 
 #define BIND_SRV_INPUT_EXPOSURE
 [[vk::binding(0, 0)]] Texture2D<float4> r_input_exposure;
 #define BIND_SRV_DILATED_REACTIVE_MASKS
 [[vk::binding(1, 0)]] Texture2D<float4> r_dilated_reactive_masks;
-#if LOW_RESOLUTION_MOTION_VECTORS
+// Both motion sources use the same slot. Only their coordinates and scale differ.
 #define BIND_SRV_DILATED_MOTION_VECTORS
-[[vk::binding(2, 0)]] Texture2D<float4> r_dilated_motion_vectors;
-#else
+#define r_dilated_motion_vectors r_input_motion_vectors
 #define BIND_SRV_INPUT_MOTION_VECTORS
 [[vk::binding(2, 0)]] Texture2D<float4> r_input_motion_vectors;
-#endif
 #define BIND_SRV_INTERNAL_UPSCALED
 [[vk::binding(3, 0)]] Texture2D<float4> r_internal_upscaled_color;
 

@@ -68,14 +68,23 @@ usage. The scene validates the asset against the selected device and inputs.
 
 | Backend | Pipeline source |
 | --- | --- |
-| WebGPU | Slang-generated WGSL. Custom R3D callbacks link with the browser's shader modules. |
-| Metal | Generated MSL 3.1 for built-ins and Velox. Slang compiles custom R3D programs on demand. |
-| Vulkan | The shared Slang compiler specializes the selected entry and produces SPIR-V. |
+| WebGPU | The host loads compressed WGSL by package. Custom R3D callbacks link with the browser's shader modules. |
+| Metal | The device caches precompiled Metal libraries and specializes functions with the pipeline constants. Slang compiles custom R3D programs on demand. |
+| Vulkan | The shared compiler reuses serialized Slang modules, links the selected constants and generates SPIR-V for the requested entry. |
 | Direct3D 12 | SPIRV-Cross converts the specialized SPIR-V to HLSL. DXC produces shader model 6.6 DXIL. |
 
-The renderer caches the resulting pipelines. [Regenerate built-ins](r3d-examples.md#change-a-built-in-shader)
-after editing their Slang sources. The browser needs only the Blood Wasm
-module and [WebGPU bridge](../pkg/gpu/web.mjs).
+[Shader packs](getting-started.md#shader-packs-for-pinned-games) keep
+the generated code out of the Blood compiler and source control. Layout
+changes still have separate entries. Behavior switches share a module.
+Native drivers read the linked binary through `sgl_shader_asset`. The browser
+supplies the same byte-copy operation from the [WebGPU bridge](../pkg/gpu/web.mjs).
+The mock supplies a stand-in without loading a pack.
+
+The [generator](../scripts/shaders.py) caches Slang IR per source tree,
+structural defines and compiler version. The Vulkan and Direct3D 12 runtime
+shares a bounded in-process cache for self-contained Slang programs.
+Raw game sources keep their existing preprocessor behavior. Renderers
+own the final pipelines and release them with their device resources.
 
 ---
 

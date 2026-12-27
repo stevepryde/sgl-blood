@@ -358,11 +358,9 @@ Accumulation Accumulate(int2 Pixel, int2 Local)
     // A zero or unresolvable secondary distance puts the virtual image at
     // the receiver's stored depth. Prefer its measured motion when on-screen.
     // Compare in the format used for the virtual depth (DFX-59).
-#if SSR_OPTION_INVERTED_DEPTH
-    let HasSeparateHit = RoundToBinary16(HitDepth) != RoundToBinary16(SurfaceDepth);
-#else
-    let HasSeparateHit = HitDepth != SurfaceDepth;
-#endif
+    let HasSeparateHit = SSR_OPTION_INVERTED_DEPTH
+        ? RoundToBinary16(HitDepth) != RoundToBinary16(SurfaceDepth)
+        : HitDepth != SurfaceDepth;
     var UseIncidentPoint = !HitInside || (IncidentInside && !HasSeparateHit);
     var PrevColor = float4(0.0);
     if (UseIncidentPoint) {

@@ -32,6 +32,26 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
   resources, including a reference to the shoreline view across resize.
   Keep the device alive through renderer release.
 
+## Browser shader packs
+
+Prepare the [WebGPU shader files](../../docs/getting-started.md#shader-packs-for-pinned-games)
+and load only the packages you use. R3D also uses Fidelity and Post FX.
+Standalone renderers can load `velox.shaders.gz` or `r2d.shaders.gz` by itself.
+Serve the files as ordinary binary downloads. The bridge decompresses them
+once during loading.
+
+```js
+import { loadShaderPacks, webGPU } from "./web.mjs";
+
+const shaders = await loadShaderPacks("r3d.shaders.gz", "fidelity.shaders.gz", "post_fx.shaders.gz");
+const bridge = webGPU(() => instance.exports.memory, shaders);
+const { instance } = await WebAssembly.instantiateStreaming(fetch("game.wasm"), { env: bridge.env });
+```
+
+A host that supplies every shader itself can omit the second argument.
+Custom drivers implement `sgl_shader_asset` using the byte counts in
+[driver.h](driver.h). A missing key returns zero.
+
 ## Browser pipeline planning
 
 The normal Driver calls create pipelines synchronously. During loading,

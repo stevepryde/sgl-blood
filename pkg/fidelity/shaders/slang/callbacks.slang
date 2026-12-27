@@ -293,9 +293,9 @@ float2 LoadInputMotionVector(uint2 iPxDilatedMotionVectorPos)
 
     float2 fUvMotionVector = fSrcMotionVector * MotionVectorScale();
 
-#if JITTERED_MOTION_VECTORS
-    fUvMotionVector -= MotionVectorJitterCancellation();
-#endif
+    if (JITTERED_MOTION_VECTORS) {
+        fUvMotionVector -= MotionVectorJitterCancellation();
+    }
 
     return fUvMotionVector;
 }
@@ -523,11 +523,11 @@ void StoreReconstructedDepth(uint2 iPxSample, float fDepth)
         return;
     }
     uint uTexel = iPxSample.y * uint(MaxRenderSize().x) + iPxSample.x;
-    #if INVERTED_DEPTH
+    if (INVERTED_DEPTH) {
         rw_reconstructed_previous_nearest_depth[uTexel].max(uDepth);
-    #else
-        rw_reconstructed_previous_nearest_depth[uTexel].min(uDepth); // min for standard, max for inverted depth
-    #endif
+    } else {
+        rw_reconstructed_previous_nearest_depth[uTexel].min(uDepth);
+    }
 }
 
 #endif

@@ -28,8 +28,10 @@ the matching C++ sources directly in that directory. The backend builds
 them into its library. Vulkan and Metal use Slang directly.
 
 The [native workflow](../.github/workflows/native-backends.yml) includes
-the exact downloads and checksums. Pure Blood packages, mock tests and
-browser builds using the checked-in shaders need no shader SDK.
+the exact downloads and checksums. GPU builds use Python 3.9+ to prepare
+[shader packs](#shader-packs-for-pinned-games). Pure Blood packages and
+mock tests use no pack, SDK or download. A browser build can use a prebuilt
+WGSL archive without installing Slang.
 
 ### 3. Native GPU Builds
 
@@ -37,7 +39,7 @@ Choose the row for your [`sgl.host`](../pkg/host/README.md) executable.
 
 | Platform | Default backend | Build and runtime requirements |
 | --- | --- | --- |
-| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK |
+| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK. Generating libraries locally also needs the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` on Xcode versions that package it separately). |
 | Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Slang SDK, Vulkan headers, loader and driver. A window also requires X11. |
 | Windows x64 | [Direct3D 12](../tools/d3d12/) | Native Windows Blood, PowerShell 7.4+, Visual Studio C++ Build Tools, Windows 11 SDK, LLVM on `PATH`, Slang SDK and SPIRV-Cross sources |
 
@@ -53,7 +55,9 @@ See [native examples](examples.md#native-3d-examples) for commands and validatio
 
 ### 4. Browser WebAssembly + WebGPU Builds (Optional)
 
-Use LLVM Clang with WebAssembly support and LLD's `wasm-ld`.
+For the examples, set `SGL_SHADER_PACK` to the matching `web --examples` ZIP,
+set `SGL_SHADER_RELEASE` to a tag with that archive, or install Slang to
+generate it locally. Use LLVM Clang with WebAssembly support and LLD's `wasm-ld`.
 Set `BLOOD_CC` and `BLOOD_WASM_LD` to those executables for `scripts/build web`.
 On macOS use LLVM Clang with the Wasm target. For the automated
 [WebGPU examples](examples.md#browser-webgpu), install Google Chrome and uv.
@@ -102,6 +106,61 @@ python3 -m unittest discover -s scripts/tests
 ## Using SGL Packages in a Blood Game
 
 Add the SGL packages you need to your Blood workspace and declare them in your game's `package.blood`. Each package README documents its exact imports and requirements.
+
+### Shader packs for pinned games
+
+For a Git dependency, pin each direct SGL package to the same revision
+and select its subdirectory, for example `path: "pkg/r3d"`. If your game
+imports `sgl.r3d` and `sgl.gpu` directly, Blood also needs these grants in
+the root `workspace.blood` (or the root `package.blood` for a single package)
+for R3D's two GPU dependencies.
+
+```blood
+grants: [
+    Grant { via: ["sgl.r3d", "sgl.post_fx"], allow_ffi: true }
+    Grant { via: ["sgl.r3d", "fidelity"], allow_ffi: true }
+]
+```
+
+Use an SGL checkout at the revision in the game's `package.lock` for the
+build tools and [browser bridge](../pkg/gpu/web.mjs). The native compiler
+wrapper and Windows build script link the pack into the host. For a browser
+game, run the following from the game directory, with `SGL_BLOOD` pointing
+to that checkout. Set `SGL_SHADER_RELEASE` to a tag that carries the matching
+archive when building without Slang.
+
+```sh
+python3 "$SGL_BLOOD/scripts/shaders.py" web --output out
+```
+
+Serve the [packs used by the game](../pkg/gpu/README.md#browser-shader-packs)
+alongside the Wasm. The browser never runs Slang.
+
+The [packer](../scripts/shaders.py) names each ZIP by backend and a digest
+of its shader inputs, generator and compiler pin. Builds reuse matching ZIPs
+in `out/shaders/` before starting a compiler. Revisions with unchanged inputs
+can share an archive. Editing an include, a compiler flag or the generator
+selects a fresh archive, including in source exports without Git metadata.
+
+- For offline builds, set `SGL_SHADER_PACK` to a local ZIP, or pass
+  `--archive PATH`. A pack for different inputs is rejected.
+- For published assets, set `SGL_SHADER_RELEASE` to the engine's release tag
+  or pass `--fetch TAG`. On a cache miss the packer requests the exact filename
+  from that GitHub release. It never selects a floating latest release.
+- With neither option, the packer builds the selected target on a cache
+  miss. Local generation uses Slang for all three targets, including Velox
+  style and pass layout checks. Metal also needs Apple's Metal compiler.
+  The `spirv` archive shares Slang source fragments across Vulkan and D3D12,
+  which specialize them with the Slang runtime at pipeline creation.
+
+To produce an archive, run `python3 scripts/shaders.py web`, `metal` or `spirv`
+from the matching SGL checkout. Each command prints the path to distribute.
+Use `--examples` for the separate demo archives, which include Thalassa
+and, on native targets, the GPU scenarios' material callbacks. Native builds
+launched from the SGL root select those automatically. External games default
+to the smaller library set. Set `SGL_SHADER_EXAMPLES=0` or `1` to override
+that selection. Attach the required ZIPs to the matching release under their
+original names, or give the files directly to the consuming build.
 
 ### Pure Blood Packages (No FFI or Host Capabilities)
 

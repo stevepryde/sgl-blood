@@ -80,12 +80,11 @@ true when the next complete edge cannot fit.
 
 ## Shader development
 
-Edit the [Slang sources](shaders/slang/) and run
-[`scripts/compile-slang-r2d.sh`](../../scripts/compile-slang-r2d.sh) with Slang
-2026.24.2 installed at `.local/slang`. Include the regenerated Blood files
-with the source changes. Vulkan and Direct3D 12 compile the embedded Slang
-with column-major camera matrices. Direct Metal uses generated MSL 3.1
-and WebGPU uses generated WGSL.
+After editing the [Slang sources](shaders/slang/), rebuild the host or run
+`python3 scripts/shaders.py metal`, `web` or `spirv` for the selected target.
+All four modules use column-major camera matrices. Vulkan and Direct3D 12
+compile Slang at pipeline creation. Metal loads precompiled libraries and
+WebGPU loads WGSL. Sprite color space is a pipeline constant.
 
 ## Immediate-mode UI
 

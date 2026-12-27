@@ -83,8 +83,8 @@ static void test_texture_self_copy(void) {
 static void test_render_and_winding(void) {
     // Fullscreen CCW triangle in NDC Y-up; back-face culling must keep it visible!
     static const char slang[] =
-        "//sgl:slang\n"
-        "#ifndef gain\n#define gain 1.0\n#endif\n"
+        "//sgl:slang\n//sgl:module\n"
+        "extern static const float gain = 1.0;\n"
         "[[vk::binding(0, 0)]] ConstantBuffer<float4> color;\n"
         "struct Vertex { float4 pos : SV_Position; nointerpolation uint batch : TEXCOORD0; };\n"
         "[shader(\"vertex\")] Vertex vs(uint i : SV_VulkanVertexID) {\n"
@@ -298,16 +298,17 @@ static void test_embedded_slang_spv(void) {
 static void test_slang_runtime(void) {
     static const char slang[] =
         "//sgl:slang\n"
+        "#ifndef FACTOR\n#define FACTOR 1\n#endif\n"
         "[[vk::binding(0, 0)]] RWStructuredBuffer<uint> dst;\n"
         "[shader(\"compute\")][numthreads(4, 1, 1)]\n"
-        "void cs(uint3 id : SV_DispatchThreadID) { dst[id.x] = (id.x + 2u) * 7u; }\n";
+        "void cs(uint3 id : SV_DispatchThreadID) { dst[id.x] = (id.x + 2u) * uint(FACTOR); }\n";
     uint64_t shader = sgl_shader(device, STR(slang));
     uint32_t lwords[] = {0, 4, 8, 0};
     uint64_t layout = sgl_layout_ex(device, lwords, COUNT(lwords));
     uint64_t buf = sgl_buffer(device, 16, Storage | CopySrc);
     uint64_t gwords[] = {0, 1, buf, 0, 16};
     uint64_t group = sgl_group_ex(device, layout, gwords, COUNT(gwords));
-    uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), NULL, 0);
+    uint64_t pipe = sgl_compute_pipeline(device, shader, layout, 0, STR("cs"), STR("FACTOR=7"));
     assert(pipe);
     uint64_t enc = sgl_host_encoder_new(host);
     uint64_t cp = sgl_begin_compute(enc, 0, UINT32_MAX, UINT32_MAX);

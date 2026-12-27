@@ -14,6 +14,9 @@
 #include "BasicStructures.slang"
 #include "PBR_Common.slang"
 #include "SSR_Common.slang"
+#ifndef SSR_OPTION_HALF_RESOLUTION
+[[vk::constant_id(1)]] const bool SSR_OPTION_HALF_RESOLUTION = false;
+#endif
 #include "SSR_TileLists.slang"
 #include "PostFX_Common.slang"
 
@@ -174,13 +177,12 @@ float3 ScreenSpaceToWorldSpace(float3 ScreenCoordUV)
 // The ray texel a tap `Offset` pixels from the pixel at `Position` reads.
 int2 ReconstructionTapCoord(float2 Position, float2 Offset)
 {
-#if SSR_OPTION_HALF_RESOLUTION
-    // DFX-55: the block containing the displaced pixel centre. Upstream
-    // adds half a ray texel after scaling, advancing odd pixels a block.
-    return ClampScreenCoord(int2(floor(0.5 * (Position + Offset))), int2(dimensions(g_TextureIntersectSpecular)));
-#else
+    if (SSR_OPTION_HALF_RESOLUTION) {
+        // DFX-55: the block containing the displaced pixel centre. Upstream
+        // adds half a ray texel after scaling, advancing odd pixels a block.
+        return ClampScreenCoord(int2(floor(0.5 * (Position + Offset))), int2(dimensions(g_TextureIntersectSpecular)));
+    }
     return ClampScreenCoord(int2(Position + Offset), int2(g_Camera.f4ViewportSize.xy));
-#endif
 }
 
 // PROVENANCE.md DFX-70: each Poisson tap's spatial weight,

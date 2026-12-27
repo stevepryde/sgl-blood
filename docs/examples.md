@@ -154,8 +154,8 @@ The six 1080p BGRA8 captures are written separately. Because shadows can stay ca
 
 ## Browser WebGPU
 
-With [the Wasm toolchain](getting-started.md) on `PATH`, build `out/r3d_web.wasm`
-and `out/velox.wasm` together.
+With [the Wasm toolchain and a shader archive or Slang](getting-started.md#4-browser-webassembly--webgpu-builds-optional),
+build `out/r3d_web.wasm`, `out/velox.wasm` and their `out/*.shaders.gz` files together.
 
 ```sh
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld scripts/build web

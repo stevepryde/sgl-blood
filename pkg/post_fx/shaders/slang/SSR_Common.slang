@@ -12,13 +12,18 @@
 
 #include "PostFX_Common.slang"
 
-#if SSR_OPTION_INVERTED_DEPTH
-    float ClosestDepth(float a, float b) { return max(a, b); }
-    #define DepthFarPlane 0.0
-#else
-    float ClosestDepth(float a, float b) { return min(a, b); }
-    #define DepthFarPlane 1.0
-#endif // SSR_OPTION_INVERTED_DEPTH
+// A fixed depth convention is required when it selects a storage format.
+// Other passes can specialize it without changing their bindings.
+#ifndef SSR_OPTION_INVERTED_DEPTH
+[[vk::constant_id(0)]] const bool SSR_OPTION_INVERTED_DEPTH = false;
+#endif
+
+#define DepthFarPlane (bool(SSR_OPTION_INVERTED_DEPTH) ? 0.0 : 1.0)
+
+float ClosestDepth(float a, float b)
+{
+    return bool(SSR_OPTION_INVERTED_DEPTH) ? max(a, b) : min(a, b);
+}
 
 // PROVENANCE.md DFX-61: background is the far plane's own depth, or beyond
 // it, whatever the near plane. Upstream's 1e-6 margin is reached at a view
@@ -28,11 +33,8 @@
 // depth buffer whose projection has none still has one here.
 bool IsBackground(float Depth, float FarPlaneDepth)
 {
-#if SSR_OPTION_INVERTED_DEPTH
-    return Depth <= DepthFarPlane + FarPlaneDepth;
-#else
-    return Depth >= DepthFarPlane - FarPlaneDepth;
-#endif // SSR_OPTION_INVERTED_DEPTH
+    return bool(SSR_OPTION_INVERTED_DEPTH) ? Depth <= DepthFarPlane + FarPlaneDepth
+                                           : Depth >= DepthFarPlane - FarPlaneDepth;
 }
 
 bool IsReflectionSample(float Roughness, float Depth, float RoughnessThreshold, float FarPlaneDepth)

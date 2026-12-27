@@ -8,7 +8,8 @@ flags=(-O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0)
 objc=(clang -std=c11 -fobjc-arc "${flags[@]}")
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-objects=()
+tools/shaders/build.sh metal "$tmp" clang -mmacosx-version-min=15.0
+objects=("$tmp/shader_index.o" "$tmp/shader_data.o")
 for source in tools/metal/metal_{host,resources,pipelines,passes,accel_fx}.m pkg/host/window_macos.m; do
     object="$tmp/$(basename "$source" .m).o"
     "${objc[@]}" -c "$source" -o "$object"

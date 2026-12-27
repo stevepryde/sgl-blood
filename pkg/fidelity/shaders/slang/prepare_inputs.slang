@@ -99,17 +99,9 @@ DepthExtents FindDepthExtents(int2 iPxPos)
         if (IsOnScreen(iPos, RenderSize())) {
 
             float fNdDepth = depth[iSampleIndex];
-#if INVERTED_DEPTH
-            let bIsNearer = fNdDepth > extents.fNearest;
-#else
-            let bIsNearer = fNdDepth < extents.fNearest;
-#endif
+            let bIsNearer = INVERTED_DEPTH ? fNdDepth > extents.fNearest : fNdDepth < extents.fNearest;
             if (bIsNearer) {
-#if INVERTED_DEPTH
-                extents.fFarthest = min(extents.fFarthest, fNdDepth);
-#else
-                extents.fFarthest = max(extents.fFarthest, fNdDepth);
-#endif
+                extents.fFarthest = INVERTED_DEPTH ? min(extents.fFarthest, fNdDepth) : max(extents.fFarthest, fNdDepth);
                 extents.fNearestCoord   = iPos;
                 extents.fNearest        = fNdDepth;
             }
@@ -119,19 +111,10 @@ DepthExtents FindDepthExtents(int2 iPxPos)
     return extents;
 }
 
-float2 DilateMotionVector(int2 iPxPos, DepthExtents depthExtents)
+float2 DilateMotionVector(DepthExtents depthExtents)
 {
-#if LOW_RESOLUTION_MOTION_VECTORS
-    int2 iSamplePos = iPxPos;
-    int2 iMotionVectorPos = depthExtents.fNearestCoord;
-#else
-    int2 iSamplePos = ComputeHrPosFromLrPos(iPxPos);
-    int2 iMotionVectorPos = ComputeHrPosFromLrPos(depthExtents.fNearestCoord);
-#endif
-
-    float2 fDilatedMotionVector = LoadInputMotionVector(uint2(iMotionVectorPos));
-
-    return fDilatedMotionVector;
+    let coord = depthExtents.fNearestCoord;
+    return LoadInputMotionVector(uint2(LOW_RESOLUTION_MOTION_VECTORS ? coord : ComputeHrPosFromLrPos(coord)));
 }
 
 float GetCurrentFrameLuma(int2 iPxPos)
@@ -153,7 +136,7 @@ void PrepareInputs(int2 iPxPos)
     }
 
     DepthExtents depthExtents = FindDepthExtents(iPxPos);
-    float2 fDilatedMotionVector = DilateMotionVector(iPxPos, depthExtents);
+    float2 fDilatedMotionVector = DilateMotionVector(depthExtents);
 
     ReconstructPrevDepth(iPxPos, depthExtents.fNearest, fDilatedMotionVector);
 

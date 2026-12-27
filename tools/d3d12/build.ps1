@@ -21,6 +21,11 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $slang = (Resolve-Path ($env:SGL_SLANG_ROOT ?? "$root\.local\slang")).Path
 $cross = (Resolve-Path ($env:SGL_SPIRV_CROSS_ROOT ?? "$root\.local\spirv-cross")).Path
 
+$pack = @('spirv', '--msvc', '--output', $out)
+if ($PWD.Path -eq $root -and $env:SGL_SHADER_EXAMPLES -ne '0') { $pack += '--examples' }
+python "$root\scripts\shaders.py" @pack
+cl.exe /nologo /std:c11 /MD /O2 "/I$out" /c "$root\tools\shaders\assets.c" "/Fo$out\shader_index.obj"
+
 # Compile SPIRV-Cross and the backend with the same C++ ABI and runtime.
 $sources = @(
     "$cross\spirv_glsl.cpp", "$cross\spirv_hlsl.cpp", "$cross\spirv_cross.cpp",
@@ -35,7 +40,7 @@ cl.exe /nologo /std:c++17 /EHsc /MD /O2 /utf-8 /MP4 "/I$slang\include" "/I$cross
 $objects = foreach ($source in $sources) {
     Join-Path $out ([IO.Path]::GetFileNameWithoutExtension($source) + '.obj')
 }
-lib.exe /nologo "/out:$out\sgl_native.lib" @objects
+lib.exe /nologo "/out:$out\sgl_native.lib" "$out\shader_index.obj" @objects
 $env:LIB = "$out;$env:LIB"
 # The backend loads slang-compiler.dll, dxcompiler.dll and dxil.dll at run time.
 $sdk = Join-Path $env:WindowsSdkDir bin $env:WindowsSDKVersion x64

@@ -3,8 +3,8 @@
 The Blood implementation ports [SGL Velox](https://github.com/stevepryde/sgl/tree/6f14b9301ede38def0a5233f28783d2a8f09f22a/crates/sgl-velox)
 and its [examples, including Thalassa](https://github.com/stevepryde/sgl/tree/6f14b9301ede38def0a5233f28783d2a8f09f22a/examples/sgl-velox)
 under MIT OR Apache-2.0. The constructor also takes a queue for static uploads.
-The [style compiler](../../scripts/embed-velox.py) checks the ported Slang
-callbacks and embeds their target modules in Blood.
+The [style compiler](../../scripts/velox_shaders.py) checks the ported Slang
+callbacks and builds target modules for the host shader pack.
 
 SGL adapted Steve Pryde's Velox Thalassa renderer at
 `3165a95ca57260fffd3559755452ae7ca1cea403` and subsequent depth, centroid,

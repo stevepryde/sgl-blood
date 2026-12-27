@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { webGPU } from "../../pkg/gpu/web.mjs";
+import { loadShaderPacks, webGPU } from "../../pkg/gpu/web.mjs";
 
 function solid(device, format, texel) {
   const texture = device.createTexture({
@@ -12,10 +12,13 @@ function solid(device, format, texel) {
 async function run(device) {
   let instance;
   const memory = () => instance.exports.memory;
-  const { env, hold, release } = webGPU(memory);
+  const [response, shaders] = await Promise.all([
+    fetch("/out/velox.wasm"),
+    loadShaderPacks("/out/velox.shaders.gz"),
+  ]);
+  const { env, hold, release } = webGPU(memory, shaders);
   env.sinf = Math.sin;
   env.cosf = Math.cos;
-  const response = await fetch("/out/velox.wasm");
   if (!response.ok) throw new Error(`Velox Wasm download failed (HTTP ${response.status})`);
   ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { env }));
   const demo = instance.exports;

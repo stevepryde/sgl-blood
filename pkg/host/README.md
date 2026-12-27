@@ -75,7 +75,10 @@ renders without opening a window:
 
 Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`.
 Install the [shader dependencies](../../docs/getting-started.md#2-slang-shaders)
-for the selected backend. Native games load the Slang compiler when they
+for the selected backend. Use the same engine revision for the build tools,
+the [shader archive](../../docs/getting-started.md#shader-packs-for-pinned-games)
+and the Blood packages. The host library embeds the selected pack, so the
+executable needs no shader directory. Native games load the Slang compiler when they
 create pipelines from Slang. Set `SGL_SLANG_LIB` to the compiler library's
 absolute path if it is installed outside the default search locations.
 

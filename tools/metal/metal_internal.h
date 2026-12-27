@@ -25,6 +25,7 @@ enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
 @interface SglDevice : NSObject {
   @public
     id<MTLDevice> metal;
+    NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
     id<MTLBinaryArchive> archive;
     NSURL *archiveURL;
     atomic_bool failed;
@@ -72,11 +73,13 @@ typedef struct {
 }
 @end
 
-typedef enum { MSL, Slang } SglLanguage;
+typedef enum { MSL, Slang, MetalLibrary } SglLanguage;
 @interface SglShader : NSObject {
   @public
     NSData *source;
     SglLanguage language;
+    id<MTLLibrary> libraries[2]; // Optional second library for a separate fragment stage.
+    NSString *metadata[2], *constants;
 }
 @end
 typedef struct {

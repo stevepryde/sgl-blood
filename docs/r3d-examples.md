@@ -60,20 +60,17 @@ Write callbacks in Slang. Compile each file into a Blood factory with the
 returns a `ShaderAsset` containing the native and browser code, parameter
 layout and resource bindings. Keep the source and generated asset together.
 
-From the SGL root, regenerate the [two-colour material](../examples/gpu_scenarios/color_shader.slang)
-and [ocean gauge](../examples/gpu_scenarios/gauge.slang) with
+The native [two-colour material](../examples/gpu_scenarios/color_shader.slang)
+and [ocean gauge](../examples/gpu_scenarios/gauge.slang) are included in the
+example pack. To create a standalone game asset from the same source, use
 
 ```sh
 python3 scripts/compile-r3d-shader.py examples/gpu_scenarios/color_shader.slang \
-    --kind material --namespace gpu_scenarios --name color_shader \
-    -o examples/gpu_scenarios/color_shader.blood
-python3 scripts/compile-r3d-shader.py examples/gpu_scenarios/gauge.slang \
-    --kind material --input ocean --namespace gpu_scenarios --name gauge \
-    -o examples/gpu_scenarios/gauge.blood
+    --kind material --namespace game --name color_shader -o game/color_shader.blood
 ```
 
-For another game, set `--namespace` to its Blood namespace and write the
-output into that package. Use `--slangc` to select a compiler outside
+For the ocean gauge, include `--input ocean`. Set the namespace and output
+directory for your game. Pass `--slangc` to select a compiler outside
 `.local/slang/bin`. Rebuild after changing the callbacks or renderer contract.
 
 | `--kind` | Slang callbacks | Parameter struct | Scene use |
@@ -114,18 +111,15 @@ If the resources change, update the matching Blood bindings and
 Slang 2026.24.2 SDK at `.local/slang`, run these commands from the repository root.
 
 ```sh
-scripts/compile-slang-r3d.sh
-git diff --stat -- pkg/r3d/shaders/generated
+python3 scripts/shaders.py metal --examples
 blood test sgl.r3d
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
 SGL_PIPELINE_CACHE=off out/gpu_scenarios
 ```
 
-The generator compiles Metal variants, produces WebGPU modules and
-packs shared Slang fragments for native specialization. Commit the
-[generated modules](../pkg/r3d/shaders/generated/) alongside their source.
-A shared include can affect multiple pipelines. Regenerate from source
-to resolve output conflicts.
+The build scripts regenerate [the selected pack](getting-started.md#shader-packs-for-pinned-games)
+on a cache miss. Commit the Slang sources and any changes to the generator.
+Keep the ZIP, compiler cache and generated native objects in ignored `out/`.
 
 WebGPU also uses [browser shader modules](../pkg/r3d/shading_modules.blood)
 to compose custom callbacks. When changing a provider used there, exercise

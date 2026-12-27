@@ -8,8 +8,10 @@ python3 -m http.server --bind 127.0.0.1 8000
 ```
 
 Open [the example](http://127.0.0.1:8000/examples/r3d_web/) in a WebGPU browser.
-Serve the repository root so the page can load the GPU bridge and
-`out/r3d_web.wasm`. No external assets or custom shaders are needed.
+Serve the repository root so the page can load the GPU bridge,
+`out/r3d_web.wasm` and the R3D, Fidelity and Post FX shader packs produced
+by the same build. See [prebuilt archives](../../docs/getting-started.md#shader-packs-for-pinned-games)
+for SDK-free builds.
 
 [Blood](demo.blood) keeps a scene, renderer and view alive for three submissions.
 The [browser host](web.mjs) requests a default WebGPU device, runs

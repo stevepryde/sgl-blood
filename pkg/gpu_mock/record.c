@@ -362,10 +362,16 @@ void record_expect_shader(const uint8_t *source, size_t n) {
     logbook.expected[i].len = n;
 }
 uint32_t record_shader_received(void) { return !logbook.pending; }
+// Opaque identities suffice for recording. Never open a shader pack in tests.
+uint64_t sgl_shader_asset(const uint8_t *key, size_t n, uint8_t *out, size_t capacity) {
+    if (!key || !n) return 0;
+    if (out && capacity >= n) memcpy(out, key, n);
+    return n;
+}
 uint64_t sgl_shader(uint64_t d, const uint8_t *source, size_t n) {
     if (fail_creation()) return 0;
     (void)d;
-    if (!source && n) return 0;
+    if (!source || !n) return 0;
     if (logbook.pending) {
         if (n != logbook.expected[0].len || memcmp(logbook.expected[0].source, source, n)) return 0;
         free(logbook.expected[0].source);

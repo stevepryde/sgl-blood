@@ -17,12 +17,16 @@ def _specialize(match):
     # The driver supplies numeric macros. Restore a typed Slang identifier
     # after capturing its value so subsequent member names remain intact.
     kind, name, default = match.groups()
-    return f"""#ifndef {name}
+    return f"""#if defined(SGL_NATIVE_SPIRV) && !defined({name})
+extern static const {kind} {name} = {default};
+#else
+#ifndef {name}
 #define {name} {default}
 #endif
 static const {kind} sgl_native_override_{name} = {kind}({name});
 #undef {name}
-static const {kind} {name} = sgl_native_override_{name};"""
+static const {kind} {name} = sgl_native_override_{name};
+#endif"""
 
 
 def native_parts(path: Path, defines=(), *, column_major=False, includes=None) -> Iterator[str]:
@@ -32,7 +36,7 @@ def native_parts(path: Path, defines=(), *, column_major=False, includes=None) -
     slots in includes are literal text, never read or expanded as files.
     """
     header = "//sgl:slang column-major\n" if column_major else "//sgl:slang\n"
-    header += "#define SGL_NATIVE_SPIRV 1\n#define SV_VertexID SV_VulkanVertexID\n"
+    header += "//sgl:module\n#define SGL_NATIVE_SPIRV 1\n#define SV_VertexID SV_VulkanVertexID\n"
     for flag in defines:
         name, _, value = flag.partition("=")
         header += f"#define {name} {value or '1'}\n"
@@ -71,29 +75,3 @@ def native_parts(path: Path, defines=(), *, column_major=False, includes=None) -
 
 def native_source(path: Path, defines=(), *, column_major=False, includes=None) -> str:
     return "".join(native_parts(path, defines, column_major=column_major, includes=includes))
-
-
-def blood_fragments(out):
-    """Emit a Blood literal once per distinct header or include fragment."""
-    fragments = {}
-
-    def intern(part):
-        if part not in fragments:
-            key = f"SLANG_PART_{len(fragments)}"
-            fragments[part] = key
-            print(f'\npriv const {key}: str = r#"{part}"#', file=out)
-        return fragments[part]
-
-    return intern
-
-
-def blood_module(out, intern, path):
-    """Emit one module body shared by all its specialization headers."""
-    parts = native_parts(path)
-    next(parts)  # Each variant provides its own header.
-    keys = [intern(part) for part in parts]
-    print(f"\npriv fn native_{path.stem}(header: str) -> str {{", file=out)
-    print("    let body = header.clone()", file=out)
-    for key in keys:
-        print(f"    body.push({key})", file=out)
-    print("    move body\n}", file=out)

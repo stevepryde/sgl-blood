@@ -28,19 +28,19 @@ void Accumulate(AccumulationPassCommonParams params, inout AccumulationPassData 
     data.fHistoryWeight *= float(data.fHistoryWeight > FSR3UPSCALER_FP16_MIN);
     data.fHistoryWeight = max(FSR3UPSCALER_EPSILON, data.fHistoryWeight + data.fUpsampledWeight);
 
-#if HDR_COLOR_INPUT
-    //YCoCg -> RGB -> Tonemap_f32x3 -> YCoCg (Use RGB tonemapper to avoid color desaturation)
-    data.fUpsampledColor    = RGBToYCoCg(Tonemap(YCoCgToRGB(data.fUpsampledColor)));
-    data.fHistoryColor      = RGBToYCoCg(Tonemap(YCoCgToRGB(data.fHistoryColor)));
-#endif
+    if (HDR_COLOR_INPUT) {
+        // Use the RGB tonemapper to avoid color desaturation.
+        data.fUpsampledColor = RGBToYCoCg(Tonemap(YCoCgToRGB(data.fUpsampledColor)));
+        data.fHistoryColor = RGBToYCoCg(Tonemap(YCoCgToRGB(data.fHistoryColor)));
+    }
 
     float fAlpha = ffxSaturate(data.fUpsampledWeight / data.fHistoryWeight);
     data.fHistoryColor      = lerp(data.fHistoryColor, data.fUpsampledColor, fAlpha);
     data.fHistoryColor      = YCoCgToRGB(data.fHistoryColor);
 
-#if HDR_COLOR_INPUT
-    data.fHistoryColor      = InverseTonemap(data.fHistoryColor);
-#endif
+    if (HDR_COLOR_INPUT) {
+        data.fHistoryColor = InverseTonemap(data.fHistoryColor);
+    }
 }
 
 void RectifyHistory(AccumulationPassCommonParams params, inout AccumulationPassData data)

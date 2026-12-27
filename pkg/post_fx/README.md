@@ -51,18 +51,20 @@ See the [frame contract](../../specs/post_fx.md) and
 `crates/sgl-post-fx` at SGL revision `a5bdb34e44bba3e50072561d86806a347c5e0277`.
 Paths and test names in the copied notes refer to that checkout.
 
-Edit the 23 [Slang modules](shaders/slang/) and run
-`scripts/compile-slang-post-fx.sh` with Slang 2026.24.2 in `.local/slang`.
-It embeds each SSR and TAA variant in [shaders](shaders/). Vulkan and
-Direct3D 12 compile Slang at pipeline creation. Direct Metal uses generated
-MSL 3.1 and WebGPU uses generated WGSL. Declare resources in binding order
-within each kind so Metal slots follow the pass layout.
+After editing the [Slang modules](shaders/slang/), rebuild the host or run
+`python3 scripts/shaders.py metal`, `web` or `spirv` for the selected target.
+Vulkan and Direct3D 12 compile Slang at pipeline creation. Metal loads
+precompiled libraries and WebGPU loads WGSL. SSR shares shader modules
+across options with the same bindings and storage formats. Declare resources
+in binding order within each kind so Metal slots follow the pass layout.
 
 Pass `shader_source_for(device, file_name, macros)` to `PostFxTechnique.graphics`
 or `.kernel` to select the device's format. The copy pass uses vertex entry
 `screen` and fragment entry `copyColor` on native devices or `main` on WebGPU.
-Use `shader_source(file_name, macros)` for a complete WebGPU pass. For an
-upstream `.fxh` include, switch to `slang_snippet(file_name, macros)` and
+All three source helpers require `needs { sgl.gpu.Driver }`. With the WebGPU
+pack, `shader_source(file_name, macros)` returns a complete WGSL pass. It
+returns an empty string on native-only hosts. For an upstream `.fxh` include,
+use `slang_snippet(file_name, macros)` on any target and
 compose the calling shader in Slang. The snippet includes its dependencies
 and forwards the supplied macros to Slang. For `SSR_TileLists`, define
 `SSR_TILE_SIZE` and provide `g_TileList` and, when writing, `g_TileDispatch`.

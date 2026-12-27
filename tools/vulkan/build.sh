@@ -47,7 +47,8 @@ fi
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-objects=()
+tools/shaders/build.sh spirv "$tmp" "$cc"
+objects=("$tmp/shader_index.o" "$tmp/shader_data.o")
 for src in tools/vulkan/vk_host.c tools/vulkan/vk_resources.c tools/vulkan/vk_pipelines.c \
            tools/vulkan/vk_passes.c tools/vulkan/vk_accel.c "$win_src"; do
     obj="$tmp/$(basename "$src" .c).o"

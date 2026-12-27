@@ -193,6 +193,70 @@ static bool shaderMetadata(NSString *source, NSString *entry, MTLSize *threads, 
     return (!declared || found) && (sizesSlot < 0 || plan->sizes.count);
 }
 
+static bool setConstant(MTLFunctionConstantValues *values, MTLFunctionConstant *constant, NSString *text) {
+    const char *s = text.UTF8String;
+    if (!s || !*s || strlen(s) >= 64 || strlen(s) != [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        return false;
+    char *end;
+    if (constant.type == MTLDataTypeFloat) {
+        float value = strtof(s, &end);
+        if (*end || !isfinite(value))
+            return false;
+        [values setConstantValue:&value type:constant.type atIndex:constant.index];
+        return true;
+    }
+    int64_t n = strtoll(s, &end, 10);
+    if (*end)
+        return false;
+    if (constant.type == MTLDataTypeBool && (n == 0 || n == 1)) {
+        bool value = n;
+        [values setConstantValue:&value type:constant.type atIndex:constant.index];
+    } else if (constant.type == MTLDataTypeInt && n >= INT32_MIN && n <= INT32_MAX) {
+        int32_t value = (int32_t)n;
+        [values setConstantValue:&value type:constant.type atIndex:constant.index];
+    } else if (constant.type == MTLDataTypeUInt && n >= 0 && n <= UINT32_MAX) {
+        uint32_t value = (uint32_t)n;
+        [values setConstantValue:&value type:constant.type atIndex:constant.index];
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static id<MTLFunction> specialize(id<MTLLibrary> library, NSString *name, NSString *defs) {
+    id<MTLFunction> fn = [library newFunctionWithName:name];
+    if (!fn) {
+        NSLog(@"sgl.metal missing library entry %@", name);
+        return nil;
+    }
+    NSDictionary<NSString *, MTLFunctionConstant *> *constants = fn.functionConstantsDictionary;
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    for (NSString *line in [defs componentsSeparatedByString:@"\n"]) {
+        if (!line.length)
+            continue;
+        NSArray<NSString *> *parts = [line componentsSeparatedByString:@"="];
+        if (parts.count != 2 || !parts[0].length || !parts[1].length) {
+            NSLog(@"sgl.metal %@: expected constant NAME=VALUE", name);
+            return nil;
+        }
+        // A preset can include constants used only by other entry points.
+        NSString *key = parts[0];
+        MTLFunctionConstant *constant = constants[key] ?: constants[[@"fc_" stringByAppendingString:key]];
+        if (constant && !setConstant(values, constant, parts[1])) {
+            NSLog(@"sgl.metal %@: invalid value for function constant %@", name, key);
+            return nil;
+        }
+    }
+    if (!constants.count)
+        return fn;
+    // Specialize even with no overrides to honor is_function_constant_defined defaults.
+    NSError *err = nil;
+    fn = [library newFunctionWithName:name constantValues:values error:&err];
+    if (!fn)
+        NSLog(@"sgl.metal %@: %@", name, err);
+    return fn;
+}
+
 // Compile one independent argument table per stage. Slots 23..30 are
 // reserved for vertex streams, so even a sizes table can never alias one.
 static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t *layouts, size_t count,
@@ -221,6 +285,12 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
     NSString *defs = utf8(overrides, bytes);
     if (!name || !defs)
         return nil;
+    if (shader->language == MetalLibrary) {
+        unsigned i = stage == 2 && shader->libraries[1] ? 1 : 0;
+        if (!shaderMetadata(shader->metadata[i], name, threads, plan, layouts, count, stage, buffers, -1))
+            return nil;
+        return specialize(shader->libraries[i], name, [shader->constants stringByAppendingString:defs]);
+    }
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion3_1;
     options.mathMode = MTLMathModeFast;

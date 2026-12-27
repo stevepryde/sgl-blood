@@ -60,13 +60,10 @@ float4 HistorySample(float2 fUvSample, int2 iTextureSize)
 
 float2 GetMotionVector(int2 iPxHrPos, float2 fHrUv)
 {
-#if LOW_RESOLUTION_MOTION_VECTORS
-    float2 fDilatedMotionVector = LoadDilatedMotionVector(uint2(int2(fHrUv * float2(RenderSize()))));
-#else
-    float2 fDilatedMotionVector = LoadInputMotionVector(uint2(iPxHrPos));
-#endif
-
-    return fDilatedMotionVector;
+    if (LOW_RESOLUTION_MOTION_VECTORS) {
+        return LoadDilatedMotionVector(uint2(int2(fHrUv * float2(RenderSize()))));
+    }
+    return LoadInputMotionVector(uint2(iPxHrPos));
 }
 
 void ComputeReprojectedUVs(inout AccumulationPassCommonParams params)

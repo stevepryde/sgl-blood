@@ -87,8 +87,7 @@ void ComputeUpsampledColorAndWeight(AccumulationPassCommonParams params, inout A
         }
     }
 
-#if HDR_COLOR_INPUT
-    if (bIsInitialSample)
+    if (HDR_COLOR_INPUT && bIsInitialSample)
     {
         [ForceUnroll]
         for (iSampleIndex = 0; iSampleIndex < 9; iSampleIndex++)
@@ -97,8 +96,6 @@ void ComputeUpsampledColorAndWeight(AccumulationPassCommonParams params, inout A
             fSamples[iSampleIndex] = RGBToYCoCg(Tonemap(YCoCgToRGB(fSamples[iSampleIndex])));
         }
     }
-#endif
-
     // Identify how much of each upsampled color to be used for this frame
     float fKernelBiasMax = ComputeMaxKernelWeight(params, data);
     float fKernelBiasMin = max(1.0f, ((1.0f + fKernelBiasMax) * 0.3f));
@@ -165,11 +162,9 @@ void ComputeUpsampledColorAndWeight(AccumulationPassCommonParams params, inout A
 
     // Initial samples using tonemapped upsampling
     if (bIsInitialSample) {
-#if HDR_COLOR_INPUT
-        data.fUpsampledColor  = RGBToYCoCg(InverseTonemap(YCoCgToRGB(data.clippingBox.boxCenter)));
-#else
-        data.fUpsampledColor  = data.clippingBox.boxCenter;
-#endif
+        data.fUpsampledColor = HDR_COLOR_INPUT
+            ? RGBToYCoCg(InverseTonemap(YCoCgToRGB(data.clippingBox.boxCenter)))
+            : data.clippingBox.boxCenter;
         data.fUpsampledWeight = 1.0f;
         data.fHistoryWeight   = 0.0f;
     }

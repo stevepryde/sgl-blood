@@ -48,7 +48,13 @@ and queue throughout. See [host handles](../gpu/README.md) before integrating.
 
 ## Game styles
 
-Omit `Scene.style` for the default renderer. To customize it, copy
+Omit `Scene.style` for the default renderer. The host's shader pack supplies
+`DEFAULT_STYLE`. The example pack also includes
+[Thalassa](../../examples/velox/thalassa.slang). Metal loads precompiled
+libraries and specializes their function constants for the scene. WebGPU
+loads WGSL, while Vulkan and Direct3D 12 load Slang.
+
+To customize the style, copy
 [style.slang](shaders/slang/style.slang) and implement the full set of
 callbacks. Use the types and scene getters in [style_api.slang](shaders/slang/style_api.slang)
 and the [weather helpers](shaders/slang/weather.slang). Velox owns entry
@@ -69,9 +75,9 @@ types, pass resource visibility and the 256-iteration budget for each
 function, including nested calls and unused helpers. Renderer construction
 specializes the selected module for the scene.
 
-Regenerate styles whenever the renderer shaders or game callbacks change.
-[`scripts/compile-slang-velox.sh`](../../scripts/compile-slang-velox.sh)
-builds both the default and [Thalassa](../../examples/velox/thalassa.slang)
-styles using the same command.
+Regenerate custom styles whenever the renderer shaders or game callbacks
+change. To rebuild the built-in styles and Thalassa, run
+`python3 scripts/shaders.py metal --examples` with `metal`, `web` or `spirv`
+for the target platform.
 
 See the [contract](../../specs/velox.md) and [source history](PROVENANCE.md).

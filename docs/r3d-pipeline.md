@@ -20,7 +20,7 @@ Low-level reference for the internal architecture and standalone building blocks
 ## Layer 2a · Shared shading library
 
 Author [built-in passes](r3d-examples.md#change-a-built-in-shader) in
-[Slang](../pkg/r3d/shaders/slang/). Metal uses generated MSL for built-ins.
+[Slang](../pkg/r3d/shaders/slang/). Metal loads compiled libraries from the host pack and specializes function constants.
 Vulkan and Direct3D 12 compile the selected entry with pipeline constants
 on demand. Metal also uses Slang for custom R3D programs.
 

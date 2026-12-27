@@ -17,6 +17,12 @@
 #include "BasicStructures.slang"
 #include "PBR_Common.slang"
 #include "SSR_Common.slang"
+#ifndef SSR_OPTION_HALF_RESOLUTION
+[[vk::constant_id(1)]] const bool SSR_OPTION_HALF_RESOLUTION = false;
+#endif
+#ifndef SSR_OPTION_PREVIOUS_FRAME
+[[vk::constant_id(2)]] const bool SSR_OPTION_PREVIOUS_FRAME = false;
+#endif
 #include "SSR_TileLists.slang"
 
 #include "SSR_Reprojection.slang"
@@ -89,13 +95,6 @@ float LoadDepthHierarchy(int2 PixelCoord, int MipLevel)
     return HlslLoad(g_TextureDepthHierarchy, PixelCoord, MipLevel - 1).x;
 }
 
-#if SSR_OPTION_PREVIOUS_FRAME
-float2 LoadMotion(int2 PixelCoord)
-{
-    return NdcMotion(HlslLoad(g_TextureMotion, PixelCoord, 0)).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
-}
-#endif
-
 // PROVENANCE.md DFX-46: +infinity reads as HALF_MAX, so spatial
 // reconstruction's tone map (DFX-16) makes no inf / inf.
 float3 LoadRadiance(int2 PixelCoord)
@@ -148,22 +147,13 @@ bool AdvanceRay(float3 Origin,
     var T = BoundaryPlanes * InvDirection + NegOriginInvDir;
 
     // Prevent using z plane when shooting out of the depth buffer.
-#if SSR_OPTION_INVERTED_DEPTH
-    T.z = (Direction.z < 0.0 ? T.z : FLT_MAX);
-#else
-    T.z = (Direction.z > 0.0 ? T.z : FLT_MAX);
-#endif
+    let MovingAway = SSR_OPTION_INVERTED_DEPTH ? Direction.z < 0.0 : Direction.z > 0.0;
+    T.z = MovingAway ? T.z : FLT_MAX;
 
     // Choose nearest intersection with a boundary.
     let TMin = min(min(T.x, T.y), T.z);
 
-#if SSR_OPTION_INVERTED_DEPTH
-    // Larger z means closer to the camera.
-    let AboveSurface = SurfaceDepth < Position.z;
-#else
-    // Smaller z means closer to the camera.
-    let AboveSurface = SurfaceDepth > Position.z;
-#endif
+    let AboveSurface = SSR_OPTION_INVERTED_DEPTH ? SurfaceDepth < Position.z : SurfaceDepth > Position.z;
 
     // Decide whether we are able to advance the ray until we hit the xy boundaries or if we had to clamp it at the surface.
     // We use the asuint comparison to avoid NaN / Inf logic, also we actually care about bitwise equality here to see if t_min is the t.z we fed into the min3 above.
@@ -184,11 +174,7 @@ bool AdvanceRay(float3 Origin,
 // their camera Z times the ray's length at camera Z 1 (ScreenXYDepthToViewSpace's X and Y there).
 bool IsBehindSurfaceThickness(float3 Position, float SurfaceDepth)
 {
-#if SSR_OPTION_INVERTED_DEPTH
-    let BelowSurface = Position.z < SurfaceDepth;
-#else
-    let BelowSurface = Position.z > SurfaceDepth;
-#endif
+    let BelowSurface = SSR_OPTION_INVERTED_DEPTH ? Position.z < SurfaceDepth : Position.z > SurfaceDepth;
     if (!BelowSurface || IsCurrentBackground(SurfaceDepth)) {
         return false;
     }
@@ -334,11 +320,7 @@ float CalculateEdgeVignette(float2 Hit, float2 ScreenSize)
 
 // DFX-70: `SurfaceDepth` receives the most detailed depth at the hit's texel, which a hit of
 // non-zero confidence has loaded, for SourceHistoryWeight.
-#if SSR_OPTION_PREVIOUS_FRAME
 float ValidateHit(float3 Hit, float2 HitPrev, float2 ScreenCoordUV, float3 ReceiverNormalWS, float3 RayDirectionWS, float2 ScreenSize, float DepthBufferThickness, inout float SurfaceDepthOut)
-#else
-float ValidateHit(float3 Hit, float2 ScreenCoordUV, float3 ReceiverNormalWS, float3 RayDirectionWS, float2 ScreenSize, float DepthBufferThickness, inout float SurfaceDepthOut)
-#endif
 {
     // Reject hits outside the view frustum
     if (Hit.x < 0.0f || Hit.y < 0.0f || Hit.x > 1.0f || Hit.y > 1.0f) {
@@ -380,11 +362,9 @@ float ValidateHit(float3 Hit, float2 ScreenCoordUV, float3 ReceiverNormalWS, flo
     let Distance = distance(SurfaceVS, HitVS);
 
     // Fade out hits near the screen borders
-#if SSR_OPTION_PREVIOUS_FRAME
-    let Vignette = min(CalculateEdgeVignette(HitPrev.xy, ScreenSize), CalculateEdgeVignette(Hit.xy, ScreenSize));
-#else
-    let Vignette = CalculateEdgeVignette(Hit.xy, ScreenSize);
-#endif
+    let Vignette = SSR_OPTION_PREVIOUS_FRAME
+        ? min(CalculateEdgeVignette(HitPrev.xy, ScreenSize), CalculateEdgeVignette(Hit.xy, ScreenSize))
+        : CalculateEdgeVignette(Hit.xy, ScreenSize);
 
     // We accept all hits that are within a reasonable minimum screen-space distance below the surface.
     // Add constant in linear space to avoid growing of the reflections towards the reflected objects.
@@ -444,7 +424,6 @@ TracedRay Miss()
     return TracedRay(float4(0.0), float4(0.0), 0.0);
 }
 
-#if SSR_OPTION_HALF_RESOLUTION
 float2 HalfResolutionPosition(float2 Block, uint SampleIdx)
 {
     // DFX-45: a one-pixel side traces its pixel inside the frame.
@@ -467,7 +446,6 @@ float2 SelectReflectiveHalfResolutionPixel(float2 Block)
     // intersection reports a miss.
     return HalfResolutionPosition(Block, Preferred);
 }
-#endif
 
 // The tracer knows the exact source texel, including on a coarse receiver grid.
 // Validate its previous visibility independently of the reflector's depth.
@@ -496,11 +474,9 @@ float SourceHistoryWeight(int2 Pixel, float SourceDepth, float4 MotionRaw, float
 // Traces the ray of texel `Ray` of the ray textures.
 TracedRay TraceRay(int2 Ray)
 {
-#if SSR_OPTION_HALF_RESOLUTION
-    let Position = SelectReflectiveHalfResolutionPixel(float2(Ray) + 0.5);
-#else
-    let Position = float2(Ray) + 0.5;
-#endif
+    let Position = SSR_OPTION_HALF_RESOLUTION
+        ? SelectReflectiveHalfResolutionPixel(float2(Ray) + 0.5)
+        : float2(Ray) + 0.5;
     let Mask = LoadMask(int2(Position));
     if (!IsMaskedReflectionSample(Mask)) {
         return Miss();
@@ -538,21 +514,21 @@ TracedRay TraceRay(int2 Ray)
     var SourceMotionRaw = float4(0.0);
     if (ValidHit) {
         SourcePixel = int2(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSS.xy);
-#if SSR_OPTION_PREVIOUS_FRAME
-        SourceMotionRaw = HlslLoad(g_TextureMotion, SourcePixel, 0);
-        let Motion = NdcMotion(SourceMotionRaw).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
-        let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
-        Confidence = ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, SourceDepth);
-        if (Confidence > 0.0) {
-            ReflectionRadiance = LoadRadiance(int2(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev));
-        }
-#else
-        Confidence = ValidateHit(SurfaceHitSS, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, SourceDepth);
-        if (Confidence > 0.0) {
+        if (SSR_OPTION_PREVIOUS_FRAME) {
             SourceMotionRaw = HlslLoad(g_TextureMotion, SourcePixel, 0);
-            ReflectionRadiance = LoadRadiance(SourcePixel);
+            let Motion = NdcMotion(SourceMotionRaw).xy * F3NDC_XYZ_TO_UVD_SCALE.xy;
+            let SurfaceHitSSPrev = SurfaceHitSS.xy - Motion;
+            Confidence = ValidateHit(SurfaceHitSS, SurfaceHitSSPrev, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, SourceDepth);
+            if (Confidence > 0.0) {
+                ReflectionRadiance = LoadRadiance(int2(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy * SurfaceHitSSPrev));
+            }
+        } else {
+            Confidence = ValidateHit(SurfaceHitSS, SurfaceHitSS.xy, ScreenCoordUV, NormalWS, RayDirectionWS, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy, g_SSR.Attribs.DepthBufferThickness, SourceDepth);
+            if (Confidence > 0.0) {
+                SourceMotionRaw = HlslLoad(g_TextureMotion, SourcePixel, 0);
+                ReflectionRadiance = LoadRadiance(SourcePixel);
+            }
         }
-#endif
     }
 
     //TODO: Try to store inverse RayDirectionWS for more accuracy.
@@ -606,25 +582,25 @@ void ComputeIntersectionCS(uint3 WorkGroup : SV_GroupID,
         g_OutputSourceMotionDisagreement.Store(Ray, float4(Output.SourceMotionDisagreement));
         let ScreenSize = uint2(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
         let Tiles = (ScreenSize + uint2(SSR_TILE_SIZE - 1u)) / uint(SSR_TILE_SIZE);
-#if SSR_OPTION_HALF_RESOLUTION
-        let DenoiserTile = uint2(Ray) / (uint(SSR_TILE_SIZE) / 2u);
-        if (all(DenoiserTile < Tiles)) {
+        if (SSR_OPTION_HALF_RESOLUTION) {
+            let DenoiserTile = uint2(Ray) / (uint(SSR_TILE_SIZE) / 2u);
+            if (all(DenoiserTile < Tiles)) {
+                MarkDenoiserTileHit(DenoiserTile.y * Tiles.x + DenoiserTile.x);
+                let SpillX = (DenoiserTile.x + 1u < Tiles.x) && ((DenoiserTile.x + 1u) * (uint(SSR_TILE_SIZE) / 2u) >= RaySize.x);
+                let SpillY = (DenoiserTile.y + 1u < Tiles.y) && ((DenoiserTile.y + 1u) * (uint(SSR_TILE_SIZE) / 2u) >= RaySize.y);
+                if (SpillX) {
+                    MarkDenoiserTileHit(DenoiserTile.y * Tiles.x + (DenoiserTile.x + 1u));
+                }
+                if (SpillY) {
+                    MarkDenoiserTileHit((DenoiserTile.y + 1u) * Tiles.x + DenoiserTile.x);
+                }
+                if (SpillX && SpillY) {
+                    MarkDenoiserTileHit((DenoiserTile.y + 1u) * Tiles.x + (DenoiserTile.x + 1u));
+                }
+            }
+        } else {
+            let DenoiserTile = uint2(Tile.Origin / SSR_TILE_SIZE);
             MarkDenoiserTileHit(DenoiserTile.y * Tiles.x + DenoiserTile.x);
-            let SpillX = (DenoiserTile.x + 1u < Tiles.x) && ((DenoiserTile.x + 1u) * (uint(SSR_TILE_SIZE) / 2u) >= RaySize.x);
-            let SpillY = (DenoiserTile.y + 1u < Tiles.y) && ((DenoiserTile.y + 1u) * (uint(SSR_TILE_SIZE) / 2u) >= RaySize.y);
-            if (SpillX) {
-                MarkDenoiserTileHit(DenoiserTile.y * Tiles.x + (DenoiserTile.x + 1u));
-            }
-            if (SpillY) {
-                MarkDenoiserTileHit((DenoiserTile.y + 1u) * Tiles.x + DenoiserTile.x);
-            }
-            if (SpillX && SpillY) {
-                MarkDenoiserTileHit((DenoiserTile.y + 1u) * Tiles.x + (DenoiserTile.x + 1u));
-            }
         }
-#else
-        let DenoiserTile = uint2(Tile.Origin / SSR_TILE_SIZE);
-        MarkDenoiserTileHit(DenoiserTile.y * Tiles.x + DenoiserTile.x);
-#endif
     }
 }

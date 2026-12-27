@@ -46,11 +46,8 @@ groupshared Atomic<uint> g_AnyFiltered;
 float LoadDepth(int2 PixelCoord)
 {
     let Depth = g_TextureDepth.Load(int3(PixelCoord, 0));
-#if SSR_OPTION_INVERTED_DEPTH
-    return max(Depth, max(g_SSR.Attribs.FarPlaneDepth, 1e-30));
-#else
-    return min(Depth, DepthFarPlane - g_SSR.Attribs.FarPlaneDepth);
-#endif
+    return SSR_OPTION_INVERTED_DEPTH ? max(Depth, max(g_SSR.Attribs.FarPlaneDepth, 1e-30))
+                                     : min(Depth, DepthFarPlane - g_SSR.Attribs.FarPlaneDepth);
 }
 
 // PROVENANCE.md DFX-70: exp(-0.5 r^2 / Sigma^2) at a tap `Offset` away, which the host computed

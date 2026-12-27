@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { webGPU } from "../../pkg/gpu/web.mjs";
+import { loadShaderPacks, webGPU } from "../../pkg/gpu/web.mjs";
 
 // Invalid GPU commands may only surface after finish or submit. Check both
 // setup and submissions before trusting the result or committing history.
@@ -42,9 +42,12 @@ function checkFrame(image, depth, moved) {
 }
 
 async function run(device) {
-  const response = await fetch("/out/r3d_web.wasm");
+  const [response, shaders] = await Promise.all([
+    fetch("/out/r3d_web.wasm"),
+    loadShaderPacks("/out/r3d.shaders.gz", "/out/fidelity.shaders.gz", "/out/post_fx.shaders.gz"),
+  ]);
   if (!response.ok) throw new Error(`r3d_web.wasm HTTP ${response.status}. Run scripts/build web from the repository root.`);
-  const bridge = webGPU(() => instance.exports.memory);
+  const bridge = webGPU(() => instance.exports.memory, shaders);
   const { instance } = await WebAssembly.instantiateStreaming(response, { env: bridge.env });
   const demo = instance.exports;
   demo.__wasm_call_ctors?.();

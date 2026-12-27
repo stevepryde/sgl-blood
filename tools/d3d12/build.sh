@@ -23,6 +23,8 @@ fi
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
+tools/shaders/build.sh spirv "$tmp" "$cc"
+
 # Use the backend's compiler for SPIRV-Cross, keeping strict warnings on SGL sources.
 sources=("$PWD"/tools/d3d12/{d3d12_host,d3d12_resources,d3d12_pipelines,d3d12_passes,d3d12_accel}.cpp
          "$PWD"/tools/d3d12/{dxc_bridge,slang_bridge}.cpp "$PWD/tools/slang/spirv.cpp")

@@ -62,7 +62,25 @@ const blends = [
   { color: {srcFactor:"constant",dstFactor:"zero"}, alpha:{srcFactor:"constant",dstFactor:"zero"} },
 ];
 
-export function webGPU(memory) {
+// Fetch only the packages used by this host. Presets share their larger
+// source fragments until Blood asks for one during pipeline creation.
+export async function loadShaderPacks(...urls) {
+  const packs = await Promise.all(urls.map(async url => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url} HTTP ${response.status}`);
+    const body = response.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(body).json();
+  }));
+  const assets = new Map();
+  for (const [parts, index] of packs) {
+    for (const [key, ids] of Object.entries(index)) {
+      assets.set(key, ids.map(id => parts[id]));
+    }
+  }
+  return assets;
+}
+
+export function webGPU(memory, shaders = new Map()) {
   // Reuse handle slots and their i64 values even for short-lived render passes.
   const slots = [null];
   const free = [];
@@ -143,6 +161,8 @@ export function webGPU(memory) {
   }
 
   const decoder = new TextDecoder();
+  const utf8 = new TextEncoder();
+  let lastShader, lastBytes;
   const text = (ptr, length) => decoder.decode(new Uint8Array(memory().buffer, ptr >>> 0, length));
   const words = (ptr, count) => count ? new Uint32Array(memory().buffer, ptr >>> 0, count >>> 0) : [];
   const ids = (ptr, n) => n ? new BigUint64Array(memory().buffer, ptr >>> 0, n >>> 0) : [];
@@ -410,7 +430,22 @@ export function webGPU(memory) {
         compare: compare ? "less-equal" : undefined,
       }));
     },
+    sgl_shader_asset(ptr, length, dest, capacity) {
+      const parts = shaders.get(text(ptr, length));
+      if (!parts) return 0n;
+      // Reuse the bytes across the size query and copy. Blood may grow its
+      // memory between those calls, so only obtain the destination view here.
+      if (parts !== lastShader) {
+        lastBytes = utf8.encode(parts.join(""));
+        lastShader = parts;
+      }
+      if (capacity >= lastBytes.length) {
+        new Uint8Array(memory().buffer, dest >>> 0, lastBytes.length).set(lastBytes);
+      }
+      return BigInt(lastBytes.length);
+    },
     sgl_shader(device, ptr, length) {
+      if (!length) return 0n;
       return hold(get(device).createShaderModule({ code: text(ptr, length) }));
     },
     sgl_layout(device, ptr, count) {

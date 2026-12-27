@@ -21,6 +21,9 @@ void sgl_rows(SglHandle queue, SglHandle buffer, const float (*data)[4], size_t 
 SglHandle sgl_texture(SglHandle device, uint32_t w, uint32_t h, uint32_t layers, uint32_t format, uint32_t samples, uint32_t usage);
 SglHandle sgl_view(SglHandle texture, uint32_t base, uint32_t layers); // 1 = D2, >1 = D2Array, 0 = single-layer D2Array
 SglHandle sgl_sampler(SglHandle device, uint32_t compare, uint32_t repeat, uint32_t anisotropy); // linear; repeat enables mip linear
+// Immutable host-pack entry. Return the UTF-8 byte count (0 if missing), copying
+// only when the entire result fits. No terminator. Query with an empty slice.
+uint64_t sgl_shader_asset(const uint8_t *key, size_t len, uint8_t *data, size_t capacity);
 SglHandle sgl_shader(SglHandle device, const uint8_t *source, size_t len);
 // Layout words per binding: index, visibility (1 vertex 2 fragment 3 both), type
 // (1 uniform 2 read-only storage 3 filter sampler 4 comparison sampler 5 float2d 6 float2darray 7 depth2darray)

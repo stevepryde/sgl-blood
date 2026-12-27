@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #import "metal_internal.h"
+#include "metal_library.h"
 @implementation SglShader
 @end
 @implementation SglLayout
@@ -399,6 +400,49 @@ uint64_t sgl_sampler_material(uint64_t d, uint32_t mag, uint32_t min, uint32_t m
     return sampler(d, mag, min, mip, 0, u, v, 0, aniso);
 }
 
+static uint64_t libraryShader(SglDevice *d, const uint8_t *source, size_t len) {
+    NSString *text = [[NSString alloc] initWithBytes:source length:len encoding:NSUTF8StringEncoding];
+    if (!text || memchr(source, 0, len))
+        return fail(d, @"invalid Metal library descriptor");
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    NSArray<NSString *> *keys = [lines.firstObject componentsSeparatedByString:@" "];
+    if (keys.count < 2 || keys.count > 3)
+        return fail(d, @"expected one or two Metal library keys");
+    SglShader *shader = [SglShader new];
+    shader->language = MetalLibrary;
+    for (NSUInteger i = 0; i < keys.count - 1; i++) {
+        NSString *key = keys[i + 1];
+        SglMetalLibrary data;
+        if (!sgl_metal_library(key.UTF8String, &data))
+            return fail(d, [NSString stringWithFormat:@"unknown Metal library '%@'", key]);
+        @synchronized (d->libraries) {
+            id<MTLLibrary> library = d->libraries[key];
+            if (!library) {
+                // The archive owns this static storage. Neither copy nor free it.
+                dispatch_data_t bytes = dispatch_data_create(data.bytes, data.length, NULL, ^{});
+                NSError *err = nil;
+                library = [d->metal newLibraryWithData:bytes error:&err];
+                if (!library)
+                    return fail(d, [NSString stringWithFormat:@"loading Metal library %@: %@", key, err]);
+                d->libraries[key] = library;
+            }
+            shader->libraries[i] = library;
+        }
+        shader->metadata[i] = [text stringByAppendingFormat:@"\n%s", data.metadata];
+    }
+    NSMutableString *constants = [NSMutableString new];
+    NSString *prefix = @"//sgl:constant ";
+    for (NSString *line in lines) {
+        if (![line hasPrefix:@"//sgl:constant"])
+            continue;
+        if (![line hasPrefix:prefix] || line.length == prefix.length)
+            return fail(d, @"expected Metal constant NAME=VALUE");
+        [constants appendFormat:@"%@\n", [line substringFromIndex:prefix.length]];
+    }
+    shader->constants = constants;
+    return owned(shader);
+}
+
 uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
     if (!device || !source || !len)
         return 0;
@@ -407,7 +451,11 @@ uint64_t sgl_shader(uint64_t device, const uint8_t *source, size_t len) {
         language = MSL;
     else if (len >= 11 && !memcmp(source, "//sgl:slang", 11))
         language = Slang;
-    else
+    else if (len >= 14 && !memcmp(source, "//sgl:library ", 14)) {
+        @autoreleasepool {
+            return libraryShader(SGL_OBJECT(SglDevice *, device), source, len);
+        }
+    } else
         return 0;
     SglShader *shader = [SglShader new];
     shader->source = [[NSData alloc] initWithBytes:source length:len];

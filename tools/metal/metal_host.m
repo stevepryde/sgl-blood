@@ -46,6 +46,7 @@ uint64_t sgl_host_gpu_open_metal_layer(void *layer) {
         d->metal = MTLCreateSystemDefaultDevice();
         if (![d->metal supportsFamily:MTLGPUFamilyApple7])
             return 0;
+        d->libraries = [NSMutableDictionary new];
         SglQueue *q = [SglQueue new];
         q->device = d;
         q->metal = [d->metal newCommandQueue];

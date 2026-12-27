@@ -8,6 +8,9 @@
 
 #include "ScreenSpaceReflectionStructures.slang"
 #include "SSR_Common.slang"
+#ifndef SSR_OPTION_HALF_RESOLUTION
+[[vk::constant_id(1)]] const bool SSR_OPTION_HALF_RESOLUTION = false;
+#endif
 #define SSR_WRITES_TILE_LIST 1
 #include "SSR_TileLists.slang"
 
@@ -48,11 +51,7 @@ groupshared uint g_GlobalBase;
 //   at most 2.
 int DenoiserReach()
 {
-#if SSR_OPTION_HALF_RESOLUTION
-    let Rounding = 2;
-#else
-    let Rounding = 1;
-#endif
+    let Rounding = SSR_OPTION_HALF_RESOLUTION ? 2 : 1;
     // DFX-30: each at most its kernel's largest, so the dilation's loops end whatever the attributes hold.
     let Spatial = clamp(int(ceil(g_SSRAttribs.SpatialReconstructionRadius)), 0, SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS) + Rounding;
     let Bilateral = clamp(int(2.0 * g_SSRAttribs.BilateralCleanupSpatialSigmaFactor), 0, SSR_BILATERAL_MAX_RADIUS);
