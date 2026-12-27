@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
+import os
 from pathlib import Path
 import sys
 import re
@@ -13,7 +14,8 @@ import threading
 
 SLANG_VERSION = "2026.24.2"
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = ROOT / "out/shaders/cache"
+SHADERS = Path(os.getenv("SGL_SHADER_CACHE", ROOT / "out/shaders"))
+CACHE = SHADERS / "cache"
 
 
 def digest(*values):

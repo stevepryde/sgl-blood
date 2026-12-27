@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Build a game with the SGL revision in its Blood lockfile and the local SDK."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def engine():
+    result = subprocess.run(["blood", "pkg", "info", "sgl.gpu", "--json"], stdout=subprocess.PIPE)
+    info = json.loads(result.stdout)
+    if result.returncode:
+        raise ValueError(info["error"] + ". After pinning SGL, run blood pkg lock and blood pkg fetch.")
+    source = info["source"]
+    commit = source.get("commit", "")
+    if source["kind"] != "git" or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected a Git pin for sgl.gpu. For SGL examples use scripts/build.")
+
+    # Export only the build inputs. Never switch branches or mix working-tree
+    # edits into an older game's shader registry and native ABI.
+    root = ROOT / "out/game-tools" / commit
+    if root.is_dir():
+        return root
+    print(f"Preparing SGL tools at {commit} from {ROOT}", file=sys.stderr)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root.parent) as temp:
+        archive = Path(temp) / "tools.tar"
+        files = Path(temp) / "files"
+        files.mkdir()
+        subprocess.run(["git", "-C", ROOT, "archive", "-o", archive, commit,
+                        "scripts", "tools", "pkg/gpu", "pkg/host", "pkg/*/shaders/slang/*"], check=True)
+        subprocess.run(["tar", "-xf", archive, "-C", files], check=True)
+        try:
+            files.rename(root)
+        except OSError:
+            if not root.is_dir():  # Another game may have filled the cache first.
+                raise
+    return root
+
+
+def build(flags):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--target")
+    parser.add_argument("--emit")
+    parser.add_argument("-o", type=Path)
+    options, _ = parser.parse_known_args(flags)
+    root = engine()
+    os.environ.setdefault("SGL_SLANG_ROOT", str(ROOT / ".local/slang"))
+    os.environ["SGL_SHADER_EXAMPLES"] = "0"
+    os.environ["SGL_SHADER_CACHE"] = str(ROOT / "out/shaders")
+
+    if options.target == "wasm32-unknown-unknown":
+        if not options.emit:
+            flags.extend(["--emit", "cdylib"])
+        if not options.o:
+            options.o = Path("out/game.wasm")
+            flags.extend(["-o", str(options.o)])
+        out = options.o.parent
+        subprocess.run([sys.executable, root / "scripts/shaders.py", "web", "--output", out],
+                       check=True, stdout=sys.stderr)
+        shutil.copyfile(root / "pkg/gpu/web.mjs", out / "sgl-gpu.mjs")
+        os.environ["WASM_LD"] = os.getenv("BLOOD_WASM_LD", "wasm-ld")
+        os.environ["BLOOD_WASM_LD"] = str(root / "scripts/wasm-ld")
+    elif os.name == "nt" and os.getenv("SGL_BACKEND", "d3d12") == "d3d12":
+        os.environ.setdefault("SGL_SPIRV_CROSS_ROOT", str(ROOT / ".local/spirv-cross"))
+        out = options.o.parent if options.o else Path.cwd()
+        return subprocess.call(["pwsh", "-NoProfile", "-File", ROOT / "scripts/game_build.ps1",
+                                root, out.resolve(), *flags])
+    else:
+        os.environ["BLOOD_CC"] = str(root / "scripts/sgl-cc")
+    return subprocess.call(["blood", "build", *flags])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["build"]:
+        print("usage: sgl build [ENTRY] [blood build options]")
+        sys.exit(0 if sys.argv[1:] in (["--help"], ["-h"]) else 2)
+    if "--help" in sys.argv or "-h" in sys.argv:
+        sys.exit(subprocess.call(["blood", "build", "--help"]))
+    try:
+        sys.exit(build(sys.argv[2:]))
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, ValueError) as error:
+        sys.exit(f"sgl: {error}")

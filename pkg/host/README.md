@@ -74,10 +74,11 @@ renders without opening a window:
 ## Building native binaries
 
 Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`.
-Install the [shader dependencies](../../docs/getting-started.md#2-slang-shaders)
-for the selected backend. Use the same engine revision for the build tools,
-the [shader archive](../../docs/getting-started.md#shader-packs-for-pinned-games)
-and the Blood packages. The host library embeds the selected pack, so the
+For [Git-pinned games](../../docs/getting-started.md#shader-packs-for-pinned-games),
+run `sgl build my_game.main --release` from the game directory. It selects the
+locked build tools from your local SGL checkout and uses its installed SDK.
+The commands below also work directly from a matching checkout.
+The host library embeds the selected shader pack, so the
 executable needs no shader directory. Native games load the Slang compiler when they
 create pipelines from Slang. Set `SGL_SLANG_LIB` to the compiler library's
 absolute path if it is installed outside the default search locations.

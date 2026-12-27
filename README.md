@@ -2,6 +2,10 @@
 
 **Steve's Game Library (SGL)** ported to [Blood](https://github.com/anomalyco/blood) — a modular collection of game-building libraries for native platforms and the browser (WebAssembly + WebGPU).
 
+**Should I use SGL?**
+
+SGL is the library I use to build my own games, and it changes whenever those games need it to. You're welcome to fork it or take whatever parts you find useful for your own project. If you find a bug or have an idea, open an issue or share a reproduction.
+
 > **Website:** Learn more about SGL's design and feature set at **[sgl.inspiredjourneys.dev](https://sgl.inspiredjourneys.dev)** *(currently documents the original Rust version of SGL, which this Blood port follows)*.
 >
 > **Working with an AI coding agent?** Point it to **[`AGENTS.md`](AGENTS.md)** for the workspace map, package/spec matrix, capability rules, and verification commands.

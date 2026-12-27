@@ -34,14 +34,15 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 
 ## Browser shader packs
 
-Prepare the [WebGPU shader files](../../docs/getting-started.md#shader-packs-for-pinned-games)
-and load only the packages you use. R3D also uses Fidelity and Post FX.
+The [game build](../../docs/getting-started.md#shader-packs-for-pinned-games)
+places `sgl-gpu.mjs` and the shader files beside the Wasm. Load only the
+packages you use. R3D also uses Fidelity and Post FX.
 Standalone renderers can load `velox.shaders.gz` or `r2d.shaders.gz` by itself.
 Serve the files as ordinary binary downloads. The bridge decompresses them
 once during loading.
 
 ```js
-import { loadShaderPacks, webGPU } from "./web.mjs";
+import { loadShaderPacks, webGPU } from "./sgl-gpu.mjs";
 
 const shaders = await loadShaderPacks("r3d.shaders.gz", "fidelity.shaders.gz", "post_fx.shaders.gz");
 const bridge = webGPU(() => instance.exports.memory, shaders);

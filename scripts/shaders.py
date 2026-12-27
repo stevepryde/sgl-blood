@@ -12,16 +12,13 @@ import shutil
 import sys
 import zlib
 from tempfile import TemporaryDirectory
-from urllib.parse import quote
-from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 
-from shader_compiler import Compiler, Metal, ROOT
+from shader_compiler import Compiler, Metal, ROOT, SHADERS
 import effect_shaders
 import r3d_shaders
 import velox_shaders
 
-SHADERS = ROOT / "out/shaders"
 ARCHIVE_ERRORS = (BadZipFile, zlib.error, EOFError, KeyError, ValueError, IndexError, TypeError)
 
 
@@ -82,8 +79,8 @@ class Pack:
 
     def build(self, path):
         if not self.slangc.is_file():
-            raise ValueError(f"no matching cached {path.name}. Supply SGL_SHADER_PACK or "
-                             "SGL_SHADER_RELEASE, or install Slang under SGL_SLANG_ROOT")
+            raise ValueError(f"no matching cached {path.name}. Supply SGL_SHADER_PACK "
+                             "or install Slang under SGL_SLANG_ROOT")
         self.compiler = Compiler(self.slangc)
         if self.target == "metal":
             self.metal_tool = Metal()
@@ -207,15 +204,9 @@ def main():
     parser.add_argument("--output", type=Path, help="also prepare the native linker or browser files")
     parser.add_argument("--msvc", action="store_true", help="use the MSVC C embed fallback")
     parser.add_argument("--name", action="store_true", help="print the expected archive name and exit")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--archive", type=Path,
-                       help="import a local prebuilt archive")
-    group.add_argument("--fetch", metavar="TAG",
-                       help="download a missing archive from this engine release")
+    parser.add_argument("--archive", type=Path, default=os.getenv("SGL_SHADER_PACK"),
+                        help="import a local prebuilt archive")
     args = parser.parse_args()
-    if not args.archive and not args.fetch:
-        args.archive = os.getenv("SGL_SHADER_PACK")
-        args.fetch = os.getenv("SGL_SHADER_RELEASE")
     name = archive_name(args.target, args.examples)
     if args.name:
         print(name)
@@ -233,12 +224,6 @@ def main():
         path = Path(tmp) / name
         if args.archive:
             shutil.copyfile(args.archive, path)
-        elif args.fetch:
-            tag = quote(args.fetch, safe="")
-            url = f"https://github.com/stevepryde/sgl-blood/releases/download/{tag}/{name}"
-            print(f"Downloading {url}", file=sys.stderr)
-            with urlopen(url) as response, path.open("wb") as stream:
-                shutil.copyfileobj(response, stream)
         else:
             Pack(args.target, args.examples).build(path)
         use_pack(path, name, args)
