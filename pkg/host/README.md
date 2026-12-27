@@ -8,12 +8,11 @@ avoiding per-game Objective-C/C host boilerplate, `--emit staticlib`,
 `std.hot.box_*` handles, and Blood 0.0.25's static-archive framework workaround
 for `sgl.audio` and `sgl.input`.
 
-> **Backends:** `scripts/sgl-cc` defaults to the direct native backend on each
-> OS: Metal 3 ([`tools/metal`](../../tools/metal/)) on macOS, Vulkan 1.3
-> ([`tools/vulkan`](../../tools/vulkan/)) on Linux, and Direct3D 12
-> ([`tools/d3d12`](../../tools/d3d12/)) on Windows (or set `SGL_BACKEND=vulkan`
-> on Windows for direct Vulkan, or `SGL_BACKEND=wgpu` anywhere for the Rust
-> `wgpu 30` fallback). All implement the exact same `sgl_*` / `sgl_host_*` C ABI.
+> Native Windows Blood uses [Direct3D 12](#windows-x64-with-direct3d-12).
+> The `scripts/sgl-cc` shell wrapper defaults to [Metal 3](../../tools/metal/)
+> on macOS and [Vulkan 1.3](../../tools/vulkan/) on Linux. It also supports
+> Direct3D 12 and `SGL_BACKEND=vulkan` with MinGW, and `SGL_BACKEND=wgpu`
+> for the Rust `wgpu 30` fallback. All implement the same `sgl_*` / `sgl_host_*` C ABI.
 
 ## Quickstart (Pure Blood `main`)
 
@@ -71,12 +70,44 @@ renders without opening a window:
 - `encoder_submit` reports whether submission took place independently
   of post-submit GPU health errors so `sgl.r3d` frame settlement stays exact.
 - Includes a 4-slot async `TimingRing` (`init_timings`, `poll_timings`,
-  `acquire_timing`, `submit_timing`, `read_timing`) for Metal GPU pass timings.
+  `acquire_timing`, `submit_timing`, `read_timing`) for GPU pass timings
+  when the adapter supports timestamps.
 
-## Building Native Binaries with `scripts/sgl-cc`
+## Building native binaries
 
-Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`
-and compile directly with `blood build` using [`scripts/sgl-cc`](../../scripts/sgl-cc):
+Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`.
+For direct backends, [supply a matching GPU shader archive](../../tools/wgsl/README.md#direct-native-backends)
+with `SGL_WGSL_LIB` to build without Cargo on the game machine.
+
+### Windows x64 with Direct3D 12
+
+Use the native Windows Blood release, PowerShell 7.4+, Visual Studio C++
+Build Tools with a Windows 11 SDK, LLVM on `PATH`, and either the Rust
+`x86_64-pc-windows-msvc` target or a matching `sgl_wgsl.lib` selected
+with `SGL_WGSL_LIB`. Run these commands from the SGL checkout
+in the same PowerShell session.
+
+```powershell
+.\tools\d3d12\build.ps1
+blood build host_smoke.main --release -o out\host_smoke.exe
+.\out\host_smoke.exe
+```
+
+[`build.ps1`](../../tools/d3d12/build.ps1) loads the x64 developer environment,
+builds the Direct3D 12 backend and WGSL translator into `sgl_wgpu.lib`, and
+adds the library to `LIB` and the SDK's DXC tools to `PATH`. For a game in
+another checkout, run the script by path, then build your game's entry point
+with `blood build`. Leave `BLOOD_CC` unset. When distributing the executable,
+include the matching x64 `dxcompiler.dll` and `dxil.dll` beside it.
+Set `SGL_D3D12_WARP=1` to request Microsoft's software adapter directly.
+Set `SGL_D3D12_VALIDATION=1` to require the debug layer supplied by
+Windows Graphics Tools. Both switches are read when the host opens.
+
+### macOS and Linux with `scripts/sgl-cc`
+
+Compile directly with [`scripts/sgl-cc`](../../scripts/sgl-cc).
+Linux defaults to Vulkan 1.3. Set `SGL_VK_VALIDATION=1` to require
+the Khronos validation layer and report validation errors through the host.
 
 ```sh
 BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build my_game.main --release -o out/my_game

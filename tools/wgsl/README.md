@@ -5,20 +5,54 @@ This small Rust library exposes the original Naga parser, type checker and
 SGL counted-loop analysis through C entry points. Blood owns shader assembly
 and rendering. The GPU backend compiles the resulting WGSL.
 
-Build from the repository root with Rust, Cargo and the
-`wasm32-unknown-unknown` target installed.
+## Direct native backends
+
+Metal, Vulkan and Direct3D 12 build this library with Cargo by default.
+To build Blood apps without installing Rust on the consumer machine,
+supply a static library built from the same SGL revision for the same OS,
+CPU and ABI. The executable still links Rust and Naga for shader validation
+and translation. Replace the archive when you update SGL.
+
+Build once from the repository root on a matching machine with Rust installed.
+
+```sh
+cargo build --manifest-path tools/wgsl/Cargo.toml --target-dir out/cargo --release --locked
+```
+
+Copy `out/cargo/release/libsgl_wgsl.a` to the consumer machine. Set
+`SGL_WGSL_LIB` to its absolute path before using [sgl-cc](../../scripts/sgl-cc),
+the direct backend build scripts, or [scripts/build](../../scripts/build)
+with Metal.
+
+```sh
+export SGL_WGSL_LIB="$PWD/.local/libsgl_wgsl.a"
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
+```
+
+For Windows x64, add `--target x86_64-pc-windows-msvc` to the Cargo command.
+Copy `out/cargo/x86_64-pc-windows-msvc/release/sgl_wgsl.lib` and set
+`$env:SGL_WGSL_LIB` to its absolute path before running
+[`tools/d3d12/build.ps1`](../d3d12/build.ps1). For MinGW, use
+`--target x86_64-pc-windows-gnu` and the resulting `libsgl_wgsl.a`.
+
+Unset `SGL_WGSL_LIB` to resume automatic builds. The optional Rust
+`wgpu` backend builds its own copy with Cargo.
+
+## Browser
+
+Install the `wasm32-unknown-unknown` target and build the Wasm module.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/out/cargo"
-cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
 ```
 
-Link `out/cargo/release/libsgl_wgsl.a` on native hosts. On the web,
 `await validator(url, getMemory)` in [web.mjs](web.mjs) returns the
 `sgl_validate` import. Supply the URL of
 `out/cargo/wasm32-unknown-unknown/release/sgl_wgsl.wasm` and a callback
 returning Blood's current `WebAssembly.Memory`.
+
+## Velox
 
 ```c
 uint32_t sgl_validate(const uint8_t *wgsl, size_t len, uint32_t style_start);

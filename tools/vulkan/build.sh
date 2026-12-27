@@ -20,7 +20,7 @@ if [[ -n "$vk_inc" ]]; then
     inc_flags+=("-I$vk_inc")
 fi
 
-if [[ "${SGL_SKIP_CARGO:-0}" != "1" ]]; then
+if [[ -z "${SGL_WGSL_LIB:-}" && "${SGL_SKIP_CARGO:-0}" != "1" ]]; then
     cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 fi
 

@@ -13,7 +13,7 @@ cxx="${CXX:-clang++}"
 ar="${AR:-ar}"
 slang="${SGL_SLANG_ROOT:-$PWD/.local/slang}"
 
-if [[ "${SGL_SKIP_CARGO:-0}" != "1" ]]; then
+if [[ -z "${SGL_WGSL_LIB:-}" && "${SGL_SKIP_CARGO:-0}" != "1" ]]; then
     cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 fi
 
