@@ -385,6 +385,95 @@ uint scene_bvh_select_child(
  return scene_bvh_push_many(node,res,any_hit,stack,ov,visits,length);
 }
 
+// Near an edge, compute the same projected determinant for either winding.
+// Canonical order prevents a fused multiply-subtract rounding the two
+// orientations differently. Zero belongs to both triangles.
+float scene_projected_edge(float2 a,float2 b) {
+ let reverse=(a.x>b.x) | ((a.x==b.x) & (a.y>b.y));
+ let p=select(reverse,b,a);
+ let q=select(reverse,a,b);
+ let area=p.x*q.y-p.y*q.x;
+ return select(reverse,-area,area);
+}
+
+// Evaluate p - (origin + t*direction) where the ray crosses p's dominant
+// coordinate. A distant origin can erase a narrow opening when subtracted
+// from a small endpoint. In those components keep p separate until after
+// rebasing the ray. Near origin, use the small relative distance instead.
+float2 scene_project_point(float3 p,float3 origin,float3 direction,uint i,uint j,uint k,float2 slope) {
+ let delta=p-origin;
+ let t=delta[k]/direction[k];
+ let residual=select(abs(p)<abs(delta),p-fma(direction,float3(t),origin),fma(-direction,float3(t),delta));
+ return fma(-slope,float2(residual[k]),float2(residual[i],residual[j]));
+}
+
+// FastTwoSum recovers lo - (sum - hi). Explicit fma keeps the rounded
+// sums and differences separate under Metal fast math.
+float scene_sum_residual(float a,float b,float sum) {
+ let larger=abs(a)>abs(b);
+ let hi=select(larger,a,b);
+ let lo=select(larger,b,a);
+ return fma(-1.,fma(-1.,hi,sum),lo);
+}
+
+// Use the original vertices, including any private displaced stream.
+// Reconstructing b and c from a + rounded edges loses shared endpoints.
+bool scene_projected_hit(uint mesh,uint primitive,float3 origin,float3 direction,float3 a,out float4 hit) {
+ hit=float4(0.);
+ let vertices=scene_vertex_words(mesh,primitive);
+ let b=scene_vertex_position(vertices.y);
+ let c=scene_vertex_position(vertices.z);
+ let d=abs(direction);
+ let xy=select(d.x>d.y,0u,1u);
+ let k=select(d.z>d[xy],2u,xy);
+ let i=(k+1u)%3u;
+ let j=(k+2u)%3u;
+ let slope=float2(direction[i],direction[j])/direction[k];
+ let pa=scene_project_point(a,origin,direction,i,j,k,slope);
+ let pb=scene_project_point(b,origin,direction,i,j,k,slope);
+ let pc=scene_project_point(c,origin,direction,i,j,k,slope);
+ let w=float3(scene_projected_edge(pb,pc),scene_projected_edge(pc,pa),scene_projected_edge(pa,pb));
+ let sum=w.x+w.y+w.z;
+ if ((any(w<0.) && any(w>0.)) || !finite(sum) || sum==0.) {
+  return false;
+ }
+ // Weighted offsets can cancel across a long edge, losing a short hit.
+ // Solve the plane from the vertex with the smallest absolute dot terms.
+ // Retain the rounded product's residual in the cross of nearly parallel edges.
+ let bary=w/sum;
+ let ab=b-a;
+ let ac=c-a;
+ let p=ab.yzx*ac.zxy;
+ let n=fma(-ab.zxy,ac.yzx,p)+fma(ab.yzx,ac.zxy,-p);
+ float t;
+ let nd=dot(n,direction);
+ if (abs(nd)>dot(abs(n),d)*(1./1048576.)) {
+  let oa=a-origin;
+  let ob=b-origin;
+  let oc=c-origin;
+  let best=select(dot(abs(n),abs(oa))<dot(abs(n),abs(ob)),oa,ob);
+  let offset=select(dot(abs(n),abs(best))<dot(abs(n),abs(oc)),best,oc);
+  // Keep the low parts of both products and sums on a tilted face.
+  let terms=n*offset;
+  let residual=fma(n,offset,-terms);
+  let xy=fma(1.,terms.x,terms.y);
+  let xyz=fma(1.,xy,terms.z);
+  let lost=scene_sum_residual(terms.x,terms.y,xy)+scene_sum_residual(xy,terms.z,xyz);
+  let num=fma(1.,xyz,lost+residual.x+residual.y+residual.z);
+  // Correct reciprocal rounding so an exact interval endpoint stays exact.
+  let q=num/nd;
+  t=q+fma(-q,nd,num)/nd;
+ } else {
+  // At grazing angles the plane divisor can lose its sign. Recover t
+  // from the projection instead, retaining the exact common offset.
+  let offsets=float3(a[k],b[k],c[k])-origin[k];
+  let along=select(all(offsets==offsets.xxx),offsets.x,dot(bary,offsets));
+  t=along/direction[k];
+ }
+ hit=float4(t,bary.yz,select(direction[k]<0.,sum,-sum));
+ return true;
+}
+
 // Instance `index`'s nearest accepted hit closer than `maximum_before`, or
 // with `any_hit` its first: its model's QBVH4 walked with the ray in model
 // space. Traversal and leaf intersection are fused to keep register pressure
@@ -499,7 +588,7 @@ RawSceneHit scene_trace_model(
     }
    }
   }
-  // Intersect leaf_ref's inline triangles immediately (zero mesh/index/vertex chases).
+  // Use inline geometry except for ambiguous edge signs.
   let leaf_records=scene_bvh_leaf(leaf_ref,SCENE_BVH_PRIMITIVE_WORDS);
   let leaf_count=min(leaf_records.y,SCENE_BVH_LEAF_PRIMITIVES);
   for(var primitive=0u;primitive<leaf_count;primitive++) {
@@ -517,30 +606,40 @@ RawSceneHit scene_trace_model(
    let sign_det=select(det<0., -1., 1.);
    let offset=origin-a;
    let u_s=dot(offset,pvec)*sign_det;
-   if (!(u_s>=0. && u_s<=abs_det)) {
-    continue;
-   }
    let qvec=cross(offset,e1);
    let v_s=dot(direction,qvec)*sign_det;
-   if (!(v_s>=0. && u_s+v_s<=abs_det)) {
-    continue;
-   }
-   let t=(dot(e2,qvec)*sign_det)/abs_det;
-   if (!finite(t) || t<t_min || t>maximum || (open_end && t>=t_max)) {
+   // Each signed weight is a sum of triple products. Bound their absolute
+   // terms before cancellation, allowing 16 f32 roundings for differences,
+   // cross/dot and the final sum. This selects a second solve, never a hit.
+   let extent=abs(e1)+abs(e2);
+   let distance=abs(offset);
+   let products=extent.yzx*(extent.zxy+distance.zxy)+distance.yzx*extent.zxy;
+   let error=dot(abs(direction),products)*(1./1048576.);
+   let edge=min(min(u_s,v_s),abs_det-(u_s+v_s));
+   if (edge < -error) {
     continue;
    }
    let mesh_id=scene_instances[leaf+SCENE_BVH_PRIMITIVE_MESH];
    let primitive_id=scene_instances[leaf+SCENE_BVH_PRIMITIVE_TRIANGLE];
    let mesh=mesh_word+mesh_id*SCENE_MESH_WORDS;
+   var hit=float4(float3(dot(e2,qvec)*sign_det,u_s,v_s)/abs_det,det);
+   if (edge<=error || !finite(error)) {
+    if (!scene_projected_hit(mesh,primitive_id,origin,direction,a,hit)) {
+     continue;
+    }
+   }
+   let t=hit.x;
+   if (!all_finite(hit) || t<t_min || t>maximum || (open_end && t>=t_max)) {
+    continue;
+   }
    if (!scene_accepts_triangle(index,mesh,primitive_id,receiver)) {
     continue;
    }
-   let u=u_s/abs_det;
-   let v=v_s/abs_det;
-   if (!all_finite(float4(t,u,v,0.)) || u<0. || v<0. || u+v>1.) {
-    continue;
-   }
-   let candidate=SceneCandidate(index,mesh_id,primitive_id,t,float2(u,v),det);
+   // Round the accepted coordinates into the simplex only after testing
+   // all three edge signs independently.
+   let u=min(hit.y,1.);
+   let v=min(hit.z,1.-u);
+   let candidate=SceneCandidate(index,mesh_id,primitive_id,t,float2(u,v),hit.w);
    if (!scene_accepts_solved(ray,candidate,mesh,maximum,sides,open_end)) {
     continue;
    }

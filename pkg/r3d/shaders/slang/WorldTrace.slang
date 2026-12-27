@@ -188,18 +188,21 @@ WorldRay world_trace_ray(uint2 tracing,int2 pixel) {
   let traced=scene_trace(trace_ray,kinds,any_hit,receiver_id,SCENE_SIDES_AS_RASTER,open_end);
   if (step==0u) {
    raw=traced;
-   if (raw.intersection.x==0u) {
-    if (world_reach_all) {
-     let env_scale=world_anisotropy[clamp(pixel,int2(0),int2(textureDimensions(world_anisotropy))-1)].w;
-     let sky=max(float3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
-     output.indirect=float4(sky,1.);
-     output.length=world.range;
-    }
-    return output;
-   }
+   if (raw.intersection.x==0u) { break; }
   } else if (traced.intersection.x!=0u) {
    return output;
   }
+ }
+ // Resolve the miss after traversal. Returning sky radiance from the
+ // query loop can lose individual channels and the ray length on Metal.
+ if (raw.intersection.x==0u) {
+  if (world_reach_all) {
+   let env_scale=world_anisotropy[clamp(pixel,int2(0),int2(textureDimensions(world_anisotropy))-1)].w;
+   let sky=max(float3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
+   output.indirect=float4(sky,1.);
+   output.length=world.range;
+  }
+  return output;
  }
  let hit=scene_decode_hit(raw,origin,direction);
  let spread=world_reflection_spread(receiver.roughness);
