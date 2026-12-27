@@ -107,6 +107,7 @@ test "renderer orders visible screens and rejects invalid views before drawing" 
         views[0].input.visibility_mask = 0
         r.render(mut s,3,mut views)?
         assert views[1].view.attempted.is_none()
+        assert views[1].view.diagnostic_target(.Depth).is_none()
         assert r.finish_frame(mut s,mut views)
         views[0].input.visibility_mask = 1
         r.render(mut s,4,mut views)?
@@ -345,8 +346,15 @@ test "renderer compile preserves submitted history and a failed allocation permi
             let _ = r.compile(mut s,2,mut views)?
             assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
             assert views[0].view.diagnostic_target(.Depth).is_none()
+            assert views[0].view.diagnostic_target(.Antialiased).is_none()
         }
         r.render(mut s,3,mut views)?
+        let .Some(first) = views[0].view.diagnostic_target(.Antialiased) else { fail SceneError.InvalidFrame }
+        let .Some(mask) = views[0].view.diagnostic_target(.TemporalComposition) else { fail SceneError.InvalidFrame }
+        let ring = ReadbackRing.new()
+        errdefer ReadbackRing.release(move ring)
+        let _ = ring.encode(gpu.device,3,first)?
+        let _ = ring.encode(gpu.device,3,mask)?
         assert !views[0].view.stats().history_valid && views[0].view.stats().antialiasing == .Taa
         assert r.finish_frame(mut s,mut views)
         let last = s.last_finished()
@@ -354,9 +362,18 @@ test "renderer compile preserves submitted history and a failed allocation permi
         let _ = r.compile(mut s,4,mut views)?
         assert s.last_finished() == last && views[0].view.history.frames == 1
         assert views[0].view.history.committed is .Some(camera) && camera.elapsed_seconds == 0.0
+        assert views[0].view.diagnostic_target(.Antialiased) is .Some(retained) && retained.texture == first.texture
         r.render(mut s,5,mut views)?
+        let .Some(second) = views[0].view.diagnostic_target(.Antialiased) else { fail SceneError.InvalidFrame }
+        assert second.texture != first.texture
+        let _ = ring.encode(gpu.device,5,second)?
         assert views[0].view.stats().frames == 1
+        assert r.discard_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.Antialiased) is .Some(restored) && restored.texture == first.texture
+        r.render(mut s,6,mut views)?
+        assert views[0].view.diagnostic_target(.Antialiased) is .Some(retried) && retried.texture == second.texture
         assert r.finish_frame(mut s,mut views)
+        ReadbackRing.release(move ring)
         release_views(move views)
         Renderer.release(move r)
         Scene.release(move s)
@@ -445,8 +462,22 @@ test "renderer camera effects reach the selected target and frame probe" {
             let copy = sgl.gpu_mock.CopyRegion {}
             sgl.gpu_mock.Record.copy_region(sgl.gpu_mock.Record.copies()-1,mut copy)
             assert copy.dst == views[0].probe_buffer && copy.size == FRAME_PROBE_BYTES
+            for kind in [DiagnosticTarget.HdrEffect,.DepthOfField,.AmbientOcclusion] {
+                let .Some(target) = views[0].view.diagnostic_target(kind) else { fail SceneError.InvalidFrame }
+                let read = Readback.encode(gpu.device,1,target)?
+                Readback.release(move read)
+            }
             assert r.finish_frame(mut s,mut views)
         }
+        views[0].input.hdr_effect = .None
+        views[0].settings.depth_of_field = .Off
+        views[0].settings.ambient_occlusion = .Off
+        r.render(mut s,2,mut views)?
+        assert views[0].view.diagnostic_target(.HdrEffect).is_none()
+        assert views[0].view.diagnostic_target(.AmbientOcclusion).is_none()
+        assert views[0].view.diagnostic_target(.DepthOfField).is_none()
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.HdrEffect).is_none()
         release_views(move views)
         Renderer.release(move r)
         Scene.release(move s)
@@ -476,6 +507,7 @@ test "renderer GI sky water fog and screen and world reflections share one scene
             settings.reflection_method = method
             settings.ocean = .Low
             settings.diagnostics.ray_tracing = true
+            settings.diagnostics.capture_dynamic_gi_light = true
             let views = Vec.new<ViewFrame>()
             errdefer release_views(move views)
             let buffers = Handles {}
@@ -489,6 +521,9 @@ test "renderer GI sky water fog and screen and world reflections share one scene
             views.push(move f)
             r.render(mut s,1,mut views)?
             assert r.gi is .Some(g) && g.dirty_bricks > 0
+            let .Some(light) = views[0].view.diagnostic_target(.DynamicGiLight) else { fail SceneError.InvalidFrame }
+            let read = Readback.encode(gpu.device,1,light)?
+            Readback.release(move read)
             let projected = false
             if r.gi is .Some(stage) {
                 for i in 0..sgl.gpu_mock.Record.dispatches().to_u64() {
@@ -510,8 +545,10 @@ test "renderer GI sky water fog and screen and world reflections share one scene
             assert views[0].view.stats().antialiasing == settings.antialiasing
             assert r.finish_frame(mut s,mut views)
             views[0].settings.screen_space_reflections = .Off
+            views[0].settings.diagnostics.capture_dynamic_gi_light = false
             let before = sgl.gpu_mock.Record.clears()
             r.render(mut s,2,mut views)?
+            assert views[0].view.diagnostic_target(.DynamicGiLight).is_none()
             let cleared = false
             for i in before.to_u64()..sgl.gpu_mock.Record.clears().to_u64() {
                 let clear = sgl.gpu_mock.Clear {}
@@ -668,6 +705,64 @@ test "renderer automatic split culls decals before geometry and measures coverag
     }
 }
 
+test "scene supersession hides abandoned renderer diagnostics without disturbing the new frame" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let a = Renderer.new(gpu)?
+        errdefer Renderer.release(move a)
+        let b = Renderer.new(gpu)?
+        errdefer Renderer.release(move b)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Taa
+        let outputs = Handles {}
+        errdefer outputs.release()
+        let left = outputs.frame_target(gpu,[64;2],.Rgba8UnormSrgb,sgl.gpu.TEX_RENDER_ATTACHMENT)?
+        let right = outputs.frame_target(gpu,[64;2],.Rgba8UnormSrgb,sgl.gpu.TEX_RENDER_ATTACHMENT)?
+        let first = Vec.new<ViewFrame>()
+        errdefer release_views(move first)
+        let second = Vec.new<ViewFrame>()
+        errdefer release_views(move second)
+        first.push(test_frame(a,settings,left.view_id)?)
+        second.push(test_frame(b,settings,right.view_id)?)
+        a.render(mut s,1,mut first)?
+        assert first[0].view.diagnostic_target(.Antialiased).is_some()
+        b.render(mut s,2,mut second)?
+        assert first[0].view.diagnostic_target(.Antialiased).is_none()
+        assert !a.discard_frame(mut s,mut first)
+        // The replacement must still expose the TAA input sampled by its presentation pass.
+        let draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(sgl.gpu_mock.Record.passes()-1,0,mut draw)
+        let sampled = sgl.gpu_mock.Record.bound(draw.frame_group,0)
+        assert second[0].view.diagnostic_target(.Antialiased) is .Some(aa) && aa.view_id == sampled
+        assert b.finish_frame(mut s,mut second)
+        a.render(mut s,3,mut first)?
+        let direct = s.begin_frame()
+        assert first[0].view.diagnostic_target(.Depth).is_none()
+        assert !a.finish_frame(mut s,mut first)
+        assert s.discard_frame(direct)
+        a.render(mut s,4,mut first)?
+        // Preparing the same scene attempt again after a rebase cannot
+        // make a view recorded at the old origin valid for submission.
+        s.move_origin([1.0,0.0,0.0])?
+        s.prepare_frame()?
+        assert !a.finish_frame(mut s,mut first)
+        assert first[0].view.diagnostic_target(.Depth).is_none()
+        a.render(mut s,5,mut first)?
+        assert a.finish_frame(mut s,mut first)
+        release_views(move second)
+        release_views(move first)
+        outputs.release()
+        Renderer.release(move b)
+        Renderer.release(move a)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
 test "renderer superseding a subset frees abandoned views for resize" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -688,6 +783,7 @@ test "renderer superseding a subset frees abandoned views for resize" {
         let omitted = views.pop()?
         errdefer ViewFrame.release(move omitted)
         r.render(mut s,2,mut views)?
+        assert omitted.view.diagnostic_target(.Antialiased).is_none()
         omitted.view.resize([32;2],1.0,settings)?
         assert omitted.view.render_size() == [32;2] && omitted.view.diagnostic_target(.Depth).is_none()
         assert r.finish_frame(mut s,mut views)
@@ -723,7 +819,7 @@ test "renderer planning and discarding new sizes preserve submitted depth shadow
         let shadow = views[0].view.raster.shadows.directional
         let contact = views[0].view.raster.shadows.contact_mask.view_id
         assert contact != 0
-        let ao = views[0].view.raster.opaque.ao.visibility
+        let .Some(ao) = views[0].view.diagnostic_target(.AmbientOcclusion) else { fail SceneError.InvalidFrame }
         for plan in [true,false] {
             views[0].settings.scene_resolution = .Half
             views[0].settings.shadow_quality = if plan { .High } else { .Low }
@@ -737,7 +833,7 @@ test "renderer planning and discarding new sizes preserve submitted depth shadow
             assert views[0].view.render_size() == [64;2]
             assert views[0].view.raster.targets.depth.view_id == depth
             assert views[0].view.raster.shadows.directional == shadow && views[0].view.raster.shadows.contact_mask.view_id == contact
-            assert views[0].view.raster.opaque.ao.visibility == ao
+            assert views[0].view.diagnostic_target(.AmbientOcclusion) is .Some(restored) && restored.texture == ao.texture
             assert views[0].view.raster.opaque.history.committed.is_some()
             views[0].settings.scene_resolution = .Full
             views[0].settings.shadow_quality = .Low

@@ -66,6 +66,9 @@ reset sky pixels. Camera movement ignores projection jitter.
 
 The frame's low bit selects the RGBA16Float write target. Read the other
 target as previous history. A reset or frame gap invalidates old samples.
+For a prepared sequence, `get_accumulated_frame(previous,index)` borrows the
+copy-source texture and its sampled view until resize or release. Use the
+current image only after a ready resolve.
 Settle once per frame to commit or roll back all touched sequence indices.
 A pending resolve leaves continuity untouched and the caller uses its input.
 

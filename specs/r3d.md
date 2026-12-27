@@ -26,8 +26,8 @@ The perspective helper puts the near plane at 1 and infinity at 0.
   attempts on that view. Resize outside an open attempt.
   `View.set_output_format` also requires a settled view. Changing only
   the presentation format retains all temporal targets and history.
-  The output must match the view. Depth and integer IDs are copy-only
-  diagnostics for this API.
+  The output must match the view. R8Unorm, R32Float, R32Uint, RGBA32Float,
+  depth and integer IDs are copy-only diagnostics for this API.
 - `Scene.move_origin(delta)` and `set_render_origin(world)` validate all
   placements before committing. Lights and live and baked specular probes
   retain double-precision world anchors. Rebase the authored probe transform
@@ -204,6 +204,25 @@ Invalid values return `InvalidWaterMedium` and leave the old medium attached.
 
 ## Capture, inspection and readback
 
+- `View.diagnostic_target` borrows a single-sample copy source. Query after
+  rendering and encode the copy before submission. Only views recorded
+  in the active attempt expose targets. Once settled, a view can still
+  expose its last submitted images if retained at its current sizes.
+  Planning and cancellation never expose unsubmitted images. Reacquire
+  handles after settlement, resize or another render or compile.
+- `.Antialiased` is the linear RGBA16Float input to the HDR effect.
+  TAA exposes the current render-sized history slot. FSR 3 and MetalFX
+  expose their scene-sized outputs. Use the render-sized composite when
+  the temporal resolve is bypassed or fails without another resolve.
+  SMAA operates after tone mapping. `.HdrEffect` and `.DepthOfField` expose
+  the linear RGBA16Float results of those stages only when active.
+- `.Exposure` is the 1×1 R32Float multiplier. `.TemporalComposition` is the
+  render-sized R8Unorm composition mask when temporal masks are written.
+  `.DynamicGiLight` requires deferred GI and `capture_dynamic_gi_light`
+  and returns render-sized RGBA32Float. `.AmbientOcclusion` returns the
+  current render-sized R32Uint visibility words when AO runs. Bits 0–15
+  encode UNORM16 visibility. Bits 16–31 hold octahedral SNORM8 XY for the
+  bent normal, with X byte 0x80 indicating no bent normal.
 - `CaptureSession` owns a dedicated scene and renderer. Evaluate samples
   in index order and submit each independently. A new sequence starts at
   zero. Keep the first sample’s GI atlas across the shutter and through

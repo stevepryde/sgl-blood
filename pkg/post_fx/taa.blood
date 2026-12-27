@@ -80,10 +80,13 @@ priv fn restart(state: Continuity, frame: u32) -> bool {
 
 priv struct History {
     index: u32, width: u32, height: u32, frame: u32
-    color: [u64; 2], params: u64
+    color: [(u64,u64); 2], params: u64
     state: Continuity = Continuity {}
     saved: Option<Continuity> = .None
     groups: Vec<KeptBindGroups> = []
+}
+priv fn History.ready(h: History) -> bool {
+    h.params != 0 && h.color[0].1 != 0 && h.color[1].1 != 0
 }
 
 pub struct TemporalAntiAliasing {
@@ -107,7 +110,10 @@ priv fn history_index(t: TemporalAntiAliasing, index: u32) -> u64 {
 
 priv fn drop_history(mut h: History) needs { sgl.gpu.Driver } {
     for kept in mut h.groups { clear_groups(mut kept) }
-    for id in h.color { if id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) } }
+    for (texture,view_id) in h.color {
+        if view_id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, view_id) }
+        if texture != 0 { sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture) }
+    }
     if h.params != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER, h.params) }
 }
 
@@ -124,20 +130,31 @@ pub fn TemporalAntiAliasing.release(move t: TemporalAntiAliasing) needs { sgl.gp
     if point != 0 { sgl.gpu.Driver.release(sgl.gpu.SAMPLER, point) }
 }
 
+// Keep the texture handle too. A WebGPU view cannot be used as a copy source.
+priv fn history_target(device: u64, f: FrameDesc) -> (u64,u64) needs { sgl.gpu.Driver } {
+    let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC
+    let texture = sgl.gpu.Driver.texture(device, f.width, f.height, 1, 5, 1, usage)
+    if texture == 0 { return (0,0) }
+    let view_id = sgl.gpu.Driver.view(texture, 0, 1)
+    if view_id == 0 {
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+        return (0,0)
+    }
+    (texture,view_id)
+}
+
 pub fn TemporalAntiAliasing.prepare_resources(mut t: TemporalAntiAliasing, c: PostFxContext, index: u32) needs { sgl.gpu.Driver } {
     let i = history_index(t, index)
     let f = c.frame
     if i < t.histories.len() {
-        if t.histories[i].width == f.width && t.histories[i].height == f.height {
+        if t.histories[i].width == f.width && t.histories[i].height == f.height && t.histories[i].ready() {
             t.histories[i].frame = f.index
             return
         }
         drop_history(mut t.histories[i])
     }
-    let usage = sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC
     let h = History { index, width: f.width, height: f.height, frame: f.index,
-        params: uniform(t.device, 112), color: [target(t.device, f.width, f.height, 5, usage),
-                                              target(t.device, f.width, f.height, 5, usage)] }
+        params: uniform(t.device, 112), color: [history_target(t.device, f), history_target(t.device, f)] }
     for _ in 0..3 { h.groups.push(KeptBindGroups {}) }
     if i == t.histories.len() { t.histories.push(move h) } else { t.histories[i] = move h }
 }
@@ -183,27 +200,32 @@ pub fn TemporalAntiAliasing.execute(mut t: TemporalAntiAliasing, c: PostFxContex
     t.prepare_responsive_variant(masks)
     if t.resolve[masks].pipeline == 0 || c.previous_depth == 0 { return .Pending }
     let i = history_index(t, inputs.index)
-    if t.point == 0 || t.histories[i].params == 0 || t.histories[i].color[0] == 0 || t.histories[i].color[1] == 0 { return .Pending }
+    if t.point == 0 || !t.histories[i].ready() { return .Pending }
+    let color = t.histories[i].color
     let old = t.histories[i].state
     let frame = t.histories[i].frame
     let reset = restart(old, frame) || inputs.attribs.reset_accumulation != 0
     let params = t.histories[i].params
     taa_params(c, inputs, reset, mut t.upload)
     sgl.gpu.Driver.write(c.queue, params, t.upload)
-    let color = t.histories[i].color
     let n = (frame & 1).to_u64()
-    let bindings = [params, inputs.color, inputs.motion, inputs.depth, c.previous_depth, color[1-n], t.point, 0u64, 0u64]
+    let bindings = [params, inputs.color, inputs.motion, inputs.depth, c.previous_depth, color[1-n].1, t.point, 0u64, 0u64]
     for j in 0..masks { bindings[7+j] = inputs.responsive_masks[j] }
     let tech = t.resolve[masks]
     let group = cached_group(t.device, tech.layout, tech.kinds, mut t.histories[i].groups[masks], bindings[..7+masks], 8)
-    if !draw_group(tech.pipeline, encoder, group, [color[n]], 0) { return .Pending }
+    if !draw_group(tech.pipeline, encoder, group, [color[n].1], 0) { return .Pending }
     if t.histories[i].saved.is_none() { t.histories[i].saved = .Some(old) }
     t.histories[i].state = Continuity { last: .Some(frame), reset }
     .Ready
 }
 
-pub fn TemporalAntiAliasing.get_accumulated_frame_srv(t: TemporalAntiAliasing, previous: bool, index: u32) -> u64 {
+// Borrow (texture, view) for a prepared sequence. Only a Ready resolve writes the current frame.
+pub fn TemporalAntiAliasing.get_accumulated_frame(t: TemporalAntiAliasing, previous: bool, index: u32) -> (u64,u64) {
     let i = history_index(t, index)
     let n = (t.histories[i].frame & 1).to_u64()
     t.histories[i].color[if previous { 1-n } else { n }]
+}
+
+pub fn TemporalAntiAliasing.get_accumulated_frame_srv(t: TemporalAntiAliasing, previous: bool, index: u32) -> u64 {
+    t.get_accumulated_frame(previous, index).1
 }

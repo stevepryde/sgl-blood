@@ -177,8 +177,27 @@ WebAssembly hosts use the same decoders.
 For repeated copies, use `ReadbackRing.new()` and
 `ring.encode(device,encoder,target)?` to get `(buffer,bytes,pitch)`.
 Unmap each slot before reuse and call `ReadbackRing.release(move ring)`
-at shutdown. Use `view.diagnostic_target(.SourceId)` with
-`settings.diagnostics.capture_source_id`, or request `.Depth` or `.Normal`.
+at shutdown.
+
+After `renderer.render` and before submission, borrow the current image with
+`view.diagnostic_target(kind)`. Pass the returned target directly to either
+readback API. Use its own size, which can differ from the presentation size.
+Request it again each frame. A skipped view or inactive stage returns `.None`.
+
+- `.Antialiased` yields linear RGBA16Float after temporal AA or upscaling,
+  before HDR effects. Without a temporal resolve it yields `.Composite`.
+  SMAA runs later. Use `read.decode_hdr(bytes)?` for these targets and for
+  `.HdrEffect` and `.DepthOfField` when their respective stages ran.
+- `.TemporalComposition` gives the R8Unorm composition mask. Divide each
+  byte by 255 for coverage. `.AmbientOcclusion` gives R32Uint words with
+  visibility in the low 16 bits, scaled by 65535.
+- `.Exposure` holds one R32Float multiplier. Enable
+  `settings.diagnostics.capture_dynamic_gi_light` for `.DynamicGiLight`
+  when using deferred GI. Its four channels are 32-bit floats. Read these
+  raw formats from mapped bytes using the readback's padded row pitch.
+- Request `.Depth`, `.Normal` or `.SourceId` for surface details.
+  Set `settings.diagnostics.capture_source_id` to request the ID attachment.
+
 For a single `Readback`, use `read.decode_source_ids(bytes,mut ids)?`,
 `read.decode_depth(bytes,near,far,orthographic,mut depths)?` or
 `read.decode_normals(bytes,mut normals)?` to check the source format.
