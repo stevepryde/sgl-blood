@@ -16,13 +16,13 @@ This file is the primary entry point for AI coding agents working **with** or **
 | `pkg/*` | 20 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
-| `examples/` | `examples/host_smoke` (pure-Blood `sgl.host` + `sgl.r3d` app), `examples/velox` (native + Wasm/WebGPU demo), and `examples/thalassa` |
+| [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
 | `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with offline Slang MSL 3.1 shaders, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
 | `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`) + Naga WGSL→SPIR-V, dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
-| `tools/d3d12/` | Direct C++17 Direct3D 12 native GPU backend (`libsgl_d3d12.a`, default on Windows via `scripts/sgl-cc`) with Slang HLSL SM 6.6 (`//sgl:hlsl`, `//sgl:slang`, `//sgl:dxil`) + dynamic DXC (`dxcompiler.dll`+`dxil.dll`) + Naga WGSL→HLSL, DXR Tier 1.1 inline RT, bindless ray maps & disk DXIL cache |
+| `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_wgpu.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Naga WGSL→HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
 | `tools/wgsl/` | Small Rust/Naga 30 crate (`sgl_wgsl`) exposing C/Wasm FFI for custom game WGSL validation and WGSL→MSL/SPIR-V/HLSL translation |
-| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) available as fallback on any desktop OS when `SGL_BACKEND=wgpu` is set |
-| `scripts/` | `scripts/sgl-cc` (`BLOOD_CC` wrapper for `sgl.host` executables), `scripts/build` (Velox/Thalassa), `scripts/prepare-thalassa.py`, `scripts/wasm-ld` |
+| `tools/wgpu/` | Rust `wgpu 30` native GPU backend (`libsgl_wgpu.a`, re-exporting `sgl_wgsl`) selected with `SGL_BACKEND=wgpu` in `scripts/sgl-cc` |
+| `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), `test-web.py`, [motion compiler](scripts/motion_compiler/README.md) |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
 
@@ -36,15 +36,19 @@ Run from the repository root:
 blood check                                    # Type-check entire workspace
 blood lint                                     # Lint entire workspace
 blood lint <package-name>                      # Lint one package (e.g. sgl.r3d)
-blood test                                     # Run all Blood tests
+BLOOD_CC="$PWD/scripts/sgl-cc" blood test      # Full suite including sgl.host on macOS/Linux
 blood test <package-name>                      # Run one package's tests (e.g. sgl.core)
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>      # Bypass Blood test verdict cache when needed
 ```
 
-For the Direct Metal backend (`tools/metal`), WGSL validator (`tools/wgsl`), and Rust `wgpu 30` backend (`tools/wgpu`):
+Use the relevant commands for your platform. Direct backends build the WGSL translator with Cargo by default or accept a [matching archive via `SGL_WGSL_LIB`](tools/wgsl/README.md#direct-native-backends).
 
 ```sh
+# macOS
 tools/metal/build.sh && out/sgl-metal/shader_bridge_test && out/sgl-metal/metal_core_test && out/sgl-metal/metal_accel_test
+# Linux
+tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulkan_accel_test
+# Rust WGSL validator and optional wgpu backend
 export CARGO_TARGET_DIR="$PWD/out/cargo"
 cargo test --manifest-path tools/wgsl/Cargo.toml --locked
 cargo test --manifest-path tools/wgpu/Cargo.toml -- --nocapture
@@ -52,13 +56,29 @@ cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked
 cargo build --manifest-path tools/wgsl/Cargo.toml --release --locked --target wasm32-unknown-unknown
 ```
 
-For pure-Blood native GPU executables using [`sgl.host`](pkg/host/README.md) (no Objective-C or `--emit staticlib` needed):
+For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands. Prefix a build with `SGL_BACKEND=wgpu` to select the Rust backend.
 
 ```sh
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
-out/host_smoke                  # Headless Metal 3D render + GPU timing check
-out/host_smoke --window         # Interactive pull-loop Metal window
+out/host_smoke                  # Headless render and readback
+out/host_smoke --window         # Interactive window
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
+out/gpu_scenarios
 ```
+
+For [Windows x64 with MSVC](pkg/host/README.md#windows-x64-with-direct3d-12), leave `BLOOD_CC` unset. Run `blood test` and the native examples in the same PowerShell session after setup.
+
+```powershell
+.\tools\d3d12\build.ps1
+blood build host_smoke.main --release -o out\host_smoke.exe
+.\out\host_smoke.exe
+blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe
+.\out\gpu_scenarios.exe
+```
+
+The [20 GPU scenarios](docs/r3d-examples.md) skip only unsupported FSR 3 and MetalFX cases.
+`SGL_D3D12_WARP=1` forces software rendering. [Validation](docs/examples.md#native-3d-examples)
+requires the Khronos layer and debug utils for `SGL_VK_VALIDATION=1` or Windows Graphics Tools for `SGL_D3D12_VALIDATION=1`.
 
 For Blood 0.0.25 API & idiom introspection (prefer these over guessing syntax):
 
@@ -68,14 +88,16 @@ blood map 'sgl.r3d.*' --sig     # Exact signatures across std & packages
 blood show sgl.r3d.Scene        # Definition inspection
 ```
 
-For native/browser Velox/Thalassa builds (macOS uses Direct Metal by default; set `SGL_BACKEND=wgpu` to use `tools/wgpu`):
+For Velox, Thalassa and both browser examples, see [setup](docs/getting-started.md).
+The Velox C host uses Metal by default on macOS and `wgpu` elsewhere.
 
 ```sh
 scripts/build native        # Offscreen readback binary -> out/velox
 scripts/build window        # macOS Metal window app  -> out/Velox.app
 scripts/build thalassa      # macOS Thalassa tour app -> out/Thalassa.app
 scripts/build benchmark     # Offscreen GPU benchmark -> out/benchmark
-scripts/build web           # Browser Wasm build      -> out/velox.wasm
+scripts/build web           # out/velox.wasm, out/r3d_web.wasm and WGSL validator
+uv run scripts/test-web.py  # Both readbacks in Chrome, add --swiftshader for software rendering
 ```
 
 ---
@@ -125,7 +147,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
    - `make_*` is treated as a constructor naming convention by Blood 0.0.25 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
-6. **Shader validation.** Built-in shaders compile offline via Slang to MSL 3.1 (Direct Metal) and WGSL (WebGPU / `wgpu`). Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `tools/metal/`, `tools/wgpu/src/`, `pkg/gpu/web.mjs`, `pkg/gpu_mock/record.c`, `tools/wgsl/src/`, and Blood callers.
+6. **Shader validation.** Built-in shaders compile offline via Slang to MSL 3.1 (Direct Metal) and WGSL (WebGPU, `wgpu` and translation to SPIR-V or HLSL). Custom game WGSL for `sgl.velox` and `sgl.r3d` is validated via `tools/wgsl` (Naga 30 + counted-loop analysis). Keep ABI changes synced across `pkg/gpu/driver.h`, `tools/metal/`, `tools/vulkan/`, `tools/d3d12/`, `tools/wgpu/src/`, `pkg/gpu/web.mjs`, `pkg/gpu_mock/record.c`, `tools/wgsl/src/`, and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path.
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. In `sgl.r3d`, use `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 
@@ -136,7 +158,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 - **Linux & Windows native gamepads (#4):** Implemented via Linux `evdev` + `FF_RUMBLE` (`pkg/input/linux.c`) and Windows XInput (`pkg/input/win32.c`).
 - **Linux & Windows native audio output (#5):** Implemented via Linux PulseAudio/PipeWire with ALSA fallback (`pkg/audio/linux.c`) and Windows WASAPI (`pkg/audio/win32.c`).
 - **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.25` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
-- **Hardware ray queries / BLAS+TLAS (#7):** Implemented natively via Direct Metal (`tools/metal`) and [`tools/wgpu`](tools/wgpu/README.md) (`wgpu 30` BLAS/TLAS + ray queries in `sgl.r3d`), with automatic fallback to the portable WGSL two-level BVH walker on WebGPU and non-RT devices.
+- **Hardware ray queries / BLAS+TLAS (#7)** depend on native adapter support. The [portable BVH](specs/r3d.md#platform-limits) covers rigid geometry outside the TLAS, including on WebGPU.
 
 ---
 
@@ -147,3 +169,4 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 - Architecture & package graph: [`docs/architecture.md`](docs/architecture.md)
 - `sgl.r3d` internal layers (2a–5c): [`docs/r3d-pipeline.md`](docs/r3d-pipeline.md)
 - Building & running examples: [`docs/examples.md`](docs/examples.md)
+- [Compile motion clips and run the Blood player](docs/examples.md#motion-playback)

@@ -14,29 +14,52 @@ The [Blood workspace](../workspace.blood) pins **Blood `0.0.25`**. Install the [
 blood --version
 ```
 
-### 2. Rust & Cargo (Required for Custom WGSL Validation & Examples)
+### 2. WGSL Validation and Translation
 
-Install a current Rust toolchain with Cargo to build the [`tools/wgsl`](../tools/wgsl/README.md) Naga shader validator. Pure Blood packages and tests run without Cargo, while native/browser rendering examples link `libsgl_wgsl.a` or `sgl_wgsl.wasm`.
+Pure Blood packages and tests backed by `sgl.gpu_mock` need no Cargo.
+The native GPU build scripts use Rust and Cargo to build [`tools/wgsl`](../tools/wgsl/README.md).
+For Metal, Vulkan or Direct3D 12 you can instead set `SGL_WGSL_LIB` to the absolute path of a
+[prebuilt archive](../tools/wgsl/README.md#direct-native-backends) matching your SGL revision, OS, CPU and ABI.
+The Rust `wgpu` backend and browser builds still use Cargo.
 
-### 3. Native GPU Builds (Optional — for Native Examples & Hosts)
+### 3. Native GPU Builds
 
-- **macOS (Direct Metal 3, default):** Requires macOS 15+, Xcode Command Line Tools (`clang` / `libtool`), Rust/Cargo (for `tools/wgsl`), and the Slang SDK under `.local/slang` (or `$SGL_SLANG_ROOT`) for building [`tools/metal`](../tools/metal/) (`libsgl_metal.a`).
-- **Rust `wgpu 30` backend (non-macOS or opt-in on macOS):** Set `SGL_BACKEND=wgpu` on macOS (or build on Linux/Windows) to link [`tools/wgpu`](../tools/wgpu/README.md) (`libsgl_wgpu.a`) via Cargo. No external `wgpu-native` download is required.
+Choose the row for your [`sgl.host`](../pkg/host/README.md) executable.
+
+| Platform | Default backend | Build and runtime requirements |
+| --- | --- | --- |
+| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK in `.local/slang` or `$SGL_SLANG_ROOT` |
+| Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Vulkan headers, loader and driver. A window also requires X11. |
+| Windows x64 | [Direct3D 12](../tools/d3d12/) | Native Windows Blood, PowerShell 7.4+, Visual Studio C++ Build Tools, Windows 11 SDK, LLVM on `PATH` and the Rust `x86_64-pc-windows-msvc` target or matching WGSL library |
+
+On macOS and Linux, set `BLOOD_CC="$PWD/scripts/sgl-cc"` on the native build command.
+The [shell wrapper](../scripts/sgl-cc) also supports MinGW on Windows with Direct3D 12
+or `SGL_BACKEND=vulkan`. Set `SGL_BACKEND=wgpu` with the wrapper to select
+[Rust wgpu 30](../tools/wgpu/README.md).
+
+For native Windows Blood, leave `BLOOD_CC` unset and run
+[`tools/d3d12/build.ps1`](../tools/d3d12/build.ps1) in the same PowerShell session
+as the build and launch. It configures the MSVC library path and the SDK's DXC tools.
+Distribute the matching x64 `dxcompiler.dll` and `dxil.dll` with your executable.
+See [native examples](examples.md#native-3d-examples) for commands and validation options.
 
 ### 4. Browser WebAssembly + WebGPU Builds (Optional)
 
-Use Clang with WebAssembly support and `wasm-ld`, plus Rust's `wasm32-unknown-unknown` target:
+Use LLVM Clang with WebAssembly support and LLD's `wasm-ld`, plus Rust's `wasm32-unknown-unknown` target.
 
 ```sh
 rustup target add wasm32-unknown-unknown
 ```
 
-On macOS, set `BLOOD_CC` and `BLOOD_WASM_LD` to your LLVM Clang and LLD `wasm-ld` executables — Apple Clang alone does not include the `wasm32` target.
+Set `BLOOD_CC` and `BLOOD_WASM_LD` to those executables for `scripts/build web`.
+On macOS use LLVM Clang with the Wasm target. For the automated
+[WebGPU examples](examples.md#browser-webgpu), install Google Chrome and uv.
 
 ### 5. Optional Tooling
 
 - **FFmpeg (`libx264` + `ffprobe`)** on `PATH` for [`sgl.capture`](../pkg/capture/README.md) native video encoding and tests.
 - **Python 3 with NumPy and Pillow** for preparing assets for the [Thalassa Sanctum tour](examples.md#thalassa-sanctum-tour-macos).
+- **Python 3.11+ with NumPy and SciPy** for [offline motion compilation](examples.md#motion-playback). The example uses uv to supply the packages.
 
 ---
 
@@ -47,19 +70,20 @@ Run all commands from the repository root. Build artifacts from example scripts 
 ```sh
 blood check
 blood lint
-blood test
-```
-
-To target a single package:
-
-```sh
-blood lint sgl.r3d
 blood test sgl.core
 ```
 
-If you need to bypass Blood's test verdict cache (for example when debugging non-cached runs):
+The full suite includes `sgl.host`, which links a native backend. On macOS or Linux run
 
 ```sh
+BLOOD_CC="$PWD/scripts/sgl-cc" blood test
+```
+
+On Windows, run `blood test` after the PowerShell setup above.
+To lint and test just the 3D renderer against the recording driver with the test verdict cache disabled, run
+
+```sh
+blood lint sgl.r3d
 BLOOD_NO_VERDICT_CACHE=1 blood test sgl.r3d
 ```
 
@@ -104,10 +128,13 @@ Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `s
 
 ```blood
 Dep { name: "sgl.gpu", allow_ffi: true }
-Dep { name: "sgl.r3d", allow_ffi: true }
+Dep { name: "sgl.r3d", caps: [.Fs], allow_ffi: true }
 ```
 
-For GPU packages, your host application provides `sgl.gpu.Driver`. On macOS, the simplest path is [`sgl.host`](../pkg/host/README.md), which lets a pure-Blood `pub fn main()` open a headless GPU or pull-based Metal window and build directly with `BLOOD_CC="$SGL_BLOOD/scripts/sgl-cc" blood build` (no Objective-C, `--emit staticlib`, or `sgl.audio`/`sgl.input` framework workarounds). See [`examples/host_smoke/`](../examples/host_smoke/) for a complete pure-Blood example, or [`pkg/gpu/README.md`](../pkg/gpu/README.md) and [`examples/velox/`](../examples/velox/) for custom C/ObjC and browser WebGPU host wiring.
+The host provides `sgl.gpu.Driver`. For a native executable, add
+`Dep { name: "sgl.host", allow_ffi: true }` to open a headless device or a window
+from Blood's `pub fn main()`. See [host_smoke](../examples/host_smoke/) for a complete
+app and [r3d_web](../examples/r3d_web/) for browser WebGPU integration.
 
 ---
 

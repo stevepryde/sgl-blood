@@ -1,24 +1,75 @@
 # Building & Running Examples
 
-All example builds are driven by [`scripts/build`](../scripts/build) and write their outputs into the git-ignored `out/` directory. Complete the relevant setup in **[Getting Started](getting-started.md)** before running these commands.
+Run the commands from the repository root after [setting up the toolchain](getting-started.md).
+Outputs go into the git-ignored `out/` directory.
 
 ---
 
-## Pure-Blood Native Metal Smoke App (`host_smoke`)
+## Native 3D examples
 
-Builds a standalone Blood executable using [`sgl.host`](../pkg/host/README.md) and [`sgl.r3d`](../pkg/r3d/README.md) with no per-app Objective-C/C wrapper:
+Start with [host_smoke](../examples/host_smoke/main.blood) to render a scene, read back pixels
+and report GPU timing when available. Then run [20 GPU scenarios](r3d-examples.md)
+for lighting, shadows, reflections, water, skinning, motion, custom WGSL and antialiasing.
+Only unsupported FSR 3 and MetalFX cases can skip. A missing device, unexpected fallback,
+rendering error or pixel mismatch fails the run.
+
+### macOS and Linux
+
+[`scripts/sgl-cc`](../scripts/sgl-cc) selects Metal 3 on macOS and Vulkan 1.3 on Linux.
+For the Rust backend, prefix the build commands with `SGL_BACKEND=wgpu`.
 
 ```sh
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
-out/host_smoke            # Headless Metal 3D render + readback + GPU timing check
-out/host_smoke --window   # Interactive pull-loop Metal window
+out/host_smoke
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
+out/gpu_scenarios
+```
+
+For Vulkan diagnostics, run `SGL_VK_VALIDATION=1 out/gpu_scenarios`. Device setup
+requires `VK_LAYER_KHRONOS_validation` and `VK_EXT_debug_utils` when enabled.
+
+### Windows x64
+
+Use [PowerShell with MSVC](getting-started.md#3-native-gpu-builds) and leave
+`BLOOD_CC` unset. Run all commands in the same session.
+
+```powershell
+.\tools\d3d12\build.ps1
+blood build host_smoke.main --release -o out\host_smoke.exe
+.\out\host_smoke.exe
+blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe
+.\out\gpu_scenarios.exe
+```
+
+Before launching either executable, set `$env:SGL_D3D12_WARP = "1"` to force
+software rendering or `$env:SGL_D3D12_VALIDATION = "1"` to enable validation.
+You can combine them. Validation requires the Direct3D 12 debug layer
+from the Windows Graphics Tools optional feature.
+
+On any desktop, pass `--window` to `host_smoke` for an interactive window
+or `--window-frames 5` to exit after five presented frames.
+
+---
+
+## Motion playback
+
+Use the [offline motion compiler](../scripts/motion_compiler/README.md) to prepare
+the included Kaze clips, then run the [Blood player](../examples/motion_playback/main.blood)
+without a GPU. The player checks locomotion, flight on ticks 5–14 and the
+Cast action's destination at tick 20.
+
+```sh
+uv run --with numpy --with scipy python -B scripts/motion_compiler/compile.py scripts/motion_compiler/example_kaze_manifest.json
+blood build motion_playback.main -o out/motion_playback
+out/motion_playback
 ```
 
 ---
 
 ## Velox Interactive Ocean Window (macOS)
 
-Requires macOS 15 or later, Xcode Command Line Tools, and Rust/Cargo (see [Native GPU Builds](getting-started.md#3-native-gpu-builds-optional--for-native-examples--hosts)). Uses Direct Metal (`tools/metal`) by default; set `SGL_BACKEND=wgpu` to link [`tools/wgpu`](../tools/wgpu/README.md) instead.
+Use the [macOS build tools](getting-started.md#3-native-gpu-builds). [`scripts/build`](../scripts/build)
+selects Metal by default on macOS. Set `SGL_BACKEND=wgpu` to link [`tools/wgpu`](../tools/wgpu/README.md).
 
 ```sh
 scripts/build window
@@ -45,7 +96,8 @@ out/velox out/card.rgba out/sky.rgba
 
 The offscreen example checks a red panel, a warmed frame, and the sky after moving the panel. Output file paths are optional; each output is tightly packed 256×192 RGBA8 with no row padding.
 
-The native build links statically against Direct Metal (`tools/metal`) on macOS or Rust `wgpu 30` (`tools/wgpu`) with `SGL_BACKEND=wgpu` / non-macOS, so no external GPU shared library is needed at runtime.
+This C host uses `scripts/build native`, which selects Metal by default on macOS and Rust `wgpu 30` elsewhere.
+Use the [native 3D examples](#native-3d-examples) for direct Vulkan or Direct3D 12.
 
 ---
 
@@ -100,19 +152,31 @@ The six 1080p BGRA8 captures are written separately. Because shadows can stay ca
 
 ---
 
-## Velox Browser Demo (WebAssembly + WebGPU)
+## Browser WebGPU
 
-Requires LLVM Clang with Wasm support (`BLOOD_CC`), LLD `wasm-ld` (`BLOOD_WASM_LD`), and Rust's `wasm32-unknown-unknown` target:
+With [the Wasm toolchain](getting-started.md) on `PATH`, build `out/r3d_web.wasm`,
+`out/velox.wasm` and the WGSL validator together.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-scripts/build web
+BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld scripts/build web
+```
+
+Run both pages in Google Chrome using one of these commands. [The runner](../scripts/test-web.py) serves the
+repository over loopback and waits for each page's GPU readback checks.
+
+```sh
+uv run scripts/test-web.py                 # Chrome's default adapter
+uv run scripts/test-web.py --swiftshader   # Software rendering
+```
+
+To inspect the canvases yourself, serve the repository root in a separate terminal.
+
+```sh
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8080/examples/velox/` in a WebGPU-enabled browser.
+- [Retained 3D](http://127.0.0.1:8080/examples/r3d_web/) checks colour and reversed depth as a red diamond moves between sides of the image, then compares the restored view with the first frame.
+- [Velox](http://127.0.0.1:8080/examples/velox/) checks the red panel, sky, ocean reflections, cached output, resize and restoration, direct and indirect light, and shadow invalidation.
 
-- The first pair of canvases shows the red panel and then the sky after moving it out of view.
-- The second pair uses the Thalassa shader with the panel included in and excluded from the ocean reflection.
-- The harness also checks cached output, odd-sized resize and restoration, direct and indirect light, and shadow invalidation.
-- The root element reports `data-result="pass"` or `data-result="fail"`.
+Each page reports `data-result="pass"` or `data-result="fail"` on its root element.

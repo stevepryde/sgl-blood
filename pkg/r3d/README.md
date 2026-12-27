@@ -10,6 +10,7 @@ import assets without providing a filesystem.
 
 - **Contract:** [`specs/r3d.md`](../../specs/r3d.md)
 - **Pipeline & layer internals (Layers 2a–5c):** [`docs/r3d-pipeline.md`](../../docs/r3d-pipeline.md)
+- [Runnable examples by rendering feature](../../docs/r3d-examples.md)
 
 ## Rendering a frame
 
@@ -123,7 +124,8 @@ and the [Wobble FX](LICENSE-wobble-fx.txt) and
 
 ### Hardware ray queries
 
-Set `Settings.hardware_ray_tracing` to `true` on a native wgpu 30 host.
+Set `Settings.hardware_ray_tracing` to `true` on a native host that
+supports ray queries (Metal, Vulkan, Direct3D 12 or wgpu).
 World reflections and direct GI visibility use the scene TLAS when available.
 Set `ray_traced_shadows` to `true` to trace the shadow mask as well.
 The renderer builds acceleration structures after deformation. If recording

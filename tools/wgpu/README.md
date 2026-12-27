@@ -2,14 +2,22 @@
 
 `sgl-wgpu` is a native-only Rust `staticlib` (`libsgl_wgpu.a`) wrapping **`wgpu 30.0.1`** directly behind the `sgl.gpu.Driver` (`sgl_*`) and `sgl.host.Native` (`sgl_host_*`) C FFI ABIs, and re-exporting `sgl-wgsl` (`sgl_validate`, `sgl_r3d_validate`) in a single archive so Blood executables link cleanly with zero duplicate Rust runtime symbols.
 
-## Role alongside Direct Metal (`tools/metal`)
+## Selecting the backend
 
-On macOS, `scripts/sgl-cc` and `scripts/build` default to the direct Objective-C Metal 3 backend in [`tools/metal`](../metal/) (`libsgl_metal.a`). `tools/wgpu` remains the native GPU backend for:
+For [`sgl.host`](../../pkg/host/README.md), the [shell wrapper](../../scripts/sgl-cc)
+defaults to [Metal](../metal/) on macOS, [Vulkan](../vulkan/) on Linux and
+[Direct3D 12](../d3d12/) on Windows with MinGW. Select `wgpu` at build time
+without changing the Blood code. For example, on macOS or Linux run
 
-- **Non-macOS native targets** (Linux/Windows Vulkan/DX12), and
-- **Opt-in `wgpu` builds on macOS** (`SGL_BACKEND=wgpu`) for cross-backend testing and parity checks.
+```sh
+SGL_BACKEND=wgpu BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
+out/host_smoke
+```
 
-Because all Blood packages sit behind the opaque `sgl_*` / `sgl_host_*` C ABI, switching between `tools/metal` and `tools/wgpu` requires zero changes to Blood code.
+This backend builds its own copy of `sgl-wgsl` with Cargo.
+The [Windows MSVC setup](../d3d12/build.ps1) always builds Direct3D 12.
+The separate [Velox offscreen build](../../docs/examples.md#velox-offscreen-readback-check-native)
+uses `wgpu` outside macOS or when selected with `SGL_BACKEND=wgpu` on macOS.
 
 ## Hardware features enabled when supported by the adapter
 

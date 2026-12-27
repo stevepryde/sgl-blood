@@ -15,17 +15,20 @@ descriptor encodings are documented in [driver.h](driver.h). For custom
 adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 16-byte rows, each containing four little-endian f32 values.
 
-- Native hosts link either the Direct Metal 3 backend [`tools/metal`](../../tools/metal/)
-  (`libsgl_metal.a` + `libsgl_wgsl.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`)
-  or the Rust `wgpu 30` backend [`tools/wgpu`](../../tools/wgpu/README.md) (`libsgl_wgpu.a`,
-  re-exporting `sgl_validate`/`sgl_r3d_validate` from [`tools/wgsl`](../../tools/wgsl/), used on
-  non-macOS or when `SGL_BACKEND=wgpu` is set on macOS). Both backends expose
-  hardware ray tracing (BLAS/TLAS), bindless ray-map arrays, compute subgroups,
-  pipeline caching, and MetalFX temporal upscaling behind the same `sgl_*` ABI.
+- [Native hosts](../host/README.md#building-native-binaries) use
+  [Metal](../../tools/metal/) on macOS, [Vulkan](../../tools/vulkan/) on
+  Linux and [Direct3D 12](../../tools/d3d12/) on Windows. These backends
+  link a [WGSL translator](../../tools/wgsl/README.md) built locally or
+  supplied as a matching static archive. The optional
+  [wgpu backend](../../tools/wgpu/README.md) includes it in the same library.
+  Query adapter limits before opting into ray queries, binding arrays,
+  subgroups or MetalFX.
 - Browser hosts create one [webGPU](web.mjs) bridge per Wasm instance.
   Pass its env imports when instantiating Blood. Velox also needs the shader validator.
   Call hold(object) to get a BigInt handle and release(id) after its last use.
-  The [example](../../examples/velox/web.mjs) owns the device and canvas.
+  See the [Velox host](../../examples/velox/web.mjs) for custom shaders
+  and the [retained renderer](../../examples/r3d_web/web.mjs) for
+  asynchronous planning and image readback.
 - Only pass a live encoder during recording. The renderer retains its own
   resources, including a reference to the shoreline view across resize.
   Keep the device alive through renderer release.
