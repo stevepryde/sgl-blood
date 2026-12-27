@@ -128,29 +128,50 @@ fn udp_secret() -> [u8;32] needs { std.sys.Random } fails { std.os.Errno } {
     for i in 0..32 { key[i] = random[i] }
     key
 }
+// Construct the endpoint in this scope rather than inside UdpSocketTransport.bind's
+// callback. Blood 0.0.24+ treats a Result returned through that capturing callback
+// as still holding the outer config/key, so `match move result` is refused.
 pub fn UdpServer.bind<R>(addr: std.sys.SocketAddr, config: EndpointConfig, body: |move UdpServer| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, EndpointError } {
     config.validate()?
     let key = udp_secret()?
     if key == [0;32] { fail .ZeroCookieKey }
-    let result = UdpSocketTransport.bind(addr) { move socket =>
-        try {
-            let io = ServerEndpoint.new(move socket,config,key)?
-            body(UdpServer { io: move io })
+    let (socket,worker) = UdpSocketTransport.pair(addr)?
+    scope {
+        let handoff = std.sync.Channel.new<UdpSocketWorker>(1)
+        if handoff.try_send(move worker) is .Err(e) {
+            match move e { .Closed { item } | .Full { item } => item.close() }
         }
-    }?
-    match move result { .Ok(v) => v, .Err(e) => fail e }
+        let job = fork { if (try handoff.recv()) is .Ok(w) { w.run() } }
+        let created = try ServerEndpoint.new(move socket,config,key)
+        let result: Result<R, EndpointError> = match move created {
+            .Ok(io) => .Ok(body(UdpServer { io: move io })),
+            .Err(e) => .Err(e)
+        }
+        job.join_ok()
+        handoff.close_drain { move w => w.close() }
+        match move result { .Ok(v) => v, .Err(e) => fail e }
+    }
 }
 pub fn UdpClient.connect<R>(local: std.sys.SocketAddr, remote: std.sys.SocketAddr, config: EndpointConfig, now_ms: u64, body: |move UdpClient| -> R from { body }) -> R needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, EndpointError } {
     config.validate()?
     let nonce = std.bytes.load_u64_le(std.sys.Random.bytes(8)?,0)
     if nonce == 0 { fail .NonceZero }
-    let result = UdpSocketTransport.bind(local) { move socket =>
-        try {
-            let io = ClientEndpoint.connect(move socket,remote,config,now_ms,nonce)?
-            body(UdpClient { io: move io })
+    let (socket,worker) = UdpSocketTransport.pair(local)?
+    scope {
+        let handoff = std.sync.Channel.new<UdpSocketWorker>(1)
+        if handoff.try_send(move worker) is .Err(e) {
+            match move e { .Closed { item } | .Full { item } => item.close() }
         }
-    }?
-    match move result { .Ok(v) => v, .Err(e) => fail e }
+        let job = fork { if (try handoff.recv()) is .Ok(w) { w.run() } }
+        let created = try ClientEndpoint.connect(move socket,remote,config,now_ms,nonce)
+        let result: Result<R, EndpointError> = match move created {
+            .Ok(io) => .Ok(body(UdpClient { io: move io })),
+            .Err(e) => .Err(e)
+        }
+        job.join_ok()
+        handoff.close_drain { move w => w.close() }
+        match move result { .Ok(v) => v, .Err(e) => fail e }
+    }
 }
 pub fn UdpServer.local_addr(s: UdpServer) -> std.sys.SocketAddr { s.io.endpoint.transport.local_addr() }
 pub fn UdpServer.local_port(s: UdpServer) -> u16 { s.local_addr().port() }

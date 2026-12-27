@@ -160,7 +160,7 @@ fn read_model(bytes: [u8]) -> sgl.r3d.Asset fails { sgl.r3d.Error } {
   document directory. Parent segments, schemes and symlink components in
   external references are rejected. The loader checks each component with
   `lstat`, checks the resolved path against the canonical directory, then
-  opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.22
+  opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.25
   lacks descriptor-relative `openat` traversal in `std.sys.Fs`. A concurrent
   writer can swap a parent directory for a symlink between the checks and
   open ([#6](https://github.com/stevepryde/sgl-blood/issues/6)). Use a directory protected against concurrent changes or
@@ -245,7 +245,7 @@ pose.joint_matrices(rig,mut palette)?
 - `add` and `add_masked` take a source and reference pose and allow signed
   weights. To reuse deltas, call `source.convert_to_additive(reference)`
   once, then `pose.add_additive(source,weight)` or
-  `pose.add_additive_masked(source,mask,weight)`. Blood 0.0.22 flags
+  `pose.add_additive_masked(source,mask,weight)`. Blood 0.0.25 flags
   `make_additive` as a constructor name, so the in-place conversion uses
   `convert_to_additive`.
 - `node_global` queries asset space. `solve_two_bone_ik` takes a

@@ -68,7 +68,7 @@ When a game supplies **custom WGSL** (a Velox style or an `sgl.r3d` material, gl
 
 ## Headless GPU Testing (`sgl.gpu_mock`)
 
-Because Blood `0.0.22` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
+Because Blood `0.0.25` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
 
 ---
 
@@ -84,5 +84,5 @@ Because Blood `0.0.22` extern services cannot be implemented in pure Blood, GPU-
 | Capture (`sgl.capture`) | FFmpeg (`libx264`) | FFmpeg (`libx264`) | Config/types portable; encoding is native-only |
 
 Additional tracked limits:
-- **External glTF directory symlink TOCTOU:** [#6](https://github.com/stevepryde/sgl-blood/issues/6) (Blood `0.0.22` lacks descriptor-relative `openat`; use `load_slice` or protected directories).
+- **External glTF directory symlink TOCTOU:** [#6](https://github.com/stevepryde/sgl-blood/issues/6) (Blood `0.0.25` lacks descriptor-relative `openat`; use `load_slice` or protected directories).
 - **Hardware ray queries / BLAS+TLAS:** [#7](https://github.com/stevepryde/sgl-blood/issues/7) (implemented natively via Direct Metal in `tools/metal` and Rust `wgpu 30` in `tools/wgpu`; `sgl.r3d` automatically falls back to the portable WGSL two-level BVH walker on WebGPU and non-RT devices).
