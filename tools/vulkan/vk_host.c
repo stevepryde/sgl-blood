@@ -474,6 +474,9 @@ static SglVkHost *create_host(int surface_kind, void *p0, uint64_t p1) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12};
     dev->vk.GetPhysicalDeviceProperties2(best_pd, &p2);
 
+    // Lavapipe 26.3.2 loses independent colour write masks after binding
+    // a pipeline with zero colour slots. One unused slot avoids that reset.
+    dev->pad_depth_only = p12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE;
     dev->has_hw_rt = rt_exts && as_feat.accelerationStructure && rq_feat.rayQuery && f12.bufferDeviceAddress;
     dev->max_buffer_size = p13.maxBufferSize ? p13.maxBufferSize : (uint64_t)256 * 1024 * 1024;
     if (dev->has_hw_rt) {
@@ -650,19 +653,15 @@ static void destroy_swapchain(SglVkHost *host) {
 
 void sgl_vk_queue_reclaim(SglVkQueue *q) {
     SglVkDevice *dev = q->dev;
-    bool lost = false;
     while (q->retired_head) {
         SglVkRetired *r = q->retired_head;
-        if (!lost) {
-            VkResult status = dev->vk.GetFenceStatus(dev->device, r->fence);
-            if (status == VK_NOT_READY) break;
-            if (status != VK_SUCCESS) {
-                sgl_vk_fail(dev, "vkGetFenceStatus failed");
-                // Device loss ends all in-flight uses. Other failures do not
-                // establish completion, so leave the submission on the queue.
-                if (status != VK_ERROR_DEVICE_LOST) break;
-                lost = true;
-            }
+        VkResult status = dev->vk.GetFenceStatus(dev->device, r->fence);
+        if (status == VK_NOT_READY) break;
+        if (status != VK_SUCCESS) {
+            sgl_vk_fail(dev, "vkGetFenceStatus failed");
+            // DEVICE_LOST permits retiring this fence. Query each later
+            // submission separately before releasing its resources.
+            if (status != VK_ERROR_DEVICE_LOST) break;
         }
         q->retired_head = r->next;
         if (!q->retired_head) q->retired_tail = NULL;

@@ -290,6 +290,7 @@ struct SglVkDevice {
     _Atomic bool failed;
     SglMutex lock;
     // Feature & limit flags
+    bool pad_depth_only;
     bool has_timestamps;
     float timestamp_period;
     bool has_float32_filter;

@@ -267,6 +267,11 @@ uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, size_t n,
     VkQueryPool qpool = (VkQueryPool)(uintptr_t)query;
     write_timestamp(enc->dev, enc->cmd, qpool, start, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
 
+    if (!n && enc->dev->pad_depth_only) {
+        // Match the unused pipeline slot without allocating an image.
+        n = 1;
+        colors[0] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    }
     VkRenderingInfo ri = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = {{0, 0}, {pw, ph}},

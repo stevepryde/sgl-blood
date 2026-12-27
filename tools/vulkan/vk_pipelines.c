@@ -465,6 +465,11 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         color_fmts[i] = fmt ? sgl_vk_format(fmt) : VK_FORMAT_UNDEFINED;
         blends[i] = blend_state(bl, mask);
     }
+    if (!color_count && d->pad_depth_only) {
+        color_count = 1;
+        color_fmts[0] = VK_FORMAT_UNDEFINED;
+        blends[0] = blend_state(0, 0);
+    }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = color_count,
