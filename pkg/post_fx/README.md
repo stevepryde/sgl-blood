@@ -41,12 +41,14 @@ let status = taa.execute(context, encoder, sgl.post_fx.TaaInputs {
 let result = if status == .Ready { taa.get_accumulated_frame_srv(false, 0) } else { lit_color }
 ```
 
-For readback after a `.Ready` resolve, `taa.get_accumulated_frame(false, 0)`
-borrows the RGBA16Float `(texture, view_id)` pair. Encode a copy from the
-texture before submission. The pair rotates with the frame index.
+After a `.Ready` result, `ssr.get_ssr_radiance()` and
+`taa.get_accumulated_frame(false, 0)` borrow the corresponding RGBA16Float
+`(texture, view_id)` pair. For exact readback, encode a copy from the texture
+before submission. The TAA pair rotates with the frame index.
 
-Call `taa.settle(true)` after submission or `taa.settle(false)` if the frame
-was abandoned. At shutdown call `TemporalAntiAliasing.release(move taa)`,
+Call `taa.settle(true)` and `ssr.settle(true)` after submission. Pass `false`
+when dropping the encoder so an abandoned frame cannot advance the next
+resolve. At shutdown call `TemporalAntiAliasing.release(move taa)`,
 `ScreenSpaceReflection.release(move ssr)` and `PostFxContext.release(move context)`
 in the `sgl.post_fx` namespace before releasing the device.
 

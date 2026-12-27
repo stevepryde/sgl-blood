@@ -114,7 +114,7 @@ test "reflection stages cull probes resolve half GI and retry Velvet history wit
             let .Some(light) = stage.deferred_light() else { fail SceneError.InvalidFrame }
             assert sgl.gpu_mock.Record.format(light) == 13
             let .Some(incident) = stage.incident() else { fail SceneError.InvalidFrame }
-            let .Some(result) = stage.resolve(s,1,frame,input,t,f,mut post,[],stage.uncovered)? else { fail SceneError.InvalidFrame }
+            let .Some(result) = stage.resolve(s,1,frame,input,t,f,mut post,[],stage.empty)? else { fail SceneError.InvalidFrame }
             let inputs = stage_dispatch(start+1)
             if i == 3 { assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == created }
             assert sgl.gpu_mock.Record.bound(inputs.group,3) == t.surface_depth.view_id
@@ -176,10 +176,10 @@ test "discarding disabled methods, full Velvet, or resized targets preserves bot
             stage.complete(s,1,frame,input,t,f,ReflectionOptions {ray_lit:lit})?
             let start = sgl.gpu_mock.Record.dispatches()
             if i == 7 {
-                assert (try stage.resolve(s,1,frame,input,t,f,mut post,[],stage.uncovered)) is .Err(.MissingSourceId)
+                assert (try stage.resolve(s,1,frame,input,t,f,mut post,[],stage.empty)) is .Err(.MissingSourceId)
                 assert sgl.gpu_mock.Record.dispatches() == start
             } else {
-                let output = stage.resolve(s,1,frame,input,t,f,mut post,[],stage.uncovered)?
+                let output = stage.resolve(s,1,frame,input,t,f,mut post,[],stage.empty)?
                 assert output.is_none() == (i == 1)
             }
             let submit = i%2 == 0
@@ -252,7 +252,7 @@ test "reflection stages compact World rays, reduce observed work and preserve su
             stage.complete(s,1,frame,input,t,f,o)?
             let start = sgl.gpu_mock.Record.dispatches()
             let copy = sgl.gpu_mock.Record.copies()
-            assert stage.resolve(s,1,frame,input,t,f,mut post,[],stage.uncovered)?.is_none()
+            assert stage.resolve(s,1,frame,input,t,f,mut post,[],stage.empty)?.is_none()
             if i == 5 { assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == created }
             assert sgl.gpu_mock.Record.dispatches()-start == (if o.observe {8} else {7})
             let classify = stage_dispatch(start)
@@ -367,10 +367,23 @@ test "reflection stages separate planar coverage, overlay Crystal, clear discard
         let pack = sgl.gpu_mock.Record.dispatches()
         fx.begin(1,t,frame.history,true,.Some(covered))?
         assert sgl.gpu_mock.Record.bound(stage_dispatch(pack).group,6) == covered
+        // A first attempt without an overlay leaves its radiance clear on
+        // the discarded encoder. The sparse cleanup skips unlisted tiles.
+        let _ = fx.screen_space_reflections(1,t,t.color.view_id,ReflectionFrame {half:true,seconds:0.016})?
+        fx.settle(false)
+        let _ = fx.prepare(size,0,false)
+        fx.begin(1,t,frame.history,true,.Some(covered))?
         let post: Option<PostFx> = .Some(move fx)
         stage.complete(s,1,frame,input,t,f,o)?
+        let retry_start = sgl.gpu_mock.Record.passes()
         let .Some(result) = stage.resolve(s,1,frame,input,t,f,mut post,pictures,covered)? else { fail SceneError.InvalidFrame }
         let overlay = sgl.gpu_mock.Record.passes()-2
+        let cleared = false
+        for n in retry_start..overlay {
+            sgl.gpu_mock.Record.pass(n,mut pass)
+            if pass.view_id == result && pass.load == 0 && pass.clear == [0.0f32;4] { cleared = true }
+        }
+        assert cleared
         sgl.gpu_mock.Record.pass(overlay,mut pass)
         assert pass.view_id == result && pass.load == 1 && pass.draws == 2
         sgl.gpu_mock.Record.draw(overlay,0,mut draw)
@@ -386,7 +399,7 @@ test "reflection stages separate planar coverage, overlay Crystal, clear discard
         stage.complete(s,1,frame,input,t,f,o)?
         let start = sgl.gpu_mock.Record.passes()
         let _ = stage.resolve(s,1,frame,input,t,f,mut post,pictures,covered)?
-        let cleared = false
+        cleared = false
         for n in start..sgl.gpu_mock.Record.passes() {
             sgl.gpu_mock.Record.pass(n,mut pass)
             if pass.view_id == result && pass.load == 0 && pass.clear == [0.0f32;4] { cleared = true }
@@ -417,6 +430,27 @@ test "reflection stages separate planar coverage, overlay Crystal, clear discard
         let .Some(clean) = post.take() else { fail SceneError.InvalidFrame }
         clean.settle(true)
         assert !clean.result_drawn_over
+        // Fail the constants, depth chain, tile parameters, tile storage,
+        // a history view and a bind group. The Half targets must survive.
+        for offset in [2u32,4,12,23,40,77] {
+            let _ = clean.prepare(size,3,true)
+            clean.begin(1,t,frame.history,true,.Some(mask_only))?
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+offset)
+            assert (try clean.screen_space_reflections(1,t,t.color.view_id,ReflectionFrame {seconds:0.016})) is .Err(.GpuAllocation)
+            clean.settle(false)
+        }
+        let _ = clean.prepare(size,3,true)
+        clean.begin(1,t,frame.history,true,.Some(mask_only))?
+        assert clean.screen_space_reflections(1,t,t.color.view_id,ReflectionFrame {half:true,seconds:0.016})? == result
+        clean.settle(false)
+        // Exercise both owners of a Half to Full switch. The driver's final
+        // live-handle count catches leaks on either settlement path.
+        for submit in [false,true] {
+            let _ = clean.prepare(size,3,true)
+            clean.begin(1,t,frame.history,true,.Some(mask_only))?
+            let _ = clean.screen_space_reflections(1,t,t.color.view_id,ReflectionFrame {seconds:0.016})?
+            clean.settle(submit)
+        }
         PostFx.release(move clean)
         frame.effective.screen_space = .Off
         let mask = stage.mark(s,1,frame,views,mut pipelines,lit,t,pictures,o)?

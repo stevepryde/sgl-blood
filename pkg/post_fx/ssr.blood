@@ -75,7 +75,8 @@ priv struct SsrTargets {
     hierarchy: u64, top: u32, mips: [u64; 6]
     mask: u64, radiance: u64, direction: u64, disagreement: u64
     rays: TileList, denoiser: TileList, hits: u64, tile_params: [u64; 2]
-    resolved: u64, variance_depth: u64, history: [u64; 2], variance: [u64; 2], output: u64
+    resolved: u64, variance_depth: u64, history: [u64; 2], variance: [u64; 2]
+    output_texture: u64, output: u64 = 0
 }
 
 priv fn clear_history(r: SsrTargets, encoder: u64) needs { sgl.gpu.Driver } {
@@ -83,15 +84,24 @@ priv fn clear_history(r: SsrTargets, encoder: u64) needs { sgl.gpu.Driver } {
     for id in r.variance { clear_render_target(encoder, id, [1.0;4]) }
 }
 
+priv fn SsrTargets.views(r: SsrTargets) -> [u64; 18] {
+    [r.mips[0],r.mips[1],r.mips[2],r.mips[3],r.mips[4],r.mips[5],
+     r.hierarchy, r.mask, r.radiance, r.direction, r.disagreement, r.resolved,
+     r.variance_depth, r.history[0], r.history[1], r.variance[0], r.variance[1], r.output]
+}
+
+priv fn SsrTargets.buffers(r: SsrTargets) -> [u64; 9] {
+    [r.rays.list, r.rays.dispatch, r.rays.held, r.denoiser.list, r.denoiser.dispatch,
+     r.denoiser.held, r.hits, r.tile_params[0], r.tile_params[1]]
+}
+
 priv fn drop_targets(r: SsrTargets) needs { sgl.gpu.Driver } {
-    for id in r.mips { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
-    for id in [r.hierarchy, r.mask, r.radiance, r.direction, r.disagreement, r.resolved,
-               r.variance_depth, r.history[0], r.history[1], r.variance[0], r.variance[1], r.output] {
-        sgl.gpu.Driver.release(sgl.gpu.VIEW, id)
+    for id in r.views() {
+        if id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW, id) }
     }
-    for id in [r.rays.list, r.rays.dispatch, r.rays.held, r.denoiser.list, r.denoiser.dispatch,
-               r.denoiser.held, r.hits, r.tile_params[0], r.tile_params[1]] {
-        sgl.gpu.Driver.release(sgl.gpu.BUFFER, id)
+    if r.output_texture != 0 { sgl.gpu.Driver.release(sgl.gpu.TEXTURE, r.output_texture) }
+    for id in r.buffers() {
+        if id != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER, id) }
     }
 }
 
@@ -103,7 +113,7 @@ priv fn formats(compact: bool, reversed: bool) -> Formats {
         variance: if compact { 9 } else { 10 }, variance_depth: if reversed { 5 } else { 13 } }
 }
 
-priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> SsrTargets needs { sgl.gpu.Driver } {
+priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> Option<SsrTargets> needs { sgl.gpu.Driver } {
     let d = c.device
     let w = c.frame.width
     let h = c.frame.height
@@ -114,6 +124,7 @@ priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> SsrTargets n
     // Level zero is the caller's depth. The two kernels each bind three outputs.
     let tex = sgl.gpu.Driver.texture_ex(d, mip_side(w,1), mip_side(h,1), 1, std.num.max(top,1),
                                         10, 1, STORAGE | sgl.gpu.TEX_SAMPLED)
+    if tex == 0 { return .None }
     let hierarchy = sgl.gpu.Driver.view(tex, 0, 1)
     let mips: [u64; 6] = [0;6]
     for i in 0..6 {
@@ -123,12 +134,7 @@ priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> SsrTargets n
     sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
     let count = tiles(w).to_u64() * tiles(h).to_u64()
     let params = [uniform(d,16), uniform(d,16)]
-    for i in 0..2 {
-        let bytes = Vec.new<u8>()
-        for v in [tiles(w),tiles(h),i.to_u32(),0u32] { bytes.push_u32_le(v) }
-        sgl.gpu.Driver.write(c.queue, params[i], bytes)
-    }
-    SsrTargets {
+    let r = SsrTargets {
         width: w, height: h, trace_width: tw, trace_height: th, hierarchy, top, mips
         mask: target(d,w,h,fmt.mask,STORAGE)
         radiance: target(d,tw,th,5,STORAGE)
@@ -142,8 +148,18 @@ priv fn make_targets(c: PostFxContext, half: bool, fmt: Formats) -> SsrTargets n
         variance_depth: target(d,w,h,fmt.variance_depth,STORAGE)
         history: [target(d,w,h,5,CLEARED),target(d,w,h,5,CLEARED)]
         variance: [target(d,w,h,fmt.variance,CLEARED),target(d,w,h,fmt.variance,CLEARED)]
-        output: target(d,w,h,5,CLEARED)
+        // A sampled view cannot serve as a texture copy source.
+        output_texture: sgl.gpu.Driver.texture(d,w,h,1,5,1,CLEARED | sgl.gpu.TEX_SAMPLED)
     }
+    if r.output_texture != 0 { r.output = sgl.gpu.Driver.view(r.output_texture,0,1) }
+    for id in r.views() { if id == 0 { drop_targets(r); return .None } }
+    for id in r.buffers() { if id == 0 { drop_targets(r); return .None } }
+    for i in 0..2 {
+        let bytes = Vec.new<u8>()
+        for v in [tiles(w),tiles(h),i.to_u32(),0u32] { bytes.push_u32_le(v) }
+        sgl.gpu.Driver.write(c.queue, params[i], bytes)
+    }
+    .Some(move r)
 }
 
 pub struct ScreenSpaceReflection {
@@ -157,6 +173,7 @@ pub struct ScreenSpaceReflection {
     priv flags: u32 = 0
     priv timer: Option<f32> = .None
     priv continuity: Continuity = Continuity {}
+    priv saved: Option<(Continuity,Option<f32>)> = .None
     priv targets: Option<SsrTargets> = .None
     priv passes: Vec<PostFxTechnique> = []
 }
@@ -177,15 +194,16 @@ priv fn drop_passes(move passes: Vec<PostFxTechnique>) needs { sgl.gpu.Driver } 
 
 pub fn ScreenSpaceReflection.release(move s: ScreenSpaceReflection) needs { sgl.gpu.Driver } {
     if s.targets is .Some(r) { drop_targets(r) }
-    sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler)
-    sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.constants)
-    sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.reset_buffer)
+    if s.sampler != 0 { sgl.gpu.Driver.release(sgl.gpu.SAMPLER,s.sampler) }
+    if s.constants != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.constants) }
+    if s.reset_buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.reset_buffer) }
     let ScreenSpaceReflection { passes, .. } = move s
     drop_passes(move passes)
 }
 
 pub fn ScreenSpaceReflection.prepare_resources(mut s: ScreenSpaceReflection, c: PostFxContext, encoder: u64,
                                                flags: u32) needs { sgl.gpu.Driver } {
+    if s.sampler == 0 || s.constants == 0 || s.reset_buffer == 0 { return }
     let reversed = (c.flags.bits & REVERSED_DEPTH) != 0
     let resize = s.reversed != reversed || ((flags ^ s.flags) & HALF_RESOLUTION) != 0
     if s.flags != flags || s.reversed != reversed {
@@ -194,20 +212,31 @@ pub fn ScreenSpaceReflection.prepare_resources(mut s: ScreenSpaceReflection, c: 
         s.reversed = reversed
     }
     if s.targets is .Some(r) {
-        if !resize && r.width == c.frame.width && r.height == c.frame.height { return }
+        if !resize && r.width == c.frame.width && r.height == c.frame.height {
+            // A discarded first encoder never cleared the unlisted tiles.
+            if s.continuity.last.is_none() { clear_render_target(encoder,r.output,[0.0;4]) }
+            return
+        }
         drop_targets(r)
+        s.targets = .None
     }
     s.forget_inputs()
     s.continuity = Continuity {}
-    let r = make_targets(c, (flags & HALF_RESOLUTION) != 0, formats(s.compact,reversed))
+    s.saved = .None
+    let .Some(r) = make_targets(c, (flags & HALF_RESOLUTION) != 0, formats(s.compact,reversed)) else { return }
     clear_history(r,encoder)
     clear_render_target(encoder,r.output,[0.0;4])
     s.targets = .Some(move r)
 }
 
+// Borrow (texture, view) until the targets are replaced or released.
+pub fn ScreenSpaceReflection.get_ssr_radiance(s: ScreenSpaceReflection) -> (u64,u64) {
+    if s.targets is .Some(r) { return (r.output_texture,r.output) }
+    (0,0)
+}
+
 pub fn ScreenSpaceReflection.get_ssr_radiance_srv(s: ScreenSpaceReflection) -> u64 {
-    if s.targets is .Some(r) { return r.output }
-    0
+    s.get_ssr_radiance().1
 }
 
 pub fn ScreenSpaceReflection.clear_ssr_radiance(s: ScreenSpaceReflection, encoder: u64) needs { sgl.gpu.Driver } {
@@ -269,18 +298,20 @@ priv fn make_passes(d: u64, flags: u32, reversed: bool, compact: bool) -> Vec<Po
 @derive(Copy)
 priv enum Workgroups { Direct(u32,u32), Indirect(u64) }
 
-priv fn dispatch(pass: u64, mut tech: PostFxTechnique, bindings: [u64], groups: Workgroups) needs { sgl.gpu.Driver } {
+priv fn dispatch(pass: u64, mut tech: PostFxTechnique, bindings: [u64], groups: Workgroups) -> bool needs { sgl.gpu.Driver } {
     let group = tech.bind_group(bindings)
+    if group == 0 { return false }
     sgl.gpu.Driver.set_compute_pipeline(pass, tech.pipeline)
     sgl.gpu.Driver.set_compute_group(pass,0,group)
     match groups {
         .Direct(x,y) => sgl.gpu.Driver.dispatch(pass,x,y,1)
         .Indirect(args) => sgl.gpu.Driver.dispatch_indirect(pass,args,0)
     }
+    true
 }
 
 priv fn run_ssr(encoder: u64, mut passes: Vec<PostFxTechnique>, r: SsrTargets, c: PostFxContext,
-                inputs: SsrInputs, constants: u64, reset: u64, sampler: u64, half: bool) needs { sgl.gpu.Driver } {
+                inputs: SsrInputs, constants: u64, reset: u64, sampler: u64, half: bool) -> bool needs { sgl.gpu.Driver } {
     let w = r.width
     let h = r.height
     let frame = (c.frame.index & 1).to_u64()
@@ -295,40 +326,51 @@ priv fn run_ssr(encoder: u64, mut passes: Vec<PostFxTechnique>, r: SsrTargets, c
     }
     sgl.gpu.Driver.clear_buffer(encoder, r.hits, 0, 4*tiles(w).to_u64()*tiles(h).to_u64())
     let pass = sgl.gpu.Driver.begin_compute(encoder,0,0,0)
+    if pass == 0 { return false }
+    defer sgl.gpu.Driver.end_compute(pass)
     if r.top > 0 {
-        dispatch(pass, mut passes[0], [constants,inputs.depth,0,m[0],m[1],m[2]],
-            .Direct(tiles(mip_side(w,1)),tiles(mip_side(h,1))))
+        if !dispatch(pass, mut passes[0], [constants,inputs.depth,0,m[0],m[1],m[2]],
+            .Direct(tiles(mip_side(w,1)),tiles(mip_side(h,1)))) { return false }
     }
     if r.top > 3 {
-        dispatch(pass, mut passes[1], [constants,m[2],0,m[3],m[4],m[5]],
-            .Direct(tiles(mip_side(w,4)),tiles(mip_side(h,4))))
+        if !dispatch(pass, mut passes[1], [constants,m[2],0,m[3],m[4],m[5]],
+            .Direct(tiles(mip_side(w,4)),tiles(mip_side(h,4)))) { return false }
     }
     let mask = [constants,inputs.material,inputs.depth,r.mask,rays.list,rays.dispatch,rays.held,r.radiance,r.direction]
     let count: u64 = if half { 4 } else { 9 }
-    dispatch(pass, mut passes[2], mask[..count], .Direct(tiles(w),tiles(h)))
+    if !dispatch(pass, mut passes[2], mask[..count], .Direct(tiles(w),tiles(h))) { return false }
     if half {
-        dispatch(pass, mut passes[3], [r.mask,sampler,0,0,rays.list,rays.dispatch,rays.held,r.radiance,r.direction],
-            .Direct(tiles(r.trace_width),tiles(r.trace_height)))
+        if !dispatch(pass, mut passes[3], [r.mask,sampler,0,0,rays.list,rays.dispatch,rays.held,r.radiance,r.direction],
+            .Direct(tiles(r.trace_width),tiles(r.trace_height))) { return false }
     }
-    dispatch(pass, mut passes[4], [camera,constants,inputs.color,inputs.normal,r.mask,inputs.motion,c.noise[0],
+    if !dispatch(pass, mut passes[4], [camera,constants,inputs.color,inputs.normal,r.mask,inputs.motion,c.noise[0],
         r.hierarchy,rays.list,c.previous_depth,r.radiance,r.direction,r.disagreement,inputs.depth,r.hits],
-        .Indirect(rays.dispatch))
-    dispatch(pass, mut passes[5], [r.tile_params[frame],constants,r.hits,denoise.list,denoise.dispatch,denoise.held],
-        .Direct(tiles(tiles(w)),tiles(tiles(h))))
+        .Indirect(rays.dispatch)) { return false }
+    if !dispatch(pass, mut passes[5], [r.tile_params[frame],constants,r.hits,denoise.list,denoise.dispatch,denoise.held],
+        .Direct(tiles(tiles(w)),tiles(tiles(h)))) { return false }
     let indirect = Workgroups.Indirect(denoise.dispatch)
-    dispatch(pass, mut passes[6], [camera,constants,r.mask,inputs.normal,inputs.depth,r.direction,r.radiance,
-        denoise.list,r.disagreement,r.resolved,r.variance_depth], indirect)
-    dispatch(pass, mut passes[7], [camera,constants,inputs.motion,r.variance_depth,r.mask,r.resolved,0,
+    if !dispatch(pass, mut passes[6], [camera,constants,r.mask,inputs.normal,inputs.depth,r.direction,r.radiance,
+        denoise.list,r.disagreement,r.resolved,r.variance_depth], indirect) { return false }
+    if !dispatch(pass, mut passes[7], [camera,constants,inputs.motion,r.variance_depth,r.mask,r.resolved,0,
         c.previous_depth,r.history[prev],r.variance[prev],sampler,0,denoise.list,reset,inputs.depth,inputs.normal,
-        r.history[frame],r.variance[frame]], indirect)
+        r.history[frame],r.variance[frame]], indirect) { return false }
     dispatch(pass, mut passes[8], [camera,constants,inputs.depth,inputs.normal,r.mask,r.history[frame],
         r.variance[frame],denoise.list,r.output], indirect)
-    sgl.gpu.Driver.end_compute(pass)
+}
+
+// A standalone caller can still advance on execute. A renderer that may
+// discard its encoder settles the last execution before recording another.
+pub fn ScreenSpaceReflection.settle(mut s: ScreenSpaceReflection, finished: bool) {
+    if s.saved.take() is .Some((continuity,timer)) && !finished {
+        s.continuity = continuity
+        s.timer = timer
+    }
 }
 
 pub fn ScreenSpaceReflection.execute(mut s: ScreenSpaceReflection, mut c: PostFxContext, encoder: u64,
                                       inputs: SsrInputs) -> PostFxExecutionStatus needs { sgl.gpu.Driver } {
     let .Some(r) = s.targets else { return .Pending }
+    s.saved = .Some((s.continuity,s.timer))
     if s.passes.is_empty() { s.passes = make_passes(s.device,s.flags,s.reversed,s.compact) }
     let ready = c.is_psos_ready()
     for tech in s.passes { if tech.compute && tech.pipeline == 0 { ready = false } }
@@ -347,7 +389,16 @@ pub fn ScreenSpaceReflection.execute(mut s: ScreenSpaceReflection, mut c: PostFx
         drop_passes(std.mem.replace(mut s.passes, []))
         return .Pending
     }
-    if inputs.attribs.ggx_importance_sample_bias < 1.0 { c.compute_blue_noise_texture(encoder) }
-    run_ssr(encoder,mut s.passes,r,c,inputs,s.constants,s.reset_buffer,s.sampler,(s.flags & HALF_RESOLUTION) != 0)
+    if inputs.attribs.ggx_importance_sample_bias < 1.0 {
+        c.compute_blue_noise_texture(encoder)
+        if !c.computed {
+            clear_render_target(encoder,r.output,[0.0;4])
+            return .Pending
+        }
+    }
+    if !run_ssr(encoder,mut s.passes,r,c,inputs,s.constants,s.reset_buffer,s.sampler,(s.flags & HALF_RESOLUTION) != 0) {
+        clear_render_target(encoder,r.output,[0.0;4])
+        return .Pending
+    }
     .Ready
 }

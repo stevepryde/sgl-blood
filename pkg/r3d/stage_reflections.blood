@@ -9,7 +9,7 @@ pub struct ReflectionOptions {
 // mark precedes PostFx.begin. complete leaves incident available for
 // transparency. resolve returns the receiver result, not the composite.
 pub struct ReflectionsStage {
-    priv owned: Handles = Handles {}, priv full_visibility: u64, priv uncovered: u64, priv empty: u64,
+    priv owned: Handles = Handles {}, priv full_visibility: u64, priv empty: u64,
     priv source: Option<ReflectionSource> = .None, priv planar: PlanarPictures = PlanarPictures {},
     priv velvet: Option<Velvet> = .None, priv world: Option<WorldReflections> = .None,
     priv previous_velvet: Option<Velvet> = .None, priv previous_world: Option<WorldReflections> = .None,
@@ -22,9 +22,11 @@ pub fn ReflectionsStage.new(gpu: UploadContext) -> ReflectionsStage needs { sgl.
     let visibility = h.image(gpu,1,1,1,1,14,6)?
     sgl.gpu.Driver.write_texture(gpu.queue,visibility,0,0,0,1,1,4,[255,255,128,0])
     let full_visibility = h.sampled(visibility,1,1,1,0)?
-    let uncovered = h.reflection_target(gpu,[1;2],7,16)?
-    let empty = h.reflection_target(gpu,[1;2],5,17)?
-    ReflectionsStage {owned:move h,full_visibility,uncovered,empty}
+    // Coverage, classification and composition read texel (0,0) for absent inputs.
+    let zero = h.image(gpu,1,1,1,1,5,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,zero,0,0,0,1,1,8,[0u8;8])
+    let empty = h.sampled(zero,1,1,1,0)?
+    ReflectionsStage {owned:move h,full_visibility,empty}
 }
 pub fn ReflectionsStage.forget_inputs(mut s: ReflectionsStage) needs { sgl.gpu.Driver } {
     if s.source.take() is .Some(a) { a.forget(); s.source = .Some(move a) }
@@ -42,7 +44,7 @@ pub fn ReflectionsStage.idle_planar(mut s: ReflectionsStage, keep: bool) needs {
 pub fn ReflectionsStage.mark(mut s: ReflectionsStage, scene: Scene, encoder: u64, frame: FrameContext, views: FrameViews,
     mut pipelines: GeometryPipelines, lit: u64, t: ViewTargets, pictures: [PlanarPicture], o: ReflectionOptions)
     -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    if pictures.is_empty() { s.idle_planar(false); return s.uncovered }
+    if pictures.is_empty() { s.idle_planar(false); return s.empty }
     s.planar.fit(scene.gpu,t.sizes.render,frame,pictures)?
     s.planar.mark(scene,encoder,views,mut pipelines,lit,t,pictures,o.receivers)?
 }
@@ -105,19 +107,16 @@ fn ReflectionsStage.resolve_timed(mut s: ReflectionsStage, scene: Scene, encoder
         defer post = .Some(move fx)
         result = fx.screen_space_reflections(encoder,t,a.incident,ReflectionFrame {half:e.screen_space == .Half,
             seconds:input.frame_time_ms/1000.0,drawn_over:!pictures.is_empty()})?
-    } else {
-        if post.take() is .Some(fx) { fx.release_screen_space_reflections(); post = .Some(move fx) }
-        if screen {
-            let half = e.screen_space == .Half
-            if s.velvet.is_none() || (s.velvet is .Some(v) && (v.targets.full != t.sizes.render || v.targets.half != half)) {
-                let targets = VelvetTargets.new(scene.gpu,t.sizes.render,half)?
-                s.previous_velvet = s.velvet.take()
-                s.velvet = .Some(Velvet {targets:move targets})
-            }
-            let .Some(v) = s.velvet.take() else { fail .InvalidFrame }
-            defer s.velvet = .Some(move v)
-            result = v.encode(scene,encoder,frame,t,o.receivers,covered,a.incident)?
+    } else if screen {
+        let half = e.screen_space == .Half
+        if s.velvet.is_none() || (s.velvet is .Some(v) && (v.targets.full != t.sizes.render || v.targets.half != half)) {
+            let targets = VelvetTargets.new(scene.gpu,t.sizes.render,half)?
+            s.previous_velvet = s.velvet.take()
+            s.velvet = .Some(Velvet {targets:move targets})
         }
+        let .Some(v) = s.velvet.take() else { fail .InvalidFrame }
+        defer s.velvet = .Some(move v)
+        result = v.encode(scene,encoder,frame,t,o.receivers,covered,a.incident)?
     }
     if !pictures.is_empty() { result = s.planar.overlay(scene,encoder,t,pictures,o.receivers,result)? }
     let reflected = if result == 0 { s.empty } else { result }
@@ -145,21 +144,22 @@ fn ReflectionsStage.settle_sample(mut s: ReflectionsStage, outcome: FrameSettlem
     let commit = outcome == .Commit
     if commit { s.light_submitted = s.completed }
     s.completed = false
-    // Keep a warm stage without committing a history run or retaining
-    // bindings to the disposable frame's inputs.
-    let keep = outcome == .Sample || initial
+    // Warmth belongs to the allocation. A cancelled replacement must
+    // release its own targets and restore the warmed owner for retry.
     if s.velvet.take() is .Some(v) {
         v.history.settle(commit)
-        if initial { v.forget() }
-        if !keep && v.history.committed.is_none() { v.release() }
+        v.warmed = initial || (!submitted && v.warmed)
+        if v.warmed { v.forget() }
+        if !v.warmed && outcome != .Sample && v.history.committed.is_none() { v.release() }
         else { s.velvet = .Some(move v) }
     }
     if s.world.take() is .Some(w) {
         w.history.settle(commit)
         if commit { w.last = w.pending }
         w.pending = .None
-        if initial { w.forget() }
-        if !keep && w.history.committed.is_none() { WorldReflections.release(move w) }
+        w.warmed = initial || (!submitted && w.warmed)
+        if w.warmed { w.forget() }
+        if !w.warmed && outcome != .Sample && w.history.committed.is_none() { WorldReflections.release(move w) }
         else { s.world = .Some(move w) }
     }
     if s.previous_velvet.take() is .Some(v) {

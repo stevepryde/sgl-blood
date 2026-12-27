@@ -515,8 +515,9 @@ render size and active methods as it records the frame.
    opaque composition. With `observe`, copy the stage's `observation`
    totals after resolving. The returned view feeds transparent receivers.
 4. Call `settle(submitted)` on the stage, post effects and view history.
-   Velvet and World keep the last submitted history on discard. Crystal
-   resets accumulation and clears any overlaid result on retry. Use
+   Velvet, World and Crystal retain the last submitted history when a
+   plan or frame is discarded. Crystal also restores the prior trace
+   resolution on cancellation and clears overlaid radiance on retry. Use
    `forget_inputs` when retiring bindings and `release` when done.
 
 Of the 22 upstream reflection WGSL files, `pkg/r3d/shaders/stage_reflections.blood`

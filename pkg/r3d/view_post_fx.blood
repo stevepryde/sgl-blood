@@ -58,11 +58,15 @@ priv fn fx_camera(c: CameraFrame, size: [u32;2], index: u32) -> sgl.post_fx.Came
     move a
 }
 @derive(Copy)
-struct FxHistory { index: u32, depth_generation: u64 = 0, size: [u32;2], receivers: bool = false, drawn_over: bool = false, origin_reset: bool = false }
+struct FxHistory {
+    index: u32, depth_generation: u64 = 0, size: [u32;2], receivers: bool = false,
+    half: bool = false, drawn_over: bool = false, origin_reset: bool = false
+}
 pub struct PostFx {
     priv masks: Vec<u64> = []
     priv device: u64, priv context: sgl.post_fx.PostFxContext, priv cleared: ViewTarget,
     priv taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None, priv ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
+    priv previous_ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
     priv traced: TracedInputs = TracedInputs {}, priv last: Option<FxHistory> = .None,
     priv result_drawn_over: bool = false, priv reset_ssr: bool = true, priv ran_ssr: bool = false
     priv pending: FxHistory = FxHistory {index:0,size:[0;2]}, priv reset: bool = true, priv far: f32 = 0.0
@@ -72,7 +76,9 @@ pub fn PostFx.new(gpu: UploadContext, taa: bool) -> PostFx needs { sgl.gpu.Drive
     let b = TargetBatch {device:gpu.device}
     errdefer b.made.release()
     let cleared = b.fit(ViewTarget {},[1;2],.Depth32Float,1,0,true)?
-    let context = sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo {})
+    // The renderer waits for ready pipelines. Fading in Crystal here would
+    // dim the first frames and make a replay depend on discarded attempts.
+    let context = sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo {transition_duration:0.0})
     if !context.resources_ready() { sgl.post_fx.PostFxContext.release(move context); fail .GpuAllocation }
     let fx = PostFx {device:gpu.device,cleared,context:move context}
     if taa { fx.taa = .Some(sgl.post_fx.TemporalAntiAliasing.new(gpu.device)) }
@@ -125,9 +131,18 @@ pub fn PostFx.screen_space_reflections(mut fx: PostFx, encoder: u64, t: ViewTarg
     options: ReflectionFrame) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let packed = fx.traced.packed.view_id
     if packed == 0 { fail .InvalidFrame }
+    // prepare_resources replaces the entire history on a trace or render
+    // size change. Keep the submitted owner until this attempt settles.
+    fx.pending.half = options.half
+    if !fx.reset_ssr && fx.previous_ssr.is_none() && fx.last is .Some(last) &&
+        (last.half != options.half || last.size != fx.pending.size) {
+        fx.previous_ssr = fx.ssr.take()
+    }
     if fx.ssr.is_none() { fx.ssr = .Some(sgl.post_fx.ScreenSpaceReflection.new(fx.device)) }
     let .Some(ssr) = fx.ssr.take() else { fail .InvalidFrame }
     ssr.prepare_resources(fx.context,encoder,flag(options.half,sgl.post_fx.HALF_RESOLUTION))
+    let output = ssr.get_ssr_radiance_srv()
+    if output == 0 { sgl.post_fx.ScreenSpaceReflection.release(move ssr); fail .GpuAllocation }
     if fx.result_drawn_over { ssr.clear_ssr_radiance(encoder) }
     let attribs = sgl.post_fx.ScreenSpaceReflectionAttribs {roughness_channel:3,max_traversal_intersections:64,
         ggx_importance_sample_bias:1.0,motion_scale:[2.0,-2.0],far_plane_depth:fx.far}
@@ -136,7 +151,6 @@ pub fn PostFx.screen_space_reflections(mut fx: PostFx, encoder: u64, t: ViewTarg
     let status = ssr.execute(mut fx.context,encoder,inputs)
     fx.ran_ssr = true
     fx.pending.drawn_over = options.drawn_over
-    let output = ssr.get_ssr_radiance_srv()
     fx.ssr = .Some(move ssr)
     if status != .Ready { fail .GpuAllocation }
     output
@@ -159,7 +173,14 @@ pub fn PostFx.temporal_anti_aliasing(mut fx: PostFx, encoder: u64, t: ViewTarget
     if status != .Ready { fail .GpuAllocation }
     output
 }
-pub fn PostFx.settle(mut fx: PostFx, finished: bool) {
+pub fn PostFx.settle(mut fx: PostFx, finished: bool) needs { sgl.gpu.Driver } {
+    if fx.ran_ssr && fx.ssr.take() is .Some(s) { s.settle(finished); fx.ssr = .Some(move s) }
+    if !finished && fx.previous_ssr.is_some() {
+        std.mem.swap(mut fx.ssr,mut fx.previous_ssr)
+        // Any planar overlay was drawn on the discarded replacement.
+        fx.ran_ssr = false
+    }
+    if fx.previous_ssr.take() is .Some(old) { sgl.post_fx.ScreenSpaceReflection.release(move old) }
     if finished {
         fx.reset_ssr = !fx.ran_ssr
         fx.last = .Some(fx.pending)
@@ -173,9 +194,11 @@ pub fn PostFx.forget_inputs(mut fx: PostFx) needs { sgl.gpu.Driver } {
     fx.traced.kernel.group.release()
     if fx.taa.take() is .Some(t) { t.forget_inputs(); fx.taa = .Some(move t) }
     if fx.ssr.take() is .Some(s) { s.forget_inputs(); fx.ssr = .Some(move s) }
+    if fx.previous_ssr.take() is .Some(s) { s.forget_inputs(); fx.previous_ssr = .Some(move s) }
 }
 pub fn PostFx.release_screen_space_reflections(mut fx: PostFx) needs { sgl.gpu.Driver } {
     if fx.ssr.take() is .Some(s) { sgl.post_fx.ScreenSpaceReflection.release(move s) }
+    if fx.previous_ssr.take() is .Some(s) { sgl.post_fx.ScreenSpaceReflection.release(move s) }
     fx.result_drawn_over = false
     fx.ran_ssr = false
     fx.reset_ssr = true

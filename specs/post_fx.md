@@ -54,6 +54,12 @@ First use, discontinuities, explicit reset, resize, depth convention changes
 and half-resolution changes clear reflection histories. A repeated frame index
 reuses that frame's reset decision. A pending pipeline clears the output.
 
+Call `ScreenSpaceReflection.settle(false)` after dropping an encoder to restore
+the previous frame index, reset decision and transition time on unchanged
+targets. Call `settle(true)` after submission. Callers that omit settlement
+accept the last execution when they record the next one. Settlement cannot
+undo GPU writes that have already been submitted.
+
 ## Temporal antialiasing
 
 Use an independent accumulation index per sequence. Prepare before querying
