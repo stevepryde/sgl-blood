@@ -164,6 +164,33 @@ fn separate_workgroup_layout(words: &[u32]) -> Vec<u32> {
     out
 }
 
+// Without a pipeline layout the standalone translator emits a real runtime
+// descriptor array. Naga 30 emits OpTypeRuntimeArray without its capability
+// and only requests the SPIR-V 1.4 extension for nonuniform indexing.
+fn declare_runtime_descriptors(words: &mut Vec<u32>) {
+    let capability = spirv::Capability::RuntimeDescriptorArray as u32;
+    let mut end = 5; // SPIR-V header
+    while words[end] as u16 == Op::Capability as u16 {
+        if words[end + 1] == capability {
+            return;
+        }
+        end += 2;
+    }
+    let mut declarations = vec![(2 << 16) | Op::Capability as u32, capability];
+    let name = b"SPV_EXT_descriptor_indexing\0".chunks_exact(4);
+    declarations.push(((name.len() as u32 + 1) << 16) | Op::Extension as u32);
+    declarations.extend(name.map(|word| u32::from_le_bytes(word.try_into().unwrap())));
+    let mut ext = end;
+    while words[ext] as u16 == Op::Extension as u16 {
+        if words[ext..].starts_with(&declarations[2..]) {
+            declarations.truncate(2);
+            break;
+        }
+        ext += (words[ext] >> 16) as usize;
+    }
+    words.splice(end..end, declarations);
+}
+
 fn translate(
     source: &str,
     stage: u32,
@@ -210,14 +237,18 @@ fn translate(
     // that size with a shorter layout would leave the original clamp in place.
     // Specialize only unsized arrays, after resolving overrides for this entry.
     let mut binding_map = spv::BindingMap::default();
+    let mut runtime_descriptors = false;
     for (handle, var) in module.global_variables.iter() {
         let naga::TypeInner::BindingArray { size, .. } = module.types[var.ty].inner else {
             continue;
         };
-        let Some(arrays) = arrays else { continue };
         if info.get_entry_point(0)[handle].is_empty() {
             continue;
         }
+        let Some(arrays) = arrays else {
+            runtime_descriptors |= size == naga::ArraySize::Dynamic;
+            continue;
+        };
         let Some(key) = var.binding else { continue };
         let Some(&[group, binding, count]) = arrays
             .iter()
@@ -274,10 +305,13 @@ fn translate(
         shader_stage,
         entry_point: entry.to_owned(),
     };
-    let words = spv::write_vec(&module, &info, &options, Some(&pipeline_options))
+    let mut words = spv::write_vec(&module, &info, &options, Some(&pipeline_options))
         .map_err(|e| format!("SPIR-V write failed: {e}"))?;
     if words.is_empty() {
         return Err("empty SPIR-V output".into());
+    }
+    if runtime_descriptors {
+        declare_runtime_descriptors(&mut words);
     }
     let words = if module.global_variables.iter().any(|(_, var)| {
         var.space == naga::AddressSpace::WorkGroup

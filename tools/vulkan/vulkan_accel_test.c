@@ -16,11 +16,7 @@ static uint64_t make_pipe(const char *src, uint64_t l0, uint64_t l1) {
     return p;
 }
 
-static void test_ray_maps(void) {
-    if (!sgl_limit(device, 17)) {
-        puts("SKIP ray_maps (device lacks descriptor indexing)");
-        return;
-    }
+static void test_ray_maps(bool standalone) {
     const char *src =
         "enable wgpu_binding_array;\n"
         "@group(0) @binding(0) var<storage,read_write> pixels:array<u32,4>;\n"
@@ -50,7 +46,21 @@ static void test_ray_maps(void) {
     uint64_t layout = sgl_layout_ex(device, words, COUNT(words));
     uint64_t bindings[] = {0, 1, dst, 0, 16};
     uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
-    uint64_t pipe = make_pipe(src, layout, maps);
+    uint64_t pipe;
+    if (standalone) {
+        // The no-layout ABI emits runtime descriptor arrays. Passing its
+        // binary through Vulkan catches missing capabilities even when the
+        // translator reports success and the specialized pipeline works.
+        SglSpvResult spv = {0};
+        assert(sgl_wgsl_to_spv((const uint8_t *)src, strlen(src), 4, (const uint8_t *)"cs", 2, NULL, 0, &spv));
+        uint64_t sh = sgl_shader(device, (const uint8_t *)spv.spv_words, spv.spv_len * sizeof(uint32_t));
+        pipe = sgl_compute_pipeline(device, sh, layout, maps, (const uint8_t *)spv.entry_name, strlen(spv.entry_name), NULL, 0);
+        sgl_spv_free(&spv);
+        sgl_release(5, sh);
+        assert(pipe);
+    } else {
+        pipe = make_pipe(src, layout, maps);
+    }
 
     uint64_t enc = sgl_host_encoder_new(host);
     uint64_t cp = sgl_begin_compute(enc, 0, UINT32_MAX, UINT32_MAX);
@@ -73,7 +83,8 @@ static void test_ray_maps(void) {
     sgl_release(6, layout);
     sgl_release(6, maps);
     sgl_release(1, dst);
-    puts("PASS Vulkan bindless ray_maps released before submit, 4 exact RGBA pixels");
+    printf("PASS Vulkan bindless ray_maps (%s) released before submit, 4 exact RGBA pixels\n",
+           standalone ? "standalone SPIR-V" : "pipeline layout");
 }
 
 static void test_hw_rt(void) {
@@ -162,7 +173,12 @@ int main(void) {
     assert(host);
     device = sgl_host_gpu_device(host);
     queue = sgl_host_gpu_queue(host);
-    test_ray_maps();
+    if (sgl_limit(device, 17)) {
+        test_ray_maps(false);
+        test_ray_maps(true);
+    } else {
+        puts("SKIP ray_maps (device lacks descriptor indexing)");
+    }
     test_hw_rt();
     assert(!sgl_host_gpu_error(host));
     sgl_host_gpu_close(host);
