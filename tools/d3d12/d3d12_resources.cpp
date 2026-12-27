@@ -133,7 +133,7 @@ extern "C" uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
     sgl_d3d_obj_init(b, 1, d, destroy_buffer);
     b->size = size;
     b->usage = usage;
-    b->state = init_state;
+    b->first.committed = init_state;
     if (FAILED(d->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init_state,
                                                   nullptr, IID_PPV_ARGS(&b->res)))) {
         delete b;
@@ -223,8 +223,9 @@ extern "C" void sgl_write_offset(uint64_t queue, uint64_t buffer, uint64_t offse
     uint8_t *ptr = stage_upload(q, len, 256, &src, &src_off);
     if (!ptr) return;
     std::memcpy(ptr, data, len);
-    sgl_d3d_transition_buf(q->upload_list, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!(dst->usage & 3u)) dst->begin_upload(q->upload_list);
     q->upload_list->CopyBufferRegion(dst->res, offset, src, src_off, len);
+    if (!(dst->usage & 3u)) dst->finish_upload(q->upload_list);
     sgl_d3d_retain(dst);
     q->upload_refs.push_back(dst);
 }
@@ -243,7 +244,8 @@ static uint64_t create_texture(uint64_t device, uint32_t w, uint32_t h, uint32_t
                                uint32_t mips, uint32_t fmt, uint32_t samples, uint32_t usage, bool is_3d) {
     auto *dev = d3d_obj<SglD3dDevice>(device);
     DXGI_FORMAT df = sgl_d3d_format(fmt);
-    if (!dev || !w || !h || !d_or_l || !mips || df == DXGI_FORMAT_UNKNOWN) return 0;
+    if (!dev || !w || !h || !d_or_l || !mips || df == DXGI_FORMAT_UNKNOWN ||
+        d_or_l > UINT16_MAX || mips > UINT16_MAX) return 0;
     if (samples != 1 && samples != 4) return 0;
     bool is_depth = (fmt == 6 || fmt == 22 || fmt == 23);
 
@@ -280,7 +282,6 @@ static uint64_t create_texture(uint64_t device, uint32_t w, uint32_t h, uint32_t
     t->is_3d = is_3d;
     t->is_depth = is_depth;
     t->owned = true;
-    t->state = D3D12_RESOURCE_STATE_COMMON;
 
     if (FAILED(dev->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -288,6 +289,7 @@ static uint64_t create_texture(uint64_t device, uint32_t w, uint32_t h, uint32_t
         delete t;
         return sgl_d3d_fail(dev, "texture creation failed");
     }
+    t->extra.resize(t->mips * t->layers * (t->has_stencil() ? 2u : 1u) - 1);
     return d3d_handle(t);
 }
 
@@ -306,7 +308,7 @@ extern "C" void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t 
                                      const uint8_t *data, size_t len) {
     auto *q = d3d_obj<SglD3dQueue>(queue);
     auto *t = d3d_obj<SglD3dTexture>(texture);
-    if (!q || !t || !data || mip >= t->mips || t->is_depth) return;
+    if (!q || !t || !data || !t->contains(mip, z, d) || t->is_depth) return;
     if (!valid_upload(t->format, w, h, d, pitch, rows, len)) return;
 
     uint32_t block = t->format >= 24 ? 4u : 1u;
@@ -316,6 +318,11 @@ extern "C" void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t 
     uint32_t tight_row = row_blocks * bpp;
     uint32_t d3d_pitch = (tight_row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     uint64_t slice_bytes = static_cast<uint64_t>(d3d_pitch) * col_blocks;
+    // Array layers use separate placed footprints. Volume slices share one.
+    if (!t->is_3d && d > 1) {
+        constexpr uint64_t align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        slice_bytes = (slice_bytes + align - 1) & ~(align - 1);
+    }
     uint64_t total_bytes = slice_bytes * d;
 
     ID3D12Resource *src = nullptr;
@@ -331,7 +338,6 @@ extern "C" void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t 
             std::memcpy(ds + static_cast<size_t>(r) * d3d_pitch, ss + static_cast<size_t>(r) * pitch, tight_row);
     }
 
-    sgl_d3d_transition_tex(q->upload_list, t, D3D12_RESOURCE_STATE_COPY_DEST);
     uint32_t slices = t->is_3d ? 1u : d;
     for (uint32_t s = 0; s < slices; ++s) {
         D3D12_TEXTURE_COPY_LOCATION src_loc{};
@@ -347,9 +353,11 @@ extern "C" void sgl_write_texture_3d(uint64_t queue, uint64_t texture, uint32_t 
         D3D12_TEXTURE_COPY_LOCATION dst_loc{};
         dst_loc.pResource = t->res;
         dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst_loc.SubresourceIndex = mip + (t->is_3d ? 0 : (z + s)) * t->mips;
+        dst_loc.SubresourceIndex = t->index(mip, z + s);
 
+        t->begin_upload(q->upload_list, dst_loc.SubresourceIndex);
         q->upload_list->CopyTextureRegion(&dst_loc, x, y, t->is_3d ? z : 0, &src_loc, nullptr);
+        t->finish_upload(q->upload_list, dst_loc.SubresourceIndex);
     }
     sgl_d3d_retain(t);
     q->upload_refs.push_back(t);
@@ -362,8 +370,8 @@ extern "C" void sgl_write_texture(uint64_t q, uint64_t tex, uint32_t x, uint32_t
 
 static void destroy_view(void *p) {
     auto *v = static_cast<SglD3dView *>(p);
-    if (v->rtv_idx != UINT32_MAX) v->dev->rtv_heap.free_one(v->rtv_idx);
-    if (v->dsv_idx != UINT32_MAX) v->dev->dsv_heap.free_one(v->dsv_idx);
+    v->dev->rtv_heap.free_range(v->rtv_idx);
+    for (uint32_t idx : v->dsv_idx) v->dev->dsv_heap.free_range(idx);
     if (v->texture) sgl_d3d_release(v->texture);
 }
 
@@ -373,7 +381,11 @@ uint32_t sgl_d3d_view_rtv(SglD3dView *v) {
     if (v->rtv_idx == UINT32_MAX) return UINT32_MAX;
     D3D12_RENDER_TARGET_VIEW_DESC d{};
     d.Format = v->dxgi_format;
-    if (v->texture->samples > 1) {
+    if (v->texture->samples > 1 && v->texture->layers > 1) {
+        d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+        d.Texture2DMSArray.FirstArraySlice = v->base_layer;
+        d.Texture2DMSArray.ArraySize = v->layers;
+    } else if (v->texture->samples > 1) {
         d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
     } else if (v->texture->is_3d) {
         d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
@@ -393,13 +405,19 @@ uint32_t sgl_d3d_view_rtv(SglD3dView *v) {
     return v->rtv_idx;
 }
 
-uint32_t sgl_d3d_view_dsv(SglD3dView *v) {
-    if (v->dsv_idx != UINT32_MAX) return v->dsv_idx;
-    v->dsv_idx = v->dev->dsv_heap.alloc_range(1);
-    if (v->dsv_idx == UINT32_MAX) return UINT32_MAX;
+uint32_t sgl_d3d_view_dsv(SglD3dView *v, D3D12_DSV_FLAGS flags) {
+    auto &idx = v->dsv_idx[flags];
+    if (idx != UINT32_MAX) return idx;
+    idx = v->dev->dsv_heap.alloc_range(1);
+    if (idx == UINT32_MAX) return UINT32_MAX;
     D3D12_DEPTH_STENCIL_VIEW_DESC d{};
     d.Format = v->dxgi_format;
-    if (v->texture->samples > 1) {
+    d.Flags = flags;
+    if (v->texture->samples > 1 && v->texture->layers > 1) {
+        d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+        d.Texture2DMSArray.FirstArraySlice = v->base_layer;
+        d.Texture2DMSArray.ArraySize = v->layers;
+    } else if (v->texture->samples > 1) {
         d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
     } else if (v->texture->layers > 1) {
         d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
@@ -410,21 +428,31 @@ uint32_t sgl_d3d_view_dsv(SglD3dView *v) {
         d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         d.Texture2D.MipSlice = v->base_mip;
     }
-    v->dev->device->CreateDepthStencilView(v->texture->res, &d, v->dev->dsv_heap.cpu(v->dsv_idx));
-    return v->dsv_idx;
+    v->dev->device->CreateDepthStencilView(v->texture->res, &d, v->dev->dsv_heap.cpu(idx));
+    return idx;
 }
 
 void sgl_d3d_create_view_srv(SglD3dDevice *dev, SglD3dView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format = sgl_d3d_srv_format(v->format, v->aspect);
-    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    if (v->texture->samples > 1) {
+    // Both DXGI stencil SRV formats expose stencil in G. WebGPU reads it in R.
+    d.Shader4ComponentMapping = v->sampled_plane()
+        ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+                                                   D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+                                                   D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+                                                   D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)
+        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (v->texture->samples > 1 && v->texture->layers > 1) {
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+        d.Texture2DMSArray.FirstArraySlice = v->base_layer;
+        d.Texture2DMSArray.ArraySize = v->layers;
+    } else if (v->texture->samples > 1) {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
     } else if (v->dim == 5) {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
         d.Texture3D.MostDetailedMip = v->base_mip;
         d.Texture3D.MipLevels = v->mips;
-    } else if (v->dim == 4) {
+    } else if (v->dim == 4 || (v->dim == 3 && v->base_layer)) {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
         d.TextureCubeArray.MostDetailedMip = v->base_mip;
         d.TextureCubeArray.MipLevels = v->mips;
@@ -434,16 +462,18 @@ void sgl_d3d_create_view_srv(SglD3dDevice *dev, SglD3dView *v, D3D12_CPU_DESCRIP
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         d.TextureCube.MostDetailedMip = v->base_mip;
         d.TextureCube.MipLevels = v->mips;
-    } else if (v->dim == 2) {
+    } else if (v->dim == 2 || v->texture->layers > 1) {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         d.Texture2DArray.MostDetailedMip = v->base_mip;
         d.Texture2DArray.MipLevels = v->mips;
         d.Texture2DArray.FirstArraySlice = v->base_layer;
         d.Texture2DArray.ArraySize = v->layers;
+        d.Texture2DArray.PlaneSlice = v->sampled_plane();
     } else {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Texture2D.MostDetailedMip = v->base_mip;
         d.Texture2D.MipLevels = v->mips;
+        d.Texture2D.PlaneSlice = v->sampled_plane();
     }
     dev->device->CreateShaderResourceView(v->texture->res, &d, dst);
 }
@@ -457,7 +487,7 @@ void sgl_d3d_create_view_uav(SglD3dDevice *dev, SglD3dView *v, D3D12_CPU_DESCRIP
         d.Texture3D.FirstWSlice = 0;
         d.Texture3D.WSize = v->texture->depth >> v->base_mip;
         if (!d.Texture3D.WSize) d.Texture3D.WSize = 1;
-    } else if (v->dim == 2 || v->layers > 1) {
+    } else if (v->dim == 2 || v->texture->layers > 1) {
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         d.Texture2DArray.MipSlice = v->base_mip;
         d.Texture2DArray.FirstArraySlice = v->base_layer;
@@ -473,7 +503,8 @@ extern "C" uint64_t sgl_view_ex(uint64_t texture, uint32_t dim, uint32_t base_la
                                 uint32_t base_mip, uint32_t mips, uint32_t format, uint32_t aspect) {
     auto *t = d3d_obj<SglD3dTexture>(texture);
     if (!t || !valid_view(dim, base_layer, layers, mips, format, aspect)) return 0;
-    if (base_mip + mips > t->mips) return 0;
+    if (base_mip >= t->mips || mips > t->mips - base_mip ||
+        base_layer >= t->layers || layers > t->layers - base_layer) return 0;
     uint32_t eff = format ? format : t->format;
     DXGI_FORMAT df = sgl_d3d_format(eff);
     if (df == DXGI_FORMAT_UNKNOWN) return 0;
@@ -505,7 +536,7 @@ extern "C" uint64_t sgl_view_mip(uint64_t tex, uint32_t bl, uint32_t l, uint32_t
 
 static void destroy_sampler(void *p) {
     auto *s = static_cast<SglD3dSampler *>(p);
-    if (s->heap_idx != UINT32_MAX) s->dev->smp_heap.free_one(s->heap_idx);
+    s->dev->smp_heap.free_range(s->heap_idx);
 }
 
 static D3D12_TEXTURE_ADDRESS_MODE d3d_addr(uint32_t a) {
@@ -623,20 +654,23 @@ extern "C" uint64_t sgl_layout(uint64_t device, const uint32_t *words, size_t co
     return sgl_layout_ex(device, ex, n * 4);
 }
 
-static void destroy_group(void *p) {
-    auto *g = static_cast<SglD3dGroup *>(p);
-    com_release(g->smp_idx_buf);
-    for (SglD3dObj *o : g->refs) sgl_d3d_release(o);
-    if (g->layout) sgl_d3d_release(g->layout);
+SglD3dGroup::~SglD3dGroup() {
+    // Encoders and submitted lists retain the group until drop or retirement.
+    dev->csu_heap.free_range(csu_base, csu_count);
+    dev->smp_heap.free_range(smp_base, smp_count);
+    dev->csu_heap.free_range(smp_idx_srv);
+    com_release(smp_idx_buf);
+    for (SglD3dObj *o : refs) sgl_d3d_release(o);
+    sgl_d3d_release(layout);
 }
 
 extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, size_t n) {
     auto *d = d3d_obj<SglD3dDevice>(device);
     auto *l = d3d_obj<SglD3dLayout>(layout);
-    if (!d || !l || !valid_group(words, n) || n / 5 != l->count) return 0;
+    if (!d || !l || l->is_ray_maps || !valid_group(words, n) || n / 5 != l->count) return 0;
 
     auto *g = new SglD3dGroup();
-    sgl_d3d_obj_init(g, 7, d, destroy_group);
+    sgl_d3d_obj_init(g, 7, d, nullptr);
     sgl_d3d_retain(l);
     g->layout = l;
 
@@ -661,7 +695,8 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
         if (g->smp_base == UINT32_MAX) { sgl_d3d_release(g); return sgl_d3d_fail(d, "Sampler heap exhausted"); }
     }
 
-    std::vector<uint32_t> smp_indices(max_smp_binding ? max_smp_binding : 1, 0);
+    g->refs.reserve(l->count);
+    std::vector<uint32_t> smp_indices(max_smp_binding, 0);
     uint32_t csu_cur = 0, smp_cur = 0, dyn_cur = 0;
     for (uint32_t li = 0; li < l->count; ++li) {
         const SglD3dEntry &e = l->entries[li];
@@ -736,12 +771,10 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
             if (!v) { sgl_d3d_release(g); return 0; }
             if (e.is_uav) {
                 sgl_d3d_create_view_uav(d, v, dst_h);
-                g->textures.push_back(v->texture);
-                g->tex_states.push_back(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                g->views.push_back({v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
             } else {
                 sgl_d3d_create_view_srv(d, v, dst_h);
-                g->textures.push_back(v->texture);
-                g->tex_states.push_back(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                g->views.push_back({v, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
             }
             sgl_d3d_retain(v);
             g->refs.push_back(v);
@@ -762,37 +795,39 @@ extern "C" uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_
     }
     g->dyn_count = dyn_cur;
 
-    // Upload per-group sampler index buffer (for Naga-translated WGSL shaders)
-    if (smp_n) {
-        size_t bytes = smp_indices.size() * sizeof(uint32_t);
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = (bytes + 255) & ~size_t(255);
-        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (SUCCEEDED(d->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                         IID_PPV_ARGS(&g->smp_idx_buf)))) {
-            void *p = nullptr;
-            D3D12_RANGE empty{0, 0};
-            if (SUCCEEDED(g->smp_idx_buf->Map(0, &empty, &p))) {
-                std::memcpy(p, smp_indices.data(), bytes);
-                g->smp_idx_buf->Unmap(0, nullptr);
-            }
-            g->smp_idx_srv = d->csu_heap.alloc_range(1);
-            if (g->smp_idx_srv != UINT32_MAX) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                srv.Buffer.NumElements = static_cast<UINT>(smp_indices.size());
-                srv.Buffer.StructureByteStride = sizeof(uint32_t);
-                d->device->CreateShaderResourceView(g->smp_idx_buf, &srv, d->csu_heap.cpu(g->smp_idx_srv));
-            }
-        }
+    if (smp_n && !g->create_sampler_indices(smp_indices.data(), max_smp_binding)) {
+        sgl_d3d_release(g);
+        return sgl_d3d_fail(d, "sampler index buffer creation failed");
     }
     return d3d_handle(g);
+}
+
+bool SglD3dGroup::create_sampler_indices(const uint32_t *indices, uint32_t count) {
+    size_t bytes = count * sizeof(uint32_t);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = (bytes + 255) & ~size_t(255);
+    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void *p = nullptr;
+    D3D12_RANGE empty{0, 0};
+    smp_idx_srv = dev->csu_heap.alloc_range(1);
+    if (smp_idx_srv == UINT32_MAX ||
+        FAILED(dev->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    IID_PPV_ARGS(&smp_idx_buf))) ||
+        FAILED(smp_idx_buf->Map(0, &empty, &p))) return false;
+    std::memcpy(p, indices, bytes);
+    smp_idx_buf->Unmap(0, nullptr);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = count;
+    srv.Buffer.StructureByteStride = sizeof(uint32_t);
+    dev->device->CreateShaderResourceView(smp_idx_buf, &srv, dev->csu_heap.cpu(smp_idx_srv));
+    return true;
 }
 
 extern "C" uint64_t sgl_group(uint64_t d, uint64_t layout, const uint64_t *words, size_t count) {

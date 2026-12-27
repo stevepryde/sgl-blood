@@ -4,6 +4,7 @@
 #include <string>
 
 static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t stage,
+                                  const uint64_t *layouts, size_t layout_count,
                                   const uint8_t *entry, size_t entry_len,
                                   const uint8_t *ov, size_t ov_len,
                                   std::vector<uint8_t> &out_dxil, bool &uses_naga_samplers) {
@@ -36,7 +37,22 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
     } else {
         uses_naga_samplers = true;
         SglHlslResult r{};
-        if (!sgl_wgsl_to_hlsl(sh->source, sh->length, stage, entry, entry_len, ov, ov_len, &r)) {
+        // Specialize unsized WGSL binding arrays before the DXIL cache hashes the HLSL.
+        uint32_t bindings[D3D_MAX_GROUPS * D3D_MAX_ENTRIES][3];
+        size_t count = 0;
+        for (uint32_t group = 0; group < layout_count; ++group) {
+            const auto *layout = d3d_obj<SglD3dLayout>(layouts[group]);
+            for (uint32_t i = 0; i < layout->count; ++i) {
+                const auto &e = layout->entries[i];
+                if (!(e.visibility & stage)) continue;
+                bindings[count][0] = group;
+                bindings[count][1] = e.binding;
+                bindings[count][2] = e.array_count;
+                ++count;
+            }
+        }
+        if (!sgl_wgsl_to_hlsl_with_layout(sh->source, sh->length, stage, entry, entry_len, ov, ov_len,
+                                           bindings, count, &r)) {
             fprintf(stderr, "sgl.d3d12 wgsl error: %s\n", r.error ? r.error : "unknown");
             sgl_hlsl_free(&r);
             sgl_d3d_fail(d, "WGSL -> HLSL failed");
@@ -148,6 +164,9 @@ static ID3D12RootSignature *build_root_signature(SglD3dDevice *d, const uint64_t
             D3D12_DESCRIPTOR_RANGE1 r{};
             r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             r.NumDescriptors = D3D_SMP_HEAP_CAP;
+            // Naga indexes the entire heap. Other groups can still allocate
+            // or recycle slots while this table is bound.
+            r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
             r.BaseShaderRegister = 0;
             r.RegisterSpace = space;
             r.OffsetInDescriptorsFromTableStart = 0;
@@ -289,8 +308,8 @@ extern "C" uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint
 
     std::vector<uint8_t> vs_dxil, fs_dxil;
     bool uses_naga = false;
-    if (!compile_stage_to_dxil(d, sh, 1, vs, vs_len, ov, ov_len, vs_dxil, uses_naga)) return 0;
-    if (fs_len && !compile_stage_to_dxil(d, sh, 2, fs, fs_len, ov, ov_len, fs_dxil, uses_naga)) return 0;
+    if (!compile_stage_to_dxil(d, sh, 1, layouts, layouts_len, vs, vs_len, ov, ov_len, vs_dxil, uses_naga)) return 0;
+    if (fs_len && !compile_stage_to_dxil(d, sh, 2, layouts, layouts_len, fs, fs_len, ov, ov_len, fs_dxil, uses_naga)) return 0;
 
     std::vector<SglD3dRootBinding> root_map;
     ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, attribs_len > 0, uses_naga, root_map);
@@ -427,7 +446,7 @@ extern "C" uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, co
 
     std::vector<uint8_t> cs_dxil;
     bool uses_naga = false;
-    if (!compile_stage_to_dxil(d, sh, 4, entry, entry_len, ov, ov_len, cs_dxil, uses_naga)) return 0;
+    if (!compile_stage_to_dxil(d, sh, 4, layouts, layouts_len, entry, entry_len, ov, ov_len, cs_dxil, uses_naga)) return 0;
 
     std::vector<SglD3dRootBinding> root_map;
     ID3D12RootSignature *rs = build_root_signature(d, layouts, layouts_len, false, uses_naga, root_map);

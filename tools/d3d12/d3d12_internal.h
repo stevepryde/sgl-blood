@@ -8,6 +8,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -52,6 +53,7 @@ struct SglD3dBlas;
 struct SglD3dTlas;
 
 struct SglD3dObj {
+    virtual ~SglD3dObj() = default;
     std::atomic<uint32_t> refs{1};
     uint32_t kind = 0;
     SglD3dDevice *dev = nullptr;
@@ -93,9 +95,8 @@ struct SglD3dHeapAlloc {
     D3D12_CPU_DESCRIPTOR_HANDLE cpu_start{};
     D3D12_GPU_DESCRIPTOR_HANDLE gpu_start{};
     UINT stride = 0;
-    uint32_t capacity = 0;
-    uint32_t next = 0;
-    std::vector<uint32_t> free_single;
+    struct Range { uint32_t base, count; };
+    std::vector<Range> available;
     std::mutex lock;
 
     bool init(ID3D12Device *dev, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t cap, bool shader_vis) {
@@ -107,34 +108,54 @@ struct SglD3dHeapAlloc {
         cpu_start = heap->GetCPUDescriptorHandleForHeapStart();
         if (shader_vis) gpu_start = heap->GetGPUDescriptorHandleForHeapStart();
         stride = dev->GetDescriptorHandleIncrementSize(type);
-        capacity = cap;
-        next = 0;
+        // Adjacent free ranges are merged. Even alternating live/free
+        // descriptors need at most this many entries, including on release.
+        available.reserve((cap + 1) / 2);
+        available.push_back({0, cap});
         return true;
     }
 
     void shutdown() {
-        free_single.clear();
+        available.clear();
         com_release(heap);
     }
 
     uint32_t alloc_range(uint32_t count) {
         if (!count) return 0;
         std::lock_guard<std::mutex> g(lock);
-        if (count == 1 && !free_single.empty()) {
-            uint32_t idx = free_single.back();
-            free_single.pop_back();
-            return idx;
+        for (auto it = available.begin(); it != available.end(); ++it) {
+            if (it->count < count) continue;
+            uint32_t base = it->base;
+            it->base += count;
+            it->count -= count;
+            if (!it->count) available.erase(it);
+            return base;
         }
-        if (next + count > capacity) return UINT32_MAX;
-        uint32_t base = next;
-        next += count;
-        return base;
+        return UINT32_MAX;
     }
 
-    void free_one(uint32_t idx) {
-        if (idx == UINT32_MAX) return;
+    void free_range(uint32_t base, uint32_t count = 1) {
+        if (base == UINT32_MAX || !count) return;
         std::lock_guard<std::mutex> g(lock);
-        free_single.push_back(idx);
+        auto next = std::lower_bound(available.begin(), available.end(), base,
+            [](const Range &r, uint32_t index) { return r.base < index; });
+        if (next != available.begin()) {
+            auto prev = next - 1;
+            if (prev->base + prev->count == base) {
+                prev->count += count;
+                if (next != available.end() && base + count == next->base) {
+                    prev->count += next->count;
+                    available.erase(next);
+                }
+                return;
+            }
+        }
+        if (next != available.end() && base + count == next->base) {
+            next->base = base;
+            next->count += count;
+        } else {
+            available.insert(next, {base, count});
+        }
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t idx) const {
@@ -170,6 +191,8 @@ struct SglD3dDevice {
     IDXGIFactory6 *factory = nullptr;
     IDXGIAdapter1 *adapter = nullptr;
     ID3D12Device5 *device = nullptr;
+    ID3D12InfoQueue1 *info_queue = nullptr;
+    DWORD validation_cookie = 0;
     SglD3dQueue *queue = nullptr;
     SglD3dHeapAlloc csu_heap;
     SglD3dHeapAlloc smp_heap;
@@ -178,6 +201,7 @@ struct SglD3dDevice {
     ID3D12CommandSignature *draw_sig = nullptr;
     ID3D12CommandSignature *draw_indexed_sig = nullptr;
     ID3D12CommandSignature *dispatch_sig = nullptr;
+    SglD3dBuffer *zero_upload = nullptr;
     ID3D12Resource *accel_scratch = nullptr;
     uint64_t accel_scratch_size = 0;
     std::atomic<bool> failed{false};
@@ -199,6 +223,7 @@ struct SglD3dQueue {
     HANDLE fence_event = nullptr;
     std::atomic<uint64_t> next_fence{1};
     uint64_t last_submitted = 0;
+    bool signal_pending = false;
     std::atomic<uint32_t> in_flight{0};
     // Deferred upload list
     ID3D12CommandAllocator *upload_alloc = nullptr;
@@ -237,17 +262,35 @@ struct SglD3dHost {
     uint64_t frame_encoder = 0;
 };
 
-struct SglD3dBuffer : SglD3dObj {
+// The queue owns committed state. An encoder links only the subresources it
+// touched, held alive by its existing resource, view and group references.
+struct SglD3dState {
+    D3D12_RESOURCE_STATES committed = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_STATES pending = D3D12_RESOURCE_STATE_COMMON;
+    SglD3dEncoder *owner = nullptr;
+    SglD3dState *next = nullptr;
+};
+
+struct SglD3dResource : SglD3dObj {
     ID3D12Resource *res = nullptr;
+    SglD3dState first;
+    std::vector<SglD3dState> extra;
+
+    SglD3dState &state(uint32_t index) { return index ? extra[index - 1] : first; }
+    void barrier(ID3D12GraphicsCommandList *list, uint32_t index,
+                 D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+    void begin_upload(ID3D12GraphicsCommandList *list, uint32_t index = 0);
+    void finish_upload(ID3D12GraphicsCommandList *list, uint32_t index = 0);
+};
+
+struct SglD3dBuffer : SglD3dResource {
     uint64_t size = 0;
     uint32_t usage = 0;
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     void *mapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
 };
 
-struct SglD3dTexture : SglD3dObj {
-    ID3D12Resource *res = nullptr;
+struct SglD3dTexture : SglD3dResource {
     uint32_t width = 0, height = 0, depth = 1, layers = 1, mips = 1, format = 0, samples = 1, usage = 0;
     DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
@@ -255,7 +298,17 @@ struct SglD3dTexture : SglD3dObj {
     bool is_3d = false;
     bool is_depth = false;
     bool owned = true;
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+
+    bool has_stencil() const { return format == 22 || format == 23; }
+    bool contains(uint32_t mip, uint32_t layer, uint32_t count) const {
+        if (mip >= mips) return false;
+        uint32_t extent = is_3d ? std::max(1u, depth >> mip) : layers;
+        return layer < extent && count <= extent - layer;
+    }
+    // All Z slices in a volume mip share one subresource.
+    uint32_t index(uint32_t mip, uint32_t layer, uint32_t plane = 0) const {
+        return mip + mips * ((is_3d ? 0 : layer) + layers * plane);
+    }
 };
 
 struct SglD3dView : SglD3dObj {
@@ -263,7 +316,11 @@ struct SglD3dView : SglD3dObj {
     uint32_t dim = 1, base_layer = 0, layers = 1, base_mip = 0, mips = 1, format = 0, aspect = 0;
     DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
     uint32_t rtv_idx = UINT32_MAX;
-    uint32_t dsv_idx = UINT32_MAX;
+    uint32_t dsv_idx[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+
+    uint32_t sampled_plane() const {
+        return texture->format == 22 || (texture->format == 23 && aspect == 2) ? 1 : 0;
+    }
 };
 
 struct SglD3dSampler : SglD3dObj {
@@ -300,6 +357,7 @@ struct SglD3dLayout : SglD3dObj {
 };
 
 struct SglD3dGroup : SglD3dObj {
+    ~SglD3dGroup() override;
     SglD3dLayout *layout = nullptr;
     // Direct descriptor tables (for Slang HLSL: b#/t#/u#/s# in space<g>)
     uint32_t csu_base = UINT32_MAX;
@@ -312,9 +370,10 @@ struct SglD3dGroup : SglD3dObj {
     // Per-group sampler index buffer for Naga-translated WGSL (t<g>, space253)
     ID3D12Resource *smp_idx_buf = nullptr;
     uint32_t smp_idx_srv = UINT32_MAX;
+    bool create_sampler_indices(const uint32_t *indices, uint32_t count);
     std::vector<SglD3dObj *> refs;
-    std::vector<SglD3dTexture *> textures;
-    std::vector<D3D12_RESOURCE_STATES> tex_states;
+    struct ViewBinding { SglD3dView *view; D3D12_RESOURCE_STATES state; };
+    std::vector<ViewBinding> views;
     std::vector<SglD3dBuffer *> buffers;
     std::vector<D3D12_RESOURCE_STATES> buf_states;
 };
@@ -351,9 +410,8 @@ struct SglD3dPass {
     uint32_t dyn_offsets[D3D_MAX_GROUPS][D3D_MAX_ENTRIES]{};
     uint32_t dyn_counts[D3D_MAX_GROUPS]{};
     uint8_t dirty_groups = 0;
-    SglD3dTexture *resolve_src[D3D_MAX_COLORS]{};
-    SglD3dTexture *resolve_dst[D3D_MAX_COLORS]{};
-    DXGI_FORMAT resolve_fmt[D3D_MAX_COLORS]{};
+    SglD3dView *resolve_src[D3D_MAX_COLORS]{};
+    SglD3dView *resolve_dst[D3D_MAX_COLORS]{};
     uint32_t resolve_count = 0;
     SglD3dTimingSlot *timing = nullptr;
     uint32_t timing_end = UINT32_MAX;
@@ -365,6 +423,7 @@ struct SglD3dEncoder {
     ID3D12CommandAllocator *alloc = nullptr;
     ID3D12GraphicsCommandList4 *list = nullptr;
     std::vector<SglD3dObj *> refs;
+    SglD3dState *resources = nullptr;
     SglD3dPass pass;
 };
 
@@ -400,14 +459,14 @@ DXGI_FORMAT sgl_d3d_srv_format(uint32_t code, uint32_t aspect);
 uint32_t sgl_d3d_format_bytes(uint32_t code);
 D3D12_COMPARISON_FUNC sgl_d3d_compare(uint32_t code);
 void sgl_d3d_encoder_ref(SglD3dEncoder *enc, void *obj);
-void sgl_d3d_transition_tex(ID3D12GraphicsCommandList *list, SglD3dTexture *tex, D3D12_RESOURCE_STATES dst);
-void sgl_d3d_transition_buf(ID3D12GraphicsCommandList *list, SglD3dBuffer *buf, D3D12_RESOURCE_STATES dst);
+void sgl_d3d_transition(SglD3dEncoder *enc, SglD3dResource *resource, D3D12_RESOURCE_STATES dst, uint32_t index);
+void sgl_d3d_transition(SglD3dEncoder *enc, SglD3dBuffer *buf, D3D12_RESOURCE_STATES dst);
 void sgl_d3d_uav_barrier(ID3D12GraphicsCommandList *list);
 void sgl_d3d_queue_reclaim(SglD3dQueue *q);
 void sgl_d3d_queue_flush_uploads(SglD3dQueue *q);
 bool sgl_d3d_ensure_scratch(SglD3dDevice *dev, uint64_t size);
 uint64_t sgl_d3d_rt_limits(SglD3dDevice *dev, uint32_t which);
 uint32_t sgl_d3d_view_rtv(SglD3dView *v);
-uint32_t sgl_d3d_view_dsv(SglD3dView *v);
+uint32_t sgl_d3d_view_dsv(SglD3dView *v, D3D12_DSV_FLAGS flags);
 void sgl_d3d_create_view_srv(SglD3dDevice *dev, SglD3dView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void sgl_d3d_create_view_uav(SglD3dDevice *dev, SglD3dView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst);

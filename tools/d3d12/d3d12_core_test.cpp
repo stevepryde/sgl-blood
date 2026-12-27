@@ -18,17 +18,19 @@ static void test_headless_frames() {
     for (uint32_t i = 0; i < 100; ++i) {
         sgl_write(queue, src, reinterpret_cast<const uint8_t *>(&i), sizeof(i));
         uint64_t enc = sgl_host_encoder_new(host);
+        // The queue write survives cancellation, the encoded clear must not.
+        sgl_clear_buffer(enc, src, 0, 4);
+        sgl_host_encoder_drop(enc);
+        enc = sgl_host_encoder_new(host);
         sgl_copy_buffer(enc, src, 0, dst, 4 * i, 4);
         assert(sgl_host_encoder_submit(host, enc));
-        enc = sgl_host_encoder_new(host);
-        sgl_host_encoder_drop(enc);
     }
     uint32_t values[100];
     assert(sgl_host_read_buffer(host, dst, sizeof(values), reinterpret_cast<uint8_t *>(values), sizeof(values)));
     for (unsigned i = 0; i < COUNT(values); ++i) assert(values[i] == i);
     sgl_release(1, src);
     sgl_release(1, dst);
-    puts("PASS 100 headless D3D12 frames + dropped encoders");
+    puts("PASS 100 headless D3D12 frames + dropped clears");
 }
 
 static void test_render_hlsl() {
@@ -55,8 +57,10 @@ static void test_render_hlsl() {
                                     targets, 3, state, 10, nullptr, 0, nullptr, 0);
     assert(pipe);
 
-    uint64_t tex = sgl_texture(device, 4, 4, 1, 1, 1, Target | 4);
-    uint64_t view = sgl_view(tex, 0, 1);
+    // Render a 4x4 mip on the second layer. Copying it within this array
+    // requires independent source and destination states on one resource.
+    uint64_t tex = sgl_texture_ex(device, 8, 8, 2, 2, 1, 1, Target | 2 | 4);
+    uint64_t view = sgl_view_mip(tex, 1, 1, 1, 1, 0);
     uint64_t rb = sgl_buffer(device, 4 * 256, Readback);
 
     uint64_t enc = sgl_host_encoder_new(host);
@@ -69,6 +73,7 @@ static void test_render_hlsl() {
     sgl_set_group(pass, 0, group);
     sgl_draw_vertices(pass, 0, 3);
     sgl_end(pass);
+    sgl_copy_texture(enc, tex, 1, 1, tex, 0, 0, 4, 4, 1);
     sgl_copy_texture_to_buffer(enc, tex, 0, 0, 0, 0, 4, 4, rb, 0, 256, 4);
     assert(sgl_host_encoder_submit(host, enc));
 
@@ -91,7 +96,7 @@ static void test_render_hlsl() {
     sgl_release(1, ubuf);
     sgl_release(6, layout);
     sgl_release(5, shader);
-    puts("PASS D3D12 HLSL render pass + readback");
+    puts("PASS D3D12 HLSL render pass + array mip copy + readback");
 }
 
 static void test_compute_and_timings() {

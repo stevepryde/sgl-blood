@@ -19,6 +19,11 @@ uint32_t sgl_wgsl_to_hlsl(const uint8_t *wgsl_source, size_t wgsl_len, uint32_t 
                           const uint8_t *entry_point, size_t entry_len,
                           const uint8_t *overrides, size_t overrides_len,
                           SglHlslResult *out);
+// Layout entries are triples of group, binding number and element count.
+uint32_t sgl_wgsl_to_hlsl_with_layout(const uint8_t *wgsl_source, size_t wgsl_len, uint32_t stage,
+                                      const uint8_t *entry_point, size_t entry_len,
+                                      const uint8_t *overrides, size_t overrides_len,
+                                      const uint32_t (*bindings)[3], size_t binding_count, SglHlslResult *out);
 void sgl_hlsl_free(SglHlslResult *result);
 
 uint32_t sgl_slang_d3d12_available(void);

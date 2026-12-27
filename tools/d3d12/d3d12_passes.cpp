@@ -8,30 +8,61 @@ void sgl_d3d_encoder_ref(SglD3dEncoder *enc, void *obj) {
     enc->refs.push_back(static_cast<SglD3dObj *>(obj));
 }
 
-void sgl_d3d_transition_tex(ID3D12GraphicsCommandList *list, SglD3dTexture *tex, D3D12_RESOURCE_STATES dst) {
-    if (!list || !tex || tex->state == dst) return;
+void SglD3dResource::barrier(ID3D12GraphicsCommandList *list, uint32_t index,
+                             D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    if (before == after) return;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = tex->res;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = tex->state;
-    b.Transition.StateAfter = dst;
+    b.Transition.pResource = res;
+    b.Transition.Subresource = index;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter = after;
     list->ResourceBarrier(1, &b);
-    tex->state = dst;
 }
 
-void sgl_d3d_transition_buf(ID3D12GraphicsCommandList *list, SglD3dBuffer *buf, D3D12_RESOURCE_STATES dst) {
-    if (!list || !buf || buf->state == dst) return;
+void SglD3dResource::begin_upload(ID3D12GraphicsCommandList *list, uint32_t index) {
+    barrier(list, index, state(index).committed, D3D12_RESOURCE_STATE_COPY_DEST);
+}
+
+void SglD3dResource::finish_upload(ID3D12GraphicsCommandList *list, uint32_t index) {
+    // Queue writes precede recorded commands, even if the encoder is dropped.
+    barrier(list, index, D3D12_RESOURCE_STATE_COPY_DEST, state(index).committed);
+}
+
+void sgl_d3d_transition(SglD3dEncoder *enc, SglD3dResource *resource, D3D12_RESOURCE_STATES dst, uint32_t index) {
+    auto &s = resource->state(index);
+    if (!s.owner) {
+        s.owner = enc;
+        s.pending = s.committed;
+        s.next = enc->resources;
+        enc->resources = &s;
+    } else if (s.owner != enc) {
+        sgl_d3d_fail(enc->dev, "subresource in use by another unsubmitted encoder");
+        return;
+    }
+    resource->barrier(enc->list, index, s.pending, dst);
+    s.pending = dst;
+}
+
+void sgl_d3d_transition(SglD3dEncoder *enc, SglD3dBuffer *buf, D3D12_RESOURCE_STATES dst) {
     // Upload/readback heaps have fixed states in D3D12.
-    if ((buf->usage & 3u) != 0) return;
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = buf->res;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = buf->state;
-    b.Transition.StateAfter = dst;
-    list->ResourceBarrier(1, &b);
-    buf->state = dst;
+    if (buf && (buf->usage & 3u) == 0)
+        sgl_d3d_transition(enc, buf, dst, 0);
+}
+
+static void transition_view(SglD3dEncoder *enc, SglD3dView *v, D3D12_RESOURCE_STATES dst, uint32_t plane = 0) {
+    auto *t = v->texture;
+    // SRVs span a mip range. Attachments and UAVs name one mip.
+    uint32_t mips = dst == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE ? v->mips : 1;
+    // A read-only depth attachment may also be sampled by the same draw.
+    if (t->is_depth && (t->usage & 16u) &&
+        (dst == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE || dst == D3D12_RESOURCE_STATE_DEPTH_READ))
+        dst = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    for (uint32_t layer = 0; layer < v->layers; ++layer) {
+        uint32_t base = t->index(v->base_mip, v->base_layer + layer, plane);
+        for (uint32_t mip = 0; mip < mips; ++mip)
+            sgl_d3d_transition(enc, t, dst, base + mip);
+    }
 }
 
 void sgl_d3d_uav_barrier(ID3D12GraphicsCommandList *list) {
@@ -47,8 +78,8 @@ extern "C" void sgl_copy_buffer(uint64_t enc_h, uint64_t src_h, uint64_t src_off
     auto *dst = d3d_obj<SglD3dBuffer>(dst_h);
     if (!enc || !src || !dst || !size) return;
     if (src_off > src->size || size > src->size - src_off || dst_off > dst->size || size > dst->size - dst_off) return;
-    sgl_d3d_transition_buf(enc->list, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    sgl_d3d_transition_buf(enc->list, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    sgl_d3d_transition(enc, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    sgl_d3d_transition(enc, dst, D3D12_RESOURCE_STATE_COPY_DEST);
     enc->list->CopyBufferRegion(dst->res, dst_off, src->res, src_off, size);
     sgl_d3d_encoder_ref(enc, src);
     sgl_d3d_encoder_ref(enc, dst);
@@ -60,9 +91,21 @@ extern "C" void sgl_clear_buffer(uint64_t enc_h, uint64_t buf_h, uint64_t offset
     if (!enc || !b || offset >= b->size || !size) return;
     if (size == UINT64_MAX) size = b->size - offset;
     if (size > b->size - offset) return;
-    // Stage zeroes from a small temporary upload buffer into the destination.
-    std::vector<uint8_t> zeros(static_cast<size_t>(size), 0);
-    sgl_write_offset(d3d_handle(enc->queue), buf_h, offset, zeros.data(), zeros.size());
+    // Clears are ordered encoder commands. The immutable source can be
+    // shared by all command lists until the device drains at shutdown.
+    auto *&zeros = enc->dev->zero_upload;
+    if (!zeros) {
+        zeros = d3d_obj<SglD3dBuffer>(sgl_buffer(d3d_handle(enc->dev), 1024 * 1024, 2u | 4u));
+        if (!zeros) return;
+        std::memset(zeros->mapped, 0, static_cast<size_t>(zeros->size));
+    }
+    sgl_d3d_transition(enc, b, D3D12_RESOURCE_STATE_COPY_DEST);
+    while (size) {
+        uint64_t bytes = size < zeros->size ? size : zeros->size;
+        enc->list->CopyBufferRegion(b->res, offset, zeros->res, 0, bytes);
+        offset += bytes;
+        size -= bytes;
+    }
     sgl_d3d_encoder_ref(enc, b);
 }
 
@@ -71,19 +114,25 @@ extern "C" void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, ui
     auto *enc = d3d_obj<SglD3dEncoder>(enc_h);
     auto *src = d3d_obj<SglD3dTexture>(src_h);
     auto *dst = d3d_obj<SglD3dTexture>(dst_h);
-    if (!enc || !src || !dst || !w || !h || !layers) return;
-    sgl_d3d_transition_tex(enc->list, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    sgl_d3d_transition_tex(enc->list, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!enc || !src || !dst || !w || !h || !layers ||
+        !src->contains(sm, sl, layers) || !dst->contains(dm, dl, layers) ||
+        src->has_stencil() != dst->has_stencil()) return;
+    const bool full = src->is_depth || dst->is_depth || src->samples > 1 || dst->samples > 1;
+    if (full && (w != std::max(1u, src->width >> sm) || h != std::max(1u, src->height >> sm))) return;
     for (uint32_t i = 0; i < layers; ++i) {
         D3D12_TEXTURE_COPY_LOCATION sloc{}, dloc{};
         sloc.pResource = src->res;
         sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        sloc.SubresourceIndex = sm + (src->is_3d ? 0 : (sl + i)) * src->mips;
         dloc.pResource = dst->res;
         dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dloc.SubresourceIndex = dm + (dst->is_3d ? 0 : (dl + i)) * dst->mips;
         D3D12_BOX box{0, 0, src->is_3d ? (sl + i) : 0, w, h, src->is_3d ? (sl + i + 1) : 1};
-        enc->list->CopyTextureRegion(&dloc, 0, 0, dst->is_3d ? (dl + i) : 0, &sloc, &box);
+        for (uint32_t plane = 0; plane < (src->has_stencil() ? 2u : 1u); ++plane) {
+            sloc.SubresourceIndex = src->index(sm, sl + i, plane);
+            dloc.SubresourceIndex = dst->index(dm, dl + i, plane);
+            sgl_d3d_transition(enc, src, D3D12_RESOURCE_STATE_COPY_SOURCE, sloc.SubresourceIndex);
+            sgl_d3d_transition(enc, dst, D3D12_RESOURCE_STATE_COPY_DEST, dloc.SubresourceIndex);
+            enc->list->CopyTextureRegion(&dloc, 0, 0, dst->is_3d ? (dl + i) : 0, &sloc, full ? nullptr : &box);
+        }
     }
     sgl_d3d_encoder_ref(enc, src);
     sgl_d3d_encoder_ref(enc, dst);
@@ -96,7 +145,7 @@ extern "C" void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint3
     auto *enc = d3d_obj<SglD3dEncoder>(enc_h);
     auto *t = d3d_obj<SglD3dTexture>(src_h);
     auto *b = d3d_obj<SglD3dBuffer>(dst_h);
-    if (!enc || !t || !b || !w || !h || mip >= t->mips || t->samples != 1) return;
+    if (!enc || !t || !b || !w || !h || !t->contains(mip, layer, 1) || t->samples != 1) return;
     // Depth copies must cover a full subresource with a null source box.
     // Only D32_FLOAT has a single plane backed by R32_TYPELESS.
     if (t->is_depth) {
@@ -107,13 +156,12 @@ extern "C" void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint3
     uint32_t block = t->format >= 24 ? 4u : 1u;
     uint32_t cw = (w + block - 1) / block * block;
     uint32_t ch = (h + block - 1) / block * block;
-    sgl_d3d_transition_tex(enc->list, t, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    sgl_d3d_transition_buf(enc->list, b, D3D12_RESOURCE_STATE_COPY_DEST);
-
     D3D12_TEXTURE_COPY_LOCATION sloc{}, dloc{};
     sloc.pResource = t->res;
     sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    sloc.SubresourceIndex = mip + (t->is_3d ? 0 : layer) * t->mips;
+    sloc.SubresourceIndex = t->index(mip, layer);
+    sgl_d3d_transition(enc, t, D3D12_RESOURCE_STATE_COPY_SOURCE, sloc.SubresourceIndex);
+    sgl_d3d_transition(enc, b, D3D12_RESOURCE_STATE_COPY_DEST);
 
     dloc.pResource = b->res;
     dloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -168,15 +216,15 @@ extern "C" uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, s
         uint32_t ri = sgl_d3d_view_rtv(v);
         if (ri == UINT32_MAX) return 0;
         rtvs[i] = enc->dev->rtv_heap.cpu(ri);
-        sgl_d3d_transition_tex(enc->list, v->texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition_view(enc, v, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!ops[i * 2]) enc->list->ClearRenderTargetView(rtvs[i], clears + i * 4, 0, nullptr);
         sgl_d3d_encoder_ref(enc, v);
         if (rn && resolves[i]) {
             auto *rv = d3d_obj<SglD3dView>(resolves[i]);
             if (rv) {
-                enc->pass.resolve_src[res_cnt] = v->texture;
-                enc->pass.resolve_dst[res_cnt] = rv->texture;
-                enc->pass.resolve_fmt[res_cnt] = rv->dxgi_format;
+                if (v->layers != rv->layers) return 0;
+                enc->pass.resolve_src[res_cnt] = v;
+                enc->pass.resolve_dst[res_cnt] = rv;
                 res_cnt++;
                 sgl_d3d_encoder_ref(enc, rv);
             }
@@ -193,18 +241,22 @@ extern "C" uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, s
             pw = dv->texture->width >> dv->base_mip; if (!pw) pw = 1;
             ph = dv->texture->height >> dv->base_mip; if (!ph) ph = 1;
         }
-        uint32_t di = sgl_d3d_view_dsv(dv);
+        const uint32_t *sz = zn == 6 ? z + 3 : z;
+        bool d_ro = z[2] != 0;
+        bool s_ro = dv->texture->has_stencil() && sz[2] != 0;
+        D3D12_DSV_FLAGS flags = D3D12_DSV_FLAG_NONE;
+        if (d_ro) flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        if (s_ro) flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        uint32_t di = sgl_d3d_view_dsv(dv, flags);
         if (di == UINT32_MAX) return 0;
         dsv = enc->dev->dsv_heap.cpu(di);
         has_dsv = true;
-        bool d_ro = z[2] != 0;
-        sgl_d3d_transition_tex(enc->list, dv->texture,
-            d_ro ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        transition_view(enc, dv, d_ro ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
         D3D12_CLEAR_FLAGS cflags = static_cast<D3D12_CLEAR_FLAGS>(0);
         if (!d_ro && !z[0] && dv->format != 22) cflags = static_cast<D3D12_CLEAR_FLAGS>(cflags | D3D12_CLEAR_FLAG_DEPTH);
-        if (dv->format >= 22) {
-            const uint32_t *sz = (zn == 6) ? (z + 3) : z;
-            if (!sz[2] && !sz[0]) cflags = static_cast<D3D12_CLEAR_FLAGS>(cflags | D3D12_CLEAR_FLAG_STENCIL);
+        if (dv->texture->has_stencil()) {
+            transition_view(enc, dv, s_ro ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE, 1);
+            if (!s_ro && !sz[0]) cflags = static_cast<D3D12_CLEAR_FLAGS>(cflags | D3D12_CLEAR_FLAG_STENCIL);
         }
         if (cflags) enc->list->ClearDepthStencilView(dsv, cflags, depth_clear, static_cast<UINT8>(stencil_clear), 0, nullptr);
         sgl_d3d_encoder_ref(enc, dv);
@@ -300,15 +352,9 @@ static void flush_groups(SglD3dPass *pass) {
     SglD3dDevice *d = pass->enc->dev;
     ID3D12GraphicsCommandList4 *list = pass->enc->list;
 
-    for (uint32_t s = 0; s < D3D_MAX_GROUPS; ++s) {
-        if (!(pass->dirty_groups & (1u << s)) || !pass->groups[s]) continue;
-        SglD3dGroup *g = pass->groups[s];
-        for (size_t i = 0; i < g->textures.size(); ++i)
-            sgl_d3d_transition_tex(list, g->textures[i], g->tex_states[i]);
-        for (size_t i = 0; i < g->buffers.size(); ++i)
-            sgl_d3d_transition_buf(list, g->buffers[i], g->buf_states[i]);
-    }
-
+    // Groups persist across pipeline changes. Only the current root signature
+    // can require a transition, even if an old group still names the resource.
+    uint32_t transitioned = 0;
     for (const SglD3dRootBinding &rb : rmap) {
         if (rb.kind == 5) {
             D3D12_GPU_DESCRIPTOR_HANDLE h = d->smp_heap.gpu(0);
@@ -317,7 +363,15 @@ static void flush_groups(SglD3dPass *pass) {
             continue;
         }
         SglD3dGroup *g = pass->groups[rb.group];
-        if (!g) continue;
+        const uint32_t bit = 1u << rb.group;
+        if (!g || !(pass->dirty_groups & bit)) continue;
+        if (!(transitioned & bit)) {
+            for (const auto &binding : g->views)
+                transition_view(pass->enc, binding.view, binding.state, binding.view->sampled_plane());
+            for (size_t i = 0; i < g->buffers.size(); ++i)
+                sgl_d3d_transition(pass->enc, g->buffers[i], g->buf_states[i]);
+            transitioned |= bit;
+        }
         if (rb.kind == 1 && g->csu_base != UINT32_MAX) {
             D3D12_GPU_DESCRIPTOR_HANDLE h = d->csu_heap.gpu(g->csu_base);
             if (pass->is_compute) list->SetComputeRootDescriptorTable(rb.root_param, h);
@@ -344,7 +398,7 @@ extern "C" void sgl_vertex_ex(uint64_t p, uint32_t slot, uint64_t buf_h, uint64_
     auto *pass = d3d_obj<SglD3dPass>(p);
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !b || slot >= MAX_SLOTS) return;
-    sgl_d3d_transition_buf(pass->enc->list, b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     D3D12_VERTEX_BUFFER_VIEW vbv{};
     vbv.BufferLocation = b->gpu_addr + offset;
     vbv.SizeInBytes = static_cast<UINT>(size ? size : (b->size - offset));
@@ -359,7 +413,7 @@ extern "C" void sgl_index_ex(uint64_t p, uint64_t buf_h, uint64_t offset, uint64
     auto *pass = d3d_obj<SglD3dPass>(p);
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !b) return;
-    sgl_d3d_transition_buf(pass->enc->list, b, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     D3D12_INDEX_BUFFER_VIEW ibv{};
     ibv.BufferLocation = b->gpu_addr + offset;
     ibv.SizeInBytes = static_cast<UINT>(size ? size : (b->size - offset));
@@ -398,7 +452,7 @@ extern "C" void sgl_multi_draw_indirect(uint64_t p, uint64_t buf_h, uint64_t off
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe || !b || !count) return;
     flush_groups(pass);
-    sgl_d3d_transition_buf(pass->enc->list, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     pass->enc->list->ExecuteIndirect(pass->enc->dev->draw_sig, count, b->res, offset, nullptr, 0);
     sgl_d3d_encoder_ref(pass->enc, b);
 }
@@ -408,7 +462,7 @@ extern "C" void sgl_multi_draw_indexed_indirect(uint64_t p, uint64_t buf_h, uint
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || pass->is_compute || !pass->rpipe || !b || !count) return;
     flush_groups(pass);
-    sgl_d3d_transition_buf(pass->enc->list, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     pass->enc->list->ExecuteIndirect(pass->enc->dev->draw_indexed_sig, count, b->res, offset, nullptr, 0);
     sgl_d3d_encoder_ref(pass->enc, b);
 }
@@ -420,10 +474,15 @@ extern "C" void sgl_end(uint64_t p) {
     auto *pass = d3d_obj<SglD3dPass>(p);
     if (!pass || !pass->active || pass->is_compute) return;
     for (uint32_t i = 0; i < pass->resolve_count; ++i) {
-        sgl_d3d_transition_tex(pass->enc->list, pass->resolve_src[i], D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-        sgl_d3d_transition_tex(pass->enc->list, pass->resolve_dst[i], D3D12_RESOURCE_STATE_RESOLVE_DEST);
-        pass->enc->list->ResolveSubresource(pass->resolve_dst[i]->res, 0, pass->resolve_src[i]->res, 0,
-                                            pass->resolve_fmt[i]);
+        auto *src = pass->resolve_src[i];
+        auto *dst = pass->resolve_dst[i];
+        transition_view(pass->enc, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        transition_view(pass->enc, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        for (uint32_t layer = 0; layer < src->layers; ++layer) {
+            uint32_t si = src->texture->index(src->base_mip, src->base_layer + layer);
+            uint32_t di = dst->texture->index(dst->base_mip, dst->base_layer + layer);
+            pass->enc->list->ResolveSubresource(dst->texture->res, di, src->texture->res, si, dst->dxgi_format);
+        }
     }
     record_timestamp(pass->enc->list, pass->timing, pass->timing_end);
     pass->active = false;
@@ -471,7 +530,7 @@ extern "C" void sgl_dispatch_indirect(uint64_t p, uint64_t buf_h, uint64_t offse
     auto *b = d3d_obj<SglD3dBuffer>(buf_h);
     if (!pass || !pass->active || !pass->is_compute || !pass->cpipe || !b) return;
     flush_groups(pass);
-    sgl_d3d_transition_buf(pass->enc->list, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    sgl_d3d_transition(pass->enc, b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     pass->enc->list->ExecuteIndirect(pass->enc->dev->dispatch_sig, 1, b->res, offset, nullptr, 0);
     sgl_d3d_uav_barrier(pass->enc->list);
     sgl_d3d_encoder_ref(pass->enc, b);

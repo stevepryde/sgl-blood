@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! WGSL -> HLSL SM 6.6 translation for the direct D3D12 backend (Windows).
 use naga::{
-    ResourceBinding, ShaderStage,
+    ArraySize, ShaderStage, TypeInner,
     back::{PipelineConstants, hlsl, pipeline_constants::process_overrides},
     valid::{Capabilities, ValidationFlags, Validator},
 };
@@ -41,7 +41,7 @@ fn c_strdup(s: &str) -> *mut c_char {
 }
 
 /// # Safety
-/// Pass NULL or an unmodified result from `sgl_wgsl_to_hlsl` / `sgl_slang_to_hlsl`.
+/// Pass NULL or an unmodified result from a WGSL or Slang HLSL translation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sgl_hlsl_free(out: *mut SglHlslResult) {
     let Some(out) = (unsafe { out.as_mut() }) else {
@@ -82,6 +82,7 @@ fn translate(
     stage: u32,
     entry: &str,
     overrides: &str,
+    bindings: Option<&[[u32; 3]]>,
 ) -> Result<SglHlslResult, String> {
     let shader_stage = match stage {
         1 => ShaderStage::Vertex,
@@ -97,10 +98,11 @@ fn translate(
         source
     };
     let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    let info = validator
         .validate(&module)
         .map_err(|e| e.emit_to_string(source))?;
-    let (module, info) = process_overrides(
+    let (mut module, mut info) = process_overrides(
         &module,
         &info,
         Some((shader_stage, entry)),
@@ -117,6 +119,21 @@ fn translate(
     } else {
         [0; 3]
     };
+
+    // process_overrides can skip compaction for a single entry point. An
+    // unused array can share a binding with an active resource, so omitting
+    // its binding target alone cannot keep Naga from emitting it unsized.
+    if module.global_variables.iter().any(|(handle, var)| {
+        matches!(module.types[var.ty].inner, TypeInner::BindingArray { .. })
+            && info.get_entry_point(0)[handle].is_empty()
+    }) {
+        naga::compact::compact(module.to_mut(), naga::compact::KeepUnused::No);
+        info = std::borrow::Cow::Owned(
+            validator
+                .validate_resolved_overrides(&module)
+                .map_err(|e| e.emit_to_string(source))?,
+        );
+    }
 
     // Map every WGSL (@group(g), @binding(b)) directly to HLSL (space = g, register = b).
     // For samplers, Naga 30 indexes into a per-group sampler index buffer (t<g>, space253)
@@ -135,22 +152,41 @@ fn translate(
             },
         );
     }
-    for (_, var) in module.global_variables.iter() {
-        if let Some(rb) = var.binding {
-            binding_map.insert(
-                ResourceBinding {
-                    group: rb.group,
-                    binding: rb.binding,
-                },
-                hlsl::BindTarget {
-                    space: rb.group as u8,
-                    register: rb.binding,
-                    binding_array_size: None,
-                    dynamic_storage_buffer_offsets_index: None,
-                    restrict_indexing: false,
-                },
-            );
+    for (handle, var) in module.global_variables.iter() {
+        let Some(rb) = var.binding else { continue };
+        if info.get_entry_point(0)[handle].is_empty() {
+            continue;
         }
+        let mut target = hlsl::BindTarget {
+            space: rb.group as u8,
+            register: rb.binding,
+            ..Default::default()
+        };
+        if let TypeInner::BindingArray { size, .. } = module.types[var.ty].inner {
+            let group = rb.group;
+            let binding = rb.binding;
+            let count = match (bindings, size) {
+                // The original ABI has no layout. Only declared bounds are available.
+                (None, ArraySize::Constant(n)) => n.get(),
+                _ => bindings
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|b| b[0] == group && b[1] == binding)
+                    .map(|b| b[2])
+                    .ok_or_else(|| {
+                        format!("missing layout for array at group {group} binding {binding}")
+                    })?,
+            };
+            if count == 0 || matches!(size, ArraySize::Constant(n) if n.get() > count) {
+                return Err(format!(
+                    "binding array at group {group} binding {binding} exceeds layout count {count}"
+                ));
+            }
+            if size == ArraySize::Dynamic {
+                target.binding_array_size = Some(count);
+            }
+        }
+        binding_map.insert(rb, target);
     }
 
     let options = hlsl::Options {
@@ -231,6 +267,37 @@ pub unsafe extern "C" fn sgl_wgsl_to_hlsl(
     overrides_len: usize,
     out: *mut SglHlslResult,
 ) -> u32 {
+    unsafe {
+        sgl_wgsl_to_hlsl_with_layout(
+            source,
+            len,
+            stage,
+            entry,
+            entry_len,
+            overrides,
+            overrides_len,
+            ptr::null(),
+            0,
+            out,
+        )
+    }
+}
+
+/// # Safety
+/// As for `sgl_wgsl_to_hlsl`. Each layout entry is a readable triple of u32s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sgl_wgsl_to_hlsl_with_layout(
+    source: *const u8,
+    len: usize,
+    stage: u32,
+    entry: *const u8,
+    entry_len: usize,
+    overrides: *const u8,
+    overrides_len: usize,
+    bindings: *const [u32; 3],
+    binding_count: usize,
+    out: *mut SglHlslResult,
+) -> u32 {
     if out.is_null() {
         return 0;
     }
@@ -241,6 +308,11 @@ pub unsafe extern "C" fn sgl_wgsl_to_hlsl(
             stage,
             text(entry, entry_len)?,
             text(overrides, overrides_len)?,
+            if bindings.is_null() && binding_count == 0 {
+                None
+            } else {
+                Some(input(bindings, binding_count)?)
+            },
         )
     })
     .unwrap_or_else(|_| Err("Naga HLSL translation panicked".into()));
@@ -259,6 +331,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsized_ray_maps_require_only_active_bindings() {
+        let shader = "
+            enable wgpu_binding_array;
+            @group(0) @binding(0) var<storage, read_write> pixels: array<u32, 4>;
+            @group(1) @binding(0) var maps: binding_array<texture_2d<f32>>;
+            @group(1) @binding(1) var filters: binding_array<sampler>;
+            @group(0) @binding(0) var unused: binding_array<texture_2d<f32>>;
+            @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3u) {
+                let c = textureSampleLevel(maps[id.x / 2u], filters[17u * (id.x % 2u)], vec2f(1.25, 0.5), 0.0);
+                pixels[id.x] = pack4x8unorm(c);
+            }
+        ";
+        let mut cs = translate(shader, 4, "cs", "", Some(&[[1, 0, 2], [1, 1, 18]])).unwrap();
+        unsafe { sgl_hlsl_free(&mut cs) };
+        assert!(translate(shader, 4, "cs", "", None).is_err());
+        assert!(translate(shader, 4, "cs", "", Some(&[[1, 0, 2]])).is_err());
+        assert!(translate(shader, 4, "cs", "", Some(&[[1, 0, 0], [1, 1, 18]])).is_err());
+    }
+
+    #[test]
+    fn fixed_binding_arrays_cannot_shrink_below_shader_accesses() {
+        let shader = "
+            enable wgpu_binding_array;
+            @group(0) @binding(0) var maps: binding_array<texture_2d<f32>, 8>;
+            @fragment fn fs() -> @location(0) vec4f {
+                return textureLoad(maps[5], vec2i(0), 0);
+            }
+        ";
+        let mut fs = translate(shader, 2, "fs", "", None).unwrap();
+        unsafe { sgl_hlsl_free(&mut fs) };
+        assert!(translate(shader, 2, "fs", "", Some(&[[0, 0, 2]])).is_err());
+    }
+
+    #[test]
     fn translates_graphics_and_compute_to_hlsl_sm66() {
         let shader = "
             override gain: f32 = 1.0;
@@ -272,11 +378,11 @@ mod tests {
                 return textureSample(tex, samp, vec2f(0.5)) * color * gain;
             }
         ";
-        let mut vs = translate(shader, 1, "vs", "").unwrap();
+        let mut vs = translate(shader, 1, "vs", "", None).unwrap();
         assert!(vs.hlsl_len > 20);
         unsafe { sgl_hlsl_free(&mut vs) };
 
-        let mut fs = translate(shader, 2, "fs", "gain=0.5").unwrap();
+        let mut fs = translate(shader, 2, "fs", "gain=0.5", None).unwrap();
         let text = unsafe {
             str::from_utf8(slice::from_raw_parts(fs.hlsl_source.cast::<u8>(), fs.hlsl_len)).unwrap()
         };

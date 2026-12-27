@@ -28,13 +28,6 @@ extern "C" uint64_t sgl_layout_ray_maps(uint64_t device, uint32_t slots) {
     return d3d_handle(l);
 }
 
-static void destroy_ray_group(void *p) {
-    auto *g = static_cast<SglD3dGroup *>(p);
-    com_release(g->smp_idx_buf);
-    for (SglD3dObj *o : g->refs) sgl_d3d_release(o);
-    if (g->layout) sgl_d3d_release(g->layout);
-}
-
 extern "C" uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const uint64_t *views, size_t views_len,
                                        const uint64_t *samplers, size_t samplers_len) {
     auto *d = d3d_obj<SglD3dDevice>(device);
@@ -44,7 +37,7 @@ extern "C" uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const u
         return 0;
 
     auto *g = new SglD3dGroup();
-    sgl_d3d_obj_init(g, 7, d, destroy_ray_group);
+    sgl_d3d_obj_init(g, 7, d, nullptr);
     sgl_d3d_retain(l);
     g->layout = l;
 
@@ -57,21 +50,29 @@ extern "C" uint64_t sgl_group_ray_maps(uint64_t device, uint64_t layout, const u
         return sgl_d3d_fail(d, "ray_maps descriptor heap exhausted");
     }
 
+    g->refs.reserve(views_len + samplers_len);
+    g->views.reserve(views_len);
     for (size_t i = 0; i < views_len; ++i) {
         auto *v = d3d_obj<SglD3dView>(views[i]);
         if (!v) { sgl_d3d_release(g); return 0; }
         sgl_d3d_create_view_srv(d, v, d->csu_heap.cpu(g->csu_base + static_cast<uint32_t>(i)));
         sgl_d3d_retain(v);
         g->refs.push_back(v);
-        g->textures.push_back(v->texture);
-        g->tex_states.push_back(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        g->views.push_back({v, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE});
     }
+    // Naga looks up an array sampler by its binding (1) plus the array index.
+    uint32_t indices[1 + D3D_MAP_SAMPLERS]{};
     for (size_t i = 0; i < samplers_len; ++i) {
         auto *s = d3d_obj<SglD3dSampler>(samplers[i]);
         if (!s) { sgl_d3d_release(g); return 0; }
         d->device->CreateSampler(&s->desc, d->smp_heap.cpu(g->smp_base + static_cast<uint32_t>(i)));
+        indices[1 + i] = s->heap_idx;
         sgl_d3d_retain(s);
         g->refs.push_back(s);
+    }
+    if (!g->create_sampler_indices(indices, 1 + D3D_MAP_SAMPLERS)) {
+        sgl_d3d_release(g);
+        return sgl_d3d_fail(d, "ray_maps sampler index buffer creation failed");
     }
     return d3d_handle(g);
 }
@@ -314,10 +315,10 @@ extern "C" void sgl_build_accel(uint64_t enc_h, const uint64_t *blas_handles, si
                 auto *ib = d3d_obj<SglD3dBuffer>(w[4]);
                 uint64_t first_i = w[5], icount = w[6], gflags = w[7];
                 if (!vb) return;
-                sgl_d3d_transition_buf(enc->list, vb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                sgl_d3d_transition(enc, vb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 sgl_d3d_encoder_ref(enc, vb);
                 if (ib) {
-                    sgl_d3d_transition_buf(enc->list, ib, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    sgl_d3d_transition(enc, ib, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     sgl_d3d_encoder_ref(enc, ib);
                 }
                 gds[g] = {};

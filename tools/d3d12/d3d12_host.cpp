@@ -22,14 +22,39 @@ static bool create_command_signatures(SglD3dDevice *d) {
     return true;
 }
 
+static bool env_enabled(const char *name) {
+    const char *value = std::getenv(name);
+    return value && !std::strcmp(value, "1");
+}
+
+static bool enable_debug_layer() {
+    ID3D12Debug *dbg = nullptr;
+    HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&dbg));
+    if (FAILED(hr)) {
+        fprintf(stderr, "sgl.d3d12: SGL_D3D12_VALIDATION=1 requires the D3D12 debug layer "
+                        "(0x%08lx). Install the Windows Graphics Tools optional feature.\n", hr);
+        return false;
+    }
+    dbg->EnableDebugLayer();
+    dbg->Release();
+    return true;
+}
+
+static void CALLBACK validation_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity,
+                                        D3D12_MESSAGE_ID id, LPCSTR description, void *context) {
+    if (severity != D3D12_MESSAGE_SEVERITY_ERROR && severity != D3D12_MESSAGE_SEVERITY_CORRUPTION) return;
+    // The runtime can call from another thread. Never call D3D from here.
+    static_cast<SglD3dDevice *>(context)->failed.store(true, std::memory_order_release);
+    fprintf(stderr, "sgl.d3d12 validation error %d: %s\n", static_cast<int>(id), description);
+}
+
 static SglD3dHost *create_host(HWND hwnd) {
-    const char *val = std::getenv("SGL_D3D12_VALIDATION");
-    if (val && !std::strcmp(val, "1")) {
-        ID3D12Debug *dbg = nullptr;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) {
-            dbg->EnableDebugLayer();
-            dbg->Release();
-        }
+    const bool validation = env_enabled("SGL_D3D12_VALIDATION");
+    const bool force_warp = env_enabled("SGL_D3D12_WARP");
+    if (validation) {
+        // Enabling the layer again after device creation removes existing devices.
+        static const bool enabled = enable_debug_layer();
+        if (!enabled) return nullptr;
     }
 
     auto *host = new SglD3dHost();
@@ -41,35 +66,57 @@ static SglD3dHost *create_host(HWND hwnd) {
     dev->queue = q;
     q->dev = dev;
 
-    UINT dxgi_flags = (val && !std::strcmp(val, "1")) ? DXGI_CREATE_FACTORY_DEBUG : 0;
-    if (FAILED(CreateDXGIFactory2(dxgi_flags, IID_PPV_ARGS(&dev->factory)))) goto fail;
+    HRESULT hr = CreateDXGIFactory2(validation ? DXGI_CREATE_FACTORY_DEBUG : 0, IID_PPV_ARGS(&dev->factory));
+    if (FAILED(hr)) {
+        fprintf(stderr, "sgl.d3d12: CreateDXGIFactory2 failed (0x%08lx)\n", hr);
+        goto fail;
+    }
 
-    // Prefer high-performance hardware adapter, then fall back to WARP for headless CI/VMs.
-    for (UINT i = 0;; ++i) {
-        IDXGIAdapter1 *cand = nullptr;
-        if (FAILED(dev->factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                                            IID_PPV_ARGS(&cand))))
-            break;
-        DXGI_ADAPTER_DESC1 desc{};
-        cand->GetDesc1(&desc);
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
-            SUCCEEDED(D3D12CreateDevice(cand, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev->device)))) {
-            dev->adapter = cand;
-            break;
+    // Prefer high-performance hardware unless the caller explicitly requested WARP.
+    if (!force_warp) {
+        for (UINT i = 0;; ++i) {
+            IDXGIAdapter1 *cand = nullptr;
+            if (FAILED(dev->factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                                IID_PPV_ARGS(&cand))))
+                break;
+            DXGI_ADAPTER_DESC1 desc{};
+            cand->GetDesc1(&desc);
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                SUCCEEDED(D3D12CreateDevice(cand, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev->device)))) {
+                dev->adapter = cand;
+                break;
+            }
+            cand->Release();
         }
-        cand->Release();
     }
     if (!dev->device) {
-        IDXGIAdapter1 *warp = nullptr;
-        if (SUCCEEDED(dev->factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) {
-            if (SUCCEEDED(D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev->device)))) {
-                dev->adapter = warp;
-            } else {
-                warp->Release();
-            }
+        hr = dev->factory->EnumWarpAdapter(IID_PPV_ARGS(&dev->adapter));
+        if (FAILED(hr)) {
+            fprintf(stderr, "sgl.d3d12: EnumWarpAdapter failed (0x%08lx)\n", hr);
+            goto fail;
         }
+        hr = D3D12CreateDevice(dev->adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev->device));
+        if (FAILED(hr)) {
+            fprintf(stderr, "sgl.d3d12: D3D12CreateDevice on WARP failed (0x%08lx)\n", hr);
+            goto fail;
+        }
+        if (force_warp) fprintf(stderr, "sgl.d3d12: using WARP (SGL_D3D12_WARP=1)\n");
     }
-    if (!dev->device) goto fail;
+    if (validation) {
+        hr = dev->device->QueryInterface(IID_PPV_ARGS(&dev->info_queue));
+        if (FAILED(hr)) {
+            fprintf(stderr, "sgl.d3d12: validation requires ID3D12InfoQueue1 (0x%08lx)\n", hr);
+            goto fail;
+        }
+        hr = dev->info_queue->RegisterMessageCallback(validation_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                                                       dev, &dev->validation_cookie);
+        if (FAILED(hr)) {
+            fprintf(stderr, "sgl.d3d12: RegisterMessageCallback failed (0x%08lx)\n", hr);
+            com_release(dev->info_queue);
+            goto fail;
+        }
+        fprintf(stderr, "sgl.d3d12: debug layer validation enabled\n");
+    }
 
     // Probe capabilities
     {
@@ -87,8 +134,7 @@ static SglD3dHost *create_host(HWND hwnd) {
             dev->has_f16 = opts4.Native16BitShaderOpsSupported != FALSE;
         }
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
-        const char *rt_off = std::getenv("SGL_DISABLE_HW_RT");
-        if ((!rt_off || std::strcmp(rt_off, "1") != 0) &&
+        if (!env_enabled("SGL_DISABLE_HW_RT") &&
             SUCCEEDED(dev->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
             dev->has_hw_rt = opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
         }
@@ -131,16 +177,30 @@ extern "C" uint64_t sgl_host_gpu_open_win32(void *hinst, void *hwnd) {
     return d3d_handle(create_host(static_cast<HWND>(hwnd)));
 }
 
-static void wait_fence(SglD3dQueue *q, uint64_t value) {
-    if (!q || !q->fence || !value) return;
-    if (q->fence->GetCompletedValue() >= value) return;
-    q->fence->SetEventOnCompletion(value, q->fence_event);
-    WaitForSingleObject(q->fence_event, INFINITE);
+static bool drain_queue(SglD3dQueue *q) {
+    const uint64_t value = q->last_submitted;
+    if (q->fence->GetCompletedValue() >= value) return true;
+    if (q->signal_pending) {
+        // A later marker also covers the previously submitted, unfenced list.
+        uint64_t marker = q->next_fence.fetch_add(1, std::memory_order_acq_rel);
+        if (FAILED(q->queue->Signal(q->fence, marker))) {
+            sgl_d3d_fail(q->dev, "cannot fence submitted GPU work");
+            return q->fence->GetCompletedValue() >= value;
+        }
+        q->signal_pending = false;
+    }
+    // A null event makes this a synchronous wait. If event registration
+    // runs out of memory, poll the successfully queued fence instead.
+    if (FAILED(q->fence->SetEventOnCompletion(value, nullptr))) {
+        while (q->fence->GetCompletedValue() < value) Sleep(1);
+    }
+    return true;
 }
 
 void sgl_d3d_queue_reclaim(SglD3dQueue *q) {
     if (!q || !q->fence) return;
     uint64_t done = q->fence->GetCompletedValue();
+    if (done == UINT64_MAX) q->dev->failed.store(true, std::memory_order_release);
     size_t keep = 0;
     for (size_t i = 0; i < q->retired.size(); ++i) {
         SglD3dRetired *r = q->retired[i];
@@ -157,23 +217,41 @@ void sgl_d3d_queue_reclaim(SglD3dQueue *q) {
     q->retired.resize(keep);
 }
 
+static void settle_resources(SglD3dEncoder *enc, bool submitted) {
+    while (enc->resources) {
+        auto *r = enc->resources;
+        enc->resources = r->next;
+        if (submitted) r->committed = r->pending;
+        r->owner = nullptr;
+        r->next = nullptr;
+    }
+}
+
 static uint64_t submit_list(SglD3dQueue *q, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList4 *list,
-                            std::vector<SglD3dObj *> &&refs, bool tracked) {
+                            std::vector<SglD3dObj *> &&refs, bool tracked, SglD3dEncoder *enc = nullptr) {
     if (list) {
         if (FAILED(list->Close())) {
+            if (enc) settle_resources(enc, false);
+            com_release(list);
+            com_release(alloc);
+            for (SglD3dObj *o : refs) sgl_d3d_release(o);
             sgl_d3d_fail(q->dev, "ID3D12GraphicsCommandList::Close failed");
             return 0;
         }
         ID3D12CommandList *lists[] = {list};
         q->queue->ExecuteCommandLists(1, lists);
+        if (enc) settle_resources(enc, true);
     }
     uint64_t val = q->next_fence.fetch_add(1, std::memory_order_acq_rel);
-    if (tracked) q->in_flight.fetch_add(1, std::memory_order_acq_rel);
-    if (FAILED(q->queue->Signal(q->fence, val))) {
-        if (tracked) q->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    bool signaled = SUCCEEDED(q->queue->Signal(q->fence, val));
+    if (!signaled) {
         sgl_d3d_fail(q->dev, "ID3D12CommandQueue::Signal failed");
-        return 0;
+        if (!list) return 0;
+        // ExecuteCommandLists already took ownership of the work. Keep its
+        // references and upload pages retired under this value until covered.
     }
+    if (tracked) q->in_flight.fetch_add(1, std::memory_order_acq_rel);
+    q->signal_pending = !signaled;
     q->last_submitted = val;
     auto *r = new SglD3dRetired();
     r->fence_value = val;
@@ -222,7 +300,12 @@ extern "C" void sgl_host_gpu_close(uint64_t h) {
     if (host->frame_active) sgl_host_surface_end_frame(h, 0, nullptr, nullptr, nullptr);
     if (q && q->fence) {
         sgl_d3d_queue_flush_uploads(q);
-        wait_fence(q, q->last_submitted);
+        if (!drain_queue(q)) {
+            // A live device rejected both signals. We cannot safely release
+            // any GPU dependencies, or wait on a marker that was never queued.
+            if (dev->info_queue) dev->info_queue->UnregisterMessageCallback(dev->validation_cookie);
+            return;
+        }
         sgl_d3d_queue_reclaim(q);
     }
     for (int i = 0; i < SGL_HOST_TIMING_SLOTS; ++i) {
@@ -247,6 +330,7 @@ extern "C" void sgl_host_gpu_close(uint64_t h) {
         delete q;
     }
     if (dev) {
+        sgl_d3d_release(dev->zero_upload);
         com_release(dev->accel_scratch);
         com_release(dev->draw_sig);
         com_release(dev->draw_indexed_sig);
@@ -255,6 +339,10 @@ extern "C" void sgl_host_gpu_close(uint64_t h) {
         dev->smp_heap.shutdown();
         dev->rtv_heap.shutdown();
         dev->dsv_heap.shutdown();
+        if (dev->info_queue) {
+            dev->info_queue->UnregisterMessageCallback(dev->validation_cookie);
+            com_release(dev->info_queue);
+        }
         com_release(dev->device);
         com_release(dev->adapter);
         com_release(dev->factory);
@@ -286,7 +374,7 @@ extern "C" void sgl_host_gpu_poll(uint64_t h, int32_t wait) {
     if (!host) return;
     if (wait) {
         sgl_d3d_queue_flush_uploads(host->queue);
-        wait_fence(host->queue, host->queue->last_submitted);
+        drain_queue(host->queue);
     }
     sgl_d3d_queue_reclaim(host->queue);
 }
@@ -316,6 +404,7 @@ extern "C" void sgl_host_encoder_drop(uint64_t e) {
     if (enc->list) enc->list->Close();
     com_release(enc->list);
     com_release(enc->alloc);
+    settle_resources(enc, false);
     for (SglD3dObj *o : enc->refs) sgl_d3d_release(o);
     delete enc;
 }
@@ -329,7 +418,11 @@ static int32_t submit_encoder(uint64_t h, uint64_t e, bool tracked) {
         return 0;
     }
     sgl_d3d_queue_flush_uploads(host->queue);
-    uint64_t fv = submit_list(host->queue, enc->alloc, enc->list, std::move(enc->refs), tracked);
+    if (sgl_host_gpu_error(h)) {
+        sgl_host_encoder_drop(e);
+        return 0;
+    }
+    uint64_t fv = submit_list(host->queue, enc->alloc, enc->list, std::move(enc->refs), tracked, enc);
     delete enc;
     if (!fv) return 0;
     sgl_d3d_queue_reclaim(host->queue);
@@ -343,6 +436,7 @@ extern "C" uint32_t sgl_host_queue_track(uint64_t h) {
     auto *host = d3d_obj<SglD3dHost>(h);
     if (!host || sgl_host_gpu_error(h)) return 0;
     sgl_d3d_queue_flush_uploads(host->queue);
+    if (sgl_host_gpu_error(h)) return 0;
     if (!submit_list(host->queue, nullptr, nullptr, {}, true)) return 0;
     return host->queue->in_flight.load(std::memory_order_acquire);
 }
@@ -464,7 +558,7 @@ static void destroy_swap_tex(void *p) {
 
 static void destroy_swap_view(void *p) {
     auto *v = static_cast<SglD3dView *>(p);
-    if (v->rtv_idx != UINT32_MAX) v->dev->rtv_heap.free_one(v->rtv_idx);
+    v->dev->rtv_heap.free_range(v->rtv_idx);
     if (v->texture) sgl_d3d_release(v->texture);
 }
 
@@ -472,6 +566,7 @@ extern "C" int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t h
     auto *host = d3d_obj<SglD3dHost>(h);
     if (!host || !host->hwnd || !w || !height) return 0;
     sgl_host_gpu_poll(h, 1);
+    if (sgl_host_gpu_error(h)) return 0;
     destroy_swap_images(host);
 
     // DXGI flip-model swapchains use linear backbuffer format (views may be sRGB).
@@ -517,7 +612,7 @@ extern "C" int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t h
         t->rtv_format = view_fmt;
         t->srv_format = view_fmt;
         t->owned = false;
-        t->state = D3D12_RESOURCE_STATE_PRESENT;
+        t->first.committed = D3D12_RESOURCE_STATE_PRESENT;
 
         auto *v = new SglD3dView();
         sgl_d3d_obj_init(v, 3, host->dev, destroy_swap_view);
@@ -525,14 +620,12 @@ extern "C" int32_t sgl_host_surface_configure(uint64_t h, uint32_t w, uint32_t h
         v->texture = t;
         v->format = fmt;
         v->dxgi_format = view_fmt;
-        v->rtv_idx = host->dev->rtv_heap.alloc_range(1);
-        D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
-        rtvd.Format = view_fmt;
-        rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        host->dev->device->CreateRenderTargetView(buf, &rtvd, host->dev->rtv_heap.cpu(v->rtv_idx));
-
         host->swap_images[i].tex = t;
         host->swap_images[i].view = v;
+        if (sgl_d3d_view_rtv(v) == UINT32_MAX) {
+            destroy_swap_images(host);
+            return 0;
+        }
     }
     host->swap_w = w;
     host->swap_h = height;
@@ -550,6 +643,7 @@ extern "C" int32_t sgl_host_surface_recreate_win32(uint64_t h, void *hinst, void
     if (!host) return 0;
     if (host->frame_active) sgl_host_surface_end_frame(h, 0, nullptr, nullptr, nullptr);
     sgl_host_gpu_poll(h, 1);
+    if (sgl_host_gpu_error(h)) return 0;
     destroy_swap_images(host);
     com_release(host->swapchain);
     host->hwnd = static_cast<HWND>(hwnd);
@@ -576,7 +670,7 @@ extern "C" void sgl_host_surface_end_frame(uint64_t h, int32_t present, uint32_t
     if (host && host->frame_active) {
         if (present) {
             auto *enc = d3d_obj<SglD3dEncoder>(host->frame_encoder);
-            sgl_d3d_transition_tex(enc->list, host->swap_images[host->swap_index].tex, D3D12_RESOURCE_STATE_PRESENT);
+            sgl_d3d_transition(enc, host->swap_images[host->swap_index].tex, D3D12_RESOURCE_STATE_PRESENT, 0);
             sent = submit_encoder(h, host->frame_encoder, false) != 0;
             if (sent) {
                 HRESULT hr = host->swapchain->Present(1, 0);

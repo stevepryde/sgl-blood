@@ -8,22 +8,7 @@
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static uint64_t host, device, queue;
 
-static void test_ray_maps() {
-    if (!sgl_limit(device, 17)) {
-        puts("SKIP D3D12 ray_maps (tier < 2)");
-        return;
-    }
-    const char *hlsl =
-        "//sgl:hlsl\n"
-        "RWByteAddressBuffer pixels : register(u0, space0);\n"
-        "Texture2D<float4> maps[2] : register(t0, space1);\n"
-        "SamplerState filters[18] : register(s1, space1);\n"
-        "[numthreads(1,1,1)]\n"
-        "void cs(uint3 id : SV_DispatchThreadID) {\n"
-        "  float4 c = maps[id.x / 2u].SampleLevel(filters[17u * (id.x % 2u)], float2(1.25, 0.5), 0.0);\n"
-        "  uint4 q = uint4(round(saturate(c) * 255.0));\n"
-        "  pixels.Store(id.x * 4, q.x | (q.y << 8) | (q.z << 16) | (q.w << 24));\n"
-        "}\n";
+static void check_ray_map_pixels(const char *source) {
     uint64_t maps = sgl_layout_ray_maps(device, 1);
     uint64_t views[2], samplers[18];
     const uint8_t texels[][8] = {{255,0,0,255, 0,255,0,255}, {0,0,255,255, 99,33,77,255}};
@@ -46,13 +31,15 @@ static void test_ray_maps() {
     uint64_t bindings[] = {0, 1, dst, 0, 16};
     uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
 
-    uint64_t sh = sgl_shader(device, reinterpret_cast<const uint8_t *>(hlsl), std::strlen(hlsl));
+    assert(dst && layout && group);
+    uint64_t sh = sgl_shader(device, reinterpret_cast<const uint8_t *>(source), std::strlen(source));
     uint64_t pipe = sgl_compute_pipeline(device, sh, layout, maps, reinterpret_cast<const uint8_t *>("cs"), 2, nullptr, 0);
     assert(pipe);
     sgl_release(5, sh);
 
     uint64_t enc = sgl_host_encoder_new(host);
     uint64_t cp = sgl_begin_compute(enc, 0, UINT32_MAX, UINT32_MAX);
+    assert(cp);
     sgl_set_compute_pipeline(cp, pipe);
     sgl_set_compute_group(cp, 0, group);
     sgl_set_compute_group(cp, 1, table);
@@ -71,7 +58,35 @@ static void test_ray_maps() {
     sgl_release(6, layout);
     sgl_release(6, maps);
     sgl_release(1, dst);
-    puts("PASS D3D12 bindless ray_maps released before submit");
+}
+
+static void test_ray_maps() {
+    if (!sgl_limit(device, 17)) {
+        puts("SKIP D3D12 ray_maps (tier < 2)");
+        return;
+    }
+    check_ray_map_pixels(
+        "//sgl:hlsl\n"
+        "RWByteAddressBuffer pixels : register(u0, space0);\n"
+        "Texture2D<float4> maps[2] : register(t0, space1);\n"
+        "SamplerState filters[18] : register(s1, space1);\n"
+        "[numthreads(1,1,1)]\n"
+        "void cs(uint3 id : SV_DispatchThreadID) {\n"
+        "  float4 c = maps[id.x / 2u].SampleLevel(filters[17u * (id.x % 2u)], float2(1.25, 0.5), 0.0);\n"
+        "  uint4 q = uint4(round(saturate(c) * 255.0));\n"
+        "  pixels.Store(id.x * 4, q.x | (q.y << 8) | (q.z << 16) | (q.w << 24));\n"
+        "}\n");
+    puts("PASS D3D12 HLSL bindless ray_maps released before submit");
+    check_ray_map_pixels(
+        "enable wgpu_binding_array;\n"
+        "@group(0) @binding(0) var<storage, read_write> pixels: array<u32, 4>;\n"
+        "@group(1) @binding(0) var maps: binding_array<texture_2d<f32>>;\n"
+        "@group(1) @binding(1) var filters: binding_array<sampler>;\n"
+        "@compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3u) {\n"
+        "  let c = textureSampleLevel(maps[id.x / 2u], filters[17u * (id.x % 2u)], vec2f(1.25, 0.5), 0.0);\n"
+        "  pixels[id.x] = pack4x8unorm(c);\n"
+        "}\n");
+    puts("PASS D3D12 WGSL bindless ray_maps released before submit");
 }
 
 int main() {
