@@ -43,6 +43,7 @@ pub struct SglMslResult {
 
 // Both translators use the C allocator for strings. Only WGSL has size arrays.
 unsafe extern "C" {
+    #[cfg_attr(target_env = "msvc", link_name = "_strdup")]
     fn strdup(s: *const c_char) -> *mut c_char;
     fn free(p: *mut c_void);
 }

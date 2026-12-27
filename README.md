@@ -80,6 +80,7 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 Install **[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)** (pinned in [`workspace.blood`](workspace.blood)) and put `blood` on your `PATH`. Check the workspace and run the core tests without a GPU.
 
 ```sh
+blood pkg fetch
 blood check
 blood lint
 blood test sgl.core

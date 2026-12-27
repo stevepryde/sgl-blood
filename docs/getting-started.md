@@ -12,6 +12,7 @@ The [Blood workspace](../workspace.blood) pins **Blood `0.0.25`**. Install the [
 
 ```sh
 blood --version
+blood pkg fetch
 ```
 
 ### 2. WGSL Validation and Translation

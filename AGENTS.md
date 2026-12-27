@@ -33,6 +33,7 @@ All build outputs go to `out/` (git-ignored). Local native dependencies (such as
 Run from the repository root:
 
 ```sh
+blood pkg fetch                                # Populate the locked dependencies on a new checkout
 blood check                                    # Type-check entire workspace
 blood lint                                     # Lint entire workspace
 blood lint <package-name>                      # Lint one package (e.g. sgl.r3d)
