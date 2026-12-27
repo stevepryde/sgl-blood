@@ -332,12 +332,19 @@ float4 resolve(FullScreenTriangleVSOutput vertex) : SV_Target0 {
     }
     let depth_change = (params.flags.x & FLAG_DEPTH_MOTION) != 0u
         && closest_motion.w > 0.0 && closest_motion.z != 0.0;
-    let moved = depth_change || (params.flags.x & FLAG_CAMERA_MOVED) != 0u;
-    // At rest skip depth validation except for a possible solid sky switch.
-    if (moved || !is_still || ((f.near == sky || f.far != sky)
-        && (previous_depth.Load(int3(p, 0)) == sky) != (f.near == sky))) {
+    var full_depth_test = depth_change || (params.flags.x & FLAG_CAMERA_MOVED) != 0u;
+    var sky_switch = false;
+    if (is_still && !full_depth_test && (f.near == sky || f.far != sky)) {
+        let old = previous_depth.Load(int3(p, 0));
+        sky_switch = (old == sky) != (f.near == sky);
+        // A departed occluder can expose a still surface. Require every
+        // current tap to be finite and behind the old centre so jittered
+        // edges keep their history. The previous 3x3 confirms the gap.
+        full_depth_test = f.far != sky && (reversed ? old > f.near : old < f.near);
+    }
+    if (full_depth_test || !is_still || sky_switch) {
         let disocclusion = compute_disocclusion(f, (is_still ? float2(0.0) : motion_px),
-            closest_motion, size, limit, sky, (moved ? 1.0 : motion_t));
+            closest_motion, size, limit, sky, (full_depth_test ? 1.0 : motion_t));
         rejection = max(rejection, disocclusion);
     }
     let alpha = lerp(base_alpha, 1.0, max(rejection, responsive));

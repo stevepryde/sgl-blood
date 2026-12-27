@@ -34,7 +34,10 @@ static const float PBR_TOKSVIG_LENGTH_FLOOR=0.994;
 static const float PBR_TOKSVIG_MAX_VARIANCE=0.5;
 float pbr_toksvig_variance(float3 raw,float scale) {
  let len=clamp(length(raw),0.01,1.);
- let shortfall=max(PBR_TOKSVIG_LENGTH_FLOOR-len,0.);
+ // A mip shortened by more than twice the quantization error has
+ // real variance even in the worst case. Restore 1-L continuously
+ // across that uncertainty interval, keeping unit texels smooth.
+ let shortfall=min(1.-len,2.*max(PBR_TOKSVIG_LENGTH_FLOOR-len,0.));
  return min(2.*scale*scale*shortfall/len,PBR_TOKSVIG_MAX_VARIANCE);
 }
 // The UV steps of a bump map's forward samples at `uv`: one pixel along
