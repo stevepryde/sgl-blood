@@ -320,6 +320,15 @@ static void test_slang_runtime(void) {
     uint32_t out[4] = {0};
     assert(sgl_host_read_buffer(host, buf, sizeof(out), (uint8_t *)out, sizeof(out)));
     for (uint32_t i = 0; i < 4; ++i) assert(out[i] == (i + 2u) * 7u);
+    // The warm stage must still reject a mismatched entry, and reflection
+    // must describe the four lanes the preceding single dispatch wrote.
+    SglSpvResult result = {0};
+    assert(!sgl_slang_to_spv(STR(slang), 1, "cs", "FACTOR=7", &result));
+    sgl_spv_free(&result);
+    assert(sgl_slang_to_spv(STR(slang), 4, "cs", "FACTOR=7", &result));
+    assert(result.workgroup_size[0] == COUNT(out) &&
+           result.workgroup_size[1] == 1 && result.workgroup_size[2] == 1);
+    sgl_spv_free(&result);
     sgl_release(9, pipe);
     sgl_release(7, group);
     sgl_release(1, buf);

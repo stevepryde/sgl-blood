@@ -249,6 +249,8 @@ static void test_compute_and_timings() {
 }
 
 int main() {
+    // One hour since boot plus seven ticks, well past the old overflow.
+    assert(sgl_qpc_ns(36000000007ULL, 10000000ULL) == 3600000000700ULL);
     host = sgl_host_gpu_open_headless();
     assert(host);
     device = sgl_host_gpu_device(host);

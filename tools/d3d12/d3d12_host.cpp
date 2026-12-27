@@ -382,11 +382,10 @@ extern "C" void sgl_host_capture_start(uint64_t h) { (void)h; }
 extern "C" void sgl_host_capture_stop(uint64_t h) { (void)h; }
 
 extern "C" uint64_t sgl_host_now_ns(void) {
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now{};
+    LARGE_INTEGER freq{}, now{};
+    QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
-    return static_cast<uint64_t>((now.QuadPart * 1000000000ULL) / static_cast<uint64_t>(freq.QuadPart));
+    return sgl_qpc_ns(static_cast<uint64_t>(now.QuadPart), static_cast<uint64_t>(freq.QuadPart));
 }
 
 extern "C" void sgl_host_gpu_poll(uint64_t h, int32_t wait) {

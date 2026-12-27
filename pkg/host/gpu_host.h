@@ -73,6 +73,12 @@ uint32_t sgl_host_queue_in_flight(uint64_t host);
 int32_t sgl_host_read_buffer(uint64_t host, uint64_t buffer, uint64_t size, uint8_t *dst, size_t length);
 uint64_t sgl_host_now_ns(void);
 
+// Windows QPC ticks are measured since boot. Scaling the whole counter first
+// wraps after just over 30 minutes at 10 MHz, even on an otherwise idle host.
+static inline uint64_t sgl_qpc_ns(uint64_t ticks, uint64_t hz) {
+    return (ticks / hz) * 1000000000ULL + (ticks % hz) * 1000000000ULL / hz;
+}
+
 int32_t sgl_host_timing_init(uint64_t host, uint32_t query_capacity);
 int32_t sgl_host_timing_poll(uint64_t host);
 uint64_t sgl_host_timing_acquire(uint64_t host, uint32_t *out_slot);

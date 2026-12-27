@@ -738,11 +738,10 @@ void sgl_host_capture_stop(uint64_t h) { (void)h; }
 
 uint64_t sgl_host_now_ns(void) {
 #ifdef _WIN32
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now;
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
-    return (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+    return sgl_qpc_ns((uint64_t)now.QuadPart, (uint64_t)freq.QuadPart);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
