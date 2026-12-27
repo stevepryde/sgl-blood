@@ -86,17 +86,35 @@ fn RasterStages.release(mut a: RasterStages) needs { sgl.gpu.Driver } {
     a.shadows.release()
 }
 
-fn RasterStages.prepare_sky(mut a: RasterStages, s: Scene, encoder: u64, input: FrameInput,
-    uniform: FrameUniform) needs { sgl.gpu.Driver } fails { SceneError } {
-    if a.layer is .Some(existing) {
-        let matches = input.environment is .Sky(sky) && sky.layer is .Some(custom) && existing.id == custom.id
-        if !matches && a.layer.take() is .Some(old) { old.release() }
+// Capture and every backdrop variant use this view's custom layer layout.
+// Retire them together, leaving the plain sky and atmosphere kernels warm.
+fn RasterStages.retire_layer(mut a: RasterStages, move old: SkyBindings) needs { sgl.gpu.Driver } {
+    let layer = Option.Some(old.id)
+    for p in mut a.sky.programs.programs {
+        if p.layer == layer { p.kernel.release() }
     }
-    if a.sky_prepared { return }
+    a.sky.programs.programs.retain { p => p.layer != layer }
+    for p in a.opaque.backdrop {
+        if p.layer == layer { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.pipeline) }
+    }
+    a.opaque.backdrop.retain { p => p.layer != layer }
+    old.release()
+}
+
+// Keep one registered layer warm across disabled frames. Return only the
+// group selected for this draw, never the dormant cached bindings.
+fn RasterStages.prepare_sky(mut a: RasterStages, s: Scene, encoder: u64, input: FrameInput,
+    uniform: FrameUniform) -> Option<SkyLayerGroup> needs { sgl.gpu.Driver } fails { SceneError } {
+    if a.layer is .Some(existing) {
+        let keep = if input.environment is .Sky(sky) && sky.layer is .Some(custom) { existing.id == custom.id }
+            else { s.sky.slots.find(existing.id.index,existing.id.generation).is_some() }
+        if !keep && a.layer.take() is .Some(old) { a.retire_layer(move old) }
+    }
     let gpu = s.gpu
     let layer: Option<SkyLayerGroup> = .None
     if input.environment is .Sky(sky) {
         if sky.layer is .Some(custom) {
+            if a.sky_prepared && a.layer is .Some(existing) { return .Some(existing.bindings()) }
             let b = match a.layer.take() {
                 .Some(existing) => move existing
                 .None => SkyBindings.new(s,custom.id)?
@@ -106,9 +124,12 @@ fn RasterStages.prepare_sky(mut a: RasterStages, s: Scene, encoder: u64, input: 
             layer = .Some(b.bindings())
             a.layer = .Some(move b)
         }
-        a.sky.encode(s,encoder,sky,input,layer)?
-        a.sky_prepared = true
+        if !a.sky_prepared {
+            a.sky.encode(s,encoder,sky,input,layer)?
+            a.sky_prepared = true
+        }
     }
+    layer
 }
 struct DrawnScene { bindings: FrameBindings, lit: u64, receivers: bool, volumes: bool, visibility: u64, features: PipelineFeatures }
 fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u64, mut timing: GpuTiming, input: FrameInput,
@@ -137,7 +158,7 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
         let replacement = ShadowsStage.new(gpu,e.cascade_size,e.atlas_size)?
         a.previous_shadows = .Some(std.mem.replace(mut a.shadows,move replacement))
     }
-    a.prepare_sky(s,encoder,input,frame.uniform)?
+    let layer = a.prepare_sky(s,encoder,input,frame.uniform)?
     let views = a.views
     let t = a.targets
     for slot in views.cascades {
@@ -148,10 +169,8 @@ fn RasterStages.draw(mut a: RasterStages, mut r: Renderer, s: Scene, encoder: u6
     a.shadows.local_for_view(s,encoder,views.frame.buffer,mut r.pipelines,input.visibility_mask,input.camera.eye,frame.view.frustum(math.Mat4.IDENTITY),mut timing)?
     let lighting = ViewLighting {fog:a.fog.volume(),atlas:a.shadows.atlas,local_shadows:a.shadows.records.buffer,
         directional:a.shadows.directional,gi:light.atlas,neutral_grid:r.neutral}
-    let layer: Option<SkyLayerGroup> = .None
     let aerial = 0u64
     if input.environment is .Sky(_) {
-        if a.layer is .Some(b) { layer = .Some(b.bindings()) }
         lighting.sky = .Some((a.sky.sky_view,a.sky.environment))
         aerial = a.sky.aerial
         a.sky.copy_axes(encoder,views)

@@ -100,25 +100,91 @@ test "custom sky keeps its per-view bindings while refreshing time and parameter
         let sky = Sky.default()
         sky.layer = .Some(SkyLayer {id,parameters:[5;96]})
         input.environment = .Sky(sky.clone())
-        raster.prepare_sky(s,1,input,FrameUniform {})?
+        let .Some(first) = raster.prepare_sky(s,1,input,FrameUniform {})? else { fail SceneError.InvalidFrame }
         raster.settle(true)
-        let .Some(first) = raster.layer else { fail SceneError.InvalidFrame }
         let group = first.group
         // Warm the second sky uniform buffer exchanged at settlement.
-        raster.prepare_sky(s,1,input,FrameUniform {})?
+        let _ = raster.prepare_sky(s,1,input,FrameUniform {})?
         raster.settle(true)
         sky.layer = .Some(SkyLayer {id,parameters:[7;96]})
         input.environment = .Sky(move sky)
         let heap = std.perf.heap_allocs()
-        raster.prepare_sky(s,1,input,FrameUniform {elapsed_seconds:2.0})?
+        let binding = raster.prepare_sky(s,1,input,FrameUniform {elapsed_seconds:2.0})?
         assert std.perf.heap_allocs() == heap
-        assert raster.layer is .Some(next) && next.group == group
+        assert binding is .Some(next) && next.group == group
         assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),3) == 2.0f32.to_bits()
         assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,1),0) == 0x07070707
         raster.settle(true)
         input.environment = .Sky(Sky.default())
-        raster.prepare_sky(s,1,input,FrameUniform {})?
-        assert raster.layer.is_none()
+        assert raster.prepare_sky(s,1,input,FrameUniform {})?.is_none()
+        raster.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "sky layer edits retire capture and backdrop pipelines without evicting the plain sky" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let raster = RasterStages.new(gpu,Settings.default())?
+        errdefer raster.release()
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let key = PipelineKey {pass:.Lighting,tier:s.layouts.tier}
+        let sky = Sky.default()
+        sky.aerial_perspective = 0.0
+        input.environment = .Sky(sky.clone())
+        let initial = raster.prepare_sky(s,1,input,FrameUniform {})?
+        let plain = raster.opaque.background(s,key,initial)?
+        raster.settle(true)
+        let idle = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        let active = 0u32
+        let previous = plain
+        for i in 0..6 {
+            mock_program(16,false)
+            let source = SKY_LAYER_IDENTITY.clone()
+            source.push("\n// revision $i")
+            let id = s.add_sky_layer(source)?
+            sky.layer = .Some(SkyLayer {id,parameters:[i.to_u8();96]})
+            input.environment = .Sky(sky.clone())
+            let start = sgl.gpu_mock.Record.dispatches()
+            let binding = raster.prepare_sky(s,1,input,FrameUniform {})?
+            assert binding is .Some(b) && stage_dispatch(start).group1 == b.group
+            let pipeline = raster.opaque.background(s,key,binding)?
+            assert pipeline != previous
+            previous = pipeline
+            raster.settle(true)
+            let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            if i == 0 { active = live } else { assert live == active }
+            let resources = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            let same = raster.prepare_sky(s,1,input,FrameUniform {})?
+            assert raster.opaque.background(s,key,same)? == pipeline
+            raster.settle(true)
+            assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+            sky.layer = .None
+            input.environment = .Sky(sky.clone())
+            let disabled = raster.prepare_sky(s,1,input,FrameUniform {})?
+            assert raster.opaque.background(s,key,disabled)? == plain
+            raster.settle(true)
+            sky.layer = .Some(SkyLayer {id,parameters:[i.to_u8();96]})
+            input.environment = .Sky(sky.clone())
+            let resumed = raster.prepare_sky(s,1,input,FrameUniform {})?
+            let next = raster.opaque.background(s,key,resumed)?
+            raster.settle(true)
+            assert std.perf.heap_allocs()-heap == 0
+            assert sgl.gpu_mock.Record.resources() == resources && next == pipeline
+            s.remove_sky_layer(id)?
+            if i%3 == 2 {
+                sky.layer = .None
+                input.environment = .Sky(sky.clone())
+                let removed = raster.prepare_sky(s,1,input,FrameUniform {})?
+                assert raster.opaque.background(s,key,removed)? == plain
+                raster.settle(true)
+                assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == idle
+            }
+        }
         raster.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
