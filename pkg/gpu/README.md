@@ -30,6 +30,41 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
   resources, including a reference to the shoreline view across resize.
   Keep the device alive through renderer release.
 
+## Browser pipeline planning
+
+The normal Driver calls create pipelines synchronously. During loading,
+use `compilePipelines` to compile the variants reached by a synchronous Wasm
+export. Here the application's `plan` export calls `Renderer.compile` outside
+an open frame and returns its status.
+
+```js
+const encoder = bridge.hold(device.createCommandEncoder());
+try {
+  const ok = await bridge.compilePipelines(() => wasmExports.plan(scene, encoder));
+  if (!ok) throw new Error("Scene planning failed");
+} finally {
+  bridge.release(encoder);
+}
+```
+
+The bridge runs the callback once. It starts `createRenderPipelineAsync`
+and `createComputePipelineAsync` for new pipelines and fills the same handles
+in Blood's caches. Each missing async method falls back to the corresponding
+synchronous one. The promise returns the callback's result after all jobs
+settle. Keep one plan in flight per bridge and await it before rendering.
+
+Discard the planning encoder without finishing or submitting it. During the
+callback the bridge skips pipeline binds, draws and dispatches. Resource
+creation, queue uploads and other encoder commands still run. The bridge
+never submits or replays the plan. Variants first reached outside planning,
+including explicit probe work, still compile synchronously.
+
+On a thrown callback or rejected pipeline the promise rejects. Release the
+affected Wasm owners and recreate their caches before retrying. A failed
+handle cannot be bound. Device features and limits still apply. The host
+must handle device loss and WebGPU error scopes, including validation errors
+from synchronous creation, separately.
+
 ## Texture uploads and render passes
 
 - Allocate upload destinations with `TEX_COPY_DST` and readback sources with
