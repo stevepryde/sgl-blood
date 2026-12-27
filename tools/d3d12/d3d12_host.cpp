@@ -2,6 +2,20 @@
 // Direct3D 12 host lifecycle, queue, fence tracking, timestamps, and DXGI HWND swapchain.
 #include "d3d12_internal.h"
 
+// Blood invokes the linker directly. Carry the backend and Rust runtime's
+// Windows dependencies in the host object for MSVC builds.
+#ifdef _MSC_VER
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "userenv.lib")
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "synchronization.lib")
+#endif
+
 static bool create_command_signatures(SglD3dDevice *d) {
     D3D12_INDIRECT_ARGUMENT_DESC arg{};
     D3D12_COMMAND_SIGNATURE_DESC desc{};

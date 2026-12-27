@@ -22,22 +22,17 @@ if (!$wgsl) {
     $wgsl = "$cargo\$target\release\sgl_wgsl.lib"
 }
 
-# Blood can invoke lld-link directly. Embed the backend and Rust runtime's
-# system library dependencies in the COFF objects consumed by that link.
-$flags = @("--target=$target", '-fms-runtime-lib=dll', '-O2', '-std=c++17')
-foreach ($lib in 'd3d12', 'dxgi', 'ole32', 'ntdll', 'userenv', 'ws2_32', 'dbghelp', 'bcrypt', 'synchronization') {
-    $flags += '-Xclang', "--dependent-lib=$lib"
-}
+# Use the compiler paired with the active Visual Studio C++ headers.
 $slang = $env:SGL_SLANG_ROOT ?? "$root\.local\slang"
 $sources = 'd3d12_host', 'd3d12_resources', 'd3d12_pipelines', 'd3d12_passes', 'd3d12_accel', 'dxc_bridge', 'slang_bridge'
 $objects = foreach ($name in $sources) {
     $obj = "$out\$name.obj"
-    clang++.exe @flags "-I$slang\include" -c "$PSScriptRoot\$name.cpp" -o $obj
+    cl.exe /nologo /std:c++17 /EHsc /MD /O2 /utf-8 "/I$slang\include" /c "$PSScriptRoot\$name.cpp" "/Fo$obj" | Out-Host
     $obj
 }
 
 # sgl.host already compiles window_win32.c and requests sgl_wgpu.lib.
-llvm-lib.exe "/out:$out\sgl_wgpu.lib" @objects $wgsl
+lib.exe /nologo "/out:$out\sgl_wgpu.lib" @objects $wgsl
 $env:LIB = "$out;$env:LIB"
 # dxc_bridge dynamically loads both dxcompiler.dll and dxil.dll.
 $sdk = Join-Path $env:WindowsSdkDir bin $env:WindowsSDKVersion x64
