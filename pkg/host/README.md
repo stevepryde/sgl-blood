@@ -50,6 +50,15 @@ pub fn main() -> u8 needs { sgl.host.Native, sgl.gpu.Driver } {
 }
 ```
 
+## Relative mouse input
+
+Call `win.set_cursor_locked(true)` while focused. Use `PointerMove.dx` and
+`dy` for relative motion while the cursor is hidden. Check
+`win.is_cursor_locked()` for the actual state. An unavailable X11 grab or
+a request while unfocused leaves the window unlocked. Each transition queues
+`Event.PointerLockChanged { locked }`. Release with `win.set_cursor_locked(false)`.
+Focus loss and close also restore the cursor. Regaining focus requires a new request.
+
 ## Headless / Offscreen GPU
 
 Use `sgl.host.Gpu.open_headless()` for offline captures, benchmarks, and CI
@@ -77,6 +86,9 @@ On macOS, `scripts/sgl-cc` defaults to Direct Metal (`libsgl_metal.a` and
 `libsgl_wgsl.a`). The build expects the Slang SDK in `$SGL_BLOOD/.local/slang`
 or `$SGL_SLANG_ROOT`. Set `SGL_BACKEND=wgpu` to use the Rust wgpu backend
 (`libsgl_wgpu.a`) instead.
+
+Run the event tests with `BLOOD_CC="$PWD/scripts/sgl-cc" blood test sgl.host`
+from the repository root to link the selected native backend.
 
 Because `blood build` produces a normal executable (not `--emit staticlib`),
 `sgl.audio` and `sgl.input` link their macOS frameworks natively with no

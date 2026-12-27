@@ -16,6 +16,7 @@ enum {
     SGL_HOST_EVENT_FOCUS = 7,
     SGL_HOST_EVENT_OCCLUDED = 8,
     SGL_HOST_EVENT_CLOSE = 9,
+    SGL_HOST_EVENT_POINTER_LOCK = 10,
 };
 
 typedef struct {
@@ -99,6 +100,8 @@ void sgl_host_window_toggle_fullscreen(uint64_t win);
 void sgl_host_window_set_title(uint64_t win, const uint8_t *title, size_t title_len);
 void sgl_host_window_size(uint64_t win, uint32_t *out_w, uint32_t *out_h);
 float sgl_host_window_backing_scale(uint64_t win);
+void sgl_host_window_set_cursor_locked(uint64_t win, int32_t locked);
+int32_t sgl_host_window_cursor_locked(uint64_t win);
 int32_t sgl_host_window_focused(uint64_t win);
 int32_t sgl_host_window_occluded(uint64_t win);
 uint32_t sgl_host_window_surface_format(uint64_t win);

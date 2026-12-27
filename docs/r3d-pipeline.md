@@ -315,10 +315,13 @@ rigid models on the portable walk.
   visible. Opaque and masked rigid meshes participate when capture is
   enabled. A blended mesh needs a ray alpha cutoff. Transmission and
   skinned or morphed instances stay outside the portable walk.
-- For a single rigid mesh, call `PreparedModel.with_ray_displacement`
-  before adding it. Use `set_instance_ray_positions` for model-space
-  positions in vertex order, or `use_material_ray_displacement` for a
-  bounded material vertex shader without external inputs. Pass `.None`
+- For a rigid model with ray data and at least four triangles in total,
+  call `PreparedModel.with_ray_displacement` before adding it.
+  Supply `set_instance_ray_positions` with every model-space vertex in mesh
+  order, or call `use_material_ray_displacement` to run each positive-bound
+  material vertex shader without external inputs. At least one mesh must
+  have such a shader. Other meshes keep their rest vertices in the same BVH.
+  Call again after changing the set of displacement shaders. Pass `.None`
   to clear positions. `ray_displacement` reports the selection after
   preparation, including fallback to rest geometry on a storage limit.
 - Register a procedural HDR image with `add_ray_emission_shader` and

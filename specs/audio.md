@@ -66,7 +66,11 @@ See the [original notice](../pkg/audio/LICENSE-mit-kemar.txt).
 
 Occlusion plus 35% of air absorption times normalized distance controls
 a geometric cutoff from 20 kHz to 400 Hz. The second-order Butterworth
-filter bypasses fully open. The shared stereo Freeverb network runs eight
+filter bypasses fully open. Emitter and one-shot sends share the room
+settings and use independent delay lines.
+`stop_all_oneshots()` immediately reaps unretained voices,
+including outgoing fades, and clears the one-shot tail. Retained emitters
+and their room tail continue. Each stereo Freeverb network runs eight
 damped combs and four series allpasses per ear, with a 23-sample spread
 scaled from 44.1 kHz. The room tail can outlive a voice. Room responses
 for convolution run for predelay plus 1.1 times decay, capped at six seconds.

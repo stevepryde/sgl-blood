@@ -24,6 +24,10 @@ cut its one-shots and fades, and restart retained emitters in place.
 Invalid PCM leaves playback unchanged. An undecodable WAV makes the clip
 unavailable.
 
+Call `stop_all_oneshots()` to cut one-shots and their reverb on the next
+`render_frames` call. Retained emitters continue at their current positions.
+Audio already queued on an output device is unaffected.
+
 Call `sync_emitter(id, state)` to start or change a retained voice. Set
 `playing` to true and supply a clip. For positional sound, supply a position
 and positive finite range. Set the listener before `update(dt_secs)` each

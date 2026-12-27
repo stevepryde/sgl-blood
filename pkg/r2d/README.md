@@ -63,6 +63,11 @@ pub fn frame(mut renderer: sgl.r2d.Renderer, queue: u64, encoder: u64, target: u
   `encode_blit_scene`. Call `set_target_size` to resize the canvas, or leave it
   fixed and pass the new window dimensions to the blit for letterboxing.
   A failed resize preserves the old canvas. Use `try_set_target_size` to detect it.
+- To draw over a populated single-sample surface, call
+  `renderer.try_encode_overlay(queue,encoder,target_view,width,height,mut list)?`
+  after the 3D pass. It loads the target and blends only the screen channel,
+  using the renderer's surface format and UI scale at window resolution.
+  Submit before preparing another list on this renderer.
 - For a PNG, copy `scene_texture()` to a readback buffer on the host. Strip row
   padding, swap red and blue for BGRA scenes, and call `encode_scene_png(w,h,rgba)?` or `save_scene_png(path,w,h,rgba)?`.
 - Release the renderer once with `sgl.r2d.Renderer.release(move renderer)` before

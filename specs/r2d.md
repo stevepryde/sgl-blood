@@ -73,5 +73,8 @@ requested UI scale, which has a minimum of 0.25. Non-finite scale changes are ig
 
 `render_lit` combines `render_scene` with `encode_blit_scene`. A host can instead
 write directly to the scene view and use `encode_screen` for the HUD.
+Alternatively, `encode_overlay` loads a populated external surface in the
+constructor's surface format and blends only screen items at the supplied
+window size. It applies the UI scale without canvas downscaling or letterboxing.
 PNG helpers accept tightly packed RGBA8 after host readback and report encoder
 or filesystem errors. They do not submit work or wait for the GPU.

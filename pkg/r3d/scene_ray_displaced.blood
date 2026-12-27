@@ -3,15 +3,29 @@ namespace sgl.r3d
 
 @derive(Copy, Eq)
 pub enum RayDisplacement { Rest, Inactive, Active, DeviceLimit }
+@derive(Copy)
+struct RayMaterial { mesh: u64, material: MaterialId, shader: ShaderId, triangle: u32 }
 struct DisplacedRays {
     geometry: UploadSpan = UploadSpan {}, ray: RayModel = RayModel {}, bounds: [math.Vec3;2]
     points: Vec<[f32;3]>, selection: RayDisplacement = .Inactive
-    shader: Option<ShaderId>, margin: f32
+    materials: Vec<RayMaterial>, margin: f32
+    vertices: u32 = 0, table: u32 = 0
+}
+fn DisplacedRays.uses_shader(d: DisplacedRays, id: ShaderId) -> bool {
+    for m in d.materials { if m.shader == id { return true } }
+    false
+}
+fn DisplacedRays.shader_for(d: DisplacedRays, id: MaterialId) -> Option<ShaderId> {
+    for m in d.materials { if m.material == id { return .Some(m.shader) } }
+    .None
 }
 pub fn PreparedModel.with_ray_displacement(move p: PreparedModel) -> PreparedModel fails { SceneError } {
-    if p.ray_data == .Disabled || p.joints != 0 || p.weights != 0 || p.meshes.len() != 1 || p.meshes[0].indices.len() < 12 {
+    if p.ray_data == .Disabled || p.joints != 0 || p.weights != 0 || p.meshes.is_empty() {
         fail .InvalidRayDisplacement
     }
+    let indices = 0u64
+    for mesh in p.meshes { indices += mesh.indices.len() }
+    if indices < 12 { fail .InvalidRayDisplacement }
     p.ray_displacement = true
     move p
 }
@@ -32,23 +46,34 @@ pub fn Scene.ray_displacement(s: Scene, id: InstanceId) -> RayDisplacement fails
 }
 pub fn Scene.set_instance_ray_positions(mut s: Scene, id: InstanceId, positions: Option<[[f32;3]]>) fails { SceneError } {
     let i = s.instances.resolve(id)?
-    if positions is .Some(points) { return s.register_ray_positions(i,points,.None,0.0)? }
+    if positions is .Some(points) { return s.register_ray_positions(i,points,[],0.0)? }
     s.models.geometry.clear_displaced(mut s.instances.slots.values[i],mut s.instances.gi_edits)
 }
 pub fn Scene.use_material_ray_displacement(mut s: Scene, id: InstanceId) needs { sgl.gpu.Driver } fails { SceneError } {
     let i = s.instances.resolve(id)?
     let model = s.models.get_view(s.instances.slots.values[i].model)?
     if !model.ray_displacement { fail .InvalidRayDisplacement }
-    let .Some(m) = s.material(model.meshes[0].material)?.values.shader else { fail .InvalidRayDisplacement }
-    let shader = s.sources.shaders.get_view(m.shader)?
-    if m.displacement_bound <= 0.0 || !shader.current.is_empty() { fail .InvalidRayDisplacement }
-    let _ = try { validate_displacement(shader.validated.source)? } catch { e => fail .Shader(move e) }
-    s.register_ray_positions(i,[],.Some(m.shader),m.displacement_bound)?
+    let materials = Vec.new<RayMaterial>()
+    let triangle = 0u32
+    for j in 0..model.meshes.len() {
+        let mesh = model.meshes[j]
+        let material = mesh.material
+        if mesh.indices.len() >= 3 && s.material(material)?.values.shader is .Some(m) && m.displacement_bound > 0.0 {
+            let shader = s.sources.shaders.get_view(m.shader)?
+            if !shader.current.is_empty() { fail .InvalidRayDisplacement }
+            let _ = try { validate_displacement(shader.validated.source)? } catch { e => fail .Shader(move e) }
+            materials.push(RayMaterial {mesh:j,material,shader:m.shader,triangle})
+        }
+        triangle += (mesh.indices.len()/3).to_u32()
+    }
+    if materials.is_empty() { fail .InvalidRayDisplacement }
+    let margin = model.displacement(s.materials)
+    s.register_ray_positions(i,[],move materials,margin)?
 }
-fn Scene.register_ray_positions(mut s: Scene, i: u64, points: [[f32;3]], shader: Option<ShaderId>, margin: f32) fails { SceneError } {
+fn Scene.register_ray_positions(mut s: Scene, i: u64, points: [[f32;3]], move materials: Vec<RayMaterial>, margin: f32) fails { SceneError } {
     let item = s.instances.slots.values[i]
     let model = s.models.get_view(item.model)?
-    if !model.ray_displacement || model.ray_class == .None || (shader.is_none() && points.len() != model.vertex_count.to_u64()) {
+    if !model.ray_displacement || model.ray_class == .None || (materials.is_empty() && points.len() != model.vertex_count.to_u64()) {
         fail .InvalidRayDisplacement
     }
     let bounds = grown(model.bounds,margin)
@@ -60,14 +85,14 @@ fn Scene.register_ray_positions(mut s: Scene, i: u64, points: [[f32;3]], shader:
     let placed = posed_bounds(bounds,item.pose)
     if !placed[0].is_finite() || !placed[1].is_finite() { fail .NonFiniteGeometry }
     s.models.geometry.clear_displaced(mut s.instances.slots.values[i],mut s.instances.gi_edits)
-    s.instances.slots.values[i].displaced = .Some(DisplacedRays {bounds,points:points.to_vec(),shader,margin})
+    s.instances.slots.values[i].displaced = .Some(DisplacedRays {bounds,points:points.to_vec(),materials:move materials,margin})
     s.models.geometry.rays.static_key = .None
 }
 fn DisplacedRays.retire(mut d: DisplacedRays, mut pool: GeometryPool) {
     if d.geometry.len() == 0 { return }
     // A GPU bake can differ from the rest data in the CPU mirrors.
     // Restore reused holes even when the next upload has identical bytes.
-    if d.shader.is_some() {
+    if !d.materials.is_empty() {
         pool.source.mirror.dirty.mark(d.geometry.start*4,d.geometry.end*4)
         pool.rays.instances.mirror.dirty.mark(d.ray.tree.start*4,d.ray.tree.end*4)
     }
@@ -77,46 +102,55 @@ fn DisplacedRays.retire(mut d: DisplacedRays, mut pool: GeometryPool) {
     d.geometry = UploadSpan {}
     d.ray = RayModel {}
 }
-fn DisplacedRays.upload(mut d: DisplacedRays, mut pool: GeometryPool, mesh: LiveMesh, limit: u64) fails { SceneError } {
+fn DisplacedRays.upload(mut d: DisplacedRays, mut pool: GeometryPool, model: Model, limit: u64) fails { SceneError } {
     if d.geometry.len() != 0 { return }
-    let shader = d.shader
-    let margin = d.margin
+    let gpu = !d.materials.is_empty()
     let rest = pool.source.mirror.bytes
-    let positions = Vec.new<math.Vec3>()
-    let vertices = Vec.new<u8>()
-    for v in 0..mesh.vertex_count.to_u64() {
-        let at = (mesh.vertices.to_u64()+v*7)*4
-        let xyz = [0.0f32;3]
-        if shader.is_some() {
-            for j in 0..3 { xyz[j] = std.f32.from_bits(std.bytes.load_u32_le(rest,at+j*4)) }
-        } else { xyz = d.points[v] }
-        let p = vec3(xyz)
-        positions.push(p)
-        write_floats(mut vertices,xyz)
-        vertices.push_bytes(rest[at+12..at+28])
-    }
-    let start = mesh.address.to_u64()*4
-    let record = rest[start..start+48].to_vec()
-    let at = std.bytes.load_u32_le(record,4).to_u64()*4
-    let r = PreparedRayModel {}
-    r.append(0,positions,rest[at..at+mesh.indices.len()*4],margin)?
-    let tree = build_ray_tree(mut r.items,r.payload,false,shader.is_some())?
+    // Receiver lookup derives the mesh count from the first section pointer.
+    // Keep the tables adjacent, then pack one aligned private vertex stream.
+    let stride = PACKED_VERTEX_WORDS.to_u64()
+    let records = model.meshes.len()*SCENE_MESH_WORDS.to_u64()
+    let header = records
+    for mesh in model.meshes { header += mesh.ranges.sections.to_u64()*SCENE_SECTION_WORDS.to_u64() }
+    let offset = aligned_word(header,stride)
     let source = pool.source.ranges.clone()
+    let geometry = source.words(offset+model.vertex_count.to_u64()*stride,stride,limit)?
+    let first = geometry.start+offset
+    let data = rest[model.source.start*4..(model.source.start+header)*4].to_vec()
+    data.resize_u8(offset*4,0)
+    let section = geometry.start+records
+    let positions = Vec.new<math.Vec3>()
+    let r = PreparedRayModel {}
+    for j in 0..model.meshes.len() {
+        let mesh = model.meshes[j]
+        let record = j*SCENE_MESH_WORDS.to_u64()*4
+        std.bytes.store_u32_le_slice(mut data,record,(first+mesh.first.to_u64()*stride).to_u32())
+        std.bytes.store_u32_le_slice(mut data,record+SCENE_MESH_SECTIONS.to_u64()*4,section.to_u32())
+        section += mesh.ranges.sections.to_u64()*SCENE_SECTION_WORDS.to_u64()
+        positions.clear()
+        for v in 0..mesh.vertex_count.to_u64() {
+            let at = (mesh.vertices.to_u64()+v*stride)*4
+            let xyz = [0.0f32;3]
+            if gpu {
+                for k in 0..3 { xyz[k] = std.f32.from_bits(std.bytes.load_u32_le(rest,at+k*4)) }
+            } else { xyz = d.points[mesh.first.to_u64()+v] }
+            positions.push(vec3(xyz))
+            write_floats(mut data,xyz)
+            data.push_bytes(rest[at+12..at+stride*4])
+        }
+        let at = std.bytes.load_u32_le(data,record+4).to_u64()*4
+        r.append(j.to_u32(),positions,rest[at..at+mesh.indices.len()*4],d.margin)?
+    }
+    let tree = build_ray_tree(mut r.items,r.payload,false,gpu)?
     let trees = pool.rays.instances.ranges.clone()
-    // Two words of leading padding align vertices while leaving exactly
-    // one mesh before the (empty) section table for receiver lookup.
-    let geometry = source.words(14+vertices.len()/4,7,limit)?
     let span = trees.tree(tree.size(),limit)?
-    let mesh_word = (geometry.start+2).to_u32()
-    let first = mesh_word+12
     pool.source.ranges = move source
     pool.rays.instances.ranges = move trees
-    pool.source.mirror.write(mesh_word.to_u64()*4,record)
-    pool.source.mirror.write_words(mesh_word.to_u64(),[first])
-    pool.source.mirror.write_words(mesh_word.to_u64()+8,[first,0])
-    pool.source.mirror.write(first.to_u64()*4,vertices)
+    pool.source.mirror.write(geometry.start*4,data)
+    d.vertices = first.to_u32()
+    d.table = (span.end-tree.inverse.len()).to_u32()
     let root = RayTree.store(move tree,mut pool.rays.instances.mirror,span)
-    d.ray = RayModel {mesh_word,bvh_root:root,tree:span}
+    d.ray = RayModel {mesh_word:geometry.start.to_u32(),bvh_root:root,tree:span}
     d.geometry = geometry
     pool.rays.static_key = .None
 }
@@ -134,8 +168,8 @@ fn Instances.reclaim_displaced(mut t: Instances, mut models: Models, mats: Mater
                 d.selection = .Inactive
                 continue
             }
-            if d.shader.is_some() {
-                let margin = mats.get_view(model.meshes[0].material)?.values.displacement()
+            if !d.materials.is_empty() {
+                let margin = model.displacement(mats)
                 if d.margin != margin {
                     if d.selection == .Active { item.mark_displacement(mut t.gi_edits,d.bounds) }
                     d.retire(mut models.geometry)
@@ -163,7 +197,7 @@ fn Instances.upload_displaced(mut t: Instances, mut models: Models, limit: u64) 
             defer item.displaced = .Some(move d)
             if d.selection == .Active || d.selection == .Inactive { continue }
             let model = models.slots.values[models.resolve(item.model)?]
-            match try d.upload(mut models.geometry,model.meshes[0],limit) {
+            match try d.upload(mut models.geometry,model,limit) {
                 .Ok(_) => {
                     d.selection = .Active
                     item.mark_displacement(mut t.gi_edits,d.bounds)

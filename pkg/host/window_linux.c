@@ -58,6 +58,7 @@ enum {
 
 typedef unsigned long XID;
 typedef XID Window;
+typedef struct { unsigned long pixel; unsigned short red, green, blue; char flags, pad; } XColor;
 typedef unsigned long Atom;
 typedef unsigned long KeySym;
 typedef struct _XDisplay Display;
@@ -217,6 +218,15 @@ typedef struct {
     int (*DisplayWidth)(Display *, int);
     int (*DisplayHeight)(Display *, int);
     int (*MoveWindow)(Display *, Window, int, int);
+    int (*GrabPointer)(Display *, Window, int, unsigned int, int, int, Window, XID, unsigned long);
+    int (*UngrabPointer)(Display *, unsigned long);
+    int (*WarpPointer)(Display *, Window, Window, int, int, unsigned int, unsigned int, int, int);
+    XID (*CreateBitmapFromData)(Display *, XID, const char *, unsigned int, unsigned int);
+    XID (*CreatePixmapCursor)(Display *, XID, XID, XColor *, XColor *, unsigned int, unsigned int);
+    int (*FreePixmap)(Display *, XID);
+    int (*FreeCursor)(Display *, XID);
+    unsigned long (*NextRequest)(Display *);
+    int (*GetInputFocus)(Display *, Window *, int *);
 } X11Api;
 
 static X11Api g_x11;
@@ -255,6 +265,18 @@ static bool load_x11(void) {
     XLOAD(DisplayHeight);
     XLOAD(MoveWindow);
 #undef XLOAD
+    // Older or partial Xlib installations can still run an unlocked window.
+#define XOPTIONAL(name) (*(void **)(&g_x11.name) = dlsym(lib, "X" #name))
+    XOPTIONAL(GrabPointer);
+    XOPTIONAL(UngrabPointer);
+    XOPTIONAL(WarpPointer);
+    XOPTIONAL(CreateBitmapFromData);
+    XOPTIONAL(CreatePixmapCursor);
+    XOPTIONAL(FreePixmap);
+    XOPTIONAL(FreeCursor);
+    XOPTIONAL(NextRequest);
+    XOPTIONAL(GetInputFocus);
+#undef XOPTIONAL
     g_x11.lib = lib;
     return true;
 }
@@ -274,8 +296,11 @@ typedef struct {
     uint32_t format_code;
     bool configured;
     bool focused;
+    bool cursor_locked;
     bool occluded;
     bool fullscreen;
+    unsigned long warp_serial;
+    int warp_x, warp_y;
     bool has_pointer;
     float last_x;
     float last_y;
@@ -294,6 +319,63 @@ static void push_event(SglWindowHost *w, SglHostEvent ev) {
     uint32_t tail = (w->ev_head + w->ev_count) % EVENT_QUEUE_CAP;
     w->events[tail] = ev;
     w->ev_count++;
+}
+
+static void center_cursor(SglWindowHost *w) {
+    w->warp_serial = g_x11.NextRequest(w->display);
+    w->warp_x = (int)(w->width / 2);
+    w->warp_y = (int)(w->height / 2);
+    g_x11.WarpPointer(w->display, 0, w->window, 0, 0, 0, 0, w->warp_x, w->warp_y);
+    g_x11.Flush(w->display);
+}
+
+static void unlock_cursor(SglWindowHost *w) {
+    if (!w->cursor_locked) return;
+    g_x11.UngrabPointer(w->display, 0);
+    g_x11.Flush(w->display);
+    w->has_pointer = false;
+    w->cursor_locked = false;
+}
+
+void sgl_host_window_set_cursor_locked(uint64_t handle, int32_t locked) {
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
+    if (!w || w->cursor_locked == (locked != 0)) return;
+    if (locked) {
+        if (!w->focused) return;
+        if (!g_x11.GetInputFocus || !g_x11.GrabPointer || !g_x11.UngrabPointer || !g_x11.WarpPointer ||
+            !g_x11.CreateBitmapFromData || !g_x11.CreatePixmapCursor || !g_x11.FreePixmap ||
+            !g_x11.FreeCursor || !g_x11.NextRequest) return;
+        Window focus = 0;
+        int revert = 0;
+        g_x11.GetInputFocus(w->display, &focus, &revert);
+        if (focus != w->window) {
+            w->focused = false;
+            return;
+        }
+        Display *d = w->display;
+        XID mask = g_x11.CreateBitmapFromData(d, w->window, "", 1, 1);
+        if (!mask) return;
+        XColor black = {0};
+        XID cursor = g_x11.CreatePixmapCursor(d, mask, mask, &black, &black, 0, 0);
+        g_x11.FreePixmap(d, mask);
+        if (!cursor) return;
+        // GrabModeAsync on both devices. The server holds the cursor until ungrab.
+        int status = g_x11.GrabPointer(d, w->window, 0, X_PointerMotionMask | X_ButtonPressMask |
+                                       X_ButtonReleaseMask, 1, 1, w->window, cursor, 0);
+        g_x11.FreeCursor(d, cursor);
+        if (status != 0) return;
+        center_cursor(w);
+        w->has_pointer = false;
+        w->cursor_locked = true;
+    } else {
+        unlock_cursor(w);
+    }
+    push_event(w, (SglHostEvent){.kind = SGL_HOST_EVENT_POINTER_LOCK, .a = w->cursor_locked});
+}
+
+int32_t sgl_host_window_cursor_locked(uint64_t handle) {
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
+    return w && w->cursor_locked;
 }
 
 static uint32_t map_modifiers(unsigned int state) {
@@ -455,8 +537,18 @@ static void handle_xevent(SglWindowHost *w, XEvent *ev) {
         case X_MotionNotify: {
             float x = (float)ev->xmotion.x;
             float y = (float)ev->xmotion.y;
+            // In-flight motion before a recenter still belongs to the old origin,
+            // including a queued center warp arriving just after unlock.
+            if (w->warp_serial && ev->xmotion.serial >= w->warp_serial) {
+                w->warp_serial = 0;
+                w->last_x = (float)w->warp_x;
+                w->last_y = (float)w->warp_y;
+                w->has_pointer = true;
+                if (!w->cursor_locked && x == w->last_x && y == w->last_y) break;
+            }
             float dx = w->has_pointer ? x - w->last_x : 0.0f;
             float dy = w->has_pointer ? y - w->last_y : 0.0f;
+            if (w->cursor_locked && dx == 0 && dy == 0) break;
             w->last_x = x;
             w->last_y = y;
             w->has_pointer = true;
@@ -492,6 +584,7 @@ static void handle_xevent(SglWindowHost *w, XEvent *ev) {
             break;
         case X_FocusOut:
             w->focused = false;
+            sgl_host_window_set_cursor_locked((uint64_t)(uintptr_t)w, 0);
             w->buttons = 0;
             push_event(w, (SglHostEvent){.kind = SGL_HOST_EVENT_FOCUS, .a = 0});
             break;
@@ -504,6 +597,7 @@ static void handle_xevent(SglWindowHost *w, XEvent *ev) {
             break;
         }
         case X_UnmapNotify:
+            sgl_host_window_set_cursor_locked((uint64_t)(uintptr_t)w, 0);
             if (!w->occluded) {
                 w->occluded = true;
                 push_event(w, (SglHostEvent){.kind = SGL_HOST_EVENT_OCCLUDED, .a = 1});
@@ -601,7 +695,12 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
         sgl_host_window_close((uint64_t)(uintptr_t)w);
         return 0;
     }
-    w->focused = true;
+    if (g_x11.GetInputFocus) {
+        Window focus = 0;
+        int revert = 0;
+        g_x11.GetInputFocus(dpy, &focus, &revert);
+        w->focused = focus == win;
+    }
     w->occluded = false;
     return (uint64_t)(uintptr_t)w;
 }
@@ -609,6 +708,7 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
 void sgl_host_window_close(uint64_t handle) {
     SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     if (!w) return;
+    unlock_cursor(w);
     if (w->gpu) {
         sgl_host_gpu_close(w->gpu);
         w->gpu = 0;
@@ -628,7 +728,7 @@ uint64_t sgl_host_window_gpu(uint64_t handle) {
 uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_events, double wait_secs) {
     SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     if (!w || !w->display) return 0;
-    if (wait_secs > 0.0 && g_x11.Pending(w->display) == 0) {
+    if (!w->ev_count && wait_secs > 0.0 && g_x11.Pending(w->display) == 0) {
         struct pollfd pfd = {.fd = g_x11.ConnectionNumber(w->display), .events = POLLIN};
         int ms = (int)(wait_secs * 1000.0);
         if (ms < 1) ms = 1;
@@ -639,6 +739,9 @@ uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_eve
         g_x11.NextEvent(w->display, &ev);
         handle_xevent(w, &ev);
     }
+    // Accumulate real motion in queue order before issuing a single warp.
+    if (w->cursor_locked && !w->warp_serial && (w->last_x != (float)(w->width / 2) || w->last_y != (float)(w->height / 2)))
+        center_cursor(w);
     uint32_t n = 0;
     while (n < max_events && w->ev_count > 0) {
         if (out) out[n] = w->events[w->ev_head];

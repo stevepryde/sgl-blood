@@ -2,6 +2,7 @@
 // Pull-based macOS AppKit + CAMetalLayer + WGPUSurface host for Blood games.
 // Blood's main() drives the loop; no [NSApp run] callback inversion required.
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #include "gpu_host.h"
@@ -34,6 +35,7 @@ struct SglWindowHost {
     uint32_t format_code; // 3 = BGRA8Unorm, 4 = BGRA8UnormSrgb
     bool configured;
     bool focused;
+    bool cursor_locked;
     bool occluded;
     bool close_requested;
     // Ring buffer of pull events.
@@ -52,6 +54,35 @@ static void push_event(SglWindowHost *w, SglHostEvent ev) {
     uint32_t tail = (w->ev_head + w->ev_count) % EVENT_QUEUE_CAP;
     w->events[tail] = ev;
     w->ev_count++;
+}
+
+static void unlock_cursor(SglWindowHost *w) {
+    if (!w->cursor_locked) return;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    CGDisplayShowCursor(CGMainDisplayID());
+    w->cursor_locked = false;
+}
+
+void sgl_host_window_set_cursor_locked(uint64_t handle, int32_t locked) {
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
+    if (!w || w->cursor_locked == (locked != 0)) return;
+    if (locked) {
+        if (!w->focused) return;
+        if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return;
+        if (CGDisplayHideCursor(CGMainDisplayID()) != kCGErrorSuccess) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+            return;
+        }
+        w->cursor_locked = true;
+    } else {
+        unlock_cursor(w);
+    }
+    push_event(w, (SglHostEvent){.kind = SGL_HOST_EVENT_POINTER_LOCK, .a = w->cursor_locked});
+}
+
+int32_t sgl_host_window_cursor_locked(uint64_t handle) {
+    SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
+    return w && w->cursor_locked;
 }
 
 static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height, float scale) {
@@ -182,6 +213,7 @@ static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height,
     (void)note;
     if (!owner) return;
     owner->focused = false;
+    sgl_host_window_set_cursor_locked((uint64_t)(uintptr_t)owner, 0);
     push_event(owner, (SglHostEvent){.kind = SGL_HOST_EVENT_FOCUS, .a = 0});
 }
 
@@ -305,6 +337,7 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
 void sgl_host_window_close(uint64_t handle) {
     SglWindowHost *w = (SglWindowHost *)(uintptr_t)handle;
     if (!w) return;
+    unlock_cursor(w);
     @autoreleasepool {
         if (w->gpu) {
             sgl_host_gpu_close(w->gpu);
@@ -330,7 +363,7 @@ uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_eve
     SglWindowHost *w = (SglWindowHost *)handle;
     if (!w) return 0;
     @autoreleasepool {
-        NSDate *until = wait_secs > 0.0 ? [NSDate dateWithTimeIntervalSinceNow:wait_secs] : [NSDate distantPast];
+        NSDate *until = !w->ev_count && wait_secs > 0.0 ? [NSDate dateWithTimeIntervalSinceNow:wait_secs] : [NSDate distantPast];
         NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         while (ev) {
             [NSApp sendEvent:ev];
