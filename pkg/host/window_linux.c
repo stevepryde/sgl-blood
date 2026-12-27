@@ -202,6 +202,7 @@ typedef struct {
     int (*Flush)(Display *);
     int (*Pending)(Display *);
     int (*NextEvent)(Display *, XEvent *);
+    int (*PeekEvent)(Display *, XEvent *);
     int (*ConnectionNumber)(Display *);
     Atom (*InternAtom)(Display *, const char *, int);
     int (*SetWMProtocols)(Display *, Window, Atom *, int);
@@ -248,6 +249,7 @@ static bool load_x11(void) {
     XLOAD(Flush);
     XLOAD(Pending);
     XLOAD(NextEvent);
+    XLOAD(PeekEvent);
     XLOAD(ConnectionNumber);
     XLOAD(InternAtom);
     XLOAD(SetWMProtocols);
@@ -397,12 +399,16 @@ static uint32_t map_keysym(KeySym ks) {
         case 'f': return 3;
         case 'h': return 4;
         case 'g': return 5;
+        case 'z': return 6;
+        case 'x': return 7;
         case 'c': return 8;
         case 'v': return 9;
+        case 'b': return 11;
         case 'q': return 12;
         case 'w': return 13;
         case 'e': return 14;
         case 'r': return 15;
+        case 'y': return 16;
         case 't': return 17;
         case '1': return 18;
         case '2': return 19;
@@ -410,23 +416,66 @@ static uint32_t map_keysym(KeySym ks) {
         case '4': return 21;
         case '6': return 22;
         case '5': return 23;
+        case '=': return 24;
+        case '9': return 25;
         case '7': return 26;
+        case '-': return 27;
         case '8': return 28;
+        case '0': return 29;
+        case ']': return 30;
+        case 'o': return 31;
+        case 'u': return 32;
+        case '[': return 33;
         case 'i': return 34;
         case 'p': return 35;
         case 0xff0d: /* Return */ return 36;
+        case 'l': return 37;
         case 'j': return 38;
+        case '\'': return 39;
+        case 'k': return 40;
+        case ';': return 41;
+        case '\\': return 42;
+        case ',': return 43;
+        case '/': return 44;
+        case 'n': return 45;
         case 'm': return 46;
+        case '.': return 47;
         case 0xff09: /* Tab */ return 48;
         case ' ': return 49;
+        case '`': return 50;
         case 0xff08: /* BackSpace */ return 51;
         case 0xff1b: /* Escape */ return 53;
+        case 0xffec: /* Super_R */ return 54;
+        case 0xffeb: /* Super_L */ return 55;
+        case 0xffe1: /* Shift_L */ return 56;
+        case 0xffe9: /* Alt_L */ return 58;
+        case 0xffe3: /* Control_L */ return 59;
+        case 0xffe2: /* Shift_R */ return 60;
+        case 0xffea: /* Alt_R */ return 61;
+        case 0xffe4: /* Control_R */ return 62;
+        case 0xff8d: /* KP_Enter */ return 76;
+        case 0xffbe: /* F1 */ return 122;
+        case 0xffbf: /* F2 */ return 120;
+        case 0xffc0: /* F3 */ return 99;
+        case 0xffc1: /* F4 */ return 118;
+        case 0xffc2: /* F5 */ return 96;
+        case 0xffc3: /* F6 */ return 97;
+        case 0xffc4: /* F7 */ return 98;
+        case 0xffc5: /* F8 */ return 100;
+        case 0xffc6: /* F9 */ return 101;
+        case 0xffc7: /* F10 */ return 109;
         case 0xffc8: /* F11 */ return 103;
+        case 0xffc9: /* F12 */ return 111;
+        case 0xff50: /* Home */ return 115;
+        case 0xff55: /* Page_Up */ return 116;
+        case 0xffff: /* Delete */ return 117;
+        case 0xff57: /* End */ return 119;
+        case 0xff56: /* Page_Down */ return 121;
         case 0xff51: /* Left */ return 123;
         case 0xff53: /* Right */ return 124;
         case 0xff54: /* Down */ return 125;
         case 0xff52: /* Up */ return 126;
-        default: return (uint32_t)(ks & 0xffffu);
+        default: return UINT32_MAX;
     }
 }
 
@@ -477,7 +526,7 @@ static void send_fullscreen_state(SglWindowHost *w, bool enable) {
     w->fullscreen = enable;
 }
 
-static void handle_xevent(SglWindowHost *w, XEvent *ev) {
+static void handle_xevent(SglWindowHost *w, XEvent *ev, bool repeat) {
     switch (ev->type) {
         case X_KeyPress:
         case X_KeyRelease: {
@@ -485,12 +534,15 @@ static void handle_xevent(SglWindowHost *w, XEvent *ev) {
             KeySym ks = g_x11.LookupKeysym(&ev->xkey, 0);
             uint32_t code = map_keysym(ks);
             uint32_t mods = map_modifiers(ev->xkey.state);
-            push_event(w, (SglHostEvent){
-                .kind = SGL_HOST_EVENT_KEY,
-                .a = code,
-                .b = down ? 1u : 0u,
-                .c = mods,
-            });
+            // Unknown keysyms can still produce text, but are not SGL key codes.
+            if (code != UINT32_MAX) {
+                push_event(w, (SglHostEvent){
+                    .kind = SGL_HOST_EVENT_KEY,
+                    .a = code,
+                    .b = (down ? 1u : 0u) | (repeat ? 2u : 0u),
+                    .c = mods,
+                });
+            }
             if (down && !(mods & (0x40000u | 0x100000u))) {
                 char buf[16];
                 KeySym dummy = 0;
@@ -737,7 +789,18 @@ uint32_t sgl_host_window_poll(uint64_t handle, SglHostEvent *out, size_t max_eve
     while (g_x11.Pending(w->display) > 0) {
         XEvent ev;
         g_x11.NextEvent(w->display, &ev);
-        handle_xevent(w, &ev);
+        // Core X11 repeats a held key with a synthetic release/press pair.
+        bool repeat = false;
+        if (ev.type == X_KeyRelease && g_x11.Pending(w->display) > 0) {
+            XEvent next;
+            g_x11.PeekEvent(w->display, &next);
+            if (next.type == X_KeyPress && next.xkey.window == ev.xkey.window &&
+                next.xkey.keycode == ev.xkey.keycode && next.xkey.time == ev.xkey.time) {
+                g_x11.NextEvent(w->display, &ev);
+                repeat = true;
+            }
+        }
+        handle_xevent(w, &ev, repeat);
     }
     // Accumulate real motion in queue order before issuing a single warp.
     if (w->cursor_locked && !w->warp_serial && (w->last_x != (float)(w->width / 2) || w->last_y != (float)(w->height / 2)))

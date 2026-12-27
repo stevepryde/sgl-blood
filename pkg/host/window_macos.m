@@ -158,7 +158,11 @@ static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height,
 
 - (void)emitPointer:(NSEvent *)e button:(int32_t)button down:(BOOL)down {
     if (!owner || NSIsEmptyRect(self.bounds)) return;
+    // Keep this flipped view's top-left origin. convertPointToBacking: inverts Y.
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    CGFloat scale = self.window.backingScaleFactor;
+    p.x *= scale;
+    p.y *= scale;
     uint32_t buttons = (uint32_t)NSEvent.pressedMouseButtons;
     if (button >= 0) {
         push_event(owner, (SglHostEvent){
