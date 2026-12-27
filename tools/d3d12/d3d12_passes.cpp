@@ -206,7 +206,10 @@ extern "C" uint64_t sgl_begin_render_3d(uint64_t enc_h, const uint64_t *views, s
     enc->pass.timing_end = end;
 
     for (size_t i = 0; i < n; ++i) {
-        if (!views[i]) continue;
+        if (!views[i]) {
+            rtvs[i] = enc->dev->null_rtv;
+            continue;
+        }
         auto *v = d3d_obj<SglD3dView>(views[i]);
         if (!v) return 0;
         if (!pw) {

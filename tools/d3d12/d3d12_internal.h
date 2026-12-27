@@ -198,6 +198,7 @@ struct SglD3dDevice {
     SglD3dHeapAlloc smp_heap;
     SglD3dHeapAlloc rtv_heap;
     SglD3dHeapAlloc dsv_heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE null_rtv{};
     ID3D12CommandSignature *draw_sig = nullptr;
     ID3D12CommandSignature *draw_indexed_sig = nullptr;
     ID3D12CommandSignature *dispatch_sig = nullptr;

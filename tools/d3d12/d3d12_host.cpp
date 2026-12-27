@@ -156,10 +156,21 @@ static SglD3dHost *create_host(HWND hwnd) {
 
     if (!dev->csu_heap.init(dev->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D_CSU_HEAP_CAP, true) ||
         !dev->smp_heap.init(dev->device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D_SMP_HEAP_CAP, true) ||
-        !dev->rtv_heap.init(dev->device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D_RTV_HEAP_CAP, false) ||
+        !dev->rtv_heap.init(dev->device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D_RTV_HEAP_CAP + 1, false) ||
         !dev->dsv_heap.init(dev->device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D_DSV_HEAP_CAP, false) ||
         !create_command_signatures(dev))
         goto fail;
+
+    {
+        // Empty MRT slots need a real descriptor for the lifetime of the RTV heap.
+        uint32_t slot = dev->rtv_heap.alloc_range(1);
+        if (slot == UINT32_MAX) goto fail;
+        dev->null_rtv = dev->rtv_heap.cpu(slot);
+        D3D12_RENDER_TARGET_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev->device->CreateRenderTargetView(nullptr, &desc, dev->null_rtv);
+    }
 
     {
         D3D12_COMMAND_QUEUE_DESC qd{};

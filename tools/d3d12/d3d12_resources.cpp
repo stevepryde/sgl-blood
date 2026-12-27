@@ -634,7 +634,8 @@ extern "C" uint64_t sgl_layout_ex(uint64_t device, const uint32_t *words, size_t
         e.is_dynamic = (k == 28);
         e.is_cbv = (k == 1 || k == 28);
         e.is_sampler = (k == 3 || k == 4 || k == 9);
-        e.is_uav = (k == 8 || k == 13 || k == 15 || k == 24 || k == 25 || k == 27);
+        // Naga emits RWTexture (u-register) even for read-only storage textures.
+        e.is_uav = k == 8 || storage_kind(k);
         if (e.is_dynamic) l->dynamics++;
     }
     l->count = static_cast<uint32_t>(count);

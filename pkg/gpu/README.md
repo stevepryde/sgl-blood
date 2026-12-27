@@ -110,8 +110,10 @@ textures and 29 samples unfilterable float 3D textures. For dynamic uniforms
 (kind 28), pass up to 64 byte offsets in binding-number order to
 `set_group_dynamic` or `set_compute_group_dynamic`.
 Write-only, read-only and read-write storage textures require
-a format and all other kinds require zero. Malformed descriptors return
-zero. Device-specific support and pipeline compatibility are checked by
+a format and all other kinds require zero. On Direct3D 12, bind all three
+storage texture modes as UAVs (`u` registers), including read-only storage.
+Use a sampled texture binding for an SRV (`t` register).
+Malformed descriptors return zero. Device-specific support and pipeline compatibility are checked by
 WebGPU. Limit selector 3 reports the native adapter-specific texture format
 feature and returns zero in the browser. Selector 4 reports the device limit
 for storage textures per shader stage. Selector 5 reports whether the device
