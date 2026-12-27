@@ -15,7 +15,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 - **Composable packages** — pick anything from deterministic fixed-step simulation and 2D/3D physics to a full PBR retained 3D renderer or standalone format parsers.
 - **Native and browser targets** — built on a thin WebGPU-shaped GPU driver interface ([`sgl.gpu`](pkg/gpu/README.md)) backed by Direct Metal 3 on macOS, Rust `wgpu 30` (`tools/wgpu`), and browser WebGPU (`pkg/gpu/web.mjs`).
 - **Explicit contracts** — every major subsystem ships with a concise behavioral specification in [`specs/`](specs/README.md) covering ownership, determinism, wire formats, and resource lifetimes.
-- **Self-contained workspace** — builds independently with Blood `0.0.22`; no Rust SGL checkout is required.
+- **Self-contained workspace** — builds independently with Blood `0.0.25`; no Rust SGL checkout is required.
 
 ---
 
@@ -74,7 +74,7 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 
 ## Quick Start
 
-Install **[Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22)** (pinned in [`workspace.blood`](workspace.blood)) and put `blood` on your `PATH`, then verify the workspace:
+Install **[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)** (pinned in [`workspace.blood`](workspace.blood)) and put `blood` on your `PATH`, then verify the workspace:
 
 ```sh
 blood check

@@ -15,7 +15,7 @@ For conceptual documentation and background on SGL's design, also see **[sgl.ins
 
 | Document | Contents |
 | --- | --- |
-| **[Getting Started](getting-started.md)** | Installing Blood 0.0.22, running workspace checks/tests, native & Wasm toolchains, and adding SGL packages to a game |
+| **[Getting Started](getting-started.md)** | Installing Blood 0.0.25, running workspace checks/tests, native & Wasm toolchains, and adding SGL packages to a game |
 | **[Building & Examples](examples.md)** | Building and running the Velox native window, offscreen readback check, browser WebGPU demo, Thalassa Sanctum macOS tour, and GPU benchmark |
 | **[Architecture](architecture.md)** | Package dependency layering, host ownership model, `sgl.gpu` native/browser/mock adapters, WGSL validation, and platform support status |
 | **[R3D Pipeline Internals](r3d-pipeline.md)** | Low-level reference for `sgl.r3d` Layers 2a–5c: WGSL module composition, bindings, registries, portable BVH rays, view caches, and individual render stages |

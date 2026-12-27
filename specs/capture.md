@@ -65,7 +65,7 @@ Finish sends EOF and waits. Zero frames or an unsuccessful exit returns
 `EncodeFailed`, preferring trimmed stderr (or the underlying error with
 exit status when stderr is empty). On POSIX targets, at most 65,536
 diagnostic bytes are retained with a truncation marker for excess; on
-Windows, Blood 0.0.22's `IoChild.write_some` buffers captured stderr
+Windows, Blood 0.0.25's `IoChild.write_some` buffers captured stderr
 internally before returning (tracked for upstream improvement). Success
 returns the frame count.
 
