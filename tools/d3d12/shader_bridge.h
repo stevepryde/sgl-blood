@@ -42,4 +42,9 @@ void sgl_dxil_free(SglDxilResult *result);
 
 #ifdef __cplusplus
 }
+
+// The standalone C entry point accepts native HLSL. Pipelines also compile
+// Naga output, which needs HLSL 2018's component-wise conditional operator.
+uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
+                          const char *entry, const char *overrides, SglDxilResult *out, bool from_naga);
 #endif

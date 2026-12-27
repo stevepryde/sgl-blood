@@ -66,7 +66,7 @@ static bool compile_stage_to_dxil(SglD3dDevice *d, SglD3dShader *sh, uint32_t st
 
     SglDxilResult dxil{};
     if (!sgl_hlsl_to_dxil(hlsl.data(), hlsl.size(), stage, final_entry.c_str(),
-                          ov_str.empty() ? nullptr : ov_str.c_str(), &dxil)) {
+                          ov_str.empty() ? nullptr : ov_str.c_str(), &dxil, sh->language == SGL_D3D_WGSL)) {
         fprintf(stderr, "sgl.d3d12 dxc error: %s\n", dxil.error ? dxil.error : "unknown");
         sgl_dxil_free(&dxil);
         sgl_d3d_fail(d, "HLSL -> DXIL failed");

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <direct.h>
 #include <mutex>
 #include <string>
@@ -138,6 +139,11 @@ extern "C" void sgl_dxil_free(SglDxilResult *r) {
 
 extern "C" uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
                                      const char *entry, const char *overrides, SglDxilResult *out) {
+    return sgl_hlsl_to_dxil(hlsl_source, hlsl_len, stage, entry, overrides, out, false);
+}
+
+uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, uint32_t stage,
+                          const char *entry, const char *overrides, SglDxilResult *out, bool from_naga) {
     if (!out) return 0;
     *out = {};
     if (!hlsl_source || !hlsl_len || !entry || !*entry) {
@@ -151,8 +157,11 @@ extern "C" uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, u
         return 0;
     }
 
-    // Check disk cache first
+    // Naga 30 emits vector conditionals for WGSL select and integer division.
+    // HLSL 2021 requires scalar conditions. Preserve it for native and Slang sources.
+    const wchar_t *language = from_naga ? L"2018" : L"2021";
     uint64_t key = fnv1a_64(hlsl_source, hlsl_len);
+    key = fnv1a_64(language, std::wcslen(language) * sizeof(wchar_t), key);
     key = fnv1a_64(&stage, sizeof(stage), key);
     key = fnv1a_64(entry, std::strlen(entry), key);
     if (overrides && *overrides) key = fnv1a_64(overrides, std::strlen(overrides), key);
@@ -198,7 +207,7 @@ extern "C" uint32_t sgl_hlsl_to_dxil(const char *hlsl_source, size_t hlsl_len, u
     owned_args.push_back(profile);
     owned_args.push_back(L"-O3");
     owned_args.push_back(L"-HV");
-    owned_args.push_back(L"2021");
+    owned_args.push_back(language);
 
     if (overrides && *overrides) {
         const char *p = overrides;

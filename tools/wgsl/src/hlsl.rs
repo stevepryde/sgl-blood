@@ -6,7 +6,7 @@ use naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::{CString, c_char, c_void},
     ptr, slice, str,
 };
@@ -75,6 +75,37 @@ fn parse_overrides(text: &str) -> Result<PipelineConstants, String> {
         }
     }
     Ok(values)
+}
+
+// Naga 30 keys storage image queries by WGSL format and access. Different
+// keys can produce the same RWTexture type, e.g. LumaTail's read and write
+// rgba16float textures. DXC also treats unorm/snorm as the same overload
+// as plain float (SSR's stencil mask and ray direction). Compare complete
+// helper blocks modulo that qualifier, leaving actual texture types intact.
+fn dedup_storage_queries(code: String) -> String {
+    if !code.contains(" NagaRW") {
+        return code;
+    }
+    let mut seen = HashSet::new();
+    code.split_inclusive("\n\n")
+        .filter(|&block| {
+            let Some(("uint" | "uint2" | "uint3", name)) = block.split_once(' ') else {
+                return true;
+            };
+            let query = name.starts_with("NagaRWDimensions") || name.starts_with("NagaRWNumLayers");
+            if !query || !block.ends_with("\n}\n\n") {
+                return true;
+            }
+            let Some((signature, rest)) = block.split_once('<') else {
+                return true;
+            };
+            let normalized = rest
+                .strip_prefix("unorm ")
+                .or_else(|| rest.strip_prefix("snorm "))
+                .unwrap_or(rest);
+            seen.insert((signature, normalized))
+        })
+        .collect()
 }
 
 fn translate(
@@ -225,6 +256,7 @@ fn translate(
         .ok_or("missing HLSL entry point")?
         .map_err(|e| format!("HLSL entry error: {e}"))?;
 
+    let hlsl_code = dedup_storage_queries(hlsl_code);
     let hlsl_len = hlsl_code.len();
     let hlsl_source = c_strdup(&hlsl_code);
     let entry_name = c_strdup(&resolved_entry);
