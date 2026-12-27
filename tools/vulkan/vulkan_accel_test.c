@@ -52,9 +52,14 @@ static void test_ray_maps(bool standalone) {
         // binary through Vulkan catches missing capabilities even when the
         // translator reports success and the specialized pipeline works.
         SglSpvResult spv = {0};
-        assert(sgl_wgsl_to_spv((const uint8_t *)src, strlen(src), 4, (const uint8_t *)"cs", 2, NULL, 0, &spv));
+        if (!sgl_wgsl_to_spv((const uint8_t *)src, strlen(src), 4, (const uint8_t *)"cs", 2, NULL, 0, &spv)) {
+            fprintf(stderr, "Standalone ray map translation failed: %s\n", spv.error ? spv.error : "unknown");
+            sgl_spv_free(&spv);
+            abort();
+        }
         uint64_t sh = sgl_shader(device, (const uint8_t *)spv.spv_words, spv.spv_len * sizeof(uint32_t));
-        pipe = sgl_compute_pipeline(device, sh, layout, maps, (const uint8_t *)spv.entry_name, strlen(spv.entry_name), NULL, 0);
+        pipe = sgl_compute_pipeline(device, sh, layout, maps, (const uint8_t *)spv.entry_name,
+                                    strlen(spv.entry_name), NULL, 0);
         sgl_spv_free(&spv);
         sgl_release(5, sh);
         assert(pipe);
