@@ -27,6 +27,33 @@ test "predict reconciliation and rejected ticks" {
         catch { PredictError.TicksExhausted => true, _ => ? }
     assert exhausted && p.state() == 3 && p.pending().len() == 1
 }
+test "prediction replays the pending suffix in tick order across acknowledgements" {
+    // Append the tick and input as a pair of decimal digits per turn.
+    let p = Predictor.new<u64,u64>(0,2,4)
+    for input in [8u64,1,7,3] {
+        p.predict(input,{ s,t,x => 100*s + 10*t + x })?
+    }
+    let same = p.reconcile(2,28,{ s,t,x => 100*s + 10*t + x })?
+    assert !same.corrected && same.replayed == 3 && p.state() == 28_31_47_53
+    assert p.predict(9,{ s,t,x => 100*s + 10*t + x })? == 6
+    let fix = p.reconcile(4,28_31_40,{ s,t,x => 100*s + 10*t + x })?
+    assert fix.corrected && fix.replayed == 2
+    assert p.sample().previous == 28_31_40_53 && p.state() == 28_31_40_53_69
+    assert std.slice.eq(p.pending(),[3u64,9])
+}
+test "queue preserves first arrivals across gaps and slot reuse" {
+    let q = InputQueue.new<u32>(100,3)
+    q.push(102,22)?
+    q.push(100,20)?
+    assert q.push(102,99)? == .Duplicate
+    assert q.take() == (100,.Received(20))
+    q.push(103,23)?
+    assert q.push(100,98)? == .Late
+    assert q.take() == (101,.Repeated(20))
+    assert q.take() == (102,.Received(22))
+    assert q.take() == (103,.Received(23))
+    assert q.is_empty() && q.gaps() == 1 && q.late() == 1
+}
 test "queue gaps and skipping" {
     let q = InputQueue.new<u32>(0,4)
     assert q.take() == (0,.Missing)
@@ -53,6 +80,13 @@ test "correction fades from the current offset for scalars and vectors" {
     assert c.offset() == 2.0
     c.advance(std.time.Duration { ns: std.i64.MAX })
     assert c.offset().to_bits() == 0
+    // One nanosecond before a one-second deadline still has a visible offset.
+    let long = Correction.new<f32>(std.time.Duration { ns: 1_000_000_000 })
+    long.add(-1.0)
+    long.advance(std.time.Duration { ns: 999_999_999 })
+    assert long.offset() < 0.0
+    long.advance(std.time.Duration { ns: 1 })
+    assert long.offset() == 0.0
     let zero = Correction.new<f32>(std.time.Duration { ns: 0 })
     zero.add(8.0)
     assert zero.offset().to_bits() == 0
@@ -81,11 +115,39 @@ test "snapshot history and independent views" {
     assert b.sample(12,0.0,{ a,z,t => a+(z-a)*t }) == .Some(.Held(10.0))
     assert b.len() == 2 && b.extrapolations() == 1
 }
+test "snapshot playback frees space and coasts from the last pair up to the bound" {
+    let b = SnapshotBuffer.new<f32>(3,Playback { delay_ticks: 3, max_extrapolation_ticks: 3 })
+    b.push(10,2.0)?
+    b.push(14,20.0)?
+    b.push(20,8.0)?
+    let full = try { b.push(24,16.0)?; false }
+        catch { SnapshotRejected.Full(_) => true, _ => ? }
+    assert full
+    // The delayed instant 16.25 is 3/8 into the descending segment.
+    assert b.sample(19,0.25,{ a,z,t => a+(z-a)*t }) == .Some(.Interpolated(15.5))
+    b.push(24,16.0)?
+    // The new segment rises by two units per tick, stopping at tick 27.
+    assert b.sample(28,0.5,{ a,z,t => a+(z-a)*t }) == .Some(.Extrapolated(19.0))
+    assert b.sample(30,0.0,{ a,z,t => a+(z-a)*t }) == .Some(.Extrapolated(22.0))
+    assert b.sample(30,0.5,{ a,z,t => a+(z-a)*t }) == .Some(.Held(22.0))
+    assert b.extrapolations() == 3
+}
 test "snapshot alpha never crosses a tick" {
     let b = SnapshotBuffer.new<f32>(3,Playback { delay_ticks: 0, max_extrapolation_ticks: 0 })
     b.push(0,0.0)?
-    b.push(std.u64.MAX,1.0)?
-    let result = b.sample(std.u64.MAX-1,1.0,{ _,_,t => t })
-    if result is .Some(.Interpolated(v)) { assert v < 1.0 && v > 0.99 } else { assert false }
+    b.push(1,1.0)?
+    let last = std.f32.from_bits(0x3f7fffff) // largest f32 below one
+    for alpha in [last,1.0,1.5] {
+        assert b.sample(0,alpha,{ _,_,t => t }) == .Some(.Interpolated(last))
+    }
+    for span in [2u64,3,33_554_432,std.u64.MAX] {
+        b.clear()
+        b.push(0,0.0)?
+        b.push(span,1.0)?
+        assert b.sample(span-1,last,{ _,_,t => t }) == .Some(.Interpolated(last))
+    }
+    assert b.sample(std.u64.MAX,0.0,{ _,_,_ => 99.0 }) == .Some(.Interpolated(1.0))
+    assert b.extrapolations() == 0
     assert b.sample(std.u64.MAX,0.5,{ _,_,_ => 99.0 }) == .Some(.Held(1.0))
+    assert b.extrapolations() == 1
 }

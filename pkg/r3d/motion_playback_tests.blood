@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.r3d
+
+priv fn wrist_spin(start: f32,speed: f32,n: u64) -> MotionTake fails { MotionError } {
+    let frames = Vec.filled(n,MotionFrame { root: MotionRoot {},hip: math.Vec3.Y,contacts: .None })
+    let q = Vec.filled(n*22,math.Quat.IDENTITY)
+    for i in 0..n {
+        q[22*i+9] = math.Quat.from_rotation_x((start+i.to_f32()*speed)*std.f32.PI/180.0)
+    }
+    MotionTake.new(frames,q)?
+}
+
+test "motion playback keeps a wrist spinning forward through a half turn and unwraps a short tail" {
+    let rig = sgl.r3d.biped.test_rig()
+    let model = sgl.r3d.biped.Model.from_bytes(sgl.r3d.biped.test_model_bytes(rig)?)?
+    let (actor,_) = model.bind(rig)?
+    let floor = FlatFloor {}
+    // The long action ends at 181.5 degrees. Taking the shorter arc to
+    // that endpoint would reverse the outgoing 12.5 degrees per tick.
+    for long in [true,false] {
+        actor.reset()
+        let outgoing = if long { wrist_spin(-12.5,12.5,2)? } else { wrist_spin(0.0,0.0,2)? }
+        actor.play(outgoing)?
+        for _ in 0..2 { let _ = actor.tick(rig,MotionRoot {},stationary(),mut floor)? }
+        let last = actor.pose().nodes[9].rotation
+        // With only two ticks left, inertial blending must unwrap 179 and
+        // 181 degrees consistently, even without a fitted transition.
+        let incoming = if long { wrist_spin(31.5,12.5,13)? } else { wrist_spin(179.0,2.0,3)? }
+        actor.play(incoming)?
+        let ticks = if long { 12u64 } else { 2u64 }
+        for _ in 0..ticks {
+            let before = std.perf.heap_allocs()
+            let _ = actor.tick(rig,MotionRoot {},stationary(),mut floor)?
+            assert std.perf.heap_allocs() == before
+            let now = actor.pose().nodes[9].rotation
+            let up = now.mul(last.conjugate()).mul_vec3(math.Vec3.Y)
+            assert up.y > std.f32.cos(25.0*std.f32.PI/180.0)
+            if long { assert up.z > 0.0 }
+            last = now
+        }
+        if long { assert last.mul_vec3(math.Vec3.Y).y < -0.99 }
+    }
+}
+
+test "motion playback reuses intent and lean storage through turning, strafing and braking" {
+    let rig = sgl.r3d.biped.test_rig()
+    let pose = Pose.rest(rig)
+    let root = MotionRoot {}
+    let intent = MotionIntent.new(root.yaw)
+    let lean = MotionLean.new()
+    for dir in [math.Vec3.Z,math.Vec3.X,math.Vec3.NEG_Z,math.Vec3.ZERO] {
+        let facing: Option<f32> = if dir == math.Vec3.NEG_Z { .Some(0.0f32) } else { .None }
+        for i in 0..30 {
+            let before = std.perf.heap_allocs()
+            let path = intent.update(root,dir,1.5,facing)
+            let _ = lean.advance(root,path.next)
+            pose.set_rest(rig)
+            lean.apply(mut pose,1,0.6)
+            lean.apply(mut pose,2,0.4)
+            if i > 0 || dir != math.Vec3.Z { assert std.perf.heap_allocs() == before }
+            if dir == math.Vec3.Z && i == 10 {
+                let spine = pose.nodes[1].rotation.mul_vec3(math.Vec3.Y)
+                let chest = pose.nodes[2].rotation.mul_vec3(math.Vec3.Y)
+                assert spine.z > chest.z && chest.z > 0.0
+            }
+            root = path.next
+        }
+        if dir == math.Vec3.X { assert root.pos.x > 0.0 && root.yaw > 0.0 }
+        if dir == math.Vec3.NEG_Z { assert intent.velocity().z < 0.0 && std.f32.abs(root.yaw) < 0.0001 }
+    }
+    assert intent.velocity().length() < 0.001
+}
+
+test "motion playback reuses support and transition storage through a warped jump and re-entry" {
+    let rig = motion_rig()
+    let model = MotionTransitionModel.from_bytes(transition_weights())?
+    let actor = CharacterAnimator.new(test_database(rig)?,rig,TEST_JOINTS,test_feet())?.with_transition_model(model)?
+    actor.set_adaptation(MotionAdaptation { terrain: 1.0,stride: 1.0,orientation: 1.0,slope: 1.0 })
+    let goal = MotionRoot { pos: math.Vec3.new(0.08,0.01,0.1),yaw: 0.2 }
+    let world = TestWorld { warp: .Some(goal),surface: math.Vec3.Z.scale(0.1) }
+    let jump = motion_take(14,math.Vec3.Z)?.with_warp_window(MotionWarpWindow { start: 0,end: 3 })?
+    jump.frames[3].contacts = .None
+    let root = actor.tick(rig,MotionRoot {},stationary(),mut world)?.root
+    // Selection copies the take in Blood. Only the subsequent ticks are hot.
+    actor.play(jump)?
+    for i in 1..15 {
+        let before = std.perf.heap_allocs()
+        let step = actor.tick(rig,root,stationary(),mut world)?
+        assert std.perf.heap_allocs() == before
+        if i == 3 { assert step.contacts.is_none() && step.root.pos.distance(goal.pos) < 0.00001 }
+        if i == 14 { assert step.changed && step.source is .Locomotion(_) && step.contacts.is_some() }
+        root = step.root
+    }
+}

@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+test "simulated UDP snapshots advance despite delayed copies and fragmented delivery" {
+    let link = SimulatedConfig {
+        one_way_latency_ms: 16, jitter_ms: 0, loss_per_10k: 0,
+        duplicate_per_10k: 10000, reorder_per_10k: 5000, reorder_extra_ms: 80
+    }
+    let n = SimulatedNetwork.new(link,42)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[5;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,91)?
+    defer c.release()
+    // The first fragment reserves four bytes for the total on a split message.
+    let commands: Vec<Vec<u8>> = [
+        [],[255,0,128],Vec.filled(1150,1u8),Vec.filled(1151,2u8),Vec.filled(65536,3u8)
+    ]
+    commands[3][1146] = 0x80
+    commands[4][65535] = 0xff
+    let connected = false
+    let offered = 0u64
+    let latest = 0u64
+    let received = 0u64
+    for tick in 0..120u64 {
+        let now = tick*16
+        for event in c.poll(now) {
+            assert event is .Connected && !connected
+            connected = true
+            for command in commands { c.send(RELIABLE_ORDERED,command,now)? }
+        }
+        if connected && offered < 48 {
+            offered += 1
+            c.send(.LatestState,[offered.to_u8()],now)?
+        }
+        c.flush(now)
+        for event in s.poll(now) {
+            match event {
+                .Connected { .. } => {},
+                .Message { delivery, payload, .. } => {
+                    if delivery == .LatestState {
+                        assert payload.len() == 1 && payload[0].to_u64() > latest
+                        latest = payload[0].to_u64()
+                    } else {
+                        assert delivery == RELIABLE_ORDERED && received < commands.len()
+                        assert payload == commands[received]
+                        received += 1
+                    }
+                },
+                .Disconnected { .. } => { assert false }
+            }
+        }
+        // No loss. Even a reordered copy is due after (16 + 80) / 16 ticks.
+        assert latest <= offered && latest+6 >= offered
+        s.flush(now)
+    }
+    assert latest == 48 && received == commands.len()
+}
+
+test "simulated UDP isolates a stalled peer while another exchanges inputs" {
+    let limits = settings()
+    limits.reliable.lanes[0].outbound_messages = 1
+    let n = SimulatedNetwork.new(direct(),7)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),limits,[1;32])?
+    defer s.release()
+    let a = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),limits,0,71)?
+    defer a.release()
+    let first = establish(mut a,mut s)
+    let b = ClientEndpoint.connect(n.transport(client_addr().with_port(9001)),server_addr(),limits,0,72)?
+    defer b.release()
+    let second = establish(mut b,mut s)
+    s.send(first,RELIABLE_ORDERED,[1],0)?
+    assert (try s.send(first,RELIABLE_ORDERED,[2],0)) is .Err(.WouldBlock)
+    for tick in 1..4u64 {
+        s.send(second,RELIABLE_ORDERED,[10,tick.to_u8()],tick)?
+        s.flush(tick)
+        let replies = b.poll(tick)
+        assert replies.len() == 1 && replies[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [10,tick.to_u8()] }
+        b.send(RELIABLE_ORDERED,[20,tick.to_u8()],tick)?
+        b.flush(tick)
+        let inputs = s.poll(tick)
+        assert inputs.len() == 1 && inputs[0] == ServerEvent.Message { conn: second, delivery: RELIABLE_ORDERED, payload: [20,tick.to_u8()] }
+        assert (try s.send(first,RELIABLE_ORDERED,[2],tick)) is .Err(.WouldBlock)
+    }
+    let held = a.poll(4)
+    assert held.len() == 1 && held[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [1] }
+    a.flush(4)
+    assert s.poll(4).is_empty()
+    s.send(first,RELIABLE_ORDERED,[2],4)?
+    s.flush(4)
+    let retry = a.poll(4)
+    assert retry.len() == 1 && retry[0] == ClientEvent.Message { delivery: RELIABLE_ORDERED, payload: [2] }
+}
+
+test "simulated UDP survives a receiver stall but times out on silence despite blocked retries" {
+    let limits = settings()
+    limits.timeout_ms = 6000
+    limits.reliable.lanes[0].outbound_messages = 1
+    let n = SimulatedNetwork.new(direct(),17)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),limits,[3;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),limits,0,18)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    c.send(RELIABLE_ORDERED,[7],0)?
+    for tick in 0..50u64 {
+        assert c.poll(tick*100).is_empty()
+        c.flush(tick*100)
+    }
+    let got = s.poll(5000)
+    assert got.len() == 1 && got[0] == ServerEvent.Message { conn, delivery: RELIABLE_ORDERED, payload: [7] }
+    s.flush(5000)
+    assert c.poll(5000).is_empty()
+    c.send(RELIABLE_ORDERED,[8],5000)?
+    // Only the client runs from here. Its last response was at 5000 ms.
+    for tick in 50..110u64 {
+        let now = tick*100
+        assert c.poll(now).is_empty()
+        assert (try c.send(RELIABLE_ORDERED,[9],now)) is .Err(.WouldBlock)
+        c.flush(now)
+    }
+    assert c.poll(10999).is_empty()
+    let end = c.poll(11000)
+    assert end.len() == 1 && end[0] is .Disconnected { reason: .TimedOut }
+    assert (try c.send(RELIABLE_ORDERED,[9],11001)) is .Err(.Disconnected)
+    assert c.poll(11001).is_empty()
+}
+
+test "simulated UDP reports local once per end on simultaneous close with pending reliable data" {
+    let n = SimulatedNetwork.new(direct(),23)?
+    defer n.release()
+    let s = ServerEndpoint.new(n.transport(server_addr()),settings(),[1;32])?
+    defer s.release()
+    let c = ClientEndpoint.connect(n.transport(client_addr()),server_addr(),settings(),0,74)?
+    defer c.release()
+    let conn = establish(mut c,mut s)
+    s.send(conn,RELIABLE_ORDERED,[1],1)?
+    c.send(RELIABLE_ORDERED,[2],1)?
+    s.disconnect(conn,1)
+    c.disconnect(1)
+    let server: Vec<ServerEvent> = []
+    let client: Vec<ClientEvent> = []
+    for now in [2u64,3,4,5,1001,1002] {
+        server.append_move(s.poll(now))
+        client.append_move(c.poll(now))
+        s.flush(now)
+        c.flush(now)
+    }
+    assert server.len() == 1 && server[0] == ServerEvent.Disconnected { conn, reason: .Local }
+    assert client.len() == 1 && client[0] is .Disconnected { reason: .Local }
+}
