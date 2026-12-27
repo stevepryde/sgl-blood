@@ -12,6 +12,8 @@
 // on GPUs, section 3: triangle-parallel plane and projected edge tests
 // with a large-triangle 8x8 tile split. Compute tiles replace
 // rasterization and require no optional GPU features.
+[[vk::constant_id(207)]] const bool ray_textures_enabled = false;
+
 void add_term(uint i,uint x) {
  let old=sums[i].add(x);
  if (old>0xffffffffu-x) { sums[i+1u].add(1u); }
@@ -66,7 +68,7 @@ void route(uint base,uint axis,VoxelPaint t,float n,Clipped clip) {
 // The UV area per square cell in the transformed triangle. Applying
 // the binding transform before differencing includes its scale and UV set.
 float4 voxel_map(SceneMaterial m,uint slot,uint image,float2 uv[3],float2 uv1[3],float3 b,float twice_area,bool srgb) {
- if (image==0u) { return float4(1.); }
+ if (!ray_textures_enabled || image==0u) { return float4(1.); }
  let a=scene_map_uv(m,slot,uv[0],uv1[0]);
  let u=scene_map_uv(m,slot,uv[1],uv1[1])-a;
  let v=scene_map_uv(m,slot,uv[2],uv1[2])-a;
@@ -291,34 +293,21 @@ void voxelize(uint3 id : SV_GroupID,uint3 lane : SV_GroupThreadID) {
  let max_y=uint(max_y_f);
  let nx=max_x-min_x+1u;
  let cols=nx*(max_y-min_y+1u);
+ if (cols>SMALL_TRI_COLS) {
+  let slot=large_jobs[0].add(1u);
+  if (slot<LARGE_JOB_CAPACITY) {
+   large_jobs[2u+2u*slot].store(sref_idx);
+   large_jobs[3u+2u*slot].store(brick_idx|(tri_idx<<8u));
+   return;
+  }
+ }
+ // Small triangles and queue overflow share the same bounded column walk.
  let n_err=VOXEL_EPS*(abs(e1.yzx)*abs(e2.zxy)+abs(e1.zxy)*abs(e2.yzx));
  let obj=sref.object;
  let mesh=sref.mesh;
  let normal=select((objects[obj].flags&OBJECT_MIRRORED)!=0u, -n, n);
  let plane_half=.5*(m.x+m.y+m.z);
  var info=TriInfo();
- if (cols<=SMALL_TRI_COLS) {
-  for(var col=0u;col<SMALL_TRI_COLS;col++){
-   if (col>=cols) { break; }
-   var q=uint3(0u);
-   q[x]=min_x+col%nx;
-   q[y]=min_y+col/nx;
-   for(var k=0u;k<COLUMN_CELLS;k++){
-    let h=first_cell+float(k);
-    if (h>last_cell) { break; }
-    q[z]=uint(h);
-    voxelize_cell(brick_idx,q,a,b,c,lo,hi,n,m,n_err,normal,plane_half,z,obj,mesh,tri,info);
-   }
-  }
-  return;
- }
- let slot=large_jobs[0].add(1u);
- if (slot<LARGE_JOB_CAPACITY) {
-  large_jobs[2u+2u*(slot)].store(sref_idx);
-  large_jobs[3u+2u*(slot)].store(brick_idx|(tri_idx<<8u));
-  return;
- }
- // Overflow fallback: complete the remaining columns inline within hard cap.
  for(var col=0u;col<MAX_BRICK_COLS;col++){
   if (col>=cols) { break; }
   var q=uint3(0u);

@@ -245,7 +245,7 @@ def ray_overrides(module, flags):
         return local | trace | {"trace_directional_only"}
     if module == "VoxelDirect":
         return local | {"light_cookies_enabled", "decals_enabled"} | (trace if "GI_TRACE" in flags else set())
-    return {"VoxelPropagate": {"decals_enabled"}, "Voxelize": {"ray_hdr_enabled"}}.get(module, set())
+    return {"VoxelPropagate": {"decals_enabled"}, "Voxelize": {"ray_hdr_enabled", "ray_textures_enabled"}}.get(module, set())
 
 
 def compile_pass(root, pair, layout, overrides):
