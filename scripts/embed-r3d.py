@@ -104,8 +104,8 @@ passes.update({
                       "inject": inject, "filter_froxels": "/b0 t7 t8 t12", "integrate": "/b0 t4 t5 t10 s11 t12"},
     "FogFields": {"inject_fields": inject + "/b0 t1 t2 t3 t4 t5"},
     "TransmissionCopy": {"fullscreen_vs transmission_copy_fs": "t0f", "transmission_downsample_cs": "t0 s1 t2 t3 t4 t5"},
-    "Waterline": {"fullscreen_vs water_fs": waterline + " b14f t15f",
-                  "fullscreen_vs water_temporal_fs": waterline + " t12f t13f b14f t15f"},
+    "Waterline": {"fullscreen_vs water_fs": waterline + " b14f t15f b16f",
+                  "fullscreen_vs water_temporal_fs": waterline + " t12f t13f b14f t15f b16f"},
     "Footprints": {entry: "b0 b1 t3f t5f s7f t27f s28f/b0 b1 b2f b3v"
                    for entry in ("footprint_vs footprint_fs", "departed_vs departed_fs")},
     "Heat": {"vs " + fs: "b0 t1 t2" for fs in ("fs", "fs_masked")},

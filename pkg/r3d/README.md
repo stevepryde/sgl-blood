@@ -92,6 +92,35 @@ absolute f64 positions.
   Call `begin_frame` before recording and `decode` with resolved ticks
   and the device timestamp period before reusing that timing slot.
 
+### Water surfaces
+
+Use a lit transmissive surface with blended alpha that receives screen-space
+reflections. Give the basin its minimum and maximum corners in render metres.
+The maximum Y is the still water level. This example sets the synthwave grid
+to 30 degrees and half speed.
+
+```blood
+let water = WaterMedium.synthwave(surface,bounds)
+water.style.caustic_turn_degrees = 30.0
+water.style.flow_speed = 0.5
+scene.set_water_medium(.Some(move water))?
+```
+
+`WaterMedium.new(surface,bounds)` uses realistic optics. Choose both optics
+and appearance with `WaterMedium.preset(surface,bounds,preset)`. The eight
+entries in `WaterPreset.ALL` are `.Realistic`, `.CelShaded`, `.UkiyoE`,
+`.Bioluminescent`, `.Synthwave`, `.Lava`, `.Ice` and `.Swamp`. To keep an
+existing basin's optics and waves, change its `style` with `preset.style()`
+or a custom `WaterStyle`, then call `set_water_medium` again.
+
+Start with `surface_caustics` for light lines, `caustic_jitter` for cell
+irregularity, `contour_lines` for inked waves, `emission` for glowing
+slopes or `floating_cover` for crust, snow or leaves. Colours are linear
+RGB. Set `flow_speed` to zero to freeze the pattern. Waves from a water
+field or ocean continue independently. See the [controls](water_style.blood)
+and the [Wobble FX](LICENSE-wobble-fx.txt) and
+[Hash without Sine](LICENSE-hash-without-sine.txt) notices.
+
 ### Hardware ray queries
 
 Set `Settings.hardware_ray_tracing` to `true` on a native wgpu 30 host.
