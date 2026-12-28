@@ -19,3 +19,9 @@
 [[vk::binding(5, 3)]] DepthTexture2D blended_volume_entry;
 [[vk::binding(6, 3)]] DepthTexture2D blended_volume_exit;
 [[vk::binding(7, 3)]] DepthTexture2D blended_volume_second_exit;
+// Half-rate diffuse transport for the nearest transmitting reflector.
+#ifndef SGL_NATIVE_SPIRV
+[[vk::binding(10, 3)]] Texture2D<float4> blended_bounce;
+#else
+[[vk::binding(10, 3)]] [format("rgba16f")] RWTexture2D<float4> blended_bounce;
+#endif

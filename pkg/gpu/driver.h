@@ -9,7 +9,7 @@ typedef uint64_t SglHandle;
 // 7 R8Unorm, 8 RG8Uint, 9 R16Float, 10 R32Float, 11 RG16Float, 12 RG32Float,
 // 13 RGBA32Float, 14 R32Uint, 15 RG8Unorm, 16 R16Uint, 17 R8Uint.
 // limit 0 maxTextureDimension2D, 1 maxBufferSize, 2 maxStorageBufferBindingSize
-// 3 adapter-specific texture format features enabled (native only),
+// 3 adapter-specific texture format features enabled (WebGPU: texture-formats-tier2),
 // 4 maxStorageTexturesPerShaderStage, 5 float32-filterable enabled.
 // 15 maxColorAttachmentBytesPerSample, 16 depth-clip-control enabled.
 // 30 shader target: 0 WebGPU (generated WGSL), 1 Metal, 2 Vulkan, 3 D3D12.

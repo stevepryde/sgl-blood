@@ -6,12 +6,13 @@
 // (specular_trace_fade). A cutoff of 0 is no result: the lobe takes its
 // environment specular alone.
 struct TracedReflection {
+ float4 bounce;
  float4 reflected;
  float cutoff;
  float fade;
 };
 TracedReflection untraced_reflection() {
- return TracedReflection(float4(0.),0.,0.);
+ return TracedReflection(float4(-1.),float4(0.),0.,0.);
 }
 // The traced lobe's specular: its response times the method's radiance
 // (`reflected.rgb`, premultiplied by its confidence `reflected.a`) where the

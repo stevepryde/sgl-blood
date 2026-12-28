@@ -72,7 +72,7 @@ test "stage lighting sky submission controls LUT and layer reuse" {
         sky.layer = .Some(layer)
         let start = sgl.gpu_mock.Record.dispatches()
         stage.encode(s,1,sky,input,.Some(bindings.bindings()))?
-        assert stage_dispatch(start+1).group1 == bindings.group
+        assert stage_dispatch(start).group1 == bindings.group
         stage.settle(false)
         sky.layer = .None
         input.camera_cut = true
@@ -84,6 +84,35 @@ test "stage lighting sky submission controls LUT and layer reuse" {
         stage.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "aerial volume follows camera rays and never trusts a discarded rotation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move scene)
+        let stage = SkyStage.new(gpu)?
+        defer stage.release()
+        let sky = Sky.default()
+        sky.aerial_perspective = 1.0
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        stage.encode(scene,1,sky,input,.None)?
+        stage.settle(true)
+        let warm = sgl.gpu_mock.Record.dispatches()
+        stage.encode(scene,1,sky,input,.None)?
+        stage.settle(true)
+        assert sgl.gpu_mock.Record.dispatches() == warm
+        // Same eye and atmosphere, different rays through the volume.
+        input.camera.view = math.Mat4.look_to_rh(math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y)
+        stage.encode(scene,1,sky,input,.None)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(warm).group,10) == stage.aerial
+        stage.settle(false)
+        let retry = sgl.gpu_mock.Record.dispatches()
+        input.camera.view = math.Mat4.IDENTITY
+        stage.encode(scene,1,sky,input,.None)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(retry).group,10) == stage.aerial
+        stage.settle(true)
     }
 }
 test "custom sky keeps its per-view bindings while refreshing time and parameters" {
@@ -233,7 +262,8 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
         let _ = view_place(mut s,model,-3.0)?
         let field = s.add_water_field(WaterBasin {resolution:8,extent:8.0},[])?
         let receiver = s.models.get_view(model)?.meshes[0].material
-        s.set_water_caustics(.Some(WaterCaustics {field,receiver,origin:math.Vec3.ZERO,extent:8.0,depths:[1.0,2.0]}))?
+        let origin = math.Vec3.new(-4.0,1.5,-6.0)
+        s.set_water_caustics(.Some(WaterCaustics {field,receiver,origin,extent:8.0,depths:[1.0,2.0]}))?
         let _ = s.begin_frame()
         let input = FrameInput.new(test_camera(math.Vec3.ZERO))
         let sun = DirectionalLight.default()
@@ -318,6 +348,23 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
         assert sgl.gpu_mock.Record.created() == ao_created+1 // compute pass only
         assert sgl.gpu_mock.Record.word(stage.params,26) == 0.5f32.to_bits()
         assert sgl.gpu_mock.Record.word(stage.temporal,26) == 1
+        // At z=-6 the 90-degree camera sees six metres up and down.
+        // The first eye sees the surface but misses every submerged layer.
+        // The second puts the uppermost layer inside the one-pixel guard.
+        for y in [7.25f32,6.75] {
+            let other = FrameInput.new(test_camera(math.Vec3.new(0.0,y,0.0)))
+            other.directional_lights[0] = .Some(sun)
+            let config = EffectiveConfig.for_scene(Settings.default(),other,s,ViewCapabilities {})
+            let h = ViewHistory {}
+            let camera = FrameContext.prepare(mut h,other,move config,size,size,s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+            let before = sgl.gpu_mock.Record.dispatches()
+            let projected = stage.project_water(s,1,camera,.Low)?
+            if y == 7.25 {
+                assert projected.is_none() && sgl.gpu_mock.Record.dispatches() == before
+            } else {
+                assert projected == .Some(receiver) && sgl.gpu_mock.Record.dispatches() > before
+            }
+        }
         groups.receiver = stage.project_water(s,1,frame,.Low)?
         assert groups.receiver == .Some(receiver)
         let simulate = stage_dispatch(sgl.gpu_mock.Record.dispatches()-2)
@@ -374,6 +421,38 @@ test "stage lighting opaque reverse depth fused MRT AO reprojection and caustic 
     }
 }
 
+test "stage lighting refreshes only cascades reached by a simulated static caster" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(4194304)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let waves = s.add_water_field(WaterBasin {extent:4.0,resolution:4},[])?
+        let shader = s.add_shader(mock_vertex_buffer(),[s.water_surface_input(waves)?])?
+        let values = SurfaceMaterial.default()
+        values.shader = .Some(MaterialShader {shader,displacement_bound:0.25})
+        let mat = s.add_material(AssetMaterial.default(),values,[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = view_place(mut s,model,-22.0)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        sun.shadow = .Some(DirectionalShadow {distance:40.0,cascades:2})
+        input.directional_lights[0] = .Some(sun)
+        let config = EffectiveConfig.for_scene(Settings.default(),input,s,ViewCapabilities {})
+        let history = ViewHistory {}
+        let frame = FrameContext.prepare(mut history,input,move config,[128;2],[128;2],s.render_origin(),Jitter {},1.0,.None,VoxelGiUniform {})
+        let stage = ShadowsStage.new(gpu,128,384)?
+        defer stage.release()
+        let _ = stage.plan_cascades(s,input,frame,DisabledLayers.default(),false)?
+        stage.settle(true)
+        // Simulation advances independently of the clock and resource revision.
+        // The first slice ends at 4 m. Only the second reaches the wave mesh.
+        let next = stage.plan_cascades(s,input,frame,DisabledLayers.default(),false)?
+        assert !next[0] && next[1]
+        stage.settle(false)
+    }
+}
 test "stage lighting cascades indexed casters local atlas contact and portable traced shadow history" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(16777216)
@@ -382,7 +461,9 @@ test "stage lighting cascades indexed casters local atlas contact and portable t
         let gpu = UploadContext {device:1,queue:1}
         let s = Scene.new(gpu,SceneOptions {})?
         errdefer Scene.release(move s)
-        let masked = section_model(mut s,false)?
+        // Exercise a live masked draw in the pulled cascade pass. A static
+        // multi-section caster uses the separate indexed pass below.
+        let masked = view_model(mut s,false)?
         let values = SurfaceMaterial.default()
         values.alpha = .Mask {cutoff:0.5}
         let material = s.models.get_view(masked)?.meshes[0].material

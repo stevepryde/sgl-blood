@@ -10,6 +10,7 @@
 // a pipeline compiles the shader path in for those bindings alone, and one
 // of a material whose maps share one state pays nothing for it.
 [[vk::constant_id(110)]] const uint material_shader_sampled_maps = 0u;
+[[vk::constant_id(137)]] const bool material_maps_enabled = true;
 // Texel `p` of level `level` of `map`, `size` texels, wrapped by `state`.
 float4 material_sampling_load(Texture2D<float4> map,int2 p,int level,int2 size,uint state) {
  let x=sampler_wrap(p.x,size.x,sampler_wrap_mode(state,0u));
@@ -89,6 +90,12 @@ float2 material_map_uv(uint slot,float2 uv,float2 uv1) {
 // `uv` with level-of-detail bias `bias`: through group 2's sampler, or in
 // the shader where its state is another.
 float4 material_map_sample(Texture2D<float4> map,uint slot,float2 uv,float bias) {
+ if (!material_maps_enabled) {
+  if (slot==MATERIAL_SLOT_RELIEF || slot==MATERIAL_SLOT_COAT_NORMAL) {
+   return float4(128./255.,128./255.,1.,1.);
+  }
+  return float4(1.);
+ }
  if ((material_shader_sampled_maps&(1u<<slot))!=0u) {
   return material_sample_in_shader(map,uv,bias,material_map_sampler(material.map_samplers,slot));
  }
@@ -101,6 +108,7 @@ float4 material_map_sample(Texture2D<float4> map,uint slot,float2 uv,float bias)
 // (material_more_map_*), which only these samples read; material_map_uv's
 // and material_map_sample's twin for them.
 float4 material_more_map_sample(Texture2D<float4> map,uint slot,float2 uv,float2 uv1,float bias) {
+ if (!material_maps_enabled) { return float4(1.); }
  let word=material_bindings.more_maps;
  var coordinates=uv;
  if (material_uv1_enabled && material_more_map_on_uv1(word,slot)) {

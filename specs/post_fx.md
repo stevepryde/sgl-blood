@@ -48,7 +48,8 @@ separate listing kernel. Intersection uses the indirect ray count. Dilation
 lists denoiser tiles for indirect spatial reconstruction, temporal accumulation
 and bilateral cleanup. Conventional depth uses RGBA32Float for reconstructed
 variance and depth. Reversed depth uses RGBA16Float. Compact storage formats
-are selected only with the native adapter-specific format feature enabled.
+require the native adapter-specific format feature or WebGPU's
+`texture-formats-tier2` on the device.
 
 First use, discontinuities, explicit reset, resize, depth convention changes
 and half-resolution changes clear reflection histories. A repeated frame index

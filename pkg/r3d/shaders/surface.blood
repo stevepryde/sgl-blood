@@ -695,12 +695,13 @@ fn specular_traces(roughness:f32,traced:f32)->bool {
 // (specular_trace_fade). A cutoff of 0 is no result: the lobe takes its
 // environment specular alone.
 struct TracedReflection {
+ bounce:vec4<f32>,
  reflected:vec4<f32>,
  cutoff:f32,
  fade:f32,
 }
 fn untraced_reflection()->TracedReflection {
- return TracedReflection(vec4(0.),0.,0.);
+ return TracedReflection(vec4(-1.),vec4(0.),0.,0.);
 }
 // The share of a screen-space method's result a lobe of perceptual
 // `roughness` takes: none at the method's `cutoff`, rising smoothly over the
@@ -1476,21 +1477,28 @@ fn directional_light_sample(index:u32,position:vec3<f32>,normal:vec3<f32>,coat_n
 // runtime light grid and ambient.
 struct SurfaceIrradiance {
  light:vec3<f32>,
- specular:vec3<f32>,
  sky_visibility:f32,
  deferred:bool,
 }
-fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,deferred:bool,field:vec4<f32>)->SurfaceIrradiance {
+fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,deferred:bool,field:vec4<f32>,covered:bool,bounce:vec4<f32>)->SurfaceIrradiance {
  // A mapped coat replaces the geometry normal in the G-buffer.
  if deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped) {
-  return SurfaceIrradiance(vec3(0.),vec3(0.),1.,true);
+  return SurfaceIrradiance(vec3(0.),1.,true);
  }
  var sky=vec4(normal,1.);
  if dot(normal,s.normal)>=0. {
   sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,select(0.,s.coat,clearcoat_enabled),s.coat_roughness,select(vec4(0.),s.anisotropy,anisotropy_enabled));
  }
  let packed=quantizeToF16(gbuffer_encode_normals(normal,s.geometry_normal));
- let gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(1.,s.environment_scale,anisotropy_enabled),1.-field.a);
+ let need_sky=gi_sky_active() && (!covered || (frame.flags&FRAME_AMBIENT_FLOOR)!=0u);
+ // The front receiver records just one normal. A mapped normal or
+ // a coat needs both normals to place the cone origin correctly.
+ var gi:VolumeLight;
+ if (covered && !need_sky && bounce.a>=0. && all(packed.xy==packed.zw)) {
+  gi=gi_receiver(s.gi_position,gbuffer_base_normal(packed),select(1.,s.environment_scale,anisotropy_enabled),1.-field.a,GiTransport(bounce,1.));
+ } else {
+  gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(1.,s.environment_scale,anisotropy_enabled),1.-field.a,need_sky);
+ }
  let under_coat=select(1.,1.-coat_fresnel,clearcoat_enabled);
  let indirect=grid_indirect(field,normal,select(1.,s.environment_scale,anisotropy_enabled),gi);
  let sky_visibility=indirect.a;
@@ -1498,8 +1506,7 @@ fn surface_irradiance(s:Surface,normal:vec3<f32>,coat_fresnel:f32,deferred:bool,
  if (view.flags&VIEW_PROBE_CAPTURE)==0u {
   light+=frame_ambient_floor(s.position,view.eye,normal,sky_visibility)*under_coat;
  }
- let spec=select(vec3(0.),gi.specular*(1.-field.a),(frame.flags&FRAME_SKY_ENVIRONMENT)!=0u);
- return SurfaceIrradiance(light,spec,sky_visibility,false);
+ return SurfaceIrradiance(light,sky_visibility,false);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
@@ -1521,7 +1528,7 @@ fn surface_transmitted_ambient(s:Surface,reflectance:SurfaceReflectance,kept:vec
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
  // The other side lies outside the pixel that source completion lights.
- let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,false,field);
+ let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,false,field,false,vec4(-1.));
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
 fn surface_view_reflectance(s:Surface)->SurfaceReflectance {
@@ -1581,7 +1588,12 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
  let field=grid_sample(s.position,s.geometry_normal);
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,deferred_candidate && !reduced_ao,field);
+ // A fully traced base lobe has no environment remainder. A coat
+ // leaves the base untraced, and the ambient floor also consumes sky
+ // visibility. Diffuse transport is independent of this decision.
+ let covered=coat<=0. && context.traced.reflected.a==1. &&
+             rough<=context.traced.cutoff-context.traced.fade;
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,deferred_candidate && !reduced_ao,field,covered,context.traced.bounce);
  // What the material's occlusion lets reach the surface, where this view
  // occludes by it (ShadeContext.material_occlusion).
  let visibility=select(1.,s.occlusion,context.material_occlusion);
@@ -1669,9 +1681,12 @@ fn shade_visible(s:Surface,context:ShadeContext,reflectance:SurfaceReflectance,t
    // the cascades' sky visibility the sky's alone
    // (occlusion_environment).
    let is_coat=clearcoat_enabled && lobe==SPECULAR_COAT;
+   if (covered) {
+    color+=lobes[lobe].response*traced.reflected.rgb;
+    continue;
+   }
    let resolved=probe_environment(s.position,lobes[lobe].direction,lobes[lobe].roughness);
-   let fill=irradiance.specular*(resolved.sky_share*saturate(frame.reflection_intensity));
-   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0,fill);
+   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);
    let environment=occluded*select(1.,s.environment_scale,anisotropy_enabled);
    if lobe==specular_traced_lobe(coat) && specular_traces(lobes[lobe].roughness,traced.cutoff*traced.cutoff) {
     let fade=specular_trace_fade(lobes[lobe].roughness,traced.cutoff,traced.fade);
@@ -2770,6 +2785,7 @@ fn transmission_frame_sample(uv:vec2<f32>,lod:f32)->vec4<f32> {
 fn transmission_frame_depth(uv:vec2<f32>)->f32 {
  return SCENE_DEPTH_FAR;
 }
+fn receiver_bounce(p:vec2<i32>)->vec4<f32> { return vec4(-1.); }
 // The farthest depth (reversed-Z), behind which a second exit pass, which
 // this tier never creates, would keep nothing.
 fn volume_exit_layer(texel:vec2<i32>)->f32 {
@@ -2881,6 +2897,10 @@ fn transmission_frame_depth(uv:vec2<f32>)->f32 {
  let texel=clamp(vec2<i32>(floor(uv*vec2<f32>(size))),vec2(0),size-vec2(1));
  let ndc=vec2(uv.x*2.-1.,1.-uv.y*2.)-2.*view.jitter;
  return projected_view_depth(view.projection,textureLoad(blended_scene_depth,texel,0),view_oblique_depth(view.projection,ndc));
+}
+fn receiver_bounce(p:vec2<i32>)->vec4<f32> {
+ if textureDimensions(blended_bounce).x>1u { return textureLoad(blended_bounce,p/2); }
+ return vec4(-1.);
 }
 // The exit volume layer's device depth at `texel`, which the second exit
 // layer's pass (stages/transparent/volumes.rs) binds.

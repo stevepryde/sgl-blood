@@ -742,21 +742,28 @@ LightSample directional_light_sample(uint index,float3 position,float3 normal,fl
 // runtime light grid and ambient.
 struct SurfaceIrradiance {
  float3 light;
- float3 specular;
  float sky_visibility;
  bool deferred;
 };
-SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,bool deferred,float4 field) {
+SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,bool deferred,float4 field,bool covered,float4 bounce) {
  // A mapped coat replaces the geometry normal in the G-buffer.
  if (deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped)) {
-  return SurfaceIrradiance(float3(0.),float3(0.),1.,true);
+  return SurfaceIrradiance(float3(0.),1.,true);
  }
  var sky=float4(normal,1.);
  if (dot(normal,s.normal)>=0.) {
   sky=specular_dominant_sky_direction(normal,s.coat_normal,s.geometry_normal,s.view,s.roughness,select(clearcoat_enabled, s.coat, 0.),s.coat_roughness,select(anisotropy_enabled, s.anisotropy, float4(0.)));
  }
  let packed=quantizeToF16(gbuffer_encode_normals(normal,s.geometry_normal));
- let gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(anisotropy_enabled, s.environment_scale, 1.),1.-field.a);
+ let need_sky=gi_sky_active() && (!covered || (frame.flags&FRAME_AMBIENT_FLOOR)!=0u);
+ // The front receiver records just one normal. A mapped normal or
+ // a coat needs both normals to place the cone origin correctly.
+ VolumeLight gi;
+ if (covered && !need_sky && bounce.a>=0. && all(packed.xy==packed.zw)) {
+  gi=gi_receiver(s.gi_position,gbuffer_base_normal(packed),select(anisotropy_enabled, s.environment_scale, 1.),1.-field.a,GiTransport(bounce,1.));
+ } else {
+  gi=dynamic_gi_irradiance_sky(s.gi_position,gbuffer_coat_normal(packed),gbuffer_base_normal(packed),sky,select(anisotropy_enabled, s.environment_scale, 1.),1.-field.a,need_sky);
+ }
  let under_coat=select(clearcoat_enabled, 1.-coat_fresnel, 1.);
  let indirect=grid_indirect(field,normal,select(anisotropy_enabled, s.environment_scale, 1.),gi);
  let sky_visibility=indirect.a;
@@ -764,8 +771,7 @@ SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,
  if ((view.flags&VIEW_PROBE_CAPTURE)==0u) {
   light+=frame_ambient_floor(s.position,view.eye_mip_bias.xyz,normal,sky_visibility)*under_coat;
  }
- let spec=select((frame.flags&FRAME_SKY_ENVIRONMENT)!=0u, gi.specular*(1.-field.a), float3(0.));
- return SurfaceIrradiance(light,spec,sky_visibility,false);
+ return SurfaceIrradiance(light,sky_visibility,false);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
@@ -787,7 +793,7 @@ float3 surface_transmitted_ambient(Surface s,SurfaceReflectance reflectance,floa
  back.geometry_normal=-s.geometry_normal;
  back.view=-s.view;
  // The other side lies outside the pixel that source completion lights.
- let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,false,field);
+ let irradiance=surface_irradiance(back,-s.normal,reflectance.coat_fresnel,false,field,false,float4(-1.));
  return s.diffuse_transmission_color*s.diffuse_transmission*surface_volume_transmittance(s)*kept*base_share*irradiance.light;
 }
 SurfaceReflectance surface_view_reflectance(Surface s) {
@@ -845,7 +851,12 @@ Shaded shade_visible(Surface s,ShadeContext context,SurfaceReflectance reflectan
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
  let field=grid_sample(s.position,s.geometry_normal);
- let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,deferred_candidate && !reduced_ao,field);
+ // A fully traced base lobe has no environment remainder. A coat
+ // leaves the base untraced, and the ambient floor also consumes sky
+ // visibility. Diffuse transport is independent of this decision.
+ let covered=coat<=0. && context.traced.reflected.a==1. &&
+             rough<=context.traced.cutoff-context.traced.fade;
+ let irradiance=surface_irradiance(s,n,reflectance.coat_fresnel,deferred_candidate && !reduced_ao,field,covered,context.traced.bounce);
  // What the material's occlusion lets reach the surface, where this view
  // occludes by it (ShadeContext.material_occlusion).
  let visibility=select(context.material_occlusion, s.occlusion, 1.);
@@ -936,9 +947,12 @@ Shaded shade_visible(Surface s,ShadeContext context,SurfaceReflectance reflectan
    // the cascades' sky visibility the sky's alone
    // (occlusion_environment).
    let is_coat=clearcoat_enabled && lobe==SPECULAR_COAT;
+   if (covered) {
+    color+=lobes[lobe].response*traced.reflected.rgb;
+    continue;
+   }
    let resolved=probe_environment(s.position,lobes[lobe].direction,lobes[lobe].roughness);
-   let fill=irradiance.specular*(resolved.sky_share*saturate(frame.reflection_intensity));
-   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0,fill);
+   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);
    let environment=occluded*select(anisotropy_enabled, s.environment_scale, 1.);
    if (lobe==specular_traced_lobe(coat) && specular_traces(lobes[lobe].roughness,traced.cutoff*traced.cutoff)) {
     let fade=specular_trace_fade(lobes[lobe].roughness,traced.cutoff,traced.fade);

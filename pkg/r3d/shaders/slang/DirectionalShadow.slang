@@ -139,8 +139,10 @@ float sample_directional_soft(uint cascade_index,float3 light_local,float3 surfa
  // The map's width and height in metres.
  let map_metres=cascade.texel_size*map_size_f;
  let inv_map_metres=1./map_metres;
- // Reversed Z: the near plane is at depth 1.
- let receiver=(1.-light_local.z)*z_range;
+ // Search from the physical near plane. Moving the storage boundary to
+ // reuse a depth map must not change the filter radius.
+ let physical_near=1.-cascade.search_padding/z_range;
+ let receiver=max(0.,(physical_near-light_local.z)*z_range);
  let search=disc_radius*receiver*inv_map_metres;
  let fixed=calculate_uv_offset_scale_jimenez_fourteen_sized(map_size_f,cascade.texel_size,frame.shadow_softness);
  // In an orthographic cascade, blocker depth <= 1 so receiver - blocker <= receiver,
@@ -163,11 +165,10 @@ float sample_directional_soft(uint cascade_index,float3 light_local,float3 surfa
  if (precheck<0.0) {
   return 0.0;
  }
- let blockers=search_shadow_blockers_sized(directional_shadow_map,light_local.xy,light_local.z,slope,int(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,rotation,search,map_size_f,max_texel);
+ let blockers=search_shadow_blockers_sized(directional_shadow_map,light_local.xy,light_local.z,slope,int(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,rotation,search,map_size_f,max_texel,physical_near);
  var penumbra=float2(0.);
  if (blockers.y>0.) {
-  let blocker=(1.-blockers.x)*z_range;
-  penumbra=disc_radius*(receiver-blocker)*inv_map_metres;
+  penumbra=disc_radius*max(0.,blockers.x-light_local.z)*z_range*inv_map_metres;
  }
  return sample_shadow_map_soft_sized(directional_shadow_map,shadow_sampler,light_local.xy,light_local.z,slope,int(cascade_index),DIRECTIONAL_SHADOW_BOUNDS,rotation,fixed,penumbra,map_size_f,inv_map_size);
 }

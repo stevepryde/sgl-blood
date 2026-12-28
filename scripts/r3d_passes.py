@@ -90,7 +90,8 @@ passes.update({
     "VolumetricFog": {"bound_columns": "/b0 t14 t15", "spread_bounds": "/b0 t16 t17",
                       "inject": inject, "filter_froxels": "/b0 t7 t8 t12", "integrate": "/b0 t4 t5 t10 s11 t12"},
     "FogFields": {"inject_fields": inject + "/b0 t1 t2 t3 t4 t5"},
-    "TransmissionCopy": {"fullscreen_vs transmission_copy_fs": "t0f", "transmission_downsample_cs": "t0 s1 t2 t3 t4 t5"},
+    "TransmissionCopy": {"fullscreen_vs transmission_copy_fs": "t0f", "fullscreen_vs planar_copy_fs": "t0f t6f b7f",
+                         "transmission_downsample_cs": "t0 s1 t2 t3 t4 t5"},
     "Waterline": {"fullscreen_vs water_fs": waterline + " b14f t15f b16f",
                   "fullscreen_vs water_temporal_fs": waterline + " t12f t13f b14f t15f b16f"},
     "Footprints": {entry: "b0 b1 t3f t5f s7f t27f s28f/b0 b1 b2f b3v"
@@ -172,6 +173,7 @@ wave5c = {
                      "world_upsample": "s8 t50 t51 t52 b60" + world + " t7"},
     "Completion": {"fullscreen_vs main": fragment(completion), "fullscreen_vs compose_screen_space": compose_screen},
     "CompletionDeferredGi": {"fullscreen_vs resolve_gi": fragment("t0 t3 t4 t5 b6 t13 t17/b0 t1 s2"),
+                             "fullscreen_vs receiver_gi": fragment("t5 b6 t13 t27/b0 t1 s2"),
                              "fullscreen_vs main": fragment(completion + "/b0 t1 s2 t3 t4 t5 t6")},
 }
 wave5c["VelvetResolveHalf"] = wave5c["VelvetResolve"]

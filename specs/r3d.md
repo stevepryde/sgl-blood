@@ -157,6 +157,32 @@ scene order. Crop the mirrored lens to the receiver bounds, use an
 oblique near plane, exclude the receiver and stop at HDR composite.
 Reflected views do not recurse.
 
+The mirror, screen-space trace and environment supply alternatives for
+the same specular lobe. An opaque mirror replaces the screen-space trace
+on its receiver, including in the guard band. A transmitting surface
+can also use a screen-space hit where its picture lacks coverage.
+The remaining share takes a world-space hit where available, then probes
+and sky. Voxel GI supplies diffuse bounce and sky visibility. It must
+not attenuate a resolved reflection, tint a probe or apply material
+occlusion a second time.
+
+A transmitting mirror can use its picture in the incident source before
+the screen trace. With deferred GI, both transparent draws may reuse
+diffuse voxel transport on continuous 2×2 patches of the front receiver.
+Keep material response and local lighting per pixel. Reject incomplete
+patches, depth or normal discontinuities and mapped normals that need
+a different geometric origin. Trace sky visibility whenever uncovered
+reflection energy or an ambient floor requires it.
+
+For an opaque glossy mirror, filter radiance and reciprocal hit depth
+together. The reflected leg determines how far the roughness spreads
+the image. Contact stays sharp and sky uses the full angular footprint.
+Project that footprint in both directions so foreshortening survives a
+grazing view. Transmitting surfaces still test individual hits against
+the displaced surface. An opaque mirror under TAA uses the viewer's
+sample phase mapped to the cropped picture. Keep history for stationary
+coverage and reject changes through the normal motion and edit masks.
+
 Record probe work after rendering, before submission. Capture six faces
 about one center using capture visibility and the last submitted GI atlas
 when available. Bakes use static geometry and static shadows. Live captures

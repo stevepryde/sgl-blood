@@ -264,7 +264,7 @@ async function start() {
     fallback("WebGPU unavailable", "No compatible WebGPU adapter was found.");
     return;
   }
-  const optionalFeatures = ["float32-filterable", "depth-clip-control", "subgroups", "shader-f16", "rg11b10ufloat-renderable"];
+  const optionalFeatures = ["texture-formats-tier2", "float32-filterable", "depth-clip-control", "subgroups", "shader-f16", "rg11b10ufloat-renderable"];
   const requiredFeatures = optionalFeatures.filter(name => adapter.features.has(name));
   const limitKeys = [
     "maxStorageBufferBindingSize",

@@ -86,17 +86,15 @@ ProbeSum collection_bucket(ProbeSum sum,uint bucket,uint bucket_bits,float3 worl
 struct EnvironmentSpecular {
  float3 probes;
  float3 sky;
- float sky_share;
 };
 EnvironmentSpecular collection_resolve(ProbeSum sum,float3 direction,float rough,float scale,Texture2DArray<float4> sky,SamplerState filter_sampler,float rotation,float strength) {
  let coverage=min(sum.weight,1.);
- var result=EnvironmentSpecular(float3(0.),float3(0.),0.);
+ var result=EnvironmentSpecular(float3(0.),float3(0.));
  if (sum.weight>0.) {
   result.probes=sum.radiance/sum.weight*coverage*scale;
  }
  if (coverage<1.) {
-  result.sky_share=(1.-coverage)*scale;
-  result.sky=collection_sky_radiance(sky,filter_sampler,direction,rough,rotation,strength)*result.sky_share;
+  result.sky=collection_sky_radiance(sky,filter_sampler,direction,rough,rotation,strength)*(1.-coverage)*scale;
  }
  return result;
 }

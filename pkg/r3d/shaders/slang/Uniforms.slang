@@ -48,6 +48,8 @@ struct ShadowCascade {
  // The camera's view depth where the cascade ends; a probe capture's cascade
  // ends this far from its centre along each axis.
  float far_bound;
+ // Distance added by outward rounding of the orthographic near plane.
+ float search_padding;
 };
 // The most shadow cascades a frame holds (shading::uniforms::MAX_SHADOW_CASCADES).
 static const uint FRAME_SHADOW_CASCADES=4u;

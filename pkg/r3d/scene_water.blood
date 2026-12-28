@@ -12,6 +12,9 @@ pub struct WaterBasin {
 pub struct WaterImpulse { center: [f32;2], radius: f32, height: f32 }
 @derive(Copy)
 pub struct WaterSample { height: f32 = 0.0, slopes: [f32;2] = [0.0;2], foam: f32 = 0.0 }
+struct WaterSnapshot {
+    height: Vec<f32> = [], blocked: Vec<bool> = [], foam: bool = false
+}
 pub struct WaterMedium {
     surface: MaterialId, bounds: [math.Vec3;2], extinction: math.Vec3, in_scattering: math.Vec3
     field: Option<WaterBodyId> = .None, ocean: Option<OceanId> = .None
@@ -27,9 +30,8 @@ pub struct WaterBody {
     priv surface_id: ShaderResourceId, priv shore_id: Option<ShaderResourceId> = .None
     priv trial_surface: Mirror = Mirror {}, priv cpu_steps: u64 = 0, priv cpu_seed: Vec<u8> = []
     priv generation: u64 = 0, priv trial_generation: u64 = 0, priv committed_generation: u64 = 0
-    priv trial_foam: bool = false
-    priv height: Vec<f32>, priv grid: WaveGrid = WaveGrid {}, priv velocity: Vec<[f32;2]>
-    priv published: Vec<WaterSample>, priv trial: Vec<WaterSample> = []
+    priv height: Vec<f32>, priv grid: WaveGrid = WaveGrid {}, priv velocity_x: Vec<f32>, priv velocity_z: Vec<f32>
+    priv published: WaterSnapshot = WaterSnapshot {}, priv trial: WaterSnapshot = WaterSnapshot {}
 }
 pub struct Water {
     priv bodies: Slots<WaterBody> = Slots {}, medium: Option<WaterMedium> = .None, optics: Mirror = Mirror {}
@@ -92,7 +94,8 @@ fn shore_squared(n: u64, blocked: [bool]) -> Vec<u64> {
 }
 fn WaterBody.reset(mut b: WaterBody) {
     for h in mut b.height { h = 0.0 }
-    for v in mut b.velocity { v = [0.0;2] }
+    for v in mut b.velocity_x { v = 0.0 }
+    for v in mut b.velocity_z { v = 0.0 }
     b.generation += 1
     b.grid.pending.clear()
     b.grid.remainder = 0.0
@@ -148,7 +151,7 @@ pub fn Scene.add_water_field(mut s: Scene, basin: WaterBasin, obstacles: [bool])
     surface.upload(s.gpu,128,n*16)?
     let surface_id = s.resources.register(ShaderField {kind:.Buffer,water:true,handle:surface.buffer,size:[(n*16).to_u32(),1,1]})
     let body = WaterBody {basin,surface:move surface,surface_id,blocked:Vec.filled(n,false),height:Vec.filled(n,0.0f32),
-        velocity:Vec.filled(n,[0.0f32;2]),published:Vec.filled(n,WaterSample {})}
+        velocity_x:Vec.filled(n,0.0f32),velocity_z:Vec.filled(n,0.0f32)}
     errdefer {
         let _ = s.resources.fields.remove(surface_id.index,surface_id.generation)
         body.release()
@@ -197,7 +200,7 @@ fn WaterBody.select_inputs(b: WaterBody, mut r: ShaderResources) {
     let id = b.surface_id
     if r.fields.find(id.index,id.generation) is .Some(i) {
         r.fields.values[i].handle = b.wave_buffer()
-        r.fields.values[i].history = if !b.trial.is_empty() && b.trial_generation == b.committed_generation { b.committed_buffer() } else { 0 }
+        r.fields.values[i].history = if !b.trial.height.is_empty() && b.trial_generation == b.committed_generation { b.committed_buffer() } else { 0 }
     }
 }
 pub fn Scene.set_water_foam(mut s: Scene, id: WaterBodyId, enabled: bool) fails { SceneError } {
@@ -208,15 +211,19 @@ pub fn Scene.reset_water(mut s: Scene, id: WaterBodyId) fails { SceneError } {
     let i = s.water.resolve(id)?
     s.water.bodies.values[i].reset()
 }
-fn WaterBody.neighbours(b: WaterBody, i: u64) -> [f32;4] {
-    let n = b.basin.resolution.to_u64()
-    let h = [b.height[i];4]
-    if b.blocked[i] { return h }
-    if i%n > 0 && !b.blocked[i-1] { h[0] = b.height[i-1] }
-    if i%n+1 < n && !b.blocked[i+1] { h[1] = b.height[i+1] }
-    if i >= n && !b.blocked[i-n] { h[2] = b.height[i-n] }
-    if i+n < n*n && !b.blocked[i+n] { h[3] = b.height[i+n] }
-    h
+fn WaterSnapshot.sample(s: WaterSnapshot, d: WaterBasin, i: u64) -> WaterSample {
+    let n = d.resolution.to_u64()
+    let scale = 0.5*d.resolution.to_f32()/d.extent
+    let height = s.height[i]
+    let h = [height;4]
+    if !s.blocked[i] {
+        if i%n > 0 && !s.blocked[i-1] { h[0] = s.height[i-1] }
+        if i%n+1 < n && !s.blocked[i+1] { h[1] = s.height[i+1] }
+        if i >= n && !s.blocked[i-n] { h[2] = s.height[i-n] }
+        if i+n < n*n && !s.blocked[i+n] { h[3] = s.height[i+n] }
+    }
+    WaterSample {height,slopes:[(h[0]-h[1])*scale,(h[2]-h[3])*scale],
+        foam:if s.foam {std.num.clamp((4.0*height-h[0]-h[1]-h[2]-h[3])*2.0*scale,0.0,1.0)} else {0.0}}
 }
 fn WaterBody.advance(mut b: WaterBody, seconds: f32, impulses: [WaterImpulse]) -> f32 fails { SceneError } {
     let n = b.basin.resolution.to_u64()
@@ -256,7 +263,8 @@ pub fn Scene.sample_water(s: Scene, id: WaterBodyId, point: [f32;2]) -> WaterSam
     if !nonnegative(point) || point[0] > b.basin.extent || point[1] > b.basin.extent { fail .InvalidWaterMedium }
     let x = std.num.min(n-1,(point[0]/b.basin.extent*n.to_f32()).to_u64())
     let z = std.num.min(n-1,(point[1]/b.basin.extent*n.to_f32()).to_u64())
-    b.published[z*n+x]
+    if b.published.height.is_empty() { return WaterSample {} }
+    b.published.sample(b.basin,z*n+x)
 }
 fn WaterBody.prepare(mut b: WaterBody, gpu: UploadContext, mut bytes: Vec<u8>) needs { sgl.gpu.Driver } fails { SceneError } {
     let d = b.basin
@@ -265,36 +273,33 @@ fn WaterBody.prepare(mut b: WaterBody, gpu: UploadContext, mut bytes: Vec<u8>) n
     write_floats(mut bytes,[d.extent,d.depth,d.displacement_bound])
     bytes.push_u32_le(d.resolution)
     if b.grid.trial.is_none() { b.snapshot() }
-    bytes.push_u32_le(flag(b.trial_foam,1))
+    bytes.push_u32_le(flag(b.trial.foam,1))
     b.uniform.replace_bytes(gpu,bytes,64,32)?
     if b.grid.trial.is_some() { return }
-    if b.cpu_steps == 0 && b.trial_generation == b.committed_generation && b.trial_foam == b.grid.current.foam { return }
+    if b.cpu_steps == 0 && b.trial_generation == b.committed_generation && b.trial.foam == b.grid.current.foam { return }
     bytes.clear()
     b.cpu_seed.clear()
-    for i in 0..b.trial.len() {
-        let v = b.trial[i]
+    for i in 0..b.trial.height.len() {
+        let v = b.trial.sample(d,i)
         write_floats(mut bytes,[v.height,v.slopes[0],v.slopes[1],v.foam])
-        write_floats(mut b.cpu_seed,[v.height,b.velocity[i][0],b.velocity[i][1],0.0])
+        write_floats(mut b.cpu_seed,[v.height,b.velocity_x[i],b.velocity_z[i],0.0])
     }
     b.trial_surface.replace_bytes(gpu,bytes,128,16)?
 }
 fn WaterBody.snapshot(mut b: WaterBody) {
-    let d = b.basin
-    b.trial.clear()
+    // The GPU already computes slopes and foam. Freeze the inputs for
+    // sample_water so later steps and obstacle edits cannot change a recorded frame.
+    b.trial.height.clear()
+    b.trial.height.append_copy(b.height)
+    b.trial.blocked.clear()
+    b.trial.blocked.append_copy(b.blocked)
     b.trial_generation = b.generation
-    b.trial_foam = d.foam
+    b.trial.foam = b.basin.foam
     b.cpu_steps = b.grid.pending.len()
-    let scale = 0.5*d.resolution.to_f32()/d.extent
-    for i in 0..b.height.len() {
-        let h = b.neighbours(i)
-        let v = WaterSample {height:b.height[i],slopes:[(h[0]-h[1])*scale,(h[2]-h[3])*scale],
-            foam:if d.foam {std.num.clamp((4.0*b.height[i]-h[0]-h[1]-h[2]-h[3])*2.0*scale,0.0,1.0)} else {0.0}}
-        b.trial.push(v)
-    }
 }
 fn WaterBody.discard(mut b: WaterBody) needs { sgl.gpu.Driver } {
     b.grid.trial = .None
-    b.trial.clear()
+    b.trial.height.clear()
     b.trial_surface.release()
 }
 fn WaterBody.release(mut b: WaterBody) needs { sgl.gpu.Driver } {
@@ -464,46 +469,93 @@ fn WaterBody.simulate(mut b: WaterBody, step: WaveStep) {
     let dx = b.basin.extent/n.to_f32()
     let dt = b.basin.tick()
     let scale = dt/dx
+    let gravity = 9.81*scale
+    let depth = b.basin.depth*scale
     let decay = std.f32.exp(-dt)
     let bound = b.basin.displacement_bound
-    for z in step.start[1].to_u64()..step.end[1].to_u64() {
-        for x in step.start[0].to_u64()..step.end[0].to_u64() {
-            let i = z*n+x
-            if b.blocked[i] { continue }
-            let h = b.neighbours(i)
-            b.velocity[i][0] -= 9.81*scale*(h[1]-b.height[i])
-            b.velocity[i][1] -= 9.81*scale*(h[3]-b.height[i])
+    let x0 = step.start[0].to_u64()
+    let x1 = step.end[0].to_u64()
+    let z0 = step.start[1].to_u64()
+    let z1 = step.end[1].to_u64()
+    let h = b.height.view_of_mut()
+    let vx = b.velocity_x.view_of_mut()
+    let vz = b.velocity_z.view_of_mut()
+    let g = std.simd.f32x4.splat(gravity)
+    for z in z0..z1 {
+        let row = z*n
+        let i = row+x0
+        let end = row+x1
+        // Only the east and south faces drive the forward difference.
+        if b.shore == 0 && z+1 < n {
+            while i+4 <= end && i+4 < row+n {
+                let center = std.simd.f32x4.load_slice(h,i)
+                let east = std.simd.f32x4.load_slice(h,i+1)
+                let south = std.simd.f32x4.load_slice(h,i+n)
+                let u = std.simd.f32x4.load_slice(vx,i)-g*(east-center)
+                let v = std.simd.f32x4.load_slice(vz,i)-g*(south-center)
+                std.simd.f32x4.store_slice(u,mut vx,i)
+                std.simd.f32x4.store_slice(v,mut vz,i)
+                i += 4
+            }
+        }
+        for j in i..end {
+            if b.blocked[j] { continue }
+            let east = if j+1 < row+n && !b.blocked[j+1] { h[j+1] } else { h[j] }
+            let south = if z+1 < n && !b.blocked[j+n] { h[j+n] } else { h[j] }
+            vx[j] -= gravity*(east-h[j])
+            vz[j] -= gravity*(south-h[j])
         }
     }
-    for z in step.start[1].to_u64()..step.end[1].to_u64() {
-        for x in step.start[0].to_u64()..step.end[0].to_u64() {
-            let i = z*n+x
+    // Traverse backwards so the west and north velocities are still
+    // undamped. Each cell can decay as soon as its divergence is known.
+    let damp = std.simd.f32x4.splat(decay)
+    let d = std.simd.f32x4.splat(depth)
+    let lo = std.simd.f32x4.splat(-bound)
+    let hi = std.simd.f32x4.splat(bound)
+    let z = z1
+    while z > z0 {
+        z -= 1
+        let row = z*n
+        let begin = row+x0
+        let i = row+x1
+        if b.shore == 0 && step.count == 0 && z > 0 {
+            while i >= begin+4 && i > row+4 {
+                i -= 4
+                let u = std.simd.f32x4.load_slice(vx,i)
+                let v = std.simd.f32x4.load_slice(vz,i)
+                let div = (u-std.simd.f32x4.load_slice(vx,i-1))+(v-std.simd.f32x4.load_slice(vz,i-n))
+                let height = (std.simd.f32x4.load_slice(h,i)-d*div)*damp
+                // Match scalar clamp, which preserves NaN lanes.
+                let capped = std.simd.f32x4.select(height < lo,lo,std.simd.f32x4.select(height > hi,hi,height))
+                std.simd.f32x4.store_slice(capped,mut h,i)
+                std.simd.f32x4.store_slice(u*damp,mut vx,i)
+                std.simd.f32x4.store_slice(v*damp,mut vz,i)
+            }
+        }
+        while i > begin {
+            i -= 1
             if b.blocked[i] { continue }
-            let left = if x > 0 { b.velocity[i-1][0] } else {0.0}
-            let back = if z > 0 { b.velocity[i-n][1] } else {0.0}
-            let div = (b.velocity[i][0]-left)+(b.velocity[i][1]-back)
-            let height = (b.height[i]-b.basin.depth*scale*div)*decay
+            let left = if i > row { vx[i-1] } else {0.0}
+            let back = if z > 0 { vz[i-n] } else {0.0}
+            let div = (vx[i]-left)+(vz[i]-back)
+            let height = (h[i]-depth*div)*decay
             for j in 0..step.count.to_u64() {
                 let v = step.impulses[j]
-                let a = (x.to_f32()+0.5)*dx-v.center[0]
+                let a = ((i-row).to_f32()+0.5)*dx-v.center[0]
                 let c = (z.to_f32()+0.5)*dx-v.center[1]
                 let r = std.f32.sqrt(a*a+c*c)
                 if r < v.radius { height += 0.5*v.height*(1.0+std.f32.cos(std.f32.PI*r/v.radius)) }
             }
-            b.height[i] = std.num.clamp(height,-bound,bound)
-        }
-    }
-    for z in step.start[1].to_u64()..step.end[1].to_u64() {
-        for x in step.start[0].to_u64()..step.end[0].to_u64() {
-            b.velocity[z*n+x][0] *= decay
-            b.velocity[z*n+x][1] *= decay
+            h[i] = std.num.clamp(height,-bound,bound)
+            vx[i] *= decay
+            vz[i] *= decay
         }
     }
 }
 fn WaterBody.finish(mut b: WaterBody) needs { sgl.gpu.Driver } {
-    if b.trial.is_empty() { return }
+    if b.trial.height.is_empty() { return }
     std.mem.swap(mut b.published,mut b.trial)
-    b.trial.clear()
+    b.trial.height.clear()
     b.committed_generation = b.trial_generation
     let count = b.cpu_steps
     if b.grid.trial.take() is .Some(t) {
@@ -518,7 +570,7 @@ fn WaterBody.finish(mut b: WaterBody) needs { sgl.gpu.Driver } {
     } else if b.trial_surface.buffer != 0 {
         b.surface.release()
         b.surface = std.mem.replace(mut b.trial_surface,Mirror {})
-        b.grid.current.foam = b.trial_foam
+        b.grid.current.foam = b.published.foam
         b.grid.reset = true
         b.grid.gpu_current = false
         if b.generation != b.trial_generation { return }

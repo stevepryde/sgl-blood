@@ -104,6 +104,12 @@ float transmission_frame_depth(float2 uv) {
  let ndc=float2(uv.x*2.-1.,1.-uv.y*2.)-2.*view.jitter;
  return projected_view_depth(view.projection,blended_scene_depth[texel],view_oblique_depth(view.projection,ndc));
 }
+float4 receiver_bounce(int2 p) {
+ uint w,h;
+ blended_bounce.GetDimensions(w,h);
+ if (w>1u) { return blended_bounce[p/2]; }
+ return float4(-1.);
+}
 // The exit volume layer's device depth at `texel`, which the second exit
 // layer's pass (stages/transparent/volumes.rs) binds.
 float volume_exit_layer(int2 texel) {

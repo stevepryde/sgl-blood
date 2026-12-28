@@ -220,7 +220,6 @@ priv const WGSL_DYNAMIC_GI_RECEIVER: str = r#"// Only transport crosses the half
 // environment scale and local illumination belong to its own pixel.
 struct GiTransport {
  bounce:vec4<f32>,
- specular:vec3<f32>,
  visibility:f32,
 }
 fn gi_coverage(p:vec3<f32>)->f32{
@@ -232,23 +231,18 @@ fn gi_sky_active()->bool{
  return (frame.flags&(FRAME_SKY_ENVIRONMENT|FRAME_AMBIENT_FLOOR))!=0u;
 }
 fn gi_transport_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,trace_sky:bool)->GiTransport{
- if gi_coverage(p)==0. { return GiTransport(vec4(0.),vec3(0.),1.); }
+ if gi_coverage(p)==0. { return GiTransport(vec4(0.),1.); }
  let g=frame.dynamic_gi;
  let v=voxel_diffuse(dynamic_gi_atlas,linear_sampler,g,p,normal,geometry);
- if !trace_sky { return GiTransport(v,vec3(0.),1.); }
- let s=voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky);
- return GiTransport(v,s.rgb,s.a);
-}
-fn gi_transport(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>)->GiTransport{
- return gi_transport_sky(p,geometry,normal,sky,gi_sky_active());
+ if !trace_sky { return GiTransport(v,1.); }
+ return GiTransport(v,voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky));
 }
 fn gi_receiver(p:vec3<f32>,normal:vec3<f32>,scale:f32,sky_gate:f32,t:GiTransport)->VolumeLight{
- let share=gi_coverage(p);
  let escaped=gi_ambient(normal,scale)*(1.-saturate(t.bounce.a))*sky_gate;
- return VolumeLight(t.bounce.rgb+escaped,t.specular*share,t.visibility,share);
+ return VolumeLight(t.bounce.rgb+escaped,t.visibility,gi_coverage(p));
 }
-fn dynamic_gi_irradiance_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,scale:f32,sky_gate:f32)->VolumeLight{
- return gi_receiver(p,normal,scale,sky_gate,gi_transport(p,geometry,normal,sky));
+fn dynamic_gi_irradiance_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,scale:f32,sky_gate:f32,need_sky:bool)->VolumeLight{
+ return gi_receiver(p,normal,scale,sky_gate,gi_transport_sky(p,geometry,normal,sky,need_sky));
 }
 "#
 
@@ -261,32 +255,30 @@ priv const WGSL_DYNAMIC_GI_SAMPLE: str = r#"// Cone quadrature and footprint mar
 // Tracing. Premultiplied rgb, opacity in a. No frame phase or light history.
 
 const VOXEL_LAST_MIP=3u;
-fn voxel_level_dims(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>,dims:vec3<f32>)->vec4<f32> {
+fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,centre:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>,dims:vec3<f32>)->vec4<f32> {
  // Clamp at this mip so neighbouring signs and cascades cannot bleed.
  let side=dims.z;
  let inv_dims=1./dims;
- let p=clamp(uvw*side,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
+ let p=clamp(centre,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
  let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
- let w=abs(d);
- let q=clamp(axial*side,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
- var a=vec4(0.);
- if w.x>1e-5 { a=textureSampleLevel(atlas,linear,(vec3(q.x,p.y,p.z)+vec3(side*f.x,0.,0.))*inv_dims,f32(level)); }
- var b=vec4(0.);
- if w.y>1e-5 { b=textureSampleLevel(atlas,linear,(vec3(p.x,q.y,p.z)+vec3(side*f.y,0.,0.))*inv_dims,f32(level)); }
- var z=vec4(0.);
- if w.z>1e-5 { z=textureSampleLevel(atlas,linear,(vec3(p.xy,q.z)+vec3(side*f.z,0.,0.))*inv_dims,f32(level)); }
+ // Mask tangent projections without branching around the filter reads.
+ let w=select(vec3(0.),abs(d),abs(d)>vec3(1e-5));
+ let q=clamp(axial,vec3(.5),vec3(side-.5))+vec3(0.,side*f32(c),0.);
+ let a=textureSampleLevel(atlas,linear,(vec3(q.x,p.y,p.z)+vec3(side*f.x,0.,0.))*inv_dims,f32(level));
+ let b=textureSampleLevel(atlas,linear,(vec3(p.x,q.y,p.z)+vec3(side*f.y,0.,0.))*inv_dims,f32(level));
+ let z=textureSampleLevel(atlas,linear,(vec3(p.xy,q.z)+vec3(side*f.z,0.,0.))*inv_dims,f32(level));
  // A sheet covers its projected footprint even when the other axes
  // are empty. Blend the premultiplied colours over occupied area only.
  let opacity=vec3(a.a,b.a,z.a);
- let projected=opacity*saturate(2.*w);
+ // A dominant component is at least 1/sqrt(3). Give it full
+ // coverage, tapering the other projections smoothly to zero at
+ // tangency. A face almost parallel to the ray must not dominate
+ // the radiance of a narrow emitter.
+ let projected=opacity*smoothstep(vec3(0.),vec3(.57735027),w);
  let alpha=max(projected.x,max(projected.y,projected.z));
- let weight=w/max(w.x,max(w.y,w.z));
- let area=dot(opacity,weight);
- let rgb=(a.rgb*weight.x+b.rgb*weight.y+z.rgb*weight.z)*(alpha/max(area,1e-20));
+ let area=dot(opacity,w);
+ let rgb=(a.rgb*w.x+b.rgb*w.y+z.rgb*w.z)*(alpha/max(area,1e-20));
  return vec4(rgb,alpha);
-}
-fn voxel_level(atlas:texture_3d<f32>,linear:sampler,c:u32,uvw:vec3<f32>,d:vec3<f32>,level:u32,axial:vec3<f32>)->vec4<f32> {
- return voxel_level_dims(atlas,linear,c,uvw,d,level,axial,vec3<f32>(textureDimensions(atlas,level)));
 }
 
 // Advance the signed axis by one footprint from the biased origin.
@@ -305,10 +297,9 @@ fn voxel_axial(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,p:vec
  let centre=p+geometry*max(0.,pitch-.5*grid.cell-dot(d,geometry)*travel);
  let share=voxel_share(g,max(voxel_radius(g,centre),voxel_radius(g,q))+select(0.,2.*grid.cell,level==VOXEL_LAST_MIP),grid.cell);
  if share==0. { return VoxelTap(vec4(0.),0.); }
- let side=grid.cell*f32(g.n);
  let mip_side=f32(g.n>>level);
  let dims=vec3(mip_side*f32(VOXEL_FACES),mip_side*f32(g.count),mip_side);
- let value=voxel_level_dims(atlas,linear,c,(centre-grid.origin)/side,d,level,(q-grid.origin)/side,dims);
+ let value=voxel_level(atlas,linear,c,(centre-grid.origin)/pitch,d,level,(q-grid.origin)/pitch,dims);
  return VoxelTap(share*value,share);
 }
 
@@ -321,13 +312,13 @@ fn voxel_share(g:VoxelGiUniform,r:f32,cell:f32)->f32 {
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
  return 1.-smoothstep(end-2.,end,r/cell);
 }
-fn voxel_sample_mip(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,mip:u32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
+fn voxel_sample_mip(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,mip:u32,diameter:f32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
  // Pick the first grid with room for this footprint. The next grid
  // is only needed across the two-cell coverage transition.
  let end=.5*f32(g.n-VOXEL_BRICK)-2.;
  let r=voxel_radius(g,p);
  let base=g.cascades[0].cell;
- let extent=max(r/end,base*f32(1u<<min(mip,VOXEL_LAST_MIP+g.count-1u))*.25);
+ let extent=max(r/end,diameter*.25);
  let c=min(g.count-1u,u32(extent>base)+u32(extent>2.*base)+u32(extent>4.*base));
  if travel<g.cascades[c].cell { return vec4(0.); }
  let level=min(VOXEL_LAST_MIP,max(c,mip)-c);
@@ -335,11 +326,6 @@ fn voxel_sample_mip(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3
  if a.share>=.995 || c+1u>=g.count { return a.value; }
  let b=voxel_axial(atlas,linear,g,c+1u,p,d,travel,geometry,max(level,1u)-1u);
  return a.value+(1.-a.share)*b.value;
-}
-fn voxel_sample(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,d:vec3<f32>,diameter:f32,travel:f32,geometry:vec3<f32>)->vec4<f32> {
- let base=g.cascades[0].cell;
- let mip=u32(max(0.,round(log2(diameter/base))));
- return voxel_sample_mip(atlas,linear,g,p,d,mip,travel,geometry);
 }
 fn voxel_pitch(g:VoxelGiUniform,p:vec3<f32>)->f32 {
  let r=voxel_radius(g,p);
@@ -367,7 +353,7 @@ fn voxel_march(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,start:vec3<
   if i>=g.steps || value.a>=.99 { break; }
   let diameter=min(width,dist);
   let p=start+d*dist;
-  let tap=voxel_sample_mip(atlas,linear,g,p,d,min(i,max_mip),dist,geometry);
+  let tap=voxel_sample_mip(atlas,linear,g,p,d,min(i,max_mip),diameter,dist,geometry);
   value=voxel_over(value,tap);
   dist+=diameter;
  }
@@ -412,219 +398,174 @@ fn voxel_diffuse(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f3
  return light/20.;
 }
 
-// Amanatides & Woo grid walk. Sample each crossed cell once, without
-// axial interpolation. Carry distance into the next coarser grid at
-// the exit plane. At most 3*48 cell crossings and one grid exit per
-// cascade. Return accumulated visibility on exhaustion.
-const SKY_CROSSINGS=VOXEL_CASCADES*(3u*48u+1u);
-fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>)->vec4<f32>{
- let n=i32(g.n);
- let step=vec3<i32>(sign(d));
- let face=vec3(0,2,4)+select(vec3(0),vec3(1),d>vec3(0.));
- let inv=1./max(abs(d),vec3(1e-20));
- let geom_axis=max(max(abs(geometry.x),abs(geometry.y)),abs(geometry.z));
- var visibility=1.;
- var radiance=vec3(0.);
- var origin=start;
- var distance=0.;
- var c=0u;
- var cell=vec3(0);
- var q=vec3(0.);
- var enter=true;
- var checked_block=vec3(-1);
- for(var i=0u;i<SKY_CROSSINGS;i++){
-  if c>=g.count { break; }
-  let grid=g.cascades[c];
-  if enter {
-   let raw=origin+d*distance;
-   // Clear at least one cell of the entered cascade along the geometric
-   // normal so a grazing ray cannot re-enter a double-sided floor voxel
-   // on handover to a coarser cascade.
-   let min_lift=grid.cell/geom_axis;
-   let lift=max(0.,min_lift-dot(raw-receiver,geometry));
-   origin=raw+geometry*lift;
-   distance=0.;
-   q=(origin-grid.origin)/grid.cell;
-   cell=vec3<i32>(select(floor(q),ceil(q)-1.,d<vec3(0.)));
-   enter=false;
-   checked_block=vec3(-1);
-  }
-  if any(cell<vec3(0)) || any(cell>=vec3(n)) {
-   c++;
-   enter=true;
-   continue;
-  }
-  // Measure every crossing from the same grid entry. Incremental
-  // floating-point additions can reassociate differently across skips.
-  let edge=cell+max(step,vec3(0));
-  let stride=select(vec3(1e30),inv*grid.cell,step!=vec3(0));
-  let next=select(vec3(1e30),abs(vec3<f32>(edge)-q)*stride,step!=vec3(0));
-  let p=cell+vec3(0,n*i32(c),0);
-  let block=p>>vec3(2u);
-  if any(checked_block!=block) {
-   checked_block=block;
-   // Each mip-4 byte names eight occupied mip-3 regions. Skip
-   // four-cell sub-blocks to preserve the exact DDA crossing order.
-   let bits=u32(textureLoad(atlas,block>>vec3(2u),i32(VOXEL_LAST_MIP+1u)).a);
-   let low=vec3<u32>(block>>vec3(1u))&vec3(1u);
-   let bit=low.x+2u*low.y+4u*low.z;
-   if (bits&(1u<<bit))==0u {
-    // The exit is at most four crossings away on each moving axis.
-    let b=abs(vec3<f32>(edge+step)-q)*stride;
-    let h=abs(vec3<f32>(edge+2*step)-q)*stride;
-    let last=abs(vec3<f32>(edge+3*step)-q)*stride;
-    let lane=cell&vec3(3);
-    let left=select(lane,vec3(3)-lane,step>vec3(0));
-    let exit=select(select(next,b,left>vec3(0)),select(h,last,left>vec3(2)),left>vec3(1));
-    let travel=select(vec3(1e30),exit,step!=vec3(0));
-    distance=min(travel.x,min(travel.y,travel.z));
-    let t=vec3(distance);
-    let count=vec3<i32>(next<=t)+vec3<i32>(b<=t)+vec3<i32>(h<=t)+vec3<i32>(last<=t);
-    cell+=step*count;
-    continue;
-   }
-  }
-  // A single opaque signed face blocks the ray from that side.
-  // A zero component is tangent and must not see a parallel floor.
-  var opacity=0.;
-  var hit_rgb=vec3(0.);
-  if step.x!=0 {
-   let t=textureLoad(atlas,p+vec3(face.x*n,0,0),0);
-   opacity=t.a;
-   hit_rgb=t.rgb;
-  }
-  if step.y!=0 {
-   let t=textureLoad(atlas,p+vec3(face.y*n,0,0),0);
-   if t.a>opacity { opacity=t.a; hit_rgb=t.rgb; }
-  }
-  if step.z!=0 {
-   let t=textureLoad(atlas,p+vec3(face.z*n,0,0),0);
-   if t.a>opacity { opacity=t.a; hit_rgb=t.rgb; }
-  }
-  radiance+=visibility*hit_rgb;
-  visibility*=1.-opacity;
-  if visibility<=0. { return vec4(radiance,0.); }
-  distance=min(next.x,min(next.y,next.z));
-  let crossed=next<=vec3(distance);
-  cell+=select(vec3(0),step,crossed);
+// Walk the glossy cone in slices perpendicular to the dominant ray axis.
+// Each slice is a plane through texel centres. Intersect the *ray* with
+// that plane before filtering the two transverse coordinates. Snapping
+// the lookup without moving along the ray shifts the silhouette whenever
+// a neighbouring pixel starts its march at a different sub-cell phase.
+
+fn voxel_major_axis(v:vec3<f32>)->u32 {
+ return select(select(2u,1u,v.y>=v.z),0u,v.x>=max(v.y,v.z));
+}
+struct SkyCone {
+ axis:u32,
+ normal_axis:u32,
+ slope:vec3<f32>,
+ faces:vec3<f32>,
+ projection:vec3<f32>,
+ drift:vec3<f32>,
+ growth:f32,
+}
+// Integrate one transverse face over the open part of a slab.
+fn voxel_sky_side(atlas:texture_3d<f32>,linear:sampler,cone:SkyCone,axis:u32,level:u32,q:vec3<f32>,uvw:vec3<f32>,scale:vec3<f32>,n:f32,outward:f32,first:f32)->f32 {
+ if (cone.axis==axis) { return 0.; }
+ let k=cone.normal_axis;
+ let centre=floor(q)+.5;
+ let travel=sign(cone.slope);
+ let f=travel[axis];
+ let offset=q[axis]-centre[axis];
+ let reach=offset*f+.5*abs(cone.slope[axis]);
+ let forward=reach>=0.;
+ let toward=select(-f,f,forward);
+ let adjacent=centre[axis]+toward;
+ let valid=adjacent>0. && adjacent<n && (axis!=k || outward*adjacent>=first);
+ // A widening cone can see the rear slab too. Taper it as the
+ // footprint spreads faster than the ray advances along this axis.
+ let weight=select(0.,select(saturate(abs(offset)+cone.drift[axis]),1.,forward),valid);
+ // One linear read gives (A + w*B)/(1+w). Restore its integrated area.
+ let base=uvw+vec3(cone.faces[axis],0.,0.);
+ var pos=base;
+ pos[axis]+=(toward*weight/(1.+weight)-offset)*scale[axis];
+ var a=textureSampleLevel(atlas,linear,pos,f32(level)).a*(1.+weight);
+ let front=centre[axis]+f;
+ if (!forward && reach+cone.growth>=0. && front>0. && front<n) {
+  pos[axis]=base[axis]+(f-offset)*scale[axis];
+  a+=textureSampleLevel(atlas,linear,pos,f32(level)).a;
  }
- return vec4(radiance,visibility);
+ return saturate(a)*cone.projection[axis];
 }
 
-// Glossy specular sky occlusion and voxel reflection cone. Smoothly
-// integrates both lit voxel radiance and sky visibility over the GGX lobe
-// aperture (tan half-angle = alpha) with transverse bilinear filtering at
-// every mip including level 0 so grazing glossy reflections stay smooth.
-// At most SKY_CONE_STEPS taps; unvisited space stays transparent.
-const SKY_CONE_STEPS=40u;
-struct VoxelSkyTap { value:vec4<f32>, share:f32, skip:bool }
-fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->VoxelSkyTap {
+fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,geometry:vec3<f32>,cone:SkyCone,level:u32)->vec3<f32> {
  let grid=g.cascades[c];
- let side=grid.cell*f32(g.n);
- let inside=all(p>=grid.origin) && all(p<grid.origin+vec3(side));
- if !inside { return VoxelSkyTap(vec4(0.),0.,false); }
+ let cell=grid.cell;
+ let pitch=cell*f32(1u<<level);
+ let side=cell*f32(g.n);
+ let local=p-grid.origin;
+ if (any(local<vec3(0.)) || any(local>=vec3(side))) { return vec3(0.); }
+ var coord=local/pitch;
+ let depth=coord[cone.axis];
+ coord+=cone.slope*sign(cone.slope[cone.axis])*(floor(depth)+.5-depth);
  var share=1.;
- if c+1u<g.count {
+ if (c+1u<g.count) {
+  // The grid snaps by whole bricks. Fade before either the nominal
+  // range or the actual edge, whichever the ray reaches first.
   let limit=.5*f32(g.n);
-  let r=voxel_radius(g,p)/grid.cell;
+  let here=coord*pitch;
+  let edge=abs(here-.5*side);
+  let r=max(voxel_radius(g,grid.origin+here),max(edge.x,max(edge.y,edge.z)))/cell;
   share=1.-smoothstep(limit-2.,limit,r);
-  if share==0. { return VoxelSkyTap(vec4(0.),0.,false); }
+  if (share==0.) { return vec3(0.); }
  }
- // Keep the sample's normal-axis coordinate clear of the receiver's own
- // mip cell so grazing glossy cones never self-occlude on an opaque floor,
- // while snapping only the axial coordinate to its texel centre so one-cell
- // shells never dilute along depth and transverse silhouettes filter smoothly.
- let s=f32(g.n>>level);
- let inv_dims=vec3(1./(s*f32(VOXEL_FACES)),1./(s*f32(g.count)),1./s);
- let raw_coord=((p-grid.origin)/side)*s;
- var coord=raw_coord;
- let n=abs(geometry);
- let g_axis=select(select(2u,1u,n.y>=n.z),0u,n.x>=max(n.y,n.z));
- let r_cell=floor(((receiver[g_axis]-grid.origin[g_axis])/side)*s);
- if geometry[g_axis]>0. {
-  coord[g_axis]=max(coord[g_axis],r_cell+1.5);
- } else {
-  coord[g_axis]=min(coord[g_axis],r_cell-.5);
+ // The receiver owns one cell along its strongest normal component.
+ // Limit the filter there, without translating the ray. In its first
+ // slab only the side faces are new, and they start at the receiver.
+ let k=cone.normal_axis;
+ let outward=sign(geometry[k]);
+ let start=(receiver-grid.origin)/pitch;
+ let first=floor(outward*start[k])+1.5;
+ let own_slab=k==cone.axis && outward*coord[k]<first-.5;
+ if (own_slab) { coord=start; }
+ coord[k]=outward*max(outward*coord[k],first);
+
+ let n=f32(g.n>>level);
+ let q=clamp(coord,vec3(.5),vec3(n-.5));
+ let travel=sign(cone.slope);
+ let scale=1./(n*vec3(f32(VOXEL_FACES),f32(g.count),1.));
+ var uvw=q*scale+vec3(0.,f32(c)/f32(g.count),0.);
+ var axial=0.;
+ if (!own_slab) {
+  axial=textureSampleLevel(atlas,linear,uvw+vec3(cone.faces[cone.axis],0.,0.),f32(level)).a;
+  if (axial>=1.) { return vec3(share,share,0.); }
  }
- if level==0u {
-  let cell=clamp(vec3<i32>(floor(coord)),vec3(0),vec3(i32(g.n)-1));
-  let block=(cell+vec3(0,i32(g.n*c),0))>>vec3(2u);
-  let bits=u32(textureLoad(atlas,block>>vec3(2u),i32(VOXEL_LAST_MIP+1u)).a);
-  let low=vec3<u32>(block>>vec3(1u))&vec3(1u);
-  let bit=low.x+2u*low.y+4u*low.z;
-  if (bits&(1u<<bit))==0u {
-   let unlifted=all(vec3<i32>(floor(raw_coord))==cell);
-   return VoxelSkyTap(vec4(0.),share,unlifted);
-  }
- }
- let ax=clamp(floor(coord)+.5,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
- let uvw=clamp(coord,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
- let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
- let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))*inv_dims,f32(level));
- let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))*inv_dims,f32(level));
- let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))*inv_dims,f32(level));
- let mask=smoothstep(vec3(0.),vec3(.05),abs(d)+vec3(cone_alpha));
- let projected=vec3(a.a,b.a,z.a)*mask;
- let alpha=saturate(projected.x+projected.y+projected.z);
- let w=abs(d)+vec3(1e-5);
- let area=dot(projected,w);
- let rgb=(a.rgb*(mask.x*w.x)+b.rgb*(mask.y*w.y)+z.rgb*(mask.z*w.z))*(alpha/max(area,1e-20));
- return VoxelSkyTap(share*vec4(rgb,alpha),share,false);
+
+ // Estimate side coverage at the midpoint of the open fraction of
+ // the slab. With a partially filled end face, using the full step
+ // looks through the corner where it meets a perpendicular wall.
+ let entry=q[cone.axis]-.5*travel[cone.axis]*axial;
+ uvw[cone.axis]+=(clamp(entry,.5,n-.5)-q[cone.axis])*scale[cone.axis];
+ // Constant face indices keep each texture offset on its own axis.
+ let sides=voxel_sky_side(atlas,linear,cone,0u,level,q,uvw,scale,n,outward,first)
+          +voxel_sky_side(atlas,linear,cone,1u,level,q,uvw,scale,n,outward,first)
+          +voxel_sky_side(atlas,linear,cone,2u,level,q,uvw,scale,n,outward,first);
+ return vec3(share*axial,share,share*sides);
 }
-fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>,alpha:f32)->vec4<f32> {
+fn voxel_sky(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>)->f32 {
+ let d=sky.xyz;
+ let alpha=sky.w;
  let base=g.cascades[0].cell;
- let outer=g.cascades[g.count-1u];
- let max_dist=outer.cell*f32(g.n)*1.732051;
  let limit=.5*f32(g.n);
- let aperture=2.*alpha;
- var dist=0.;
- var accum=vec4(0.);
- for(var i=0u;i<SKY_CONE_STEPS;i++){
-  if accum.a>=.995 || dist>max_dist { break; }
-  let p=start+d*dist;
+ let axis=voxel_major_axis(abs(d));
+ let stride=1./abs(d[axis]);
+ let faces=(vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.)))/f32(VOXEL_FACES);
+ // Suppress the spurious signed face of a tangent ray within the
+ // precision of the half-float G-buffer normal.
+ let projection=smoothstep(vec3(.5/1024.),vec3(2./1024.),abs(d));
+ let cone=SkyCone(axis,voxel_major_axis(abs(geometry)),d*stride,faces,projection,saturate(abs(d)/max(alpha,1e-6)),alpha*stride);
+ let outer=g.cascades[g.count-1u];
+ let last=outer.origin+select(vec3(0.),vec3(outer.cell*f32(g.n)),d>vec3(0.));
+ let exit=abs(last-receiver)/max(abs(d),vec3(1e-20));
+ let max_dist=min(exit.x,min(exit.y,exit.z));
+ // Measure slice boundaries in finest cells from the outer grid.
+ // All cascades snap to multiples of eight cells, so mip boundaries
+ // are nested. Only widen a footprint at an aligned boundary: each
+ // previously integrated slice then stays behind the cursor.
+ let start=abs(receiver[axis]-outer.origin[axis])/base;
+ let origin=select(outer.cell*f32(g.n)/base-start,start,d[axis]>0.);
+ var cursor=u32(floor(origin));
+ var visibility=1.;
+ var previous=1.;
+ var axial=0.;
+ var last_width=0u;
+ // A ray crosses at most n dominant-axis slices of each cascade.
+ for(var i=0u;i<VOXEL_CASCADES*48u;i++){
+  let dist=max(0.,f32(cursor)+.5-origin)*base*stride;
+  if (visibility<.005 || dist>=max_dist) { break; }
+  let p=receiver+d*dist;
   let r=voxel_radius(g,p);
   let c_r=u32(r>=limit*base)+u32(r>=2.*limit*base)+u32(r>=4.*limit*base);
   let c=min(g.count-1u,c_r);
-  let min_cell=g.cascades[c].cell;
-  let max_cell=min_cell*f32(1u<<VOXEL_LAST_MIP);
-  let diameter=clamp(aperture*dist,min_cell,max_cell);
-  let mip=u32(max(0.,round(log2(diameter/min_cell))));
-  let level=min(VOXEL_LAST_MIP,mip);
-  let a=voxel_sky_cone_tap(atlas,linear,g,c,receiver,p,d,geometry,alpha,level);
-  if a.skip && a.share>=1. {
-   let grid=g.cascades[c];
-   let rel=(p-grid.origin)/min_cell;
-   let b0=floor(rel*.25)*4.;
-   let b_edge=select(b0,b0+vec3(4.),d>vec3(0.));
-   let b_t=select(vec3(1e30),(b_edge-rel)*min_cell/d,abs(d)>vec3(1e-6));
-   var skip=min(b_t.x,min(b_t.y,b_t.z))+1e-3*min_cell;
-   if c+1u<g.count {
-    skip=min(skip,max(min_cell,(limit-2.)*min_cell-r));
-   }
-   dist+=max(min_cell,skip);
-   continue;
+  let cell=g.cascades[c].cell;
+  // Linear filtering has support out to one texel. Select the nearest
+  // width in log space at the centre of the candidate slab. For width
+  // 2s the boundary is radius + s * growth > sqrt(2) * s.
+  let radius=(f32(cursor)-origin)*base*cone.growth;
+  let threshold=(1.41421356-cone.growth)*cell;
+  // Keep both sides of the filter within a brick. At the
+  // coarsest cascade there is no wider grid to cover the edge,
+  // so keep the footprint within its half-brick snap margin.
+  let wanted=u32(radius>threshold)+u32(radius>2.*threshold && c+1u<g.count);
+  let alignment=u32(firstTrailingBit(cursor|(1u<<(VOXEL_CASCADES-1u+VOXEL_LAST_MIP))));
+  let allowed=select(alignment,min(alignment,last_width),axial>0.);
+  let level=min(wanted,max(c,allowed)-c);
+  let a=voxel_sky_cone_tap(atlas,linear,g,c,receiver,p,geometry,cone,level);
+  var tap=a.xz;
+  if (a.y<.995 && c+1u<g.count) {
+   let b=voxel_sky_cone_tap(atlas,linear,g,c+1u,receiver,p,geometry,cone,max(level,1u)-1u);
+   tap+=(1.-a.y)*b.xz;
   }
-  var tap=a.value;
-  if a.share<.995 && tap.a<.995 && c+1u<g.count {
-   let b=voxel_sky_cone_tap(atlas,linear,g,c+1u,receiver,p,d,geometry,alpha,max(level,1u)-1u);
-   tap+=(1.-a.share)*b.value;
-  }
-  accum=voxel_over(accum,tap);
-  dist+=max(.5*min_cell,.5*diameter);
+  // A sloped sheet splits its projected area between adjacent slabs.
+  // Sum that area at one width. A gap or a different footprint ends
+  // the run. Transverse slabs can repeat, so charge only new coverage.
+  if (last_width!=level+c || tap.x==0. || (level==0u && a.y<.995)) { axial=0.; }
+  axial+=tap.x;
+  last_width=level+c;
+  let remaining=1.-saturate(axial+tap.y);
+  if (remaining<previous) { visibility*=remaining/previous; }
+  previous=remaining;
+  let width=1u<<(level+c);
+  cursor=(cursor|(width-1u))+1u;
  }
- return vec4(accum.rgb,1.-saturate(accum.a));
-}
-
-// Mirrors trace an exact mip-0 DDA ray; rougher surfaces trace a
-// roughness-matched glossy cone so normal-mapped materials integrate
-// sky occlusion and voxel reflection radiance smoothly across edges.
-fn voxel_sky(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>)->vec4<f32>{
- let cell=voxel_pitch(g,p);
- let start=voxel_start(p,geometry,cell);
- if sky.w<=1e-4 {
-  return voxel_sky_ray(atlas,g,p,geometry,start,sky.xyz);
- }
- return voxel_sky_cone(atlas,linear,g,p,geometry,start,sky.xyz,sky.w);
+ return visibility;
 }
 "#
 
@@ -1378,14 +1319,9 @@ fn source_lobes_decoded(base:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,mate
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
 // frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
 // cascades' directional `sky_visibility`.
-struct ResolvedGi {
- light:vec4<f32>,
- specular:vec3<f32>,
-}
-fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>,voxel_specular:vec3<f32>)->vec3<f32> {
+fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
  let environment=source_environment(world,lobe.direction,lobe.roughness,environment_scale,tile);
- let fill=voxel_specular*(environment.sky_share*saturate(env.intensity));
- return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0,fill);
+ return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0);
 }
 fn source_world(z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera)->vec3<f32> {
  let uv=(vec2<f32>(id)+vec2(0.5))/vec2<f32>(size);
@@ -1444,7 +1380,7 @@ struct CompletedSource {
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.
-fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f32>,base_normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>,voxel_specular:vec3<f32>)->CompletedSource {
+fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f32>,base_normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>)->CompletedSource {
  var incoming=scene;
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
@@ -1471,7 +1407,7 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f
     if lobe==SPECULAR_COAT && material.coat<=0. {
      continue;
     }
-    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb,voxel_specular)*lobes[lobe].response;
+    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
     incident+=environment;
     if lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced) {
      incoming+=environment;
@@ -1513,7 +1449,7 @@ fn source_probes(p:vec2<u32>)->u32 {
 // Wicked's TiledLighting loads each bucket of the tile as it walks it.
 fn source_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32,sky_scale:f32,tile:u32)->EnvironmentSpecular {
  if !application_environment_enabled {
-  return EnvironmentSpecular(vec3(0.),vec3(0.),0.);
+  return EnvironmentSpecular(vec3(0.),vec3(0.));
  }
  var sum=ProbeSum(vec3(0.),0.);
  for(var bucket=0u;bucket<collection_buckets();bucket++) {
@@ -1577,7 +1513,6 @@ struct CompletionOutput {
  var scene=max(vec3(0.),c.rgb);
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=vec4(0.);
- var voxel_specular=vec3(0.);
  if z>0. {
   world=source_world(z,id,size,source_camera);
   f0=textureLoad(source_f0,p,0);
@@ -1598,18 +1533,15 @@ struct CompletionOutput {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   let resolved_gi=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale,source_camera);
-   deferred=resolved_gi.light;
-   voxel_specular=resolved_gi.specular;
+   deferred=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale,source_camera);
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {
    ambient=gbuffer_ambient(stored,c.a);
-   voxel_specular=source_inline_specular(world,base_normal,coat_normal,view,material,aniso,ambient.sky_visibility);
   }
  }
  source_deferred_keep(p,deferred);
- let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,source_camera,env.traced,occlusion,voxel_specular);
+ let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,source_camera,env.traced,occlusion);
  return CompletionOutput(completed.color,completed.incident,completed.traced_fallback);
 }
 
@@ -1692,69 +1624,98 @@ fn source_sky(base:vec3<f32>,geometry:vec3<f32>,v:vec3<f32>,m:GBufferMaterial,an
  return specular_dominant_sky_direction(base,geometry,geometry,v,m.roughness,m.coat,m.coat_roughness,aniso);
 }
 @group(1) @binding(5) var half_light:texture_2d<f32>;
-@group(1) @binding(6) var half_sky:texture_2d<u32>;
+@group(1) @binding(6) var half_sky:texture_2d<f32>;
 struct HalfGi {
  @location(0) bounce:vec4<f32>,
- @location(1) sky:vec4<u32>,
+ @location(1) sky:vec4<f32>,
+}
+const GI_BLOCK=4u;
+// Only a continuous patch can share the diffuse cone integral. The
+// normals can differ by at most 0.1 in length, so the maximum rise
+// across a quarter cell is 0.025 cells. Reject nearby parallel layers
+// too. A negative alpha selects the original per-pixel path.
+@fragment fn receiver_gi(@builtin(position) position:vec4<f32>)->@location(0) vec4<f32> {
+ let size=textureDimensions(source_depth);
+ let origin=2u*vec2<u32>(position.xy);
+ let cell=frame.dynamic_gi.cascades[0].cell;
+ var first=vec3(0.);
+ var axis=vec3(0.);
+ var centre=vec3(0.);
+ var sum=vec3(0.);
+ for(var i=0u;i<GI_BLOCK;i++){
+  let id=origin+vec2<u32>(i&1u,i>>1u);
+  if (any(id>=size)) { return vec4(-1.); }
+  let p=vec2<i32>(id);
+  let z=textureLoad(source_surface_depth,p,0);
+  if (!gbuffer_under_receiver(z,textureLoad(source_depth,p,0))) { return vec4(-1.); }
+  let world=source_world(z,id,size,source_camera);
+  let normal=gbuffer_receiver_lobe(textureLoad(receiver_material,p,0)).normal;
+  if (i==0u) { first=world; axis=normal; }
+  let delta=world-first;
+  if (dot(delta,delta)>.0625*cell*cell || dot(axis,normal)<.995 ||
+      abs(dot(delta,axis))>.025*cell) { return vec4(-1.); }
+  centre+=world*.25;
+  sum+=normal;
+ }
+ let n=normalize(sum);
+ let t=gi_transport_sky(centre,n,n,vec4(0.),false);
+ return min(t.bounce,vec4(65504.));
 }
 // Negative alpha means no representative. Integer pairs encode its
 // offset in the 2x2 block, leaving [0,1] for sky visibility.
-const GI_BLOCK=4u;
 @fragment fn resolve_gi(@builtin(position) position:vec4<f32>)->HalfGi {
  let size=textureDimensions(source_scene);
  let origin=2u*vec2<u32>(position.xy);
  let need_sky=source_needs_sky();
- for(var i=0u;i<GI_BLOCK;i++){
+ // Pick the first lit texel before tracing so lanes choosing different
+ // offsets share one traversal.
+ var z=0.;
+ var i=0u;
+ for(;i<GI_BLOCK;i++){
   let id=origin+vec2(i&1u,i>>1u);
   if any(id>=size) { continue; }
   let p=vec2<i32>(id);
   if !gbuffer_deferred(textureLoad(source_scene,p,0).a) { continue; }
-  let z=textureLoad(source_depth,p,0);
+  z=textureLoad(source_depth,p,0);
   if z<=0. || !gbuffer_lit(textureLoad(source_f0,p,0)) { continue; }
-  let world=source_world(z,id,size,source_camera);
-  let normals=textureLoad(source_normal,p,0);
-  let base=gbuffer_base_normal(normals);
-  let geometry=gbuffer_coat_normal(normals);
-  var sky=vec4(0.,0.,1.,1.);
-  if need_sky {
-   let view=pbr_view(world,source_camera.eye.xyz,-source_camera.forward,(source_camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
-   let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
-   sky=source_sky(base,geometry,view,gbuffer_material(textureLoad(receiver_material,p,0)),gbuffer_anisotropy(anisotropy));
-  }
-  let t=gi_transport_sky(world,geometry,base,sky,need_sky);
-  let spec=min(vec3(65504.),t.specular);
-  return HalfGi(
-   min(vec4(65504.),t.bounce),
-   vec4<u32>(
-    pack2x16float(octahedral_encode(sky.xyz)),
-    pack2x16float(vec2(sky.w,t.visibility+2.*f32(i))),
-    pack2x16float(spec.rg),
-    pack2x16float(vec2(spec.b,0.))
-   )
-  );
+  break;
  }
- return HalfGi(vec4(0.),vec4<u32>(0u,pack2x16float(vec2(0.,-1.)),0u,0u));
+ if i==GI_BLOCK { return HalfGi(vec4(0.),vec4(0.,0.,0.,-1.)); }
+ let id=origin+vec2(i&1u,i>>1u);
+ let p=vec2<i32>(id);
+ let world=source_world(z,id,size,source_camera);
+ let normals=textureLoad(source_normal,p,0);
+ let base=gbuffer_base_normal(normals);
+ let geometry=gbuffer_coat_normal(normals);
+ var sky=vec4(0.,0.,1.,1.);
+ if need_sky {
+  let view=pbr_view(world,source_camera.eye.xyz,-source_camera.forward,(source_camera.flags&SOURCE_ORTHOGRAPHIC)==0u);
+  let anisotropy=gbuffer_load_anisotropy(source_anisotropy,p);
+  sky=source_sky(base,geometry,view,gbuffer_material(textureLoad(receiver_material,p,0)),gbuffer_anisotropy(anisotropy));
+ }
+ let t=gi_transport_sky(world,geometry,base,sky,need_sky);
+ return HalfGi(min(vec4(65504.),t.bounce),vec4(octahedral_encode(sky.xyz),sky.w,t.visibility+2.*f32(i)));
 }
 fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>,need_sky:bool,camera:SourceCamera)->GiTransport {
+ // The local pixel's grid weight gates both channels, even when a
+ // neighbouring half-resolution representative is inside the volume.
+ if gi_coverage(world)==0. { return GiTransport(vec4(0.),1.); }
  let dims=textureDimensions(half_light);
  if dims.x>1u {
   let home=id/2u;
   if all(home<dims) {
-   let raw=textureLoad(half_sky,home,0);
-   let home_meta=unpack2x16float(raw.y);
-   if home_meta.y>=0. {
-    let home_code=u32(home_meta.y*.5);
+   let home_sky=textureLoad(half_sky,home,0);
+   if home_sky.a>=0. {
+    let home_code=u32(home_sky.a*.5);
     let home_q=2u*home+vec2(home_code&1u,home_code>>1u);
     if all(home_q==id) {
-     let home_spec=vec3(unpack2x16float(raw.z),unpack2x16float(raw.w).x);
-     return GiTransport(textureLoad(half_light,home,0),select(vec3(0.),home_spec,need_sky),select(1.,saturate(home_meta.y-2.*f32(home_code)),need_sky));
+     return GiTransport(textureLoad(half_light,home,0),select(1.,saturate(home_sky.a-2.*f32(home_code)),need_sky));
     }
    }
   }
   let size=textureDimensions(source_scene);
   let inv_z=1./source_view_depth(world,camera);
   var visibility=0.;
-  var spec_sum=vec3(0.);
   var compatible=0.;
   var sum=vec4(0.);
   var support=0.;
@@ -1765,10 +1726,9 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
    if dx>parity.x || dy>parity.y { continue; }
    let tap=home+vec2(dx,dy);
    if any(tap>=dims) { continue; }
-   let raw=textureLoad(half_sky,tap,0);
-   let meta=unpack2x16float(raw.y);
-   if meta.y<0. { continue; }
-   let code=u32(meta.y*.5);
+   let value=textureLoad(half_sky,tap,0);
+   if value.a<0. { continue; }
+   let code=u32(value.a*.5);
    let q=2u*tap+vec2(code&1u,code>>1u);
    let kernel=saturate(vec2(1.)-.5*abs(vec2<f32>(q)-vec2<f32>(id)));
    let spatial=kernel.x*kernel.y;
@@ -1781,11 +1741,10 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
    if need_sky {
     // Require the two directions to fit the narrower GGX slope
     // (tan(theta) = alpha), allowing for octahedral roundoff.
-    let slope=min(meta.x,sky.w);
+    let slope=min(value.z,sky.w);
     let alignment=min(.999,inverseSqrt(1.+slope*slope));
-    if dot(octahedral_decode(unpack2x16float(raw.x)),sky.xyz)>=alignment && abs(meta.x-sky.w)<=.15 {
-     visibility+=weight*(meta.y-2.*f32(code));
-     spec_sum+=weight*vec3(unpack2x16float(raw.z),unpack2x16float(raw.w).x);
+    if dot(octahedral_decode(value.xy),sky.xyz)>=alignment && abs(value.z-sky.w)<=.15 {
+     visibility+=weight*(value.a-2.*f32(code));
      compatible+=weight;
     }
    }
@@ -1794,19 +1753,17 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
   if support>.01 {
    let bounce=sum/support;
    if !need_sky {
-    return GiTransport(bounce,vec3(0.),1.);
+    return GiTransport(bounce,1.);
    }
    if compatible>.01 {
-    return GiTransport(bounce,spec_sum/compatible,saturate(visibility/compatible));
+    return GiTransport(bounce,saturate(visibility/compatible));
    }
-   if gi_coverage(world)==0. { return GiTransport(bounce,vec3(0.),1.); }
-   let s=voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky);
-   return GiTransport(bounce,s.rgb,s.a);
+   return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
   }
  }
  return gi_transport_sky(world,geometry,base,sky,need_sky);
 }
-fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->ResolvedGi {
+fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
  let need_sky=source_needs_sky();
  var sky=vec4(0.,0.,1.,1.);
  if need_sky {
@@ -1817,17 +1774,7 @@ fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_no
  let gi=gi_receiver(world,base,environment_scale,1.-field.a,t);
  let indirect=grid_indirect(field,base,environment_scale,gi);
  let floor_light=frame_ambient_floor(world,camera.eye.xyz,base,indirect.a);
- let spec=select(vec3(0.),gi.specular*(1.-field.a),(frame.flags&FRAME_SKY_ENVIRONMENT)!=0u);
- return ResolvedGi(vec4(indirect.rgb+floor_light,indirect.a),spec);
-}
-fn source_inline_specular(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,sky_visibility:f32)->vec3<f32> {
- if sky_visibility>=.999 || (frame.flags&FRAME_SKY_ENVIRONMENT)==0u { return vec3(0.); }
- let share=gi_coverage(world);
- if share<=0. { return vec3(0.); }
- let sky=source_sky(base,geometry_normal,v,material,aniso);
- let s=voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry_normal,sky);
- let field=grid_sample(world,geometry_normal);
- return s.rgb*(share*(1.-field.a));
+ return vec4(indirect.rgb+floor_light,indirect.a);
 }
 // Keeps pixel `p`'s deferred light `light` (0 where it has none) for
 // diagnostics.
@@ -1842,11 +1789,8 @@ fn source_deferred_keep(p:vec2<i32>,light:vec4<f32>) {
 priv const WGSL_SOURCE_GI_NONE: str = r#"// Source completion of a view that defers no dynamic GI sample
 // (source_gi.wgsl's counterpart): no pixel is deferred, so nothing calls
 // for the light and nothing keeps it.
-fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->ResolvedGi {
- return ResolvedGi(vec4(0.,0.,0.,1.),vec3(0.));
-}
-fn source_inline_specular(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,sky_visibility:f32)->vec3<f32> {
- return vec3(0.);
+fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
+ return vec4(0.,0.,0.,1.);
 }
 fn source_deferred_keep(p:vec2<i32>,light:vec4<f32>) {}
 "#

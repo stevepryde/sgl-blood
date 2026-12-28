@@ -18,8 +18,8 @@ float occlusion_albedo(float3 albedo,float3 diffuse) {
  }
  return saturate(luminance(albedo*max(diffuse,float3(0.)))/light);
 }
-float3 occlusion_environment(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float visibility,float sky_visibility,float3 f0,float3 voxel_specular=float3(0.)) {
- return occlusion_environment_bent(lobe,coat,probes,sky,visibility,float4(1.,0.,0.,0.),sky_visibility,f0,voxel_specular);
+float3 occlusion_environment(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float visibility,float sky_visibility,float3 f0) {
+ return occlusion_environment_bent(lobe,coat,probes,sky,visibility,float4(1.,0.,0.,0.),sky_visibility,f0);
 }
 // The share of a direct light that a surface's material occlusion
 // `visibility` lets reach a lobe, at cosine `nl` between that lobe's normal

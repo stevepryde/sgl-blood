@@ -13,7 +13,7 @@ const limits = ["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindi
   null, "maxStorageTexturesPerShaderStage", null, "maxSampledTexturesPerShaderStage", "maxBindGroups",
   "maxComputeWorkgroupsPerDimension", null, null, null, null, "maxTextureDimension3D", "maxTextureArrayLayers",
   "maxColorAttachmentBytesPerSample"];
-const features = {5:"float32-filterable", 9:"shader-f16", 10:"texture-compression-bc",
+const features = {3:"texture-formats-tier2", 5:"float32-filterable", 9:"shader-f16", 10:"texture-compression-bc",
   11:"texture-compression-etc2", 12:"texture-compression-astc", 16:"depth-clip-control",
   24:"subgroups", 28:"rg11b10ufloat-renderable"};
 const u64 = n => Number(BigInt.asUintN(64, n));

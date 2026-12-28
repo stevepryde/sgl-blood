@@ -182,21 +182,13 @@ float3 specular_occlusion_bent(SpecularLobe lobe,bool coat,float non_directional
  }
  return specular_occlusion(lobe.nv,lobe.roughness,coat,visibility,f0);
 }
-// A lobe's environment specular, its probes' share `probes` and the sky's
-// `sky`, occluded: when `ambient_occlusion` carries XeGTAO's bent-normal cone
-// (`ambient_occlusion.x < 1` and non-zero `.yzw`), screen-space occlusion
-// intersects that cone with `lobe` (specular_ao_cones) while non-directional
-// `material_visibility` and `sky_visibility` use Lagarde's specular occlusion;
-// without a bent normal (ambient occlusion off, probe captures, ray hits and
-// blended surfaces), both fall back to `specular_occlusion`. Full visibility
-// occludes nothing: the multi-bounce fit would raise a white metal's by 1e-4.
-float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0,float3 voxel_specular=float3(0.)) {
+// Material AO and the bent-normal cone describe local occlusion.
+// The sky term already measures transport in the reflected direction.
+// Running it through the hemispherical AO fit would make a partially
+// covered sky change brightness with N.V. The sky mask never applies to probes.
+float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0) {
  let occlusion=specular_occlusion_bent(lobe,coat,material_visibility,ambient_occlusion,f0);
- var sky_occlusion=occlusion;
- if (sky_visibility<1.) {
-  sky_occlusion=specular_occlusion_bent(lobe,coat,material_visibility*sky_visibility,ambient_occlusion,f0);
- }
- return probes*occlusion+sky*sky_occlusion+voxel_specular*occlusion;
+ return (probes+sky*sky_visibility)*occlusion;
 }
 
 // The share of the specular multiple scattering indirect light carries that

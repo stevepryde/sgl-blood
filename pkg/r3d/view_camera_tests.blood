@@ -65,6 +65,34 @@ test "view planar mirror maps the eye below water and clips submerged geometry" 
     assert above.z < above.w && above.z > 0.0 && below.z > below.w
     assert reflected_camera(c,math.Vec4.ZERO,ReflectionRect {}).is_none()
 }
+test "view clips a tilted mirror to the visible strip before projecting its bounds" {
+    // A unit diamond centred at y=-1.5 intersects the viewport in a
+    // triangle with a one-unit base. Both of the wide corners are outside.
+    let pose = math.Mat4.IDENTITY
+    pose.x_axis = math.Vec4.new(0.5,0.5,0.0,0.0)
+    pose.y_axis = math.Vec4.new(-0.5,0.5,0.0,0.0)
+    pose.w_axis = math.Vec4.new(0.0,-1.5,-1.0,1.0)
+    let lens = test_camera(math.Vec3.ZERO).projection
+    let plate = [math.Vec3.new(-1.0,-1.0,0.0),math.Vec3.new(1.0,1.0,0.0)]
+    let triangle = projected_bounds(lens.mul(pose),plate,math.Vec2.ZERO).get()?
+    assert triangle.rect.min.distance(math.Vec2.new(-0.5,-1.0)) < 0.00001
+    assert triangle.rect.max.distance(math.Vec2.new(0.5,-0.5)) < 0.00001
+    // Clipping must allow the jitter margin to bring a missed tip back in.
+    pose.w_axis.y = -2.02
+    assert projected_bounds(lens.mul(pose),plate,math.Vec2.ZERO).is_none()
+    assert projected_bounds(lens.mul(pose),plate,math.Vec2.splat(0.05)).is_some()
+    // The box crosses the eye. At the near plane z=-0.1 its half width
+    // projects to 0.5, while none of its eight corners project there.
+    let slab = [math.Vec3.new(-0.05,-0.05,-1.0),math.Vec3.new(0.05,0.05,1.0)]
+    let cut = projected_bounds(lens,slab,math.Vec2.ZERO).get()?
+    assert cut.rect.max.distance(math.Vec2.splat(0.5)) < 0.00001
+    assert std.f32.abs(cut.nearest-1.0) < 0.00001
+    // The entire near rectangle lies inside this vacated box. Its far
+    // face would lose the reversed depth test against a wall at z=-0.5.
+    let room = [math.Vec3.new(-2.0,-2.0,-1.0),math.Vec3.new(2.0,2.0,1.0)]
+    let around = projected_bounds(lens,room,math.Vec2.ZERO).get()?
+    assert around.nearest > 0.2
+}
 test "view frustum rejects behind and outside while retaining crossings and uncertain bounds" {
     let f = Frustum.from_clip(test_camera(math.Vec3.ZERO).projection)
     assert f.sphere(math.Vec3.NEG_Z,0.2)
@@ -103,6 +131,64 @@ test "view shadow cascades cover overlapping frustum slices and stay fixed below
         previous = far
     }
     assert previous == 150.0
+}
+test "view soft cascades reuse depth across several texels without shifting the blocker search" {
+    // With light and camera both looking down -Z the physical near plane is
+    // 20 m in front of the closest receiver. A point 5 m down the axis must
+    // stay 24.9 m from it, independent of the quantized map boundaries.
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    let sun = DirectionalLight.default()
+    sun.direction = math.Vec3.NEG_Z
+    sun.shadow = .Some(DirectionalShadow {distance:10.0,cascades:1})
+    input.directional_lights[0] = .Some(sun)
+    let origin: [f64;3] = [1.0e12,-1.0e12,0.0]
+    let original = FrameShadow.camera(input,1024,.Soft,0,origin,false)
+    let start = FrameShadow.camera(input,1024,.Soft,0,origin,true)
+    for i in 0..21 {
+        let t = i.to_f32()*0.01
+        let eye = math.Vec3.new(t,-t,t)
+        input.camera = test_camera(eye)
+        let shadow = FrameShadow.camera(input,1024,.Soft,0,origin,true)
+        let map = shadow.cascades.list[0]
+        let m = view_matrix(map.clip_from_world)
+        assert m == view_matrix(start.cascades.list[0].clip_from_world)
+        assert map.texel_size == original.cascades.list[0].texel_size
+        let depth = m.transform_point3(eye.add(math.Vec3.new(0.0,0.0,-5.0))).z
+        assert std.f32.abs((1.0-depth)/m.z_axis.z-map.padding[0]-24.9) < 0.0001
+        for distance in [0.1f32,10.0] {
+            for x in [-distance,distance] {
+                for y in [-distance,distance] {
+                    let p = m.transform_point3(eye.add(math.Vec3.new(x,y,-distance)))
+                    assert std.f32.abs(p.x) <= 1.0 && std.f32.abs(p.y) <= 1.0 && p.z >= 0.0 && p.z <= 1.0
+                }
+            }
+        }
+    }
+}
+test "view shrinking a soft light to a point preserves every shadow texel footprint" {
+    let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+    let sun = DirectionalLight.default()
+    sun.shadow = .Some(DirectionalShadow.default())
+    input.directional_lights[0] = .Some(sun)
+    let wide = FrameShadow.camera(input,1024,.Soft,0,[0.0;3],true)
+    input.shadow_softness = 0.0
+    let point = FrameShadow.camera(input,1024,.Soft,0,[0.0;3],true)
+    for i in 0..4 { assert point.cascades.list[i].texel_size == wide.cascades.list[i].texel_size }
+}
+test "view shadow snapping keeps a grazing frustum corner inside a tightly fitted map" {
+    // Look across the far corner so its radius projects entirely onto one
+    // shadow axis. A coarse snap alone would push it out of the depth map.
+    let corner = math.Vec3.new(10.0,10.0,-10.0)
+    let axis = corner.sub(math.Vec3.new(0.0,0.0,-5.05)).normalize_or_zero()
+    let direction = axis.scale(axis.y).sub(math.Vec3.Y)
+    let slice = DirectionalShadow {distance:10.0,cascades:1}
+    for i in 0..16 {
+        let eye = axis.scale(i.to_f32()/16.0)
+        let fitted = Cascades.camera(test_camera(eye),direction,slice,1024,[0.0;3],true)
+        let m = view_matrix(fitted.list[0].clip_from_world)
+        let clip = m.transform_point3(eye.add(corner))
+        assert std.f32.abs(clip.x) <= 1.0 && std.f32.abs(clip.y) <= 1.0
+    }
 }
 test "view presets cap shadow atlases and resolve temporal effects and binding tiers" {
     let input = FrameInput.new(test_camera(math.Vec3.ZERO))

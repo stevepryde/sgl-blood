@@ -18,6 +18,7 @@ float4 transmission_frame_sample(float2 uv,float lod) {
 float transmission_frame_depth(float2 uv) {
  return SCENE_DEPTH_FAR;
 }
+float4 receiver_bounce(int2 p) { return float4(-1.); }
 // The farthest depth (reversed-Z), behind which a second exit pass, which
 // this tier never creates, would keep nothing.
 float volume_exit_layer(int2 texel) {

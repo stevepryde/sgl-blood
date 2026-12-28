@@ -28,11 +28,11 @@ struct VoxelPaint {
  float3 albedo; float3 emission; bool both; bool caster; bool lit;
 };
 void accumulate(uint i,VoxelPaint t,float coverage,float2 bounds) {
- // At a shared plane both cells cast shadows. Deposit the emission
+ // At a shared plane both cells cast shadows. Deposit projected area
  // once per signed face, in the cell behind the face. The cell in
  // front sees only contact at its near boundary.
  let emits=any(t.emission>float3(0.));
- let w=select(emits && bounds.y<=-.5,1.,coverage);
+ let w=select(bounds.y<=-.5,1.,coverage);
  add_term(i,uint(w));
  if (t.lit && (sums[i+3u].load()&0x80000000u)==0u) {
   sums[i+3u].or(0x80000000u);

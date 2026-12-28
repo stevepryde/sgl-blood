@@ -39,7 +39,7 @@ def layout(entry, extended):
     if entry.startswith("ink_"):
         extra = "b20 b21" if vertex else "b21"
     if entry in blend or entry == "volume_second_exit_fs":
-        extra = "t0 t1 b2" + (" t3 t4 t5 t6 t7" if extended else "")
+        extra = "t0 t1 b2" + (" t3 t4 t5 t6 t7 t10" if extended else "")
     if entry in shade:
         extra += " t8 b9 t12 b13 t14"
 

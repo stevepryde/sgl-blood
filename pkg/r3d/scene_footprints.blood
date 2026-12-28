@@ -9,7 +9,7 @@ pub struct Departure { pose: math.Mat4, bounds: [math.Vec3;2], group: u32, reach
 pub struct Stand { id: InstanceId, mesh: u64 }
 @derive(Eq)
 struct Coverage {
-    slot: SlotKey, mesh: u64, mark: Departure, edit: u64, material: u64, scatter: bool = false
+    slot: SlotKey, mesh: u64, mark: Departure, edit: u64, material: u64, scatter: bool = false, blended: bool = false
 }
 // The two sorted snapshots retain coverage, never geometry or deformation
 // offsets. Diff against the last submission even when a slot was reused,
@@ -17,6 +17,7 @@ struct Coverage {
 pub struct Footprints {
     priv submitted: Vec<Coverage> = [], priv trial: Vec<Coverage> = []
     departures: Vec<Departure> = [], stands: Vec<Stand> = [], overflowed: bool = false
+    reflected_change: bool = false
     priv triangles: u64 = 0
 }
 fn Footprints.clear_attempt(mut f: Footprints) {
@@ -24,6 +25,7 @@ fn Footprints.clear_attempt(mut f: Footprints) {
     f.stands.clear()
     f.departures.clear()
     f.overflowed = false
+    f.reflected_change = false
     f.triangles = 0
 }
 fn Footprints.finish(mut f: Footprints) {
@@ -31,8 +33,9 @@ fn Footprints.finish(mut f: Footprints) {
     f.submitted = std.mem.replace(mut f.trial,move old)
     f.clear_attempt()
 }
-fn Footprints.depart(mut f: Footprints, move mark: Departure) {
-    if f.overflowed { return }
+fn Footprints.depart(mut f: Footprints, move mark: Departure, blended: bool) {
+    f.reflected_change = true
+    if blended || f.overflowed { return }
     for other in mut f.departures {
         if other.group == mark.group && other.bounds == mark.bounds && other.pose == mark.pose {
             other.reach = std.num.max(other.reach,mark.reach)
@@ -58,6 +61,9 @@ priv fn capture_footprint(mut f: Footprints, mut cursor: u64, move next: Coverag
         // later removal. Motion vectors already carry pose and deformation,
         // so compare only non-motion state without changing that snapshot.
         if same && (moving || deforming) {
+            // The mirror's motion describes its receiver, not the object
+            // in the picture. Retain motion for that history decision.
+            if old.mark != next.mark { f.reflected_change = true }
             let prior = old.clone()
             if moving { prior.mark.pose = next.mark.pose }
             if deforming { prior.mark.bounds = next.mark.bounds }
@@ -66,12 +72,13 @@ priv fn capture_footprint(mut f: Footprints, mut cursor: u64, move next: Coverag
         // The composition pass marks today's geometry. Overwriting a
         // submitted vertex input also loses its previous position, so
         // cover the old bound without requesting a full-view reset.
-        if changed || lost { f.depart(old.mark.clone()) }
+        if changed || lost { f.depart(old.mark.clone(),old.blended) }
         if same { break }
     }
     // The stand pass pulls base vertices without the material's displacement
     // program. Mark the current expanded bound instead for displaced meshes.
-    if changed && (next.scatter || displaced || next.mark.reach > 0.0) { f.depart(next.mark.clone()) }
+    if changed && (next.scatter || displaced || next.mark.reach > 0.0) { f.depart(next.mark.clone(),next.blended) }
+    if changed { f.reflected_change = true }
     f.trial.push(move next)
     changed
 }
@@ -85,7 +92,7 @@ fn Shaders.lost_displacement(shaders: Shaders, r: ShaderResources, id: MaterialI
     false
 }
 fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials,
-    shaders: Shaders, resources: ShaderResources, scatter: Scatter) fails { SceneError } {
+    shaders: Shaders, resources: ShaderResources, scatter: Scatter, mirrors: bool) fails { SceneError } {
     f.clear_attempt()
     let cursor = 0u64
     for slot in instances.slots.locations {
@@ -99,7 +106,11 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
             let mesh = model.meshes[i]
             let mat = materials.get_view(mesh.material)?
             let v = mat.values
-            if item.placement.blends(v) { continue }
+            // A blended surface provides its own temporal masks in the
+            // primary view. Only its appearance in a mirror needs a
+            // history here, including the frame when it disappears.
+            let blended = item.placement.blends(v)
+            if blended && !mirrors { continue }
             let base: Option<[math.Vec3;2]> = .None
             if mesh.ranges.sections > 0 {
                 base = .Some(if model.deforms() { item.deformation.bounds[i] } else { mesh.ranges.nodes[0].bounds })
@@ -110,11 +121,12 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
             let displacement = v.displacement()
             let mark = Departure {pose:item.pose,bounds:grown(local,displacement),
                 group:v.visibility_group | item.placement.visibility_group,reach}
-            let next = Coverage {slot:key,mesh:i,mark,edit:item.edit,material:mat.revision}
+            let next = Coverage {blended,slot:key,mesh:i,mark,edit:item.edit,material:mat.revision}
             let lost = shaders.lost_displacement(resources,mesh.material,v)?
             let displaced = displacement > 0.0
             let changed = capture_footprint(mut f,mut cursor,move next,item.mobility.is_moving(),lost,displaced,model.deforms())
-            if !changed || displaced || f.overflowed { continue }
+            if model.deforms() && item.deformation.dirty { f.reflected_change = true }
+            if blended || !changed || displaced || f.overflowed { continue }
             if (!v.unlit && mat.coverage_moves) || (v.shader is .Some(shader) && shaders.get_view(shader.shader)?.validated.reads_time) { continue }
             let triangles = mesh.indices.len()/3
             if f.stands.len() >= MAX_FOOTPRINT_DRAWS || f.triangles+triangles > MAX_FOOTPRINT_TRIANGLES {
@@ -140,7 +152,7 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
         }
     }
     while cursor < f.submitted.len() {
-        f.depart(f.submitted[cursor].mark.clone())
+        f.depart(f.submitted[cursor].mark.clone(),f.submitted[cursor].blended)
         cursor += 1
     }
 }

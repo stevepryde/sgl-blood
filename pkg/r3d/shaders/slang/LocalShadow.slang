@@ -364,29 +364,23 @@ float local_shadow_cube_probe_tap(LocalShadow shadow,float range,LocalShadowCube
 // shadow_soft_precheck_probes across a cube's search disc of `light_radius`
 // metres, each tap in its own face.
 float local_shadow_cube_precheck(LocalShadow shadow,float range,LocalShadowCubeDisc plane,LocalShadowLookup lookup,float2x2 rotation,float light_radius,bool diagonals,float border) {
- var sum=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds);
- var disc=rotation[0]*(SOFT_SHADOW_OUTER_PROBE*light_radius);
- for(var checked=1u;checked<=SOFT_SHADOW_CARDINAL_PROBES;checked++) {
-  if (sum>0.0 && sum<float(checked)) {
-   return 0.0;
+ let centre=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds);
+ if (centre!=0.0 && centre!=1.0) { return 0.0; }
+ {
+  var disc=rotation[0]*(SOFT_SHADOW_OUTER_PROBE*light_radius);
+  for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
+   if (local_shadow_cube_probe_tap(shadow,range,plane,disc,border)!=centre) { return 0.0; }
+   disc=float2(-disc.y,disc.x);
   }
-  sum+=local_shadow_cube_probe_tap(shadow,range,plane,disc,border);
-  disc=float2(-disc.y,disc.x);
  }
- if (sum>0.0 && sum<5.0) {
-  return 0.0;
+ if (diagonals) {
+  var disc=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*light_radius);
+  for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
+   if (local_shadow_cube_probe_tap(shadow,range,plane,disc,border)!=centre) { return 0.0; }
+   disc=float2(-disc.y,disc.x);
+  }
  }
- let uniform_result=select(sum>0.0, 1.0, -1.0);
- if (!diagonals) {
-  return uniform_result;
- }
- var diag=0.0;
- disc=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*light_radius);
- for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
-  diag+=local_shadow_cube_probe_tap(shadow,range,plane,disc,border);
-  disc=float2(-disc.y,disc.x);
- }
- return select(select(sum>0.0, diag>=4.0, diag<=0.0), uniform_result, 0.0);
+ return 2.0*centre-1.0;
 }
 // shadow_soft_reach_dark for a cube: whether the four taps `reach` metres
 // along the rotation's axes are all dark, each in its own face.
@@ -431,36 +425,28 @@ float local_shadow_cube_single_probe_tap(LocalShadowCubeSingleFace sf,float rang
  let distance=local_shadow_plane_distance(range,uva.z,local_shadow_cube_blocker_nearer(plane,disc));
  return sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,uva.xy,local_shadow_depth_fast(sf.depth_k,distance),0,sf.bounds);
 }
-float local_shadow_cube_single_soft(LocalShadow shadow,float range,LocalShadowCubeDisc plane,LocalShadowCubeSingleFace sf,LocalShadowLookup lookup,LocalShadowPixel shadow_pixel,float2x2 rotation,float light_radius,float fixed,float reach,float metres_per_texel) {
- let diagonals=reach>LOCAL_SOFT_DIAGONAL_TEXELS*metres_per_texel;
- var precheck=0.0;
+float local_shadow_cube_single_precheck(float range,LocalShadowCubeDisc plane,LocalShadowCubeSingleFace sf,LocalShadowLookup lookup,float2x2 rotation,float light_radius,bool diagonals) {
+ let centre=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,sf.bounds);
+ if (centre!=0.0 && centre!=1.0) { return 0.0; }
  {
-  var sum=sample_shadow_map_hardware(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,sf.bounds);
   var disc=rotation[0]*(SOFT_SHADOW_OUTER_PROBE*light_radius);
-  var mixed=false;
-  for(var checked=1u;checked<=SOFT_SHADOW_CARDINAL_PROBES;checked++) {
-   if (sum>0.0 && sum<float(checked)) {
-    mixed=true;
-    break;
-   }
-   sum+=local_shadow_cube_single_probe_tap(sf,range,plane,disc);
+  for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
+   if (local_shadow_cube_single_probe_tap(sf,range,plane,disc)!=centre) { return 0.0; }
    disc=float2(-disc.y,disc.x);
   }
-  if (!mixed && !(sum>0.0 && sum<5.0)) {
-   let uniform_result=select(sum>0.0, 1.0, -1.0);
-   if (!diagonals) {
-    precheck=uniform_result;
-   } else {
-    var diag=0.0;
-    disc=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*light_radius);
-    for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
-     diag+=local_shadow_cube_single_probe_tap(sf,range,plane,disc);
-     disc=float2(-disc.y,disc.x);
-    }
-    precheck=select(select(sum>0.0, diag>=4.0, diag<=0.0), uniform_result, 0.0);
-   }
+ }
+ if (diagonals) {
+  var disc=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*light_radius);
+  for(var tap=0u;tap<SOFT_SHADOW_CARDINAL_PROBES;tap++) {
+   if (local_shadow_cube_single_probe_tap(sf,range,plane,disc)!=centre) { return 0.0; }
+   disc=float2(-disc.y,disc.x);
   }
  }
+ return 2.0*centre-1.0;
+}
+float local_shadow_cube_single_soft(LocalShadow shadow,float range,LocalShadowCubeDisc plane,LocalShadowCubeSingleFace sf,LocalShadowLookup lookup,LocalShadowPixel shadow_pixel,float2x2 rotation,float light_radius,float fixed,float reach,float metres_per_texel) {
+ let diagonals=reach>LOCAL_SOFT_DIAGONAL_TEXELS*metres_per_texel;
+ let precheck=local_shadow_cube_single_precheck(range,plane,sf,lookup,rotation,light_radius,diagonals);
  if (precheck>0.0) {
   return 1.0;
  }

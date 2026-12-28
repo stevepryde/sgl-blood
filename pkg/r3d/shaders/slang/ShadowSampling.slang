@@ -412,8 +412,8 @@ float sample_shadow_map_plane_blocker(DepthTexture2DArray shadow_map,SamplerComp
 
 // Regular-octagon hardware 2x2 PCF pre-check across the search disc (up to 9
 // taps = 36 texels, rotated by Hilbert-golden blue noise): checks center plus
-// four cardinal outer taps at SOFT_SHADOW_OUTER_PROBE, stopping at the first
-// tap that shows a boundary; if those five agree, and where `diagonals`,
+// four cardinal outer taps at SOFT_SHADOW_OUTER_PROBE. If those five
+// agree and the search footprint needs diagonals, the shader
 // checks four diagonal outer taps at the same circumradius (inradius
 // 0.985 * cos(22.5 deg) = 0.910 * search, matching the Vogel disc's 0.984
 // outer tap without diamond convex-hull anisotropy). Returns +1.0 when all
@@ -423,30 +423,33 @@ static const float SOFT_SHADOW_OUTER_PROBE=0.985;
 static const float SOFT_SHADOW_OUTER_DIAG=0.69650018; // 0.985 * sqrt(0.5)
 static const uint SOFT_SHADOW_CARDINAL_PROBES=4u;
 float shadow_soft_precheck_probes(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation,float2 search,bool diagonals) {
- var sum=sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
- // Each a quarter turn from the last: the rotation's axes and their opposites.
- var offset=rotation[0]*SOFT_SHADOW_OUTER_PROBE;
- for(var checked=1u;checked<=SOFT_SHADOW_CARDINAL_PROBES;checked++) {
-  if (sum>0.0 && sum<float(checked)) {
-   return 0.0;
-  }
-  sum+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,offset*search,depth,slope,array_index,bounds);
-  offset=float2(-offset.y,offset.x);
- }
- if (sum>0.0 && sum<5.0) {
+ // The four reads are independent. Issue them together before
+ // checking for an edge instead of serializing each on the last.
+ let axis=rotation[0]*SOFT_SHADOW_OUTER_PROBE;
+ let x=axis*search;
+ let y=float2(-axis.y,axis.x)*search;
+ let centre=sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
+ let taps=float4(
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,x,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,y,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-x,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-y,depth,slope,array_index,bounds));
+ // A sum can round four lit taps and a fractional edge up to five.
+ if ((centre!=0.0 && centre!=1.0) || any(taps!=float4(centre))) {
   return 0.0;
  }
- let uniform_result=select(sum>0.0, 1.0, -1.0);
+ let uniform_result=2.0*centre-1.0;
  if (!diagonals) {
   return uniform_result;
  }
  let d0=(rotation[0]+rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
  let d1=(rotation[0]-rotation[1])*(SOFT_SHADOW_OUTER_DIAG*search);
- var diag=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d0,depth,slope,array_index,bounds);
- diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d0,depth,slope,array_index,bounds);
- diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d1,depth,slope,array_index,bounds);
- diag+=sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d1,depth,slope,array_index,bounds);
- return select(select(sum>0.0, diag>=4.0, diag<=0.0), uniform_result, 0.0);
+ let diag=float4(
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d0,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d0,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,d1,depth,slope,array_index,bounds),
+  sample_shadow_map_plane_blocker(shadow_map,comparison,light_local,-d1,depth,slope,array_index,bounds));
+ return select(all(diag==float4(centre)),uniform_result,0.0);
 }
 
 // Whether the four hardware 2x2 PCF taps `reach` from `light_local` along
@@ -489,11 +492,14 @@ float2 shadow_plane_blocker_sized(DepthTexture2DArray shadow_map,float2 light_lo
 // offsets `search` long in UV. The mean depth of the texels that block the
 // plane of a receiver at `depth` with `slope`, and how many do. Loop bound
 // SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
-float2 search_shadow_blockers_sized(DepthTexture2DArray shadow_map,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation,float2 search,float2 size_f,int2 max_texel) {
+float2 search_shadow_blockers_sized(DepthTexture2DArray shadow_map,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation,float2 search,float2 size_f,int2 max_texel,float physical_near) {
  let scaled=float2x2(rotation[0]*search,rotation[1]*search);
  var sum=float2(0.);
  for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
-  sum+=shadow_plane_blocker_sized(shadow_map,light_local,mul(vogel_offset(tap),scaled),depth,slope,array_index,bounds,size_f,max_texel);
+  // Casters beyond the physical near plane are pancaked. Clamp each
+  // contribution before averaging so mixed depths keep the same penumbra.
+  let blocker=shadow_plane_blocker_sized(shadow_map,light_local,mul(vogel_offset(tap),scaled),depth,slope,array_index,bounds,size_f,max_texel);
+  sum+=float2(min(blocker.x,physical_near),blocker.y);
  }
  return float2(sum.x/max(sum.y,1.),sum.y);
 }

@@ -348,8 +348,8 @@ void volume_second_exit_fs(Fragment i,bool raster_front : SV_IsFrontFace) {
 // surface depth there, as the receiver pass drew it through the same vertex
 // entry (its position @invariant), primitive and depth state; for every
 // other fragment, a receiver behind it included, none.
-// Only the composite draw of a shown transmitting reflector takes a
-// filtered picture above the screen-space method's roughness cutoff.
+// A transmitting reflector can take its picture in the incident draw
+// too. Only the composite draw also has a screen-space trace.
 [[vk::constant_id(106)]] const bool planar_receiver = false;
 TracedReflection blended_traced_reflection(Fragment i) {
  let receives=(material.flags&MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS)!=0u;
@@ -364,9 +364,9 @@ TracedReflection blended_traced_reflection(Fragment i) {
  if (planar_receiver) {
   // The picture pass already faded the screen-space share. Take
   // the combined incident light once across the full material range.
-  return TracedReflection(result,2.,1.);
+  return TracedReflection(receiver_bounce(pixel),result,2.,1.);
  }
- return TracedReflection(result,blended_trace.cutoff,blended_trace.fade);
+ return TracedReflection(float4(-1.),result,blended_trace.cutoff,blended_trace.fade);
 }
 // Blended surfaces, which the transparent stage draws back to front over the
 // beauty: lit as opaque surfaces are, with the probe and sky specular that
@@ -416,7 +416,7 @@ struct BlendedColor {
  // Its coverage (the transparency and composition mask).
  float coverage;
 };
-BlendedColor blended_color(Fragment i,bool raster_front) {
+BlendedColor blended_color(Fragment i,bool raster_front,uint samples) {
  let front=object_front_face(i,raster_front);
  var clusters=ClusterRange(0u,0u,0u);
  if (local_lights_enabled || decals_enabled) {
@@ -425,6 +425,10 @@ BlendedColor blended_color(Fragment i,bool raster_front) {
  let context=ShadeContext(i.clip.xy,SHADOW_RECEIVER_CAMERA,true,true,clusters,blended_traced_reflection(i),raster_position_dx(i.world),raster_position_dy(i.world));
  let m=raster_material(i,front);
  var s=raster_surface(i,front,m,context.clusters);
+ // Material derivatives need the whole quad. Past this point an
+ // uncovered helper would only see another primitive's depth and
+ // force a full fallback trace for its covered neighbours.
+ if (samples==0u) { return BlendedColor(float4(0.),0.,0.); }
  let coverage=select(material_blends(material.flags,object_override_blends(fragment_object(i))), s.base.a, 1.);
  // The light transmitted through it, times its share of the diffuse light
  // under the sheen and coat, and the share of its pixel it shades itself:
@@ -488,8 +492,8 @@ float blended_reflectance(Surface s) {
  return coat+(1.-coat)*mean;
 }
 [shader("fragment")]
-float4 blended_fs(Fragment i,bool front : SV_IsFrontFace) : SV_Target0 {
- return blended_color(i,front).color;
+float4 blended_fs(Fragment i,bool front : SV_IsFrontFace,uint samples : SV_Coverage) : SV_Target0 {
+ return blended_color(i,front,samples).color;
 }
 // Records the nearest contributing depth of blended surfaces into a
 // displaced planar reflector's picture depth without changing colour
@@ -526,8 +530,8 @@ struct BlendedMasked {
  float composition : SV_Target2;
 };
 [shader("fragment")]
-BlendedMasked blended_masked_fs(Fragment i,bool front : SV_IsFrontFace) {
- let blended=blended_color(i,front);
+BlendedMasked blended_masked_fs(Fragment i,bool front : SV_IsFrontFace,uint samples : SV_Coverage) {
+ let blended=blended_color(i,front,samples);
  let receives=(material.flags&MATERIAL_RECEIVES_SCREEN_SPACE_REFLECTIONS)!=0u;
  let owns_surface=receives && blended_surface_depth[int2(i.clip.xy)]==i.clip.z;
  let reactive=select(owns_surface, float4(0.), temporal_reactive(blended.own));

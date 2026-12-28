@@ -62,7 +62,11 @@ void reduce(uint3 p : SV_DispatchThreadID) {
   var r=q;
   q[axis]+=1u-f%2u;
   r[axis]+=f%2u;
-  sum+=voxel_over(input_mip[q],input_mip[r]);
+  // The two children can hold disjoint parts of a tilted opaque
+  // surface. Fill the uncovered area with the back child's radiance.
+  let front=input_mip[q];
+  let back=input_mip[r];
+  sum+=front+back*saturate((1.-front.a)/max(back.a,1e-10));
  }
  output_mip.Store(p, sum*.25);
 }

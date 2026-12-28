@@ -61,44 +61,56 @@ struct SkyAerial {
 [[vk::binding(9, 0)]] ConstantBuffer<SkyAerial> aerial;
 [[vk::binding(10, 0)]] [format("rgba16f")] WTexture3D<float4> aerial_view_lut_out;
 
+// Integrate all slices of a ray concurrently. Each slice returns emitted
+// radiance and RGB transmittance; compose those pairs front to back.
+groupshared float3 slice_light[AERIAL_SLICES];
+groupshared float3 slice_transmission[AERIAL_SLICES];
+
 [shader("compute")]
-[numthreads(8,8,1)]
-void aerial_view_lut_main(uint3 idx : SV_DispatchThreadID) {
- let size=uint2(AERIAL_SIDE);
- if (any(idx.xy>=size)) {
-  return;
- }
- let uv=(float2(idx.xy)+.5)/float2(size);
+[numthreads(AERIAL_SLICES,1,1)]
+void aerial_view_lut_main(uint3 group : SV_GroupID, uint slice_i : SV_GroupIndex) {
+ let column=group.xy;
+ let uv=(float2(column)+.5)/float(AERIAL_SIDE);
  let view_ray=fog_froxel_view_position(aerial.projection,fog_froxel_ndc(uv),1.);
  let ray_dir=normalize((mul(float4(view_ray,0.), aerial.world_from_view)).xyz);
  let world_pos=float3(0.,sky.camera_radius,0.);
- var prev_t=0.;
+ let start=aerial_slice_distance(float(slice_i)-1.);
+ let end=aerial_slice_distance(float(slice_i));
+ // Continue the reference march from the preceding slice's last sample.
+ let prev_start=aerial_slice_distance(float(slice_i)-2.);
+ let last=(float(AERIAL_SLICE_SAMPLES-1)+SKY_MIDPOINT_RATIO)/float(AERIAL_SLICE_SAMPLES);
+ var prev_t=select(slice_i>0u,lerp(prev_start,start,last)*aerial.strength,0.);
  var total_inscattering=float3(0.);
  var throughput=float3(1.);
- for (var slice_i=0u;slice_i<AERIAL_SLICES;slice_i++) {
-  let start=select(slice_i>0u, aerial_slice_distance(float(slice_i)-1.), 0.);
-  let end=aerial_slice_distance(float(slice_i));
-  for (var step_i=0u;step_i<AERIAL_SLICE_SAMPLES;step_i++) {
-   let t_i=lerp(start,end,(float(step_i)+SKY_MIDPOINT_RATIO)/float(AERIAL_SLICE_SAMPLES))*aerial.strength;
-   let dt=t_i-prev_t;
-   prev_t=t_i;
-   let sample_pos=world_pos+ray_dir*t_i;
-   let local_r=length(sample_pos);
-   let medium=sample_medium(density_scales(),local_r);
-   let sample_optical_depth=medium.extinction*dt;
-   let sample_transmittance=exp(-sample_optical_depth);
-   // One segment of the integral.
-   let inscattering=sample_local_inscattering(medium,ray_dir,sample_pos);
-   // Analytical integration of the single scattering term in the radiance
-   // transfer equation.
-   let s_int=(inscattering-inscattering*sample_transmittance)/max(medium.extinction,SKY_MIN_EXTINCTION);
-   total_inscattering+=throughput*s_int;
-   throughput*=sample_transmittance;
-   if (all(throughput<float3(0.001))) {
-    break;
-   }
+ for (var step_i=0u;step_i<AERIAL_SLICE_SAMPLES;step_i++) {
+  let t_i=lerp(start,end,(float(step_i)+SKY_MIDPOINT_RATIO)/float(AERIAL_SLICE_SAMPLES))*aerial.strength;
+  let dt=t_i-prev_t;
+  prev_t=t_i;
+  let sample_pos=world_pos+ray_dir*t_i;
+  let local_r=length(sample_pos);
+  let medium=sample_medium(density_scales(),local_r);
+  let sample_optical_depth=medium.extinction*dt;
+  let sample_transmittance=exp(-sample_optical_depth);
+  // One segment of the integral.
+  let inscattering=sample_local_inscattering(medium,ray_dir,sample_pos);
+  // Analytical integration of the single scattering term in the radiance
+  // transfer equation.
+  let s_int=(inscattering-inscattering*sample_transmittance)/max(medium.extinction,SKY_MIN_EXTINCTION);
+  total_inscattering+=throughput*s_int;
+  throughput*=sample_transmittance;
+  if (all(throughput<float3(0.001))) {
+   break;
   }
-  let mean_transmittance=(throughput.r+throughput.g+throughput.b)/3.;
-  aerial_view_lut_out.Store(uint3(idx.xy,slice_i), float4(total_inscattering,mean_transmittance));
  }
+ slice_light[slice_i]=total_inscattering;
+ slice_transmission[slice_i]=throughput;
+ GroupMemoryBarrierWithGroupSync();
+
+ var sum=float3(0.);
+ var weight=float3(1.);
+ for (var j=0u;j<=slice_i;j++) {
+  sum+=weight*slice_light[j];
+  weight*=slice_transmission[j];
+ }
+ aerial_view_lut_out.Store(uint3(column,slice_i),float4(sum,dot(weight,float3(1./3.))));
 }

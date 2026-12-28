@@ -48,7 +48,7 @@ pub struct PipelineKey {
     pass: GeometryPass, tier: BindingTier, source: GeometrySource = .Instance, class: DrawClass = .Opaque,
     cull: Cull = .Back, clockwise: bool = false, samples: u32 = 1, deformed: bool = false,
     modifiers: Modifiers = Modifiers {}, shader: Option<ShaderId> = .None, revision: u64 = 0, source_revision: u64 = 0,
-    shader_sampled: u32 = 0, uv1: bool = false, transformed: bool = false, occlusion_specular: bool = false, toon: bool = false,
+    untextured: bool = false, single_lobe: bool = false, shader_sampled: u32 = 0, uv1: bool = false, transformed: bool = false, occlusion_specular: bool = false, toon: bool = false,
     targets: GBufferTargets = GBufferTargets {coated:false,anisotropy:false,source_id:false},
     compact: bool = false, unclipped: bool = false, shadows: CameraShadows = .Maps, deferred_gi: bool = false,
     water_fog: bool = false, masks: bool = false, planar: bool = false, footprint: bool = false,
@@ -59,16 +59,26 @@ pub fn PipelineKey.for_draw(pass: GeometryPass, tier: BindingTier, draw: DrawKey
     let coverage = pass.outline() || pass.caster() || pass == .Depth
     let sampled = if coverage && draw.class == .Opaque || pass.caster() && draw.class != .Masked { 0u32 }
         else if coverage && m.shader.is_none() { 1u32 } else { std.u32.MAX }
-    let extra = sampled == std.u32.MAX && !(pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit) &&
+    let volume = pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit
+    let extra = sampled == std.u32.MAX && !volume &&
         (m.shader.is_some() || !(pass is .Receivers | .WaterReceiver | .Depth | .TemporalComposition | .PlanarCoverage | .Anisotropy))
     if !extra { sampled &= 0xffff }
+    // Render targets bypass the material's retained texture list. Only split
+    // pipelines whose fragments can sample the material.
+    let samples_maps = sampled != 0 && !volume && (draw.class == .Masked || !(pass is .PlanarCoverage | .TemporalComposition))
     let cull = if pass.outline() { Cull.Front } else if pass == .ProbeCapture || m.two_sided() { Cull.None } else { Cull.Back }
+    let lit = pass.blend() || pass is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection
     let key = PipelineKey {pass,tier,class:draw.class,deformed:draw.deforming && !(pass is .CaptureShadow | .LocalShadow),
         cull:if draw.mirrored { cull.mirrored() } else { cull },
         modifiers:Modifiers.of(m),shader_sampled:material.shader_sampled & sampled,
+        untextured:samples_maps && material.textures.is_empty() && m.emission_render_texture.is_none(),
         uv1:(material.uv1 & sampled) != 0,transformed:(material.transformed & sampled) != 0,
         occlusion_specular:extra && material.extra_maps,planar:pass.blend() && m.planar_reflector.is_some(),
-        toon:m.toon.is_some() && (pass.blend() || pass is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection)}
+        // Keep the shared G-buffer layout, but avoid compiling every
+        // optical layer into every draw in a mixed-material scene.
+        single_lobe:lit && !material.coated && m.anisotropy_strength == 0.0 && m.environment_scale == 1.0 &&
+            m.iridescence == 0.0 && m.sheen_color == [0.0;3] && m.diffuse_transmission == 0.0,
+        toon:m.toon.is_some() && lit}
     if m.shader is .Some(s) {
         key.shader = .Some(s.shader)
         let program = shaders.get_view(s.shader)?
@@ -214,13 +224,14 @@ fn PipelineKey.constants(k: PipelineKey) -> str {
         if k.class == .Masked && !(p == .TemporalComposition && k.footprint) { values.push("alpha_mask=1\n") }
         let sampled = k.shader_sampled
         values.push("material_shader_sampled_maps=$sampled\n")
+        if k.untextured { values.push("material_maps_enabled=0\n") }
         if k.uv1 { values.push("material_uv1_enabled=1\n") }
         if k.transformed { values.push("material_transforms_enabled=1\n") }
     }
     let f = k.features
     if !p.caster() || (k.class == .Masked && k.shader.is_some()) {
-        if !f.normal_maps { values.push("normal_maps_enabled=0\n") }
-        if !f.bump_maps { values.push("bump_maps_enabled=0\n") }
+        if k.untextured || !f.normal_maps { values.push("normal_maps_enabled=0\n") }
+        if k.untextured || !f.bump_maps { values.push("bump_maps_enabled=0\n") }
     }
     if !p.caster() && !k.pulled_depth() {
         if !f.instance_emission { values.push("instance_emission_enabled=0\n") }
@@ -231,14 +242,14 @@ fn PipelineKey.constants(k: PipelineKey) -> str {
         }
         if !p.outline() && !(p is .Depth | .VolumeEntry | .VolumeExit | .VolumeSecondExit) {
             if !f.local_lights { values.push("local_lights_enabled=0\n") }
-            if !f.clearcoat { values.push("clearcoat_enabled=0\n") }
-            if !f.anisotropy { values.push("anisotropy_enabled=0\n") }
+            if k.single_lobe || !f.clearcoat { values.push("clearcoat_enabled=0\n") }
+            if k.single_lobe || !f.anisotropy { values.push("anisotropy_enabled=0\n") }
             if !f.rect_lights { values.push("rect_lights_enabled=0\n") }
             if !f.spot_lights { values.push("spot_lights_enabled=0\n") }
             if !f.decals { values.push("decals_enabled=0\n") }
-            if !f.films { values.push("films_enabled=0\n") }
-            if !f.sheens { values.push("sheens_enabled=0\n") }
-            if !f.diffuse_transmission { values.push("diffuse_transmission_enabled=0\n") }
+            if k.single_lobe || !f.films { values.push("films_enabled=0\n") }
+            if k.single_lobe || !f.sheens { values.push("sheens_enabled=0\n") }
+            if k.single_lobe || !f.diffuse_transmission { values.push("diffuse_transmission_enabled=0\n") }
             if !f.light_cookies { values.push("light_cookies_enabled=0\n") }
             if !k.occlusion_specular { values.push("occlusion_specular_maps_enabled=0\n") }
         }
