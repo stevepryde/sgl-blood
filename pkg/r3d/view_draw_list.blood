@@ -194,17 +194,26 @@ fn LocalShadowInputs.material(inputs: LocalShadowInputs, scene: Scene, mat: Mate
     }
     h
 }
-fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, casters: Casters, inputs: LocalShadowInputs) fails { SceneError } {
-    out.clear()
-    let options = DrawOptions {population:.LocalShadow,mask,casters}
+fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>, scene: Scene,
+    mask: u32, moving: bool, inputs: LocalShadowInputs) fails { SceneError } {
+    layer.clear()
+    live.clear()
+    let clustered = !scene.shadows.casters.is_empty()
+    if clustered && !moving { return }
+    let options = DrawOptions {population:.LocalShadow,mask,casters:if !moving { .Static } else if clustered { .Moving } else { .All }}
     let slots = scene.instances.slots
     for slot in slots.locations {
         if slot.generation == 0 { continue }
         let object = slots.keys[slot.dense].index
         let item = slots.values[slot.dense]
-        if !options.shows(item,InstanceId {index:object,generation:slot.generation}) { continue }
+        let id = InstanceId {index:object,generation:slot.generation}
+        if !options.shows(item,id) { continue }
         let model = scene.models.get_view(item.model)?
         let deforming = model.deforms()
+        // A movable prop can rest for many frames beside an animated actor.
+        // Once its current and previous poses have settled, keep its depth
+        // in the reusable layer. A new edit removes it before the next draw.
+        let settled = !deforming && !scene.instances.dirty.contains(id)
         let h = mix_caster(mix_caster(0x9e3779b97f4a7c15u64,slot.generation),model.blas_revision)
         h = mix_caster(h,item.edit)
         if deforming { h = mix_caster(h,item.deformation.revision) }
@@ -219,7 +228,10 @@ fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, cast
             let b = if deforming { item.deformation.bounds[i] } else { m.ranges.nodes[0].bounds }
             let bounds = posed_bounds(grown(b,mat.values.displacement()),item.pose)
             let key = inputs.material(scene,mat,mix_caster(h,i))?
-            out.push(LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds,pose_hash:key,mesh_index:i})
+            let caster = LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds,pose_hash:key,mesh_index:i}
+            if item.mobility == .Static || (settled && mat.values.shader.is_none() && !mat.coverage_moves && mat.values.emission_render_texture.is_none()) {
+                layer.push(caster)
+            } else { live.push(caster) }
         }
     }
 }
@@ -227,6 +239,25 @@ fn face_caster_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, ra
     let h = 0u64
     for c in casters {
         if !within_light(c.bounds,pos,range) || !frustum.reaches(c.bounds) { continue }
+        h = mix_caster(h,c.pose_hash)
+        if h == 0 { h = 1 }
+    }
+    h
+}
+// The world box of a rotated prop can cross a cube seam even when the
+// prop stays entirely on one side. Resolve those crossings in model space.
+// Keep precisely the meshes whose revisions enter the face key.
+fn select_face_movers(mut selected: Vec<LocalCaster>, nearby: [LocalCaster], instances: Instances,
+    view: ViewData, frustum: Frustum) -> u64 {
+    let h = 0u64
+    for c in nearby {
+        let relation = frustum.classify(c.bounds)
+        if relation == .Outside { continue }
+        if relation == .Crossing {
+            let item = instances.slots.values[c.dense]
+            if !view.frustum(item.pose).reaches(grown(item.local_bounds,item.displacement)) { continue }
+        }
+        selected.push(c)
         h = mix_caster(h,c.pose_hash)
         if h == 0 { h = 1 }
     }
@@ -282,7 +313,8 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
         }
     }
     for c in casters {
-        if !within_light(c.bounds,options.position,options.range) || !face_frustum.reaches(c.bounds) { continue }
+        // Moving-only draws receive the exact list from select_face_movers.
+        if options.casters != .Moving && (!within_light(c.bounds,options.position,options.range) || !face_frustum.reaches(c.bounds)) { continue }
         let item = slots.values[c.dense]
         let model = scene.models.get_view(item.model)?
         let p = item.placement

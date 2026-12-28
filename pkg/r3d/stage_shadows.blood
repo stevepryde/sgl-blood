@@ -11,6 +11,10 @@ struct FaceCacheKey {
     dx: u32 = 0, dy: u32 = 0, dz: u32 = 0, angle_bits: u32 = 0,
     scatter: u64 = 0
 }
+// The population fingerprint skips spatial queries when all caster inputs
+// match. It is separate from the per-face key: an edit outside this face
+// requires a new query but does not invalidate the depth.
+struct CachedLayer { key: FaceCacheKey = FaceCacheKey {}, population: u64 = 0 }
 @derive(Copy, Eq)
 struct LightStamp { valid: bool = false, px: u32 = 0, py: u32 = 0, pz: u32 = 0, range_bits: u32 = 0 }
 @derive(Eq)
@@ -27,6 +31,7 @@ pub struct ShadowsStage {
     priv cluster_keys: Vec<u64> = [],
     priv static_lists: Vec<DrawList> = [], priv frame_lists: Vec<DrawList> = [],
     priv static_casters: Vec<LocalCaster> = [], priv moving_casters: Vec<LocalCaster> = [], priv all_casters: Vec<LocalCaster> = [],
+    priv nearby: Vec<LocalCaster> = [], priv face_movers: Vec<LocalCaster> = [],
     priv indexed_cache: LocalBindingCache = LocalBindingCache {}, priv raster: RasterScratch = RasterScratch {},
     priv local_raster: RasterScratch = RasterScratch {}, priv scatter_params: Vec<u64> = [],
     priv masks: Vec<u32> = [], priv base_slots: Vec<u32> = [], priv kept: Vec<bool> = [],
@@ -35,7 +40,7 @@ pub struct ShadowsStage {
     priv params_packer: BytePacker = BytePacker {}, static_atlas: u64,
     priv cached_grid: u32 = 0, priv next_grid: u32 = 0,
     priv slot_owners: Vec<u64> = [], priv next_slot_owners: Vec<u64> = [],
-    priv cached_static: Vec<FaceCacheKey> = [], priv next_static_faces: Vec<FaceCacheKey> = [],
+    priv cached_static: Vec<CachedLayer> = [], priv next_static_faces: Vec<CachedLayer> = [],
     priv cached_frame: Vec<FaceCacheKey> = [], priv next_frame_faces: Vec<FaceCacheKey> = [],
     priv cached_frame_mov: Vec<u64> = [], priv next_frame_mov: Vec<u64> = [],
     priv light_stamps: Vec<LightStamp> = [], priv next_light_stamps: Vec<LightStamp> = [],
@@ -219,8 +224,8 @@ fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, vi
 }
 struct ShadowFace {
     slot: u32, origin: [u32;2], position: math.Vec3, range: f32, view: ViewData, frustum: Frustum,
-    key: FaceCacheKey, light_moved: bool, static_miss: bool, frame_action: u32, uniform_slot: u64,
-    light_reach_id: u64
+    key: FaceCacheKey, static_miss: bool, direct_all: bool, uniform_slot: u64,
+    light_reach_id: u64, movers: UploadSpan
 }
 struct LocalBindingCache { keys: Vec<DrawKey> = [], values: Vec<DrawBinding> = [] }
 priv fn LocalBindingCache.clear(mut c: LocalBindingCache) { c.keys.clear(); c.values.clear() }
@@ -303,21 +308,23 @@ fn shadow_faces(light: Light) -> u32 {
 }
 // Static clusters already include the mesh, its posed displacement bounds
 // and visibility. Gather the changing inputs once, before testing light reach.
-fn ShadowsStage.static_keys(mut s: ShadowsStage, scene: Scene, mask: u32, inputs: LocalShadowInputs) fails { SceneError } {
-    s.static_casters.clear()
+fn ShadowsStage.static_keys(mut s: ShadowsStage, scene: Scene, mask: u32, moving: bool, inputs: LocalShadowInputs) -> u64 fails { SceneError } {
+    gather_local_casters(mut s.static_casters,mut s.moving_casters,scene,mask,moving,inputs)?
     s.cluster_keys.clear()
-    if scene.shadows.casters.is_empty() {
-        gather_local_casters(mut s.static_casters,scene,mask,.Static,inputs)?
-        return
-    }
+    let population = mix_caster(scene.shadows.revision,scene.models.revision)
+    population = mix_caster(population,scene.materials.revision)
+    for caster in s.static_casters { population = mix_caster(population,caster.pose_hash) }
     let slots = scene.instances.slots
     for c in scene.shadows.casters {
         let slot = slots.locations[c.object.to_u64()]
         // Static pose, replacement geometry, overrides and shader data all
         // advance the instance edit. Generation distinguishes recycled slots.
         let h = mix_caster(mix_caster(0x9e3779b97f4a7c15u64,slot.generation),slots.values[slot.dense].edit)
-        s.cluster_keys.push(inputs.material(scene,scene.materials.get_view(c.material)?,mix_caster(h,c.mesh.to_u64()))?)
+        let key = inputs.material(scene,scene.materials.get_view(c.material)?,mix_caster(h,c.mesh.to_u64()))?
+        s.cluster_keys.push(key)
+        population = mix_caster(population,key)
     }
+    population
 }
 fn scatter_key(scene: Scene, mask: u32, inputs: LocalShadowInputs, eye: math.Vec3, frustum: Frustum, light: Light) -> u64 fails { SceneError } {
     let h = 0u64
@@ -426,17 +433,18 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     let side = s.edge/across
     if side == 0 { fail .DeviceLimit }
     let scatter_enabled = for p in scene.scatter.slots.values { if p.casts_shadows { break true } } else { false }
-    if count != 0 { s.static_keys(scene,mask,inputs)? }
+    let population = if count != 0 { s.static_keys(scene,mask,moving,inputs)? } else { 0u64 }
     s.next_static_faces.clear()
     s.next_frame_faces.clear()
     s.next_frame_mov.clear()
     for i in 0..total_tiles {
-        s.next_static_faces.push(if grid_changed || s.refresh_atlas { FaceCacheKey {} } else { s.cached_static[i].clone() })
+        s.next_static_faces.push(if grid_changed || s.refresh_atlas { CachedLayer {} } else { s.cached_static[i].clone() })
         s.next_frame_faces.push(if grid_changed || s.refresh_atlas { FaceCacheKey {} } else { s.cached_frame[i].clone() })
         s.next_frame_mov.push(if grid_changed || s.refresh_atlas { 0 } else { s.cached_frame_mov[i] })
     }
     s.next_light_stamps.clear()
     s.faces.clear()
+    s.face_movers.clear()
     let reach_count = 0u64
     s.records_packer.reset()
     let any_light_moved = false
@@ -467,6 +475,12 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     spot_dir = direction.normalize_or_zero()
                     spot_angle = outer_angle
                 }
+                s.nearby.clear()
+                if !light_moved {
+                    for c in s.moving_casters {
+                        if within_light(c.bounds,light.position,light.range) { s.nearby.push(c) }
+                    }
+                }
                 let base = s.base_slots[i]
                 let reach_id = std.u64.MAX
                 for j in 0..n {
@@ -474,43 +488,61 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     let origin = [index%across*side,index/across*side]
                     for k in 0..2 { rec.corners[j/2][j%2*2+k] = origin[k].to_f32()/s.edge.to_f32() }
                     if (rec.faces & (1u32 << j.to_u32())) == 0 { continue }
-                    let view = ViewData.local_shadow_face(j.to_u32(),light.position,light.range)
-                    if n == 1 {
-                        view = ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range)
-                        rec.clip_from_world = view.uniform.view_projection
-                    }
-                    let frustum = view.frustum(math.Mat4.IDENTITY)
-                    if has_clusters && reach_id == std.u64.MAX {
-                        reach_id = reach_count
-                        reach_count += 1
-                        if reach_id == s.light_reaches.len() { s.light_reaches.push([]) }
-                        s.light_reaches[reach_id].clear()
-                        for ci in 0..scene.shadows.casters.len() {
-                            let c = scene.shadows.casters[ci]
-                            if !c.casts_shadow || (c.visibility_group & mask) != c.visibility_group { continue }
-                            if within_light(c.bounds,light.position,light.range) { s.light_reaches[reach_id].push(ci) }
-                        }
-                    }
-                    let casters = face_caster_hash(s.static_casters,frustum,light.position,light.range)
-                    if has_clusters {
-                        for ci in s.light_reaches[reach_id] {
-                            if frustum.reaches(scene.shadows.casters[ci].bounds) { casters = mix_caster(casters,s.cluster_keys[ci]) }
-                        }
-                    }
-                    let scatter = if scatter_enabled { scatter_key(scene,mask,inputs,eye,frustum,light)? } else { 0u64 }
+                    let tile = index.to_u64()
                     let fkey = FaceCacheKey {
-                        valid:true,side,mask,scene:scene.identity,origin:scene.instances.origin.revision,casters,scatter,
+                        valid:true,side,mask,scene:scene.identity,origin:scene.instances.origin.revision,
+                        casters:s.next_static_faces[tile].key.casters,
                         light_index:i.to_u32(),light_generation:lights.locations[i].generation,face_index:j.to_u32(),
                         px:stamp.px,py:stamp.py,pz:stamp.pz,range_bits:stamp.range_bits,
                         dx:spot_dir.x.to_bits(),dy:spot_dir.y.to_bits(),dz:spot_dir.z.to_bits(),angle_bits:spot_angle.to_bits()
                     }
-                    let tile = index.to_u64()
-                    let static_hit = !s.refresh_atlas && !grid_changed && !light_moved && tile < s.cached_static.len() && s.cached_static[tile] == fkey
+                    let reuse = !light_moved && s.next_static_faces[tile].population == population && s.next_static_faces[tile].key == fkey
+                    // A spot also needs its projection in the lighting record.
+                    if n == 6 && reuse && !scatter_enabled && s.nearby.is_empty() &&
+                        s.next_frame_faces[tile] == fkey && s.next_frame_mov[tile] == 0 { continue }
+                    let view = if n == 1 { ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range) }
+                        else { ViewData.local_shadow_face(j.to_u32(),light.position,light.range) }
+                    if n == 1 { rec.clip_from_world = view.uniform.view_projection }
+                    let frustum = view.frustum(math.Mat4.IDENTITY)
+                    if scatter_enabled { fkey.scatter = scatter_key(scene,mask,inputs,eye,frustum,light)? }
+                    if !reuse || fkey.scatter != 0 {
+                        if has_clusters && reach_id == std.u64.MAX {
+                            reach_id = reach_count
+                            reach_count += 1
+                            if reach_id == s.light_reaches.len() { s.light_reaches.push([]) }
+                            s.light_reaches[reach_id].clear()
+                            for ci in 0..scene.shadows.casters.len() {
+                                let c = scene.shadows.casters[ci]
+                                if !c.casts_shadow || (c.visibility_group & mask) != c.visibility_group { continue }
+                                if within_light(c.bounds,light.position,light.range) { s.light_reaches[reach_id].push(ci) }
+                            }
+                        }
+                        let casters = face_caster_hash(s.static_casters,frustum,light.position,light.range)
+                        if has_clusters {
+                            for ci in s.light_reaches[reach_id] {
+                                if frustum.reaches(scene.shadows.casters[ci].bounds) { casters = mix_caster(casters,s.cluster_keys[ci]) }
+                            }
+                        }
+                        fkey.casters = casters
+                        s.next_static_faces[tile].population = population
+                    }
+                    let static_hit = !light_moved && s.next_static_faces[tile].key == fkey
                     let direct_all = moving && light_moved
                     let static_miss = !direct_all && !static_hit
+                    let start = s.face_movers.len()
                     if direct_all { any_light_moved = true }
+                    else {
+                        let mov_hash = select_face_movers(mut s.face_movers,s.nearby,scene.instances,view,frustum)
+                        if static_hit && s.next_frame_faces[tile] == fkey && s.next_frame_mov[tile] == mov_hash {
+                            s.face_movers.truncate(start)
+                            continue
+                        }
+                        s.next_frame_faces[tile] = fkey.clone()
+                        s.next_frame_mov[tile] = mov_hash
+                    }
                     s.faces.push(ShadowFace {slot:index,origin,position:light.position,range:light.range,view:move view,frustum:move frustum,
-                        key:move fkey,light_moved:direct_all,static_miss,frame_action:0,uniform_slot:0,light_reach_id:reach_id})
+                        key:move fkey,static_miss,direct_all,uniform_slot:0,light_reach_id:reach_id,
+                        movers:UploadSpan {start,end:s.face_movers.len()}})
                 }
             }
         }
@@ -520,7 +552,6 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     s.next_grid = across
     s.local_pending = true
     if s.faces.is_empty() { return }
-    if moving { gather_local_casters(mut s.moving_casters,scene,mask,.Moving,inputs)? }
     if any_light_moved {
         s.all_casters.clear()
         for c in s.static_casters { s.all_casters.push(c) }
@@ -545,17 +576,14 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                     DrawOptions {population:.LocalShadow,mask,position:s.faces[fi].position,range:s.faces[fi].range,casters:.Static},s.static_casters,[])?
             }
             let tile = s.faces[fi].slot.to_u64()
-            s.next_static_faces[tile] = s.faces[fi].key.clone()
+            s.next_static_faces[tile].key = s.faces[fi].key.clone()
         }
     }
-    let any_frame = false
     s.local_frame_drawn.clear()
     for fi in 0..s.faces.len() {
         s.frame_lists[fi].batches.clear()
         let tile = s.faces[fi].slot.to_u64()
-        if s.faces[fi].light_moved {
-            any_frame = true
-            s.faces[fi].frame_action = 2
+        if s.faces[fi].direct_all {
             let rid = s.faces[fi].light_reach_id
             if rid != std.u64.MAX {
                 s.frame_lists[fi].build_local(mut s.local_frame_drawn,scene,s.faces[fi].view,s.faces[fi].frustum,
@@ -564,25 +592,13 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                 s.frame_lists[fi].build_local(mut s.local_frame_drawn,scene,s.faces[fi].view,s.faces[fi].frustum,
                     DrawOptions {population:.LocalShadow,mask,position:s.faces[fi].position,range:s.faces[fi].range,casters:.All},s.all_casters,[])?
             }
-            s.next_static_faces[tile] = FaceCacheKey {}
+            s.next_static_faces[tile] = CachedLayer {}
             s.next_frame_faces[tile] = FaceCacheKey {}
             s.next_frame_mov[tile] = std.u64.MAX
-        } else {
-            let mov_hash = if moving && !s.moving_casters.is_empty() {
-                face_caster_hash(s.moving_casters,s.faces[fi].frustum,s.faces[fi].position,s.faces[fi].range)
-            } else { 0u64 }
-            let frame_hit = !grid_changed && !s.faces[fi].static_miss && tile < s.cached_frame.len() &&
-                s.cached_frame[tile] == s.faces[fi].key && s.cached_frame_mov[tile] == mov_hash
-            if !frame_hit {
-                any_frame = true
-                s.faces[fi].frame_action = 1
-                if mov_hash != 0 {
-                    s.frame_lists[fi].build_local(mut s.local_frame_drawn,scene,s.faces[fi].view,s.faces[fi].frustum,
-                        DrawOptions {population:.LocalShadow,mask,position:s.faces[fi].position,range:s.faces[fi].range,casters:.Moving},s.moving_casters,[])?
-                }
-                s.next_frame_faces[tile] = s.faces[fi].key.clone()
-                s.next_frame_mov[tile] = mov_hash
-            }
+        } else if s.faces[fi].movers.len() != 0 {
+            let span = s.faces[fi].movers
+            s.frame_lists[fi].build_local(mut s.local_frame_drawn,scene,s.faces[fi].view,s.faces[fi].frustum,
+                DrawOptions {population:.LocalShadow,mask,casters:.Moving},s.face_movers[span.start..span.end],[])?
         }
     }
     let stride = 512u64
@@ -590,7 +606,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
     s.cam_packer.reset()
     for fi in 0..s.faces.len() {
         let draws_static = s.faces[fi].static_miss && (!s.static_lists[fi].batches.is_empty() || scatter_enabled)
-        let draws_frame = s.faces[fi].frame_action != 0 && (!s.frame_lists[fi].batches.is_empty() || (s.faces[fi].frame_action == 2 && scatter_enabled))
+        let draws_frame = !s.frame_lists[fi].batches.is_empty() || (s.faces[fi].direct_all && scatter_enabled)
         if draws_static || draws_frame {
             s.faces[fi].uniform_slot = active_uniforms
             active_uniforms += 1
@@ -649,7 +665,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                 mut s.local_raster,mut s.scatter_params,mut s.owned,mut scatter_slot)? }
         }
     }
-    if any_frame {
+    {
         s.atlas_written = true
         if !s.local_frame_drawn.entries.is_empty() { s.local_frame_drawn.upload(gpu)? }
         let load_frame = !s.refresh_atlas && !grid_changed && !s.cached_frame.is_empty()
@@ -657,10 +673,8 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
         for fi in 0..s.faces.len() {
-            let action = s.faces[fi].frame_action
-            if action == 0 { continue }
             let origin = s.faces[fi].origin
-            if action == 1 {
+            if !s.faces[fi].direct_all {
                 sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
                 sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
                 if binder.bind(DrawBinding {pipeline:s.copy_pipeline,groups:[s.copy_group,0,0,0]}) {
@@ -671,7 +685,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                 sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
                 if binder.bind(DrawBinding {pipeline:s.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
             }
-            let scatter = action == 2 && scatter_enabled
+            let scatter = s.faces[fi].direct_all && scatter_enabled
             if s.frame_lists[fi].batches.is_empty() && !scatter { continue }
             sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
             sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)

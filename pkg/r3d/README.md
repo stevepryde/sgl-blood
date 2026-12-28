@@ -275,7 +275,9 @@ retained scene APIs below.
 
 `Image.load` reads PNG, JPEG or KTX2. `Rgba8MipChain.new` builds separate
 linear-light colour and raw data chains using area weighting, with linear
-alpha in both. `CompressedImage.from_ktx2` validates block-aligned BC7,
+alpha in both. `Rgba8MipChain.fit(src, srgb, max_side)` returns just the first
+level that fits a positive side limit, filtering only the requested chain.
+`CompressedImage.from_ktx2` validates block-aligned BC7,
 ETC2 RGBA8 and ASTC 4×4 chains, including Zstandard storage.
 `decode_level_0` decodes BC7 or returns a supplied ETC2/ASTC companion.
 Meshopt vertex, triangle and sequence streams and attribute filters support
