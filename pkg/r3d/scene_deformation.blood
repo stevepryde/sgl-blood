@@ -3,21 +3,58 @@ namespace sgl.r3d
 
 // Positions have two slots. A frame advances them only when its work is
 // submitted. Palettes, outputs and immutable model data share scene_source.
+// GPU DeformStage writes deformed positions and normals directly from the
+// uploaded joint and morph palette; the CPU only computes conservative mesh
+// bounds from precomputed per-joint and per-morph-target AABBs.
 pub struct Deformation {
     allocation: UploadSpan = UploadSpan {}, joints: u32 = 0, weights: u32 = 0
     positions: u32 = 0, previous: u32 = 0, normals: u32 = 0
     bounds: Vec<[math.Vec3;2]> = [], revision: u64 = 0
     priv palette: Vec<u8> = [], priv dirty: bool = false, priv committed: u32 = 0, priv motion: bool = false
-    priv pending: Vec<u8> = []
 }
 struct PosedMeshes {
-    bounds: Vec<[math.Vec3;2]> = [], positions: Vec<u8> = [], palette: Vec<u8> = []
+    bounds: Vec<[math.Vec3;2]> = [], palette: Vec<u8> = []
     joints: Vec<math.Mat4> = [], weights: Vec<f32> = []
+}
+fn precompute_deformation_bounds(positions: [math.Vec3], deformation: MeshDeformation, joints: u32)
+    -> ([math.Vec3;2], Vec<JointBound>, Vec<MorphBound>) {
+    let bind = [math.Vec3.ZERO;2]
+    for i in 0..positions.len() {
+        let p = positions[i]
+        bind = if i == 0 { [p;2] } else { union_bounds(bind,[p;2]) }
+    }
+    let per_joint: Vec<Option<[math.Vec3;2]>> = Vec.filled(joints.to_u64(),.None)
+    for i in 0..deformation.influences.len() {
+        let v = deformation.influences[i]
+        let p = positions[i]
+        for j in 0..4 {
+            if v.weights[j] > 0.0 {
+                let idx = v.joints[j].to_u64()
+                per_joint[idx] = match per_joint[idx] {
+                    .Some(b) => .Some(union_bounds(b,[p;2]))
+                    .None => .Some([p;2])
+                }
+            }
+        }
+    }
+    let joint_bounds = Vec.new<JointBound>()
+    for j in 0..per_joint.len() {
+        if per_joint[j] is .Some(b) { joint_bounds.push(JointBound {joint:j.to_u32(),bounds:b}) }
+    }
+    let morph_bounds = Vec.with_capacity<MorphBound>(deformation.morph_targets.len())
+    for target in deformation.morph_targets {
+        let reach = [math.Vec3.ZERO;2]
+        for delta in target.deltas {
+            let d = vec3(delta.position)
+            reach = union_bounds(reach,[d;2])
+        }
+        morph_bounds.push(MorphBound {weight:target.weight,bounds:reach})
+    }
+    (bind,move joint_bounds,move morph_bounds)
 }
 fn Model.pose_into(model: Model, joints: [math.Mat4], weights: [f32], mut out: PosedMeshes) fails { SceneError } {
     if !model.deforms() || joints.len() < model.joints.to_u64() || weights.len() < model.weights.to_u64() { fail .DeformationMismatch }
     out.bounds.clear()
-    out.positions.clear()
     out.palette.clear()
     for i in 0..model.joints.to_u64() {
         if !joints[i].is_finite() { fail .DeformationMismatch }
@@ -27,25 +64,30 @@ fn Model.pose_into(model: Model, joints: [math.Mat4], weights: [f32], mut out: P
     if !finite(active) { fail .DeformationMismatch }
     write_floats(mut out.palette,active)
     for m in model.meshes {
-        let bounds = [math.Vec3.ZERO;2]
-        for i in 0..m.rest.len() {
-            let point = m.rest[i]
-            for target in m.deformation.morph_targets {
-                point = point.add(vec3(target.deltas[i].position).scale(weights[target.weight.to_u64()]))
-            }
-            if !m.deformation.influences.is_empty() {
-                let v = m.deformation.influences[i]
-                let skinned = math.Vec3.ZERO
-                for j in 0..4 {
-                    if v.weights[j] > 0.0 { skinned = skinned.add(joints[v.joints[j].to_u64()].transform_point3(point).scale(v.weights[j])) }
-                }
-                point = skinned
-            }
-            if !point.is_finite() { fail .DeformationMismatch }
-            bounds = if i == 0 { [point;2] } else { union_bounds(bounds,[point;2]) }
-            write_floats(mut out.positions,array3(point))
+        if m.vertex_count == 0 { out.bounds.push([math.Vec3.ZERO;2]); continue }
+        let reach = [math.Vec3.ZERO;2]
+        for target in m.morph_bounds {
+            let w = weights[target.weight.to_u64()]
+            let lo = target.bounds[0].scale(w)
+            let hi = target.bounds[1].scale(w)
+            reach[0] = reach[0].add(lo.min(hi))
+            reach[1] = reach[1].add(lo.max(hi))
         }
-        out.bounds.push(bounds)
+        if m.joint_bounds.is_empty() {
+            let b = [m.bind_bounds[0].add(reach[0]),m.bind_bounds[1].add(reach[1])]
+            if !b[0].is_finite() || !b[1].is_finite() { fail .DeformationMismatch }
+            out.bounds.push(b)
+        } else {
+            let bounds = [math.Vec3.ZERO;2]
+            for j in 0..m.joint_bounds.len() {
+                let jb = m.joint_bounds[j]
+                let expanded = [jb.bounds[0].add(reach[0]),jb.bounds[1].add(reach[1])]
+                let posed = posed_bounds(expanded,joints[jb.joint.to_u64()])
+                if !posed[0].is_finite() || !posed[1].is_finite() { fail .DeformationMismatch }
+                bounds = if j == 0 { posed } else { union_bounds(bounds,posed) }
+            }
+            out.bounds.push(bounds)
+        }
     }
 }
 fn Deformation.allocate(mut d: Deformation, mut source: PoolBuffer, vertices: u32, joints: u32, weights: u32, limit: u64) fails { SceneError } {
@@ -62,10 +104,10 @@ fn Deformation.allocate(mut d: Deformation, mut source: PoolBuffer, vertices: u3
     d.weights = (palette+joints.to_u64()*16).to_u32()
     if source.mirror.bytes.len() < allocation.end*4 { source.mirror.bytes.resize_u8(allocation.end*4,0) }
 }
-// Edits only replace the pending CPU pose. Until finish, neither slot can
-// be reused: one holds committed motion, the other the submitted frame.
+// Edits only replace the pending CPU palette and bounds. Until finish,
+// neither slot can be reused: one holds committed motion, the other the
+// submitted frame.
 fn Deformation.update(mut d: Deformation, mut pose: PosedMeshes) {
-    std.mem.swap(mut d.pending,mut pose.positions)
     std.mem.swap(mut d.bounds,mut pose.bounds)
     std.mem.swap(mut d.palette,mut pose.palette)
     d.revision += 1
@@ -76,7 +118,6 @@ fn Deformation.prepare(mut d: Deformation, mut source: PoolBuffer) {
         let start = (d.allocation.start+2)/3*3
         d.positions = if d.committed.to_u64() == start { ((start+d.normals.to_u64())/2).to_u32() } else { start.to_u32() }
         source.mirror.write(d.joints.to_u64()*4,d.palette)
-        source.mirror.write(d.positions.to_u64()*4,d.pending)
     }
     d.previous = if d.motion { d.committed } else { d.positions }
 }
@@ -92,7 +133,7 @@ fn DeformWork.append(mut work: DeformWork, d: Deformation, model: Model, mut byt
         let positions = checked_count(d.positions.to_u64()+m.first.to_u64()*3,4,limit)?
         let normals = checked_count(d.normals.to_u64()+m.first.to_u64()*7,4,limit)?
         let dispatch = DeformDispatch {vertices:m.vertices,vertex_count:m.vertex_count,influences:m.skin,
-            morph_targets:m.morph,morph_target_count:m.deformation.morph_targets.len().to_u32(),
+            morph_targets:m.morph,morph_target_count:m.morph_target_count,
             joints:d.joints,weights:d.weights,positions,normals,
             first_workgroup:work.workgroups}
         dispatch.write_bytes(mut bytes)

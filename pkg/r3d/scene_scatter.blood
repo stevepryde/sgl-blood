@@ -3,7 +3,7 @@ namespace sgl.r3d
 
 pub struct ScatterObject {
     model: ModelId, placements: Vec<ScatterInstance>, records: Mirror = Mirror {}
-    bounds: [math.Vec3;2], split: u32, priv edit: u64 = 0, priv dirty: bool = true
+    bounds: [math.Vec3;2], fade: [f32;2] = [0.0;2], split: u32, priv edit: u64 = 0, priv dirty: bool = true
 }
 pub struct Scatter { priv slots: Slots<ScatterObject> = Slots {} }
 fn SurfaceMaterial.scatter_eligible(m: SurfaceMaterial) -> bool {
@@ -15,32 +15,63 @@ fn ScatterObject.upload(mut p: ScatterObject, gpu: UploadContext) needs { sgl.gp
     let split = p.split.to_u64()
     let chunks = (split+63)/64+(count-split+63)/64
     if ScatterHeader.BYTE_SIZE+ScatterChunk.BYTE_SIZE*chunks+ScatterRecord.BYTE_SIZE*count > storage_limit(gpu.device) { fail .DeviceLimit }
-    let bytes = ScatterHeader {split:p.split,chunks:chunks.to_u32()}.pack_bytes()
+    let bytes = ScatterHeader {split:p.split,chunks:chunks.to_u32(),fade:p.fade}.pack_bytes()
+    let anchors = Vec.with_capacity<[f32;3]>(chunks)
     for span in [UploadSpan {end:split},UploadSpan {start:split,end:count}] {
         let i = span.start
         while i < span.end {
             let end = std.num.min(i+64,span.end)
-            let data = ScatterChunk {}
-            data.anchor[3] = std.f32.from_bits(i.to_u32())
-            data.pivots[3] = std.f32.from_bits(end.to_u32())
-            data.anchor_lo[3] = 1.0
+            let lo = [std.f32.INFINITY;3]
+            let hi = [-std.f32.INFINITY;3]
+            let envelope = [0.0f32;3]
             for j in i..end {
                 let cols = matrix_columns(p.placements[j].pose)
                 for k in 0..3 {
-                    data.pivots[k] = std.num.max(data.pivots[k],std.f32.abs(cols[3][k]))
+                    let c = cols[3][k]
+                    if c < lo[k] { lo[k] = c }
+                    if c > hi[k] { hi[k] = c }
                     let radius = std.f32.abs(cols[0][k])+std.f32.abs(cols[1][k])+std.f32.abs(cols[2][k])
-                    data.envelope[k] = std.num.max(data.envelope[k],radius)
+                    envelope[k] = std.num.max(envelope[k],radius)
                 }
             }
+            let center = [0.5*(lo[0]+hi[0]),0.5*(lo[1]+hi[1]),0.5*(lo[2]+hi[2])]
+            let data = ScatterChunk {
+                anchor:[center[0],center[1],center[2],std.f32.from_bits(i.to_u32())],
+                pivots:[0.0,0.0,0.0,std.f32.from_bits(end.to_u32())],
+                envelope:[envelope[0],envelope[1],envelope[2],0.0],
+                anchor_lo:[0.0,0.0,0.0,std.f32.from_bits(0u32)],
+                anchor_lo2:[0.0;4],
+            }
+            for j in i..end {
+                let cols = matrix_columns(p.placements[j].pose)
+                for k in 0..3 {
+                    data.pivots[k] = std.num.max(data.pivots[k],std.f32.abs(cols[3][k]-center[k]))
+                }
+            }
+            anchors.push(center)
             data.write_bytes(mut bytes)
             i = end
         }
     }
-    for v in p.placements {
-        let cols = matrix_columns(v.pose)
-        let r = ScatterRecord {shader_data:v.shader_data}
-        for j in 0..3 { for k in 0..4 { r.rows[j][k] = cols[k][j] } }
-        r.write_bytes(mut bytes)
+    let chunk_idx = 0u64
+    for span in [UploadSpan {end:split},UploadSpan {start:split,end:count}] {
+        let i = span.start
+        while i < span.end {
+            let end = std.num.min(i+64,span.end)
+            let center = anchors[chunk_idx]
+            chunk_idx += 1
+            for j in i..end {
+                let v = p.placements[j]
+                let cols = matrix_columns(v.pose)
+                let r = ScatterRecord {shader_data:v.shader_data}
+                for row in 0..3 {
+                    for col in 0..3 { r.rows[row][col] = cols[col][row] }
+                    r.rows[row][3] = cols[3][row]-center[row]
+                }
+                r.write_bytes(mut bytes)
+            }
+            i = end
+        }
     }
     p.records.replace_bytes(gpu,bytes,128,ScatterRecord.BYTE_SIZE)?
     p.dirty = false
@@ -114,21 +145,40 @@ fn Scene.apply_scatter_changes(mut s: Scene, changes: [ScatterChange]) {
         }
     }
 }
-fn Scene.build_scatter(s: Scene, model: ModelId, values: [ScatterInstance]) -> ScatterObject needs { sgl.gpu.Driver } fails { SceneError } {
+fn Scene.build_scatter(s: Scene, model: ModelId, values: [ScatterInstance], fade: [f32;2] = [0.0;2]) -> ScatterObject needs { sgl.gpu.Driver } fails { SceneError } {
     let m = s.models.get_view(model)?
     if m.deforms() { fail .DeformingModel }
     if values.is_empty() { fail .InvalidScatter }
+    if fade != [0.0;2] && (!fade[0].is_finite() || !fade[1].is_finite() || fade[0] < 0.0 || fade[0] >= fade[1]) {
+        fail .InvalidScatter
+    }
     let limit = storage_limit(s.gpu.device)
     let _ = checked_count(values.len(),ScatterRecord.BYTE_SIZE,limit)?
-    let p = ScatterObject {model,placements:[],bounds:[math.Vec3.ZERO;2],split:0}
+    let p = ScatterObject {model,placements:[],bounds:[math.Vec3.ZERO;2],fade,split:0}
     let local = s.scatter_local(model,.None,0.0,.None,[])?
     for mirrored in [false,true] {
+        let start = p.placements.len()
         for v in values {
             if (v.pose.determinant() < 0.0) != mirrored { continue }
             if !v.pose.is_finite() || v.pose.x_axis.w != 0.0 || v.pose.y_axis.w != 0.0 || v.pose.z_axis.w != 0.0 ||
                 v.pose.w_axis.w != 1.0 || v.pose.try_inverse().is_none() { fail .InvalidPose }
             if !finite(v.shader_data) { fail .InvalidScatter }
             p.placements.push(v.clone())
+        }
+        // Group nearby placements into 64-instance chunks so chunk-level
+        // frustum and distance-fade culling reject distant patches in 1 thread.
+        if p.placements.len() > start+64 {
+            let sub = p.placements.slice_mut(start,p.placements.len())
+            sub.sort_unstable_by { a,b =>
+                let ax = std.f32.floor(a.pose.w_axis.x*0.25).to_i32()
+                let bx = std.f32.floor(b.pose.w_axis.x*0.25).to_i32()
+                if ax != bx { ax.cmp(bx) }
+                else {
+                    let az = std.f32.floor(a.pose.w_axis.z*0.25).to_i32()
+                    let bz = std.f32.floor(b.pose.w_axis.z*0.25).to_i32()
+                    az.cmp(bz)
+                }
+            }
         }
         if !mirrored { p.split = p.placements.len().to_u32() }
     }
@@ -147,8 +197,8 @@ fn Scene.scatter_refs(mut s: Scene, id: ModelId, add: bool) {
         }
     }
 }
-pub fn Scene.add_scatter(mut s: Scene, model: ModelId, values: [ScatterInstance]) -> ScatterId needs { sgl.gpu.Driver } fails { SceneError } {
-    let p = s.build_scatter(model,values)?
+pub fn Scene.add_scatter(mut s: Scene, model: ModelId, values: [ScatterInstance], fade: [f32;2] = [0.0;2]) -> ScatterId needs { sgl.gpu.Driver } fails { SceneError } {
+    let p = s.build_scatter(model,values,fade)?
     s.written += p.records.written
     s.scatter_refs(model,true)
     s.instances.static_edits.record(p.bounds)
@@ -156,9 +206,9 @@ pub fn Scene.add_scatter(mut s: Scene, model: ModelId, values: [ScatterInstance]
     let k = s.scatter.slots.insert(move p)
     ScatterId {index:k.index,generation:k.generation}
 }
-pub fn Scene.set_scatter(mut s: Scene, id: ScatterId, values: [ScatterInstance]) needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn Scene.set_scatter(mut s: Scene, id: ScatterId, values: [ScatterInstance], fade: [f32;2] = [0.0;2]) needs { sgl.gpu.Driver } fails { SceneError } {
     let .Some(i) = s.scatter.slots.find(id.index,id.generation) else { fail .UnknownScatter }
-    let p = s.build_scatter(s.scatter.slots.values[i].model,values)?
+    let p = s.build_scatter(s.scatter.slots.values[i].model,values,fade)?
     s.written += p.records.written
     let b = union_bounds(s.scatter.slots.values[i].bounds,p.bounds)
     s.instances.static_edits.record(b)
