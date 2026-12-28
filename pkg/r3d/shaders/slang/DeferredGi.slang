@@ -108,6 +108,8 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
  // The local pixel's grid weight gates both channels, even when a
  // neighbouring half-resolution representative is inside the volume.
  if (gi_coverage(world)==0.) { return GiTransport(float4(0.),1.); }
+ var bounce=float4(0.);
+ var support=0.;
  let dims=textureDimensions(half_light);
  if (dims.x>1u) {
   let home=id/2u;
@@ -126,7 +128,6 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
   var visibility=0.;
   var compatible=0.;
   var sum=float4(0.);
-  var support=0.;
   let parity=id&uint2(1u);
   for(var i=0u;i<GI_BLOCK;i++){
    let dx=i&1u;
@@ -159,17 +160,22 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
    support+=weight;
   }
   if (support>.01) {
-   let bounce=sum/support;
+   bounce=sum/support;
    if (!need_sky) {
     return GiTransport(bounce,1.);
    }
    if (compatible>.01) {
     return GiTransport(bounce,saturate(visibility/compatible));
    }
-   return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
   }
  }
- return gi_transport_sky(world,geometry,base,sky,need_sky);
+ // A missing diffuse sample and an incompatible glossy lobe both need
+ // the same sky walk. Reconverge here so a wave traces it only once.
+ if (support<=.01) {
+  bounce=voxel_diffuse(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,base,geometry);
+ }
+ if (!need_sky) { return GiTransport(bounce,1.); }
+ return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
 }
 float4 source_resolved_light(uint2 id,float3 world,float3 base,float3 geometry_normal,float3 v,GBufferMaterial material,float4 aniso,float environment_scale) {
  let need_sky=source_needs_sky();
