@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+namespace bcdec
+
+@derive(Copy, Eq, Show)
+priv enum Codec { Bc1, Bc3, Bc7, Hdr(bool) }
+
+@derive(Show)
+priv struct Sample { codec: Codec, w: u32, h: u32, blocks: Vec<u8> }
+
+priv fn codec_for(i: u64) -> Codec {
+    match i { 0 => .Bc1, 1 => .Bc3, 2 => .Bc7, _ => .Hdr(i == 4) }
+}
+
+// Compare HDR samples bit-for-bit, including the sign of zero.
+priv fn packed_hdr(rgb: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in rgb { out.push_u32_le(v.to_bits()) }
+    move out
+}
+
+priv fn image_pixels(s: Sample) -> Vec<u8> fails { Error } {
+    match s.codec {
+        .Bc1 => decode_bc1_rgba8(s.blocks, s.w, s.h)?,
+        .Bc3 => decode_bc3_rgba8(s.blocks, s.w, s.h)?,
+        .Bc7 => decode_bc7_rgba8(s.blocks, s.w, s.h)?,
+        .Hdr(sign) => packed_hdr(decode_bc6h_rgb32f(s.blocks, s.w, s.h, sign)?)
+    }
+}
+
+priv fn tile_pixels(codec: Codec, block: [u8]) -> Vec<u8> fails { Error } {
+    let dst = Vec.filled(64, 0u8)
+    match codec {
+        .Bc1 => bc1(block, mut dst, 16)?,
+        .Bc3 => bc3(block, mut dst, 16)?,
+        .Bc7 => bc7(block, mut dst, 16)?,
+        .Hdr(sign) => {
+            let hdr = [0.0f32; 48]
+            bc6h_float(block, mut hdr, 12, sign)?
+            return packed_hdr(hdr)
+        }
+    }
+    move dst
+}
+
+// Read the compressed stream sequentially. Assemble scanlines by appending
+// pixels to rows, without using the image decoder's tile placement offsets.
+priv fn scanlines(s: Sample) -> Vec<u8> fails { Error } {
+    let bytes = if s.codec == .Bc1 { 8u64 } else { 16u64 }
+    let pixel = if s.codec is .Hdr(_) { 12u64 } else { 4u64 }
+    let out: Vec<u8> = []
+    let at = 0u64
+    let rows: Vec<Vec<u8>> = [[], [], [], []]
+    for y in 0..s.h.to_u64() {
+        if y % 4 == 0 {
+            for row in 0..4 { rows[row].clear() }
+            let x = 0u64
+            while x < s.w.to_u64() {
+                let tile = tile_pixels(s.codec, s.blocks.view_of()[at..at+bytes])?
+                at += bytes
+                for p in 0..16 {
+                    if x + p%4 < s.w.to_u64() {
+                        rows[p/4].push_bytes(tile.view_of()[p*pixel..(p+1)*pixel])
+                    }
+                }
+                x += 4
+            }
+        }
+        out.push_bytes(rows[y%4])
+    }
+    move out
+}
+
+test "verify image crops against individually decoded blocks" {
+    verify.compare<Sample, Vec<u8>>(verify.TrialOptions { seed: 101, trials: 750 },
+        { mut t =>
+            let codec = codec_for(t.pick(5))
+            let w = 1 + t.pick(13)
+            let h = 1 + t.pick(13)
+            let blocks: Vec<u8> = []
+            for _ in 0..((w+3)/4)*((h+3)/4) {
+                blocks.push_u64_le(t.draw<u64>())
+                if codec != .Bc1 { blocks.push_u64_le(t.draw<u64>()) }
+            }
+            Sample { codec, w: w.to_u32(), h: h.to_u32(), blocks: move blocks }
+        },
+        // Valid images contain at least four bytes. Distinct error sentinels
+        // ensure a rejection by either decoder fails the comparison.
+        { s => image_pixels(s) ?? [] },
+        { s => scanlines(s) ?? [0] })
+}
+
+priv fn bounds_case(codec: Codec, mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    // Pick the grid first, then crop up to three pixels from each edge.
+    let across = 1 + t.pick(4)
+    let down = 1 + t.pick(4)
+    let w = (across*4 - t.pick(4)).to_u32()
+    let h = (down*4 - t.pick(4)).to_u32()
+    let b = t.bytes(96)
+    // BC2, BC4 and BC5 have only single-block APIs. Give them a complete
+    // block and vary the space available for the last scanline.
+    if b.len() >= 16 {
+        let dst = [0u8; 64]
+        let format = t.pick(3)
+        let pitch = match format { 0 => 16u64, 1 => 4u64, _ => 8u64 }
+        let n = t.pick(65)
+        let sign = t.bool()
+        let block = match format {
+            0 => try bc2(b, mut dst[..n], pitch),
+            1 => try bc4(b, mut dst[..n], pitch, sign),
+            _ => try bc5(b, mut dst[..n], pitch, sign)
+        }
+        reach.sometimes("short destination", block is .Err(.BufferTooSmall))
+        if n < 4*pitch {
+            if !(block is .Err(.BufferTooSmall)) { return false }
+        } else if block.is_err() { return false }
+    }
+    let invalid = t.pick(4) == 0
+    if invalid {
+        let edge = if t.bool() { 0u32 } else { std.u32.MAX }
+        if t.bool() { w = edge } else { h = edge }
+    }
+    let size = if codec == .Bc1 { 8u64 } else { 16u64 }
+    let short = !invalid && b.len() < size * across * down
+    let result = try image_pixels(Sample { codec, w, h, blocks: move b })
+    reach.sometimes("complete image", result.is_ok())
+    reach.sometimes("partial image", result is .Err(.TruncatedBlock))
+    reach.sometimes("bad dimensions", result is .Err(.InvalidDimensions))
+    match result {
+        .Err(.InvalidDimensions) => invalid,
+        .Err(.TruncatedBlock) => short,
+        .Err(_) => false,
+        .Ok(data) => !invalid && !short && data.len() == w.to_u64()*h.to_u64() * (if codec is .Hdr(_) { 12u64 } else { 4u64 })
+    }
+}
+
+test "verify compressed image sizes and dimension limits" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 102, trials: 600) { mut t =>
+        let codec = codec_for(t.pick(5))
+        bounds_case(codec, mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+test "fuzz bcdec decoders never trap" (seed: u64, mut t: std.Tape) {
+    let reach = verify.ReachTracker.new()
+    assert bounds_case(codec_for(seed % 5), mut t, mut reach)
+}

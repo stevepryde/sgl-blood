@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gltf
+
+priv fn uri_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let cap = t.pick(7)
+    let kind = t.pick(5)
+    let uri = match kind {
+        0 => "data:;base64,AQIDBA==",
+        1 => "data:application/octet-stream;base64,AQIDBA",
+        2 => "data:;base64,AQ=!",
+        3 => "data:;base64,${t.utf8(16)}",
+        _ => "textures/π.bin"
+    }
+    let result = try decode_data_uri(uri, cap)
+    reach.sometimes("decoded URI", result is .Ok(.Some(_)))
+    reach.sometimes("URI limit", result is .Err(.LimitExceeded))
+    reach.sometimes("malformed URI", result is .Err(.InvalidDataUri))
+    if kind <= 1 {
+        if cap < 4 { return result is .Err(.LimitExceeded) }
+        let .Ok(.Some(b)) = result else { return false }
+        return b == [1,2,3,4]
+    }
+    if kind == 4 { return result is .Ok(.None) }
+    match result {
+        .Ok(.Some(b)) => kind == 3 && b.len() <= cap,
+        .Err(.LimitExceeded) | .Err(.InvalidDataUri) => true,
+        _ => false
+    }
+}
+
+priv fn document_case(glb: bool, mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    if !uri_case(mut t, mut reach) { return false }
+    let edit = t.pick(6)
+    let count = if edit == 2 { 5 + t.pick(30) } else { 1 + t.pick(4) }
+    let json = r#"{"asset":{"version":"2.0","generator":"π"},"buffers":[{"byteLength":4}],
+        "bufferViews":[{"buffer":0,"byteLength":4}],
+        "accessors":[{"bufferView":0,"type":"SCALAR","componentType":5121,"count":"#
+    json.push("$count}]}")
+    let b: Vec<u8> = []
+    if glb {
+        b = json_chunk(json)
+        b.push_u32_le(4)
+        b.push_bytes(b"BIN\0")
+        b.push_u32_le(t.draw<u32>())
+        b.put_u32_le(8, b.len().to_u32())
+    } else { b.push_bytes(json) }
+    match edit {
+        1 => b.truncate(t.pick(b.len())),
+        3 => {
+            if glb { b.put_u32_le(12, 0xfffffffc) }
+            else { b[0] = 255 }
+        },
+        4 => {
+            for _ in 0..1+t.pick(4) {
+                let at = t.pick(b.len())
+                b[at] = t.draw<u8>()
+            }
+        },
+        _ => {}
+    }
+    let result = try parse(b)
+    reach.sometimes("parsed GLB", glb && result.is_ok())
+    reach.sometimes("parsed JSON", !glb && result.is_ok())
+    reach.sometimes("malformed JSON", result is .Err(.InvalidJson))
+    reach.sometimes("bad GLB chunk", result is .Err(.InvalidChunk))
+    reach.sometimes("oversized accessor", result is .Err(.BoundsExceeded))
+    if edit == 2 { return result is .Err(.BoundsExceeded) }
+    if edit == 3 {
+        if glb { return result is .Err(.InvalidChunk) }
+        return result is .Err(.InvalidJson)
+    }
+    let .Ok(g) = result else { return edit == 1 || edit == 4 }
+    if edit == 1 { return false }
+    let d = g.document
+    for v in d.buffer_views {
+        if v.buffer >= d.buffers.len() { return false }
+        let limit = d.buffers[v.buffer].byte_length
+        if v.byte_offset > limit || v.byte_length > limit-v.byte_offset { return false }
+    }
+    let payload: Vec<u8> = [1,2,3,4]
+    if glb && !d.buffers.is_empty() && d.buffers[0].uri.is_none() {
+        let .Some(bin) = g.blob else { return false }
+        let n = d.buffers[0].byte_length
+        if bin.len() < n || bin.len()-n > 3 { return false }
+        payload = bin.clone()
+    }
+    if edit == 5 { payload.truncate(t.pick(4)) }
+    let buffers: Vec<Vec<u8>> = [move payload]
+    for i in 0..d.accessors.len() {
+        let a = d.accessors[i]
+        if a.count == 0 || a.count > 4194304 { return false }
+        if a.buffer_view is .Some(v) && v >= d.buffer_views.len() { return false }
+        if a.count > 64 { continue }
+        let read = try read_scalars_f32(d, i, buffers)
+        reach.sometimes("read scalar", read.is_ok())
+        reach.sometimes("short backing buffer", read is .Err(.BoundsExceeded))
+        if edit == 5 {
+            if !(read is .Err(.BoundsExceeded)) { return false }
+            continue
+        }
+        let .Ok(values) = read else { return edit == 4 }
+        if values.len() != a.count { return false }
+        if edit == 0 {
+            if values.len() != count { return false }
+            for j in 0..count {
+                if values[j] != buffers[0][j].to_f32() { return false }
+            }
+        }
+    }
+    edit == 4 || d.accessors.len() == 1
+}
+
+test "verify glTF containers, accessor storage and data URI limits" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 105, trials: 600) { mut t =>
+        let glb = t.bool()
+        document_case(glb, mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+test "fuzz gltf parser and data URI never trap" (seed: u64, mut t: std.Tape) {
+    let reach = verify.ReachTracker.new()
+    assert document_case(seed % 2 == 0, mut t, mut reach)
+}
