@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.post_fx
+
+priv struct Effects {
+    c: PostFxContext, s: ScreenSpaceReflection, t: TemporalAntiAliasing
+    color: u64, depth: u64
+}
+
+priv fn effects() -> Effects needs { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+    sgl.gpu_mock.Record.reset(65536)
+    Effects { c: PostFxContext.new(1,2,CreateInfo {}), s: ScreenSpaceReflection.new(1),
+        t: TemporalAntiAliasing.new(1), color: target(1,64,64,5,0), depth: target(1,64,64,6,0) }
+}
+
+priv fn finish_effects(move f: Effects) -> bool needs { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+    let Effects { c,s,t,color,depth } = move f
+    TemporalAntiAliasing.release(move t)
+    ScreenSpaceReflection.release(move s)
+    PostFxContext.release(move c)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,color)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,depth)
+    sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+}
+
+// Each edge records a frame. Omission accepts it implicitly on the next execute.
+// Count transition time in eighths of a second, independently of the frame index.
+@derive(Copy,Show,Eq,Hash)
+priv enum ReflectionOp { Next, Repeat, Gap, Cut, Resize, Reverse, Half, Discard, Omit, Forget }
+@derive(Copy,Eq,Hash)
+priv struct ReflectionState {
+    depth: u32 = 0, frame: Option<u32> = .None, reset: bool = true, ticks: u32 = 0
+    cleared: bool = false, alpha: u32 = 0, pending: bool = false
+    small: bool = false, reversed: bool = false, half: bool = false
+}
+@derive(Copy)
+priv struct ReflectionModel {}
+impl verify.Named<ReflectionOp> for ReflectionModel {
+    fn action_name(_m: ReflectionModel, a: ReflectionOp) -> str { std.text.show(a) }
+}
+impl verify.Model<ReflectionState,ReflectionOp> for ReflectionModel {
+    fn init(_m: ReflectionModel, mut out: Vec<ReflectionState>) { out.push(ReflectionState {}) }
+    fn actions(_m: ReflectionModel, s: ReflectionState, mut out: Vec<ReflectionOp>) {
+        if s.depth == 4 { return }
+        out.push(.Next)
+        out.push(.Discard)
+        if s.frame.is_none() { return }
+        out.push(.Repeat)
+        out.push(.Gap)
+        out.push(.Cut)
+        out.push(.Resize)
+        out.push(.Reverse)
+        out.push(.Half)
+        out.push(.Omit)
+        out.push(.Forget)
+    }
+    fn step(_m: ReflectionModel, s: ReflectionState, a: ReflectionOp) -> Option<ReflectionState> {
+        let n = s
+        n.depth += 1
+        let last = s.frame ?? std.u32.MAX
+        n.cleared = match a {
+            .Repeat => s.reset,
+            .Gap | .Cut | .Resize | .Reverse | .Half => true,
+            _ => s.frame.is_none()
+        }
+        n.alpha = (s.ticks.to_f32()/8.0).to_bits()
+        // Keep omitted settlement and target variants distinct in the graph
+        // so the next edge exercises implicit acceptance and toggling back.
+        n.pending = a is .Omit
+        if a is .Resize { n.small = !s.small }
+        if a is .Reverse { n.reversed = !s.reversed }
+        if a is .Half { n.half = !s.half }
+        if !(a is .Discard) {
+            n.frame = .Some(match a { .Repeat => last, .Gap => last.wrapping_add(2), _ => last.wrapping_add(1) })
+            n.reset = n.cleared
+            n.ticks += 1
+        }
+        .Some(n)
+    }
+    fn check(_m: ReflectionModel, s: ReflectionState, mut broken: Vec<verify.FailureId>) {
+        if s.ticks > s.depth || (s.ticks == 0) != s.frame.is_none() {
+            broken.push(verify.FailureId.invariant("SSR",.Custom("accepted frames")))
+        }
+    }
+}
+
+// Blood only wires extern services at test roots. Record each explored edge
+// from its shortest prefix, then let the pure Sut replay the observed states.
+priv struct Replay<S,A> {
+    initial: S, path: Vec<A> = [], samples: Map<Vec<A>,S>
+}
+impl verify.Sut<ReflectionState,ReflectionOp> for Replay<ReflectionState,ReflectionOp> {
+    fn reset(mut d: Replay<ReflectionState,ReflectionOp>) { d.path.clear() }
+    fn apply(mut d: Replay<ReflectionState,ReflectionOp>, a: ReflectionOp) fails { verify.Refused } {
+        d.path.push(a)
+        if !d.samples.contains(d.path) { fail verify.Refused {} }
+    }
+    fn observe(d: Replay<ReflectionState,ReflectionOp>) -> ReflectionState { d.samples.lookup(d.path) ?? d.initial }
+}
+
+priv fn reflection_sample(path: [ReflectionOp], commit_discard: bool) -> ReflectionState
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+    let f = effects()
+    let state = ReflectionState {}
+    let size = 64u32
+    let flags = NONE
+    let depth_flags = NONE
+    for a in path {
+        let index = (state.frame ?? std.u32.MAX).wrapping_add(1)
+        match a {
+            .Repeat => { index = index.wrapping_sub(1) },
+            .Gap => { index += 1 },
+            .Resize => { size = 96 - size },
+            .Reverse => { depth_flags = depth_flags ^ REVERSED_DEPTH },
+            .Half => { flags = flags ^ HALF_RESOLUTION },
+            .Forget => {
+                let before = sgl.gpu_mock.Record.released()
+                f.s.forget_inputs()
+                f.c.forget_inputs()
+                assert sgl.gpu_mock.Record.released() > before
+            },
+            _ => {}
+        }
+        f.c.prepare_resources(FrameDesc { index, width:size, height:size },depth_flags)
+        f.s.prepare_resources(f.c,3,flags)
+        f.c.execute(f.depth,CameraAttribs {},CameraAttribs {})
+        let passes = sgl.gpu_mock.Record.passes()
+        let inputs = SsrInputs { color:f.color, depth:f.depth, normal:f.color, material:f.color, motion:f.color,
+            reset_accumulation:a is .Cut, frame_time:0.125, attribs:ScreenSpaceReflectionAttribs { ggx_importance_sample_bias:1.0 } }
+        assert f.s.execute(mut f.c,3,inputs) == .Ready
+        let group = recorded(sgl.gpu_mock.Record.dispatches()-2).group
+        let cleared = sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,13),0) == 1
+        assert sgl.gpu_mock.Record.passes()-passes == (if cleared { 4u32 } else { 0u32 })
+        let alpha = sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,1),11)
+        if !(a is .Omit) { f.s.settle(commit_discard || !(a is .Discard)) }
+        let ticks = if f.s.timer is .Some(time) { (time*8.0).to_u32()+1 } else { 0u32 }
+        state = ReflectionState { depth:state.depth+1, frame:f.s.continuity.last,
+            reset:f.s.continuity.reset, ticks, cleared, alpha, pending:f.s.saved.is_some(),
+            small:f.s.targets is .Some(r) && r.width == 32, reversed:f.s.reversed, half:(f.s.flags & HALF_RESOLUTION) != 0 }
+    }
+    assert finish_effects(move f)
+    state
+}
+
+test "verify reflection clears, transition clock and abandoned encoders" {
+    let sp = verify.spec<ReflectionModel,ReflectionState,ReflectionOp>(ReflectionModel {})
+    let graph = sp.explore(max_states:.Some(1000))
+    let d = Replay { initial:ReflectionState {}, samples:Map.new<Vec<ReflectionOp>,ReflectionState>() }
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for i in 0..graph.states_len() {
+            let .Some(state) = graph.get_cloned(i) else { assert false; return }
+            let ops: Vec<ReflectionOp> = []
+            sp.model.actions(state,mut ops)
+            for op in ops {
+                let path = graph.trace(verify.StateId.of(i))
+                path.push(op)
+                let sample = reflection_sample(path,false)
+                d.samples.insert(move path,sample)
+            }
+        }
+        sp.conform(graph,mut d,.{})
+        let discard: Vec<ReflectionOp> = [.Next,.Discard]
+        let mutant = reflection_sample(discard,true)
+        d.samples.insert(move discard,mutant)
+        verify.breaks("submit discarded SSR",sp.try_conform(graph,mut d,.{}),kind:.Some(.ConformDrift)).assert_caught()
+    }
+}
+
+// Both sequences start together. Skipping one creates a gap for just that
+// sequence. A discard must leave both at their last submitted frame.
+@derive(Copy,Eq,Hash,Show)
+priv struct ResolveOp { mask: u32, discard: bool = false, forget: bool = false }
+@derive(Copy,Eq,Hash)
+priv struct ResolveState {
+    frame: u32 = 0, last: [Option<u32>;2] = [.None;2]
+    zero_jitter: u32 = 0, reset: u32 = 0, odd: u32 = 0, targets_ok: bool = true
+}
+@derive(Copy)
+priv struct ResolveModel {}
+impl verify.Named<ResolveOp> for ResolveModel {
+    fn action_name(_m: ResolveModel, a: ResolveOp) -> str { std.text.show(a) }
+}
+impl verify.Model<ResolveState,ResolveOp> for ResolveModel {
+    fn init(_m: ResolveModel, mut out: Vec<ResolveState>) { out.push(ResolveState {}) }
+    fn actions(_m: ResolveModel, s: ResolveState, mut out: Vec<ResolveOp>) {
+        if s.frame == 4 { return }
+        out.push(ResolveOp { mask:3 })
+        if s.frame == 0 { return }
+        out.push(ResolveOp { mask:1 })
+        out.push(ResolveOp { mask:2 })
+        out.push(ResolveOp { mask:3, forget:true })
+        for mask in [1u32,2,3] { out.push(ResolveOp { mask, discard:true }) }
+    }
+    fn step(_m: ResolveModel, s: ResolveState, a: ResolveOp) -> Option<ResolveState> {
+        let n = ResolveState { frame:s.frame+1, last:s.last }
+        for i in 0..2 {
+            let bit = i.to_u32()+1
+            if (a.mask & bit) == 0 { continue }
+            if s.frame == 0 || s.last[i] != .Some(s.frame-1) {
+                n.zero_jitter += bit
+                n.reset += bit
+            }
+            if s.frame % 2 == 1 { n.odd += bit }
+            if !a.discard { n.last[i] = .Some(s.frame) }
+        }
+        .Some(n)
+    }
+    fn check(_m: ResolveModel, s: ResolveState, mut broken: Vec<verify.FailureId>) {
+        for last in s.last {
+            if last is .Some(frame) && frame >= s.frame {
+                broken.push(verify.FailureId.invariant("TAA",.Custom("submitted future frame")))
+            }
+        }
+    }
+}
+
+impl verify.Sut<ResolveState,ResolveOp> for Replay<ResolveState,ResolveOp> {
+    fn reset(mut d: Replay<ResolveState,ResolveOp>) { d.path.clear() }
+    fn apply(mut d: Replay<ResolveState,ResolveOp>, a: ResolveOp) fails { verify.Refused } {
+        d.path.push(a)
+        if !d.samples.contains(d.path) { fail verify.Refused {} }
+    }
+    fn observe(d: Replay<ResolveState,ResolveOp>) -> ResolveState { d.samples.lookup(d.path) ?? d.initial }
+}
+
+priv fn resolve_sample(path: [ResolveOp], swap: bool) -> ResolveState needs { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+    let f = effects()
+    let state = ResolveState {}
+    let targets = [[(0u64,0u64);2];2]
+    for frame in 0..path.len() {
+        let a = path[frame]
+        if a.forget {
+            let before = sgl.gpu_mock.Record.released()
+            f.t.forget_inputs()
+            f.c.forget_inputs()
+            assert sgl.gpu_mock.Record.released() > before
+        }
+        f.c.prepare_resources(FrameDesc { index:frame.to_u32(), width:64, height:64 },NONE)
+        f.c.execute(f.depth,CameraAttribs {},CameraAttribs {})
+        state = ResolveState { frame:frame.to_u32()+1 }
+        for i in 0..2 {
+            let index = i.to_u32()
+            let bit = 1u32 << index
+            if (a.mask & bit) == 0 { continue }
+            f.t.prepare_resources(f.c,index)
+            if frame == 0 { targets[i] = f.t.histories[i].color }
+            if f.t.get_jitter_offset(index) == [0.0,0.0] { state.zero_jitter += bit }
+            let p = sgl.gpu_mock.Record.passes()
+            assert f.t.execute(f.c,3,TaaInputs { color:f.color,depth:f.depth,motion:f.color,index }) == .Ready
+            let pass = sgl.gpu_mock.Pass {}
+            sgl.gpu_mock.Record.pass(p,mut pass)
+            let group = sgl.gpu_mock.Record.render_group(p)
+            if (sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),24) & FLAG_RESET) != 0 { state.reset += bit }
+            let write = f.t.get_accumulated_frame(swap,index)
+            let read = f.t.get_accumulated_frame(!swap,index)
+            if write == targets[i][1] { state.odd += bit }
+            if write.1 != pass.view_id || read.1 != sgl.gpu_mock.Record.bound(group,5) ||
+                write == read || write != targets[i][frame%2] || read != targets[i][1-frame%2] {
+                state.targets_ok = false
+            }
+        }
+        f.t.settle(!a.discard)
+        for i in 0..2 {
+            state.last[i] = f.t.histories[i].state.last
+            if state.last[i] is .Some(last) && f.t.get_accumulated_frame(false,i.to_u32()) != targets[i][last.to_u64()%2] {
+                state.targets_ok = false
+            }
+        }
+        if targets[0][0] == targets[1][0] || targets[0][1] == targets[1][1] { state.targets_ok = false }
+    }
+    assert finish_effects(move f)
+    state
+}
+
+test "verify TAA ping pong, jitter, gaps and settlement across two sequences" {
+    let sp = verify.spec<ResolveModel,ResolveState,ResolveOp>(ResolveModel {})
+    let graph = sp.explore(max_states:.Some(1000))
+    let d = Replay { initial:ResolveState {}, samples:Map.new<Vec<ResolveOp>,ResolveState>() }
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for i in 0..graph.states_len() {
+            let .Some(state) = graph.get_cloned(i) else { assert false; return }
+            let ops: Vec<ResolveOp> = []
+            sp.model.actions(state,mut ops)
+            for op in ops {
+                let path = graph.trace(verify.StateId.of(i))
+                path.push(op)
+                let sample = resolve_sample(path,false)
+                d.samples.insert(move path,sample)
+            }
+        }
+        sp.conform(graph,mut d,.{})
+        let first: Vec<ResolveOp> = [ResolveOp { mask:3 }]
+        let mutant = resolve_sample(first,true)
+        d.samples.insert(move first,mutant)
+        verify.breaks("use previous TAA target as current",sp.try_conform(graph,mut d,.{}),kind:.Some(.ConformDrift)).assert_caught()
+    }
+}
+
+// Give each camera slot its own payload. Decode the layout into named
+// inputs so swapping any two fields in the uniform writer is observable.
+priv fn camera_input(mut t: std.Tape, reversed: bool, mut words: [u32;144]) -> CameraAttribs {
+    let v = [0.0f32;144]
+    for i in 0..144 {
+        v[i] = t.int_span(-100000,100000).to_f32()/37.0
+        words[i] = v[i].to_bits()
+    }
+    words[17] = t.draw<u32>()
+    let c = CameraAttribs { f4_position:[v[0],v[1],v[2],v[3]], f4_viewport_size:[v[4],v[5],v[6],v[7]],
+        f_handness:v[16], ui_frame_index:words[17], padding0:v[18], padding1:v[19],
+        f_focus_distance:v[20], f_f_stop:v[21], f_focal_length:v[22], f_sensor_width:v[23],
+        f_sensor_height:v[24], f_exposure:v[25], f2_jitter:[v[26],v[27]] }
+    let near = (1+t.pick(32)).to_f32()/32.0
+    let far = (2+t.pick(10000)).to_f32()
+    if reversed { c.set_clip_planes(far,near) } else { c.set_clip_planes(near,far) }
+    let z = if reversed { 1.0f32 } else { 0.0f32 }
+    let planes = [near,far,z,1.0-z]
+    for i in 0..8 { words[8+i] = planes[i%4].to_bits() }
+    for i in 0..16 {
+        c.m_view[i] = v[28+i]
+        c.m_proj[i] = v[44+i]
+        c.m_view_proj[i] = v[60+i]
+        c.m_view_inv[i] = v[76+i]
+        c.m_proj_inv[i] = v[92+i]
+        c.m_view_proj_inv[i] = v[108+i]
+    }
+    for i in 0..20 { c.f4_extra_data[i/4][i%4] = v[124+i] }
+    move c
+}
+
+priv fn camera_case(mut t: std.Tape) -> bool {
+    let a = [0u32;144]
+    let b = [0u32;144]
+    let reversed = t.bool()
+    let curr = camera_input(mut t,reversed,mut a)
+    let prev = camera_input(mut t,!reversed,mut b)
+    let bytes = FrameCameraAttribs.new(curr,prev).bytes()
+    if bytes.len() != 1216 { return false }
+    for i in 0..144 {
+        if std.bytes.load_u32_le(bytes,4*i) != a[i] || std.bytes.load_u32_le(bytes,576+4*i) != b[i] { return false }
+    }
+    // Transform each inverse column as a vector, accumulating scaled basis vectors.
+    for col in 0..4 {
+        let v = [0.0f64;4]
+        for k in 0..4 {
+            let scale = curr.m_view_proj_inv[col*4+k].to_f64()
+            for row in 0..4 { v[row] += scale*prev.m_view_proj[4*k+row].to_f64() }
+        }
+        for row in 0..4 {
+            let i = 4*col+row
+            if std.bytes.load_u32_le(bytes,1152+4*i) != v[row].to_f32().to_bits() { return false }
+        }
+    }
+    true
+}
+
+test "verify camera uniform offsets, depth conventions and clip transform" {
+    verify.property(seed:601,trials:128) { mut t => camera_case(mut t) }
+}
+
+priv fn effects_frame(mut f: Effects, index: u32) needs { sgl.gpu.Driver } {
+    f.c.prepare_resources(FrameDesc { index,width:64,height:64 },NONE)
+    f.s.prepare_resources(f.c,3,NONE)
+    f.t.prepare_resources(f.c,0)
+    f.c.execute(f.depth,CameraAttribs {},CameraAttribs {})
+    assert f.s.execute(mut f.c,3,SsrInputs { color:f.color, depth:f.depth, normal:f.color, material:f.color, motion:f.color }) == .Ready
+    assert f.t.execute(f.c,3,TaaInputs { color:f.color, depth:f.depth, motion:f.color }) == .Ready
+    f.s.settle(true)
+    f.t.settle(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_effects(mut f: Effects, index: u32) needs { sgl.gpu.Driver } { effects_frame(mut f,index) }
+
+test "verify warmed context, SSR and TAA reuse heap and GPU storage on both parities" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        let f = effects()
+        effects_frame(mut f,0)
+        effects_frame(mut f,1)
+        let before = sgl.gpu_mock.Record.resources()
+        steady_effects(mut f,2)
+        steady_effects(mut f,3)
+        assert sgl.gpu_mock.Record.resources() == before
+        assert finish_effects(move f)
+    }
+}

@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r2d
+
+@derive(Copy,Eq,Show)
+priv struct Update {
+    count: u32 = 0, x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0, pitch: u32 = 0
+}
+priv struct Edit {
+    width: u32, x: u32, y: u32, before: Vec<u8>, after: Vec<u8>, observed: Update
+}
+
+// Scan individual straight RGBA channels. Even an invisible RGB change
+// under zero alpha belongs in the upload.
+priv fn diff(e: Edit, drop_first: bool) -> Update {
+    let left = std.u32.MAX
+    let top = std.u32.MAX
+    let right = 0u32
+    let bottom = 0u32
+    let skipped: Option<u64> = .None
+    for i in 0..e.before.len() {
+        if e.before[i] == e.after[i] { continue }
+        if drop_first && skipped.is_none() { skipped = .Some(i/4) }
+        if skipped == .Some(i/4) { continue }
+        let pixel = (i/4).to_u32()
+        let x = pixel%e.width
+        let y = pixel/e.width
+        left = std.num.min(left,x)
+        top = std.num.min(top,y)
+        right = std.num.max(right,x)
+        bottom = std.num.max(bottom,y)
+    }
+    if left == std.u32.MAX { return Update {} }
+    let w = right-left+1
+    Update { count:1, x:e.x+left, y:e.y+top, w, h:bottom-top+1, pitch:w*4 }
+}
+
+priv fn capture_edits(mut t: std.Tape, space: LightingSpace, mut cases: Vec<Edit>)
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { TextureError } {
+    sgl.gpu_mock.Record.reset(65536)
+    let r = Renderer.with_lighting(1,2,64,64,.Rgba8Unorm,space)
+    defer finish_renderer(move r)
+    let assets = Assets.new<Texture>()
+    let pad = flat_texture(3,16)
+    let first = assets.insert("pad",pad.clone())
+    r.upload_texture(first,pad)?
+    let w = 1+t.pick(24)
+    let h = 1+t.pick(24)
+    let tex = flat_texture(w.to_u32(),h.to_u32())
+    for i in 0..tex.rgba.len() { tex.rgba[i] = t.draw<u8>() }
+    let id = assets.insert("sprite",tex.clone())
+    r.upload_texture(id,tex)?
+    let base = last_upload()
+    for changes in [0u64,1,2+t.pick(14),0,1] {
+        let before = tex.rgba.clone()
+        for _ in 0..changes {
+            let i = t.pick(tex.rgba.len())
+            tex.rgba[i] = tex.rgba[i] ^ (1+t.pick(255)).to_u8()
+        }
+        let start = sgl.gpu_mock.Record.uploads()
+        if t.bool() { assert r.replace_texture(id,tex)? } else { r.upload_texture(id,tex)? }
+        let count = sgl.gpu_mock.Record.uploads()-start
+        let observed = Update {}
+        if count > 0 {
+            let u = last_upload()
+            assert u.texture == base.texture
+            observed = Update { count, x:u.x, y:u.y, w:u.w, h:u.h, pitch:u.pitch }
+        }
+        cases.push(Edit { width:tex.width, x:base.x, y:base.y, before:move before, after:tex.rgba.clone(), observed })
+    }
+}
+
+test "verify incremental uploads against straight pixel differences in both lighting spaces" {
+    // compare's callbacks are pure. Record native uploads first and include
+    // every case as a strict replay so no generated edit is left unchecked.
+    let cases: Vec<Edit> = []
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for space in [LightingSpace.Gamma,.Linear] {
+            let t = std.tape.fresh(602)
+            for _ in 0..32 { capture_edits(mut t,space,mut cases)? }
+        }
+    }
+    let options = verify.TrialOptions { seed:602, trials:1, name:"dirty" }
+    for i in 0..cases.len() { options.regress.push(std.tape.replay_token("dirty",602,[i])) }
+    verify.compare<u64,Update>(options,{ mut t => t.pick(cases.len()) },
+        { i => cases[i].observed },{ i => diff(cases[i],false) })
+    let mutant = verify.check_compare<u64,Update>(options,{ mut t => t.pick(cases.len()) },
+        { i => cases[i].observed },{ i => diff(cases[i],true) })
+    verify.breaks("omit first changed pixel",mutant,kind:.Some(.DiffDiverge)).assert_caught()
+}
+
+@derive(Copy)
+priv struct Packed { x: u32, y: u32, w: u32, h: u32 }
+
+priv fn packing_case(mut t: std.Tape, omit_gutter: bool) -> bool {
+    let page = ShelfPacker.new(1024,1024)
+    let placed: Vec<Packed> = []
+    for _ in 0..(8+t.pick(56)) {
+        let w = (1+t.pick(384)).to_u32()
+        let h = (1+t.pick(384)).to_u32()
+        let .Some((x,y)) = page.insert(w,h) else { continue }
+        if omit_gutter && x > 0 { x -= 1 }
+        if x+w >= 1024 || y+h >= 1024 { return false }
+        for p in placed.view_of() {
+            if x+w < p.x || p.x+p.w < x || y+h < p.y || p.y+p.h < y { continue }
+            return false
+        }
+        placed.push(Packed { x,y,w,h })
+    }
+    // The first two always fit, even on separate shelves.
+    placed.len() >= 2
+}
+
+test "verify shared shelf page bounds and one pixel gutters" {
+    verify.property(seed:603,trials:128) { mut t => packing_case(mut t,false) }
+    let mutant = verify.check(seed:603,trials:32) { mut t => packing_case(mut t,true) }
+    verify.breaks("pack flush with previous sprite",mutant,.{}).assert_caught()
+}
+
+priv fn aseprite_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let mode = t.pick(5)
+    let frame = FRAME_B.clone()
+    let tags = r#"[{"name":"walk","from":0,"to":1,"direction":"pingpong"}]"#
+    if mode == 1 {
+        let x = t.draw<u32>()
+        frame = "{\"frame\":{\"x\":$x,\"y\":0,\"w\":1,\"h\":1},\"duration\":20}"
+    }
+    if mode == 2 {
+        let to = t.pick(5)
+        tags = "[{\"name\":\"run\",\"from\":1,\"to\":$to}]"
+    }
+    let frames = if t.bool() { "[$FRAME_A,$frame]" } else { "{\"run 1\":$frame,\"run 0\":$FRAME_A}" }
+    let bytes = std.bytes.of_str(sheet_source(frames,tags))
+    if mode == 3 {
+        for _ in 0..(1+t.pick(4)) { bytes[t.pick(bytes.len())] = t.pick(128).to_u8() }
+    }
+    let length = if mode == 4 { t.pick(bytes.len()) } else { bytes.len() }
+    let .Ok(json) = try std.text.from_utf8(bytes.view_of()[..length].to_vec()) else { return false }
+    let assets = Assets.new<Texture>()
+    let result = try AsepriteSheet.parse(json,white_texture(mut assets))
+    reach.sometimes("valid Aseprite export",result is .Ok(_))
+    reach.sometimes("Aseprite error",result is .Err(_))
+    match result {
+        .Err(_) => mode != 0,
+        .Ok(sheet) => {
+            if mode == 4 || sheet.frames.is_empty() { return false }
+            let (w,h) = sheet.sheet_size
+            for f in sheet.frames {
+                if f.x.to_u64()+f.w.to_u64() > w.to_u64() || f.y.to_u64()+f.h.to_u64() > h.to_u64() { return false }
+            }
+            for tag in sheet.tags {
+                if tag.from > tag.to || tag.to >= sheet.frames.len() { return false }
+            }
+            true
+        }
+    }
+}
+
+test "verify Aseprite array and hash exports under field mutations, byte edits and truncation" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed:604,trials:384) { mut t => aseprite_case(mut t,mut reach) }
+    reach.assert_all()
+}
+
+@derive(Copy,Show)
+priv enum CanvasOp {
+    Upload, Edit, Relocate, Standalone, BadLength, FailPlacement(u32), Normal, Cookie,
+    Resize, FailResize(u32), Scale(f32), Lit, Overlay
+}
+@derive(Copy)
+priv struct CanvasSample {
+    op: CanvasOp, size: (u32,u32), scene: (u64,u64), scale: f32
+    diffuse: (u64,u32,u32), width: u32, mapped: bool, lights: u32
+}
+priv struct CanvasJudge { runs: Vec<Vec<CanvasSample>> = [] }
+
+// Judge a recorded native run by tracking which operations were allowed
+// to move the scene, relocate the sprite, detach its map or change UI scale.
+impl verify.Judge for CanvasJudge {
+    fn run(j: CanvasJudge, mut tr: verify.Trial) -> verify.Check {
+        let run = tr.pick(j.runs.len())
+        let samples = j.runs[run]
+        let size = 64u32
+        let scale = 1.0f32
+        let width = 4u32
+        let mapped = false
+        let lights = 1u32
+        for i in 1..samples.len() {
+            let s = samples[i]
+            let old = samples[i-1]
+            match s.op {
+                .Resize => { size = if size == 64 { 96 } else { 64 } },
+                .Scale(v) => { if v.is_finite() { scale = std.num.max(v,0.25) } },
+                .Relocate => { width = if width == 4 { 7 } else { 4 }; mapped = false },
+                .Standalone => { if width != 385 { mapped = false }; width = 385 },
+                .Normal => { mapped = true },
+                .Cookie => { lights = 2 },
+                _ => {}
+            }
+            let site = "run $run step $i: ${std.text.show(s.op)}"
+            if s.size != (size,size) || s.scale != scale || (s.scene != old.scene) != (s.op is .Resize) {
+                return .Fail { op:"canvas",kind:.Custom("resize or scale"),detail:move site }
+            }
+            if s.width != width || s.mapped != mapped || (s.diffuse != old.diffuse) != (width != old.width) {
+                return .Fail { op:"sprite",kind:.Custom("texture placement"),detail:move site }
+            }
+            if s.op is .Lit && s.lights != lights {
+                return .Fail { op:"lighting",kind:.Custom("cookie registration"),detail:move site }
+            }
+        }
+        .Pass
+    }
+}
+
+priv fn canvas_sample(r: Renderer, id: Handle<Texture>, op: CanvasOp, lights: u32) -> CanvasSample {
+    let p = r.sprites.entries[id.index()].spot
+    CanvasSample { op, size:r.target_size(), scene:(r.scene_texture(),r.scene_view()), scale:r.ui_pixel_scale(),
+        diffuse:(r.sprites.pages[p.page].diffuse.texture,p.x,p.y), width:p.w, mapped:p.normal.is_some(), lights }
+}
+
+priv fn canvas_run(mut t: std.Tape, space: LightingSpace) -> Vec<CanvasSample>
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { TextureError, RenderError } {
+    sgl.gpu_mock.Record.reset(65536)
+    let r = Renderer.with_lighting(1,2,64,64,.Rgba8Unorm,space)
+    defer finish_renderer(move r)
+    let surface = GpuImage.target(1,96,96,.Rgba8Unorm)?
+    defer surface.release()
+    let assets = Assets.new<Texture>()
+    let tex = flat_texture(4,4)
+    let id = assets.insert("sprite",tex.clone())
+    let normal = assets.insert("normal",tex.clone())
+    let cookie = assets.insert("light",tex.clone())
+    r.upload_texture(id,tex)?
+    let list = DrawList.new()
+    let pos = xy(24.0,24.0)
+    list.push_world(SpriteInstance { texture:id,pos,normal:.Some(normal) })
+    list.push_screen(SpriteInstance.new(id,pos))
+    let lights = LightFrame { lights:[PointLight.analytic(pos,16.0,1.0),PointLight.new(cookie,pos)] }
+    let samples: Vec<CanvasSample> = [canvas_sample(r,id,.Upload,0)]
+    for round in 1..4 {
+        let ops: Vec<CanvasOp> = [.Upload,.Edit,.Relocate,.Standalone,.BadLength,.FailPlacement(round.to_u32()),
+            .Normal,.Cookie,.Resize,.FailResize(round.to_u32()),.Scale(0.1),.Scale(2.0),
+            .Scale(std.f32.NAN),.Scale(std.f32.from_bits(0x7f800000)),.Lit,.Overlay]
+        for i in 0..ops.len() {
+            let j = i+t.pick(ops.len()-i)
+            let tmp = ops[i]
+            ops[i] = ops[j]
+            ops[j] = tmp
+        }
+        ops.push(.Lit)
+        for op in ops.view_of() {
+            let start = sgl.gpu_mock.Record.uploads()
+            let size = if r.target_size().0 == 64 { 96u32 } else { 64u32 }
+            let draws = 0u32
+            match op {
+                .Upload => { r.upload_texture(id,tex)? },
+                .Edit => { tex.rgba[0] = tex.rgba[0] ^ 127; assert r.replace_texture(id,tex)? },
+                .Relocate | .Standalone => {
+                    let width = if op is .Standalone { 385u32 } else if tex.width == 4 { 7u32 } else { 4u32 }
+                    tex = flat_texture(width,4)
+                    assert r.replace_texture(id,tex)?
+                },
+                .BadLength => {
+                    let bad = Texture { width:8,height:4,rgba:[1] }
+                    assert (try r.replace_texture(id,bad)) is .Err(.DataLength { .. })
+                },
+                .FailPlacement(slot) => {
+                    sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+slot)
+                    assert (try r.replace_texture(id,flat_texture(386,4))) is .Err(.GpuAllocation)
+                },
+                .Normal => { r.upload_normal_map(id,normal,tex)? },
+                .Cookie => { r.upload_light_cookie(cookie,flat_texture(4,4))? },
+                .Resize => { r.try_set_target_size(size,size)? },
+                .FailResize(slot) => {
+                    sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+slot)
+                    assert (try r.try_set_target_size(size,size)) is .Err(.GpuAllocation)
+                },
+                .Scale(v) => { r.set_ui_scale(v) },
+                .Lit | .Overlay => {}
+            }
+            if op is .BadLength || op is .FailPlacement(_) {
+                // Re-present the last good pixels. They must still be cached.
+                assert r.replace_texture(id,tex)?
+                assert sgl.gpu_mock.Record.uploads() == start
+            }
+            if op is .Lit || op is .FailResize(_) {
+                let first = sgl.gpu_mock.Record.passes()
+                r.render_lit(2,3,surface.view_id,96,96,Camera.new(64,64),mut list,lights)
+                assert sgl.gpu_mock.Record.passes() == first+5 && recorded_pass(first).draws == 1
+                assert recorded_pass(first+2).view_id == r.scene_view() && recorded_pass(first+4).view_id == surface.view_id
+                draws = recorded_pass(first+1).draws
+            }
+            if op is .Overlay {
+                let first = sgl.gpu_mock.Record.passes()
+                r.encode_overlay(2,3,surface.view_id,96,96,mut list)
+                assert sgl.gpu_mock.Record.passes() == first+1
+                let pass = recorded_pass(first)
+                assert pass.view_id == surface.view_id && pass.load == 1 && pass.draws == 1
+            }
+            samples.push(canvas_sample(r,id,op,draws))
+        }
+    }
+    move samples
+}
+
+test "verify renderer lifecycle under interleaved texture, canvas and GPU failures" {
+    let judge = CanvasJudge {}
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        let t = std.tape.fresh(605)
+        for _ in 0..8 {
+            for space in [LightingSpace.Gamma,.Linear] { judge.runs.push(canvas_run(mut t,space)?) }
+        }
+    }
+    verify.campaign("r2d",verify.CampaignOptions { seed:606,trials:128 },judge).assert_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_lit(mut r: Renderer, surface: u64, mut list: DrawList, lights: LightFrame) needs { sgl.gpu.Driver } {
+    r.render_lit(2,3,surface,64,64,Camera.new(64,64),mut list,lights)
+}
+
+test "verify warmed lit renderer reuses heap and GPU storage" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let r = Renderer.with_lighting(1,2,64,64,.Rgba8Unorm,.Linear)
+        defer finish_renderer(move r)
+        let target = GpuImage.target(1,64,64,.Rgba8Unorm)?
+        defer target.release()
+        let assets = Assets.new<Texture>()
+        let id = r.white_texture(mut assets)?
+        let pos = xy(32.0,32.0)
+        let list = DrawList.new()
+        list.push_world(SpriteInstance.new(id,pos))
+        list.push_screen(SpriteInstance.new(id,pos))
+        let lights = LightFrame { lights:[PointLight.analytic(pos,16.0,1.0)] }
+        r.render_lit(2,3,target.view_id,64,64,Camera.new(64,64),mut list,lights)
+        let before = sgl.gpu_mock.Record.resources()
+        let draws = sgl.gpu_mock.Record.draws()
+        steady_lit(mut r,target.view_id,mut list,lights)
+        assert sgl.gpu_mock.Record.draws() == draws+5
+        assert sgl.gpu_mock.Record.resources() == before
+    }
+}
