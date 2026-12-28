@@ -8,7 +8,7 @@ This guide covers installing the required toolchains, running the workspace test
 
 ### 1. Blood Compiler (Required)
 
-The [Blood workspace](../workspace.blood) pins **Blood `0.0.25`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and ensure `blood` is on your `PATH`.
+The [Blood workspace](../workspace.blood) pins **Blood `0.0.26`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and ensure `blood` is on your `PATH`.
 
 ```sh
 blood --version
