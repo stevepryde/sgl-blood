@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -49,6 +50,10 @@ typedef struct {
 } AlsaApi;
 
 // Minimal libsndfile API ABI (optional codec decode).
+enum {
+    SF_FORMAT_WAV = 0x010000, SF_FORMAT_WAVEX = 0x130000, SF_FORMAT_TYPEMASK = 0x0FFF0000,
+    SF_FORMAT_FLOAT = 0x0006, SF_FORMAT_DOUBLE = 0x0007, SF_FORMAT_SUBMASK = 0x0000FFFF
+};
 typedef struct {
     int64_t frames;
     int samplerate;
@@ -327,8 +332,10 @@ static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static bool decode_wav(const uint8_t *bytes, size_t len, float **out_pcm, size_t *out_frames, uint32_t *out_rate) {
-    if (len < 44 || memcmp(bytes, "RIFF", 4) || memcmp(bytes + 8, "WAVE", 4)) return false;
+typedef enum { WAV_FALLBACK, WAV_INVALID, WAV_DECODED } WavResult;
+
+static WavResult decode_wav(const uint8_t *bytes, size_t len, float **out_pcm, size_t *out_frames, uint32_t *out_rate) {
+    if (len < 44 || memcmp(bytes, "RIFF", 4) || memcmp(bytes + 8, "WAVE", 4)) return WAV_FALLBACK;
     uint16_t fmt = 0, ch = 0, bps = 0;
     uint32_t rate = 0;
     const uint8_t *data = NULL;
@@ -347,14 +354,22 @@ static bool decode_wav(const uint8_t *bytes, size_t len, float **out_pcm, size_t
         }
         pos += 8 + (size_t)sz + (sz & 1u);
     }
-    if (!data || !rate || (ch != 1 && ch != 2)) return false;
+    // Validate every source channel before multichannel WAVs reach libsndfile.
+    if (data && fmt == 3 && bps == 32) {
+        for (size_t i = 0; i < data_len / 4; ++i) {
+            float sample;
+            memcpy(&sample, data + 4*i, 4);
+            if (!isfinite(sample) || fabsf(sample) > 1.0f) return WAV_INVALID;
+        }
+    }
+    if (!data || !rate || (ch != 1 && ch != 2)) return WAV_FALLBACK;
     size_t bytes_per_sample = bps / 8u;
     if ((fmt == 1 && (bps == 16 || bps == 24)) || (fmt == 3 && bps == 32)) {
         size_t stride = ch * bytes_per_sample;
         size_t frames = data_len / stride;
-        if (!frames || frames > SIZE_MAX / 8) return false;
+        if (!frames || frames > SIZE_MAX / 8) return WAV_FALLBACK;
         float *pcm = malloc(frames * 8);
-        if (!pcm) return false;
+        if (!pcm) return WAV_FALLBACK;
         for (size_t i = 0; i < frames; ++i) {
             float s[2] = {0.0f, 0.0f};
             for (uint16_t c = 0; c < ch; ++c) {
@@ -374,9 +389,9 @@ static bool decode_wav(const uint8_t *bytes, size_t len, float **out_pcm, size_t
         *out_pcm = pcm;
         *out_frames = frames;
         *out_rate = rate;
-        return true;
+        return WAV_DECODED;
     }
-    return false;
+    return WAV_FALLBACK;
 }
 
 typedef struct { const uint8_t *bytes; size_t len, pos; } MemSrc;
@@ -406,7 +421,9 @@ uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
     Entry *e = calloc(1, sizeof(*e));
     if (!e) return 0;
     uint32_t rate = 0;
-    if (decode_wav(bytes, len, &e->pcm, &e->frames, &rate)) {
+    WavResult result = decode_wav(bytes, len, &e->pcm, &e->frames, &rate);
+    if (result == WAV_INVALID) goto fail;
+    if (result == WAV_DECODED) {
         *info = (Info){e->frames, rate};
         return publish(e);
     }
@@ -416,11 +433,21 @@ uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
         SfInfo sfi = {0};
         void *sf = g_sf.open_virtual(&vio, 0x10 /* SFM_READ */, &sfi, &src);
         if (sf && sfi.samplerate > 0 && sfi.channels > 0 && sfi.channels <= 8) {
+            int type = sfi.format & SF_FORMAT_TYPEMASK;
+            int subtype = sfi.format & SF_FORMAT_SUBMASK;
+            bool normalized = type == SF_FORMAT_WAV || type == SF_FORMAT_WAVEX ||
+                              subtype == SF_FORMAT_FLOAT || subtype == SF_FORMAT_DOUBLE;
             float scratch[4096 * 8];
             size_t cap = 0;
             for (;;) {
                 int64_t got = g_sf.readf_float(sf, scratch, 4096);
                 if (got <= 0) break;
+                for (int64_t i = 0; i < got * sfi.channels; ++i) {
+                    if (!isfinite(scratch[i]) || (normalized && fabsf(scratch[i]) > 1.0f)) {
+                        g_sf.close(sf);
+                        goto fail;
+                    }
+                }
                 if (cap - e->frames < (size_t)got) {
                     size_t ncap = cap ? cap * 2 : 4096;
                     while (ncap < e->frames + (size_t)got) ncap *= 2;

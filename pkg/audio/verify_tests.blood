@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.audio
+
+@derive(Copy, Show)
+priv enum SoundAction { Load, Invalid, Crossfade, Replace, Remove, Fill, Offer(u64), Stop, Shift, Nonfinite, Overflow }
+@derive(Copy, Eq, Hash)
+priv enum Registration { New, Live, Hidden, Changed }
+@derive(Copy, Eq, Hash)
+priv struct SoundView {
+    depth: u64 = 0, registration: Registration = .New, playing: bool = false,
+    shots: u64 = 0, fades: u64 = 0, quiet: u64 = 0, accepted: bool = true,
+    origin: [u32; 3] = [0; 3], offsets_intact: bool = true
+}
+@derive(Copy)
+priv struct SoundModel { offline: bool }
+impl verify.Named<SoundAction> for SoundModel {
+    fn action_name(_m: SoundModel, a: SoundAction) -> str { std.text.show(a) }
+}
+impl verify.Model<SoundView, SoundAction> for SoundModel {
+    fn init(_m: SoundModel, mut out: Vec<SoundView>) { out.push(SoundView {}) }
+    fn actions(_m: SoundModel, s: SoundView, mut out: Vec<SoundAction>) {
+        if s.depth >= 4 { return }
+        if s.registration != .Live { out.push(.Load); return }
+        out.push(.Invalid)
+        out.push(.Replace)
+        out.push(.Remove)
+        out.push(.Stop)
+        if s.shots == 64 {
+            for gain in [2u64, 4, 8] { out.push(.Offer(gain)) }
+            out.push(.Overflow)
+        } else {
+            if s.depth == 1 { out.push(.Fill) }
+            out.push(.Crossfade)
+            out.push(.Shift)
+            out.push(.Nonfinite)
+        }
+    }
+    fn step(m: SoundModel, s: SoundView, a: SoundAction) -> Option<SoundView> {
+        let n = s
+        n.depth += 1
+        n.accepted = true
+        match a {
+            .Load => {
+                n.registration = .Live
+                n.playing = true
+                n.shots = 1
+                // Gain in sixteenths, one unit away at range four.
+                n.quiet = 9
+            },
+            .Invalid => { n.accepted = false },
+            .Crossfade => { if m.offline { n.fades += 1 } },
+            .Remove | .Replace | .Stop => {
+                if a is .Remove { n.registration = .Hidden; n.playing = false }
+                n.shots = 0
+                n.fades = 0
+                n.quiet = 0
+            },
+            .Fill => { n.shots = 64; n.quiet = 4 },
+            .Offer(gain) => {
+                // The other 63 all exceed the largest offer.
+                n.accepted = gain > s.quiet
+                if n.accepted { n.quiet = gain }
+            },
+            .Shift => {
+                n.origin = [(std.f32.from_bits(s.origin[0]) - 8.0).to_bits(),
+                    (std.f32.from_bits(s.origin[1]) + 2.0).to_bits(),
+                    (std.f32.from_bits(s.origin[2]) - 4.0).to_bits()]
+            },
+            .Nonfinite | .Overflow => {}
+        }
+        .Some(n)
+    }
+    fn check(_m: SoundModel, s: SoundView, mut broken: Vec<verify.FailureId>) {
+        if s.shots > 64 || (s.registration != .Live && (s.playing || s.shots + s.fades > 0)) {
+            broken.push(verify.FailureId.invariant("audio", .Custom("voice lifetime")))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebase(mut e: AudioEngine, delta: math.Vec3) { e.move_origin(delta) }
+
+@derive(Copy)
+priv enum Fault { None, ForgetId, PartialShift }
+priv struct SoundDriver {
+    offline: bool, fault: Fault = .None, engine: AudioEngine = AudioEngine.headless(),
+    depth: u64 = 0, first: ClipId = ClipId.NONE, accepted: bool = true
+}
+impl verify.Sut<SoundView, SoundAction> for SoundDriver {
+    fn reset(mut d: SoundDriver) {
+        d.engine = if d.offline { AudioEngine.offline(48000) } else { AudioEngine.headless() }
+        d.depth = 0
+        d.first = ClipId.NONE
+        d.accepted = true
+    }
+    fn apply(mut d: SoundDriver, a: SoundAction) fails { verify.Refused } {
+        d.depth += 1
+        d.accepted = true
+        let id = d.first
+        let origin = d.engine.listener().position
+        match a {
+            .Load => {
+                let .Ok(clip) = try d.engine.load_pcm("tone", [0.25; 32], .Mono, 48000) else { fail verify.Refused {} }
+                if id.is_none() { d.first = clip }
+                d.engine.sync_emitter(7, EmitterState { clip, playing: true, looping: true,
+                    position: .Some(origin.add(math.Vec3.Y)), range: 8.0 })
+                d.accepted = clip == d.first && d.engine.play_oneshot_with(clip, Oneshot {
+                    spatial: .Some((origin.add(math.Vec3.X), 4.0)) })
+            },
+            .Invalid => {
+                d.accepted = !((try d.engine.load_pcm("tone", [std.f32.NAN], .Mono, 48000)) is .Err(.InvalidSample))
+            },
+            .Crossfade => {
+                let buffer = [0.0f32; 8]
+                d.engine.render_frames(mut buffer)
+                d.accepted = (try d.engine.load_pcm("tone", [0.125; 32], .Mono, 48000)) is .Ok(clip) && clip == id
+            },
+            .Replace => {
+                d.accepted = (try d.engine.replace_pcm_immediate("tone", [-0.25; 32], .Mono, 48000)) is .Ok(clip) && clip == id
+            },
+            .Remove => {
+                d.engine.remove_clip("tone")
+                if d.fault is .ForgetId { let _ = d.engine.ids.remove("tone") }
+            },
+            .Fill => {
+                d.engine.set_bus_volume(.Ui, 0.25)
+                for i in 0..63 {
+                    let shot = Oneshot {}
+                    if i == 31 { shot.bus = .Ui }
+                    // A distinct nonpositive range identifies this positioned shot even if its position is lost.
+                    if i == 62 { shot.spatial = .Some((math.Vec3.new(std.f32.MAX, 0.0, 0.0), -1.0)) }
+                    if !d.engine.play_oneshot_with(id, shot) { d.accepted = false }
+                }
+            },
+            .Offer(gain) => { d.accepted = d.engine.play_oneshot(id, gain.to_f32() / 16.0) },
+            .Stop => { d.engine.stop_all_oneshots() },
+            .Shift => { rebase(mut d.engine, math.Vec3.new(8.0, -2.0, 4.0)) },
+            .Nonfinite => { rebase(mut d.engine, math.Vec3.new(1.0, std.f32.NAN, 2.0)) },
+            .Overflow => {
+                let delta = math.Vec3.new(-std.f32.MAX, 1.0, 0.0)
+                if d.fault is .PartialShift { d.engine.set_listener(Listener3d { position: origin.sub(delta) }) }
+                else { rebase(mut d.engine, delta) }
+            }
+        }
+    }
+    fn observe(d: SoundDriver) -> SoundView {
+        let n = SoundView { depth: d.depth, accepted: d.accepted }
+        if d.engine.clip_id("tone") is .Some(clip) {
+            n.registration = if clip == d.first && !clip.is_none() { .Live } else { .Changed }
+        } else if !d.first.is_none() { n.registration = .Hidden }
+        let origin = d.engine.listener().position
+        n.origin = [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()]
+        for v in d.engine.mixer.voices {
+            if v.emitter == .Some(7) { n.playing = !v.done && v.state.clip == d.first }
+            else if v.stopping { n.fades += 1 }
+            else {
+                let gain = (v.mix.gain * 16.0).to_u64()
+                if n.shots == 0 || gain < n.quiet { n.quiet = gain }
+                n.shots += 1
+            }
+            let expected: Option<math.Vec3> = if v.emitter == .Some(7) || v.stopping { .Some(math.Vec3.Y) }
+                else if v.state.range == 4.0 { .Some(math.Vec3.X) }
+                else if v.state.range == -1.0 { .Some(math.Vec3.new(std.f32.MAX, 0.0, 0.0)) }
+                else { .None }
+            if v.state.position is .Some(p) {
+                if expected != .Some(p.sub(origin)) { n.offsets_intact = false }
+            } else if expected.is_some() { n.offsets_intact = false }
+        }
+        n
+    }
+}
+
+test "verify clip identity, retained playback, effective gain and atomic rebasing" {
+    for offline in [false, true] {
+        let sp = verify.spec<SoundModel, SoundView, SoundAction>(SoundModel { offline })
+        let graph = sp.explore(max_states: .Some(2000))
+        let d = SoundDriver { offline }
+        sp.conform(graph, mut d, .{})
+        d.fault = .ForgetId
+        verify.breaks("forget removed clip ID", sp.try_conform(graph, mut d, .{}), kind: .Some(.ConformDrift)).assert_caught()
+        d.fault = .PartialShift
+        verify.breaks("move listener before checking voices", sp.try_conform(graph, mut d, .{}), kind: .Some(.ConformDrift)).assert_caught()
+    }
+}
+
+priv fn pcm_region_case(mut t: std.Tape) -> bool {
+    let count = t.pick(17)
+    let stereo = t.bool()
+    let channels: PcmChannels = if stereo { .Stereo } else { .Mono }
+    let samples = Vec.filled(count, 0.5f32)
+    let values = [-1.0f32, 1.0, 0.0, std.f32.NAN, std.f32.INFINITY, -1.25, 1.25]
+    let index = t.pick(values.len())
+    if count > 0 { samples[t.pick(count)] = values[index] }
+    let rate = if t.bool() { 0u32 } else { 48000u32 }
+    let valid = count > 0 && (!stereo || count % 2 == 0) && index < 3 && rate != 0
+    match try validate_pcm(samples, channels, rate) {
+        .Ok(frames) => { if !valid || frames != (if stereo { count / 2 } else { count }) { return false } },
+        .Err(_) => { if valid { return false } }
+    }
+    // At 500 Hz each millisecond is half a frame, including odd ties.
+    let a = t.int_span(-5, 40)
+    let b = t.int_span(-5, 40)
+    let r = ClipRegion { start: std.time.millis(a), end: std.time.millis(b) }
+    let start = std.num.clamp((a + 1) / 2, 0, count.to_i64()).to_u64()
+    let end = std.num.clamp((b + 1) / 2, 0, count.to_i64()).to_u64()
+    match r.resolve(count, 500) {
+        .Some((lo, hi)) => lo == start && hi == end && lo < hi,
+        .None => start >= end
+    }
+}
+test "verify normalized PCM and half-open region rounding" {
+    verify.property(seed: 531, trials: 400) { mut t => pcm_region_case(mut t) }
+}
+
+// Each seed has two frames. The second channel is negative, so selecting
+// the first channel instead of averaging four would change 0.25 to 0.5.
+priv fn wav_seed(format: u64, channels: u16) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    for _ in 0..2 {
+        for ch in 0..channels.to_u64() {
+            let high = if ch == 1 { 192u8 } else { 64u8 }
+            match format {
+                0 => payload.push(if ch == 1 { 64 } else { 192 }),
+                1 => { payload.push(0); payload.push(high) },
+                2 => { payload.push_u16_le(0); payload.push(high) },
+                3 => { payload.push_u16_le(0); payload.push(0); payload.push(high) },
+                _ => payload.push_u32_le(if ch == 1 { 0xbf000000 } else { 0x3f000000 })
+            }
+        }
+    }
+    let bits = [8u16, 16, 24, 32, 32]
+    wave(if format == 4 { 3 } else { 1 }, channels, bits[format], payload)
+}
+
+priv fn wav_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let format = t.pick(5)
+    let counts = [1u16, 2, 4]
+    let channels = counts[t.pick(3)]
+    let bytes = wav_seed(format, channels)
+    let edit = t.pick(6)
+    let size = bytes.len()
+    match edit {
+        0 => {},
+        1 => { size = t.pick(size) },
+        2 => { bytes[0] = 0 },
+        3 => {
+            let at = t.pick(size)
+            bytes[at] ^= t.uint_span(1, 255).to_u8()
+        },
+        4 => { bytes[size - 1] = 0x40 }, // IEEE 0.5 becomes 2.0
+        _ => { bytes[size - 2] = 0xc0; bytes[size - 1] = 0x7f }
+    }
+    let decoded = decode_wav(bytes.view_of()[..size])
+    reach.sometimes("truncation rejected", edit == 1 && decoded.is_none())
+    reach.sometimes("malformed RIFF rejected", edit == 2 && decoded.is_none())
+    for i in 0..5 {
+        reach.sometimes("decoded format $i", format == i && edit == 0 && decoded.is_some())
+    }
+    reach.sometimes("folded surround", channels == 4 && edit == 0 && decoded.is_some())
+    let .Some(pcm) = decoded else { return edit != 0 }
+    if edit == 1 || edit == 2 { return false }
+    t.show("WAV", bytes)
+    t.show("samples", pcm.samples)
+    for x in pcm.samples { if !x.is_finite() || x.abs() > 1.0 { return false } }
+    let .Ok(frames) = try validate_pcm(pcm.samples, pcm.channels, pcm.rate) else { return false }
+    if frames == 0 { return false }
+    if edit != 0 { return true }
+    if frames != 2 || pcm.rate != 48000 { return false }
+    if channels == 2 { return pcm.channels == .Stereo && pcm.samples == [0.5, -0.5, 0.5, -0.5] }
+    let mean = if channels == 4 { 0.25f32 } else { 0.5f32 }
+    pcm.channels == .Mono && pcm.samples == [mean, mean]
+}
+
+test "verify WAV seeds, truncation and mutated sample bounds" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 532, trials: 600) { mut t => wav_case(mut t, mut reach) }
+    reach.assert_all()
+}

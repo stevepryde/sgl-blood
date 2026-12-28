@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.input
+
+@derive(Copy, Show)
+priv enum PadAction { Connect(u64), Change(bool, bool), Duplicate, Motors, Unplug(u64) }
+@derive(Copy, Eq, Hash)
+priv enum Transition { Join(u64), Leave(u64), South(u64, bool), Up(u64, bool), Unexpected }
+@derive(Copy, Eq, Hash)
+priv enum Motor { Strong, Weak, Stop, Unexpected }
+@derive(Eq, Hash)
+priv struct PadView {
+    serial: u64 = 0, ids: [u64; 2] = [0; 2], down: bool = false, up: bool = false,
+    events: Vec<Transition> = [], commands: Vec<Motor> = []
+}
+@derive(Copy)
+priv struct PadModel {}
+impl verify.Named<PadAction> for PadModel {
+    fn action_name(_m: PadModel, a: PadAction) -> str { std.text.show(a) }
+}
+impl verify.Model<PadView, PadAction> for PadModel {
+    fn init(_m: PadModel, mut out: Vec<PadView>) { out.push(PadView {}) }
+    fn actions(_m: PadModel, s: PadView, mut out: Vec<PadAction>) {
+        for i in 0..2 {
+            if s.ids[i] != 0 { out.push(.Unplug(i)) }
+            else if s.serial < 3 { out.push(.Connect(i)) }
+        }
+        if s.ids[0] != 0 {
+            out.push(.Change(true, true))
+            out.push(.Change(false, true))
+            out.push(.Change(false, false))
+            out.push(.Duplicate)
+            out.push(.Motors)
+        }
+    }
+    fn step(_m: PadModel, s: PadView, a: PadAction) -> Option<PadView> {
+        let n = s.clone()
+        n.events.clear()
+        n.commands.clear()
+        let id = s.ids[0]
+        match a {
+            .Connect(i) => {
+                n.serial += 1
+                n.ids[i] = n.serial
+                n.events.push(.Join(n.serial))
+            },
+            .Change(down, up) => {
+                if down != s.down { n.events.push(.South(id, down)) }
+                if up != s.up { n.events.push(.Up(id, up)) }
+                n.down = down
+                n.up = up
+            },
+            .Duplicate => {},
+            .Motors => { n.commands = [.Strong, .Weak, .Stop] },
+            .Unplug(i) => {
+                if i == 0 {
+                    // A final press and stick movement precede the unplug in this poll.
+                    if !s.down { n.events.push(.South(id, true)) }
+                    if !s.up { n.events.push(.Up(id, true)) }
+                    n.down = false
+                    n.up = false
+                }
+                n.events.push(.Leave(s.ids[i]))
+                n.ids[i] = 0
+            }
+        }
+        .Some(move n)
+    }
+    fn check(_m: PadModel, s: PadView, mut broken: Vec<verify.FailureId>) {
+        if (s.ids[0] == 0 && (s.down || s.up)) || (s.ids[0] != 0 && s.ids[0] == s.ids[1]) {
+            broken.push(verify.FailureId.invariant("pads", .Custom("connection ownership")))
+        }
+    }
+}
+
+priv fn sample_controls(mut b: BrowserGamepadBackend, down: bool, up: bool) {
+    let sample = BrowserSample {}
+    sample.buttons[0] = down
+    if up { sample.axes[1] = -0.75 }
+    b.sample(91, "primary", sample, true)
+}
+
+priv fn transition(e: Event) -> Transition {
+    let id = e.id.raw
+    match e.event {
+        .Connected => .Join(id),
+        .Disconnected => .Leave(id),
+        .ButtonPressed(.South) => .South(id, true),
+        .ButtonReleased(.South) => .South(id, false),
+        .AxisChanged { axis: .LeftStickY, value } => {
+            if value == 0.75 || value == 0.0 { return .Up(id, value != 0.0) }
+            .Unexpected
+        },
+        _ => .Unexpected
+    }
+}
+
+priv fn poll_action(mut g: Gamepads<BrowserGamepadBackend>, a: PadAction, serial: u64) -> PadView {
+    let slots = [91u32, 3]
+    let n = PadView { serial }
+    let id = GamepadId { raw: 0 }
+    for p in g.gamepads() { if p.name() == "primary" { id = p.id } }
+    let strong = Rumble.new(1.0, 0.0, std.time.millis(100))
+    match a {
+        .Connect(i) => {
+            let label = if i == 0 { "primary" } else { "secondary" }
+            g.backend.sample(slots[i], label, BrowserSample {}, true)
+        },
+        .Change(down, up) => {
+            sample_controls(mut g.backend, down, up)
+            sample_controls(mut g.backend, down, up)
+        },
+        .Duplicate => {
+            g.backend.pending.push(.Connected { id, name: "duplicate" })
+            g.backend.pending.push(.Input(Event { id, event: .ButtonReleased(.East) }))
+            if g.gamepad(id) is .Some(p) && p.is_pressed(.South) {
+                g.backend.pending.push(.Input(Event { id, event: .ButtonPressed(.South) }))
+            }
+        },
+        .Motors => {
+            for r in [strong, Rumble.new(0.0, 0.5, std.time.millis(100)), Rumble.STOP] {
+                if !g.set_rumble(id, r) { n.commands.push(.Unexpected) }
+            }
+        },
+        .Unplug(i) => {
+            if i == 0 {
+                if !g.set_rumble(id, strong) { n.commands.push(.Unexpected) }
+                sample_controls(mut g.backend, true, true)
+            }
+            g.backend.disconnect(slots[i])
+            g.backend.disconnect(slots[i])
+            if i == 0 { g.backend.pending.push(.Input(Event { id, event: .ButtonPressed(.East) })) }
+        }
+    }
+    for e in g.poll() {
+        n.events.push(transition(e))
+        if e.event is .Connected { n.serial = e.id.raw }
+    }
+    if a is .Unplug(0) && (g.gamepad(id).is_some() || g.set_rumble(id, strong)) {
+        n.events.push(.Unexpected)
+    }
+    for p in g.gamepads() {
+        if p.name() == "primary" {
+            n.ids[0] = p.id.raw
+            n.down = p.is_pressed(.South)
+            let y = p.value(.LeftStickY)
+            n.up = y == 0.75
+            if !n.up && y != 0.0 { n.events.push(.Unexpected) }
+        } else if p.name() == "secondary" {
+            n.ids[1] = p.id.raw
+            if p.is_pressed(.South) || p.value(.LeftStickY) != 0.0 { n.events.push(.Unexpected) }
+        } else { n.events.push(.Unexpected) }
+    }
+    while g.backend.next_rumble() is .Some(cmd) {
+        if cmd.index != 91 { n.commands.push(.Unexpected) }
+        match cmd.drive {
+            .None => n.commands.push(.Stop),
+            .Some(d) => {
+                if d.strong == 1.0 && d.weak == 0.0 { n.commands.push(.Strong) }
+                else if d.strong == 0.0 && d.weak == 0.5 { n.commands.push(.Weak) }
+                else { n.commands.push(.Unexpected) }
+            }
+        }
+    }
+    move n
+}
+
+// Keep the linear owner local to each replay, including failed comparisons.
+priv struct PadDriver { history: Vec<PadAction> = [] }
+impl verify.Sut<PadView, PadAction> for PadDriver {
+    fn reset(mut d: PadDriver) { d.history.clear() }
+    fn apply(mut d: PadDriver, a: PadAction) fails { verify.Refused } { d.history.push(a) }
+    fn observe(d: PadDriver) -> PadView {
+        let g = Gamepads.with_backend(BrowserGamepadBackend.new())
+        let n = PadView {}
+        for a in d.history { n = poll_action(mut g, a, n.serial) }
+        g.release()
+        move n
+    }
+}
+test "verify sparse browser sessions, ordered input and motor commands" {
+    let sp = verify.spec<PadModel, PadView, PadAction>(PadModel {})
+    let graph = sp.explore(max_states: .Some(2000))
+    let driver = PadDriver {}
+    sp.conform(graph, mut driver, .{})
+}
+
+priv fn control_value(mut t: std.Tape) -> f32 {
+    let values = [std.f32.from_bits(0x80000000), std.f32.NAN, std.f32.INFINITY,
+        -std.f32.INFINITY, -2.0, 2.0, 0.375, -0.5, std.f32.from_bits(t.pick_any().to_u32())]
+    values[t.pick(values.len())]
+}
+priv fn bounded(v: f32, low: f32) -> f32 {
+    if v.is_finite() && v != 0.0 { std.num.clamp(v, low, 1.0) } else { 0.0 }
+}
+test "verify controller numeric bounds, positive zero and motor expiry" {
+    verify.property(seed: 521, trials: 400) { mut t =>
+        let x = control_value(mut t)
+        let y = control_value(mut t)
+        let times = [-1i64, 0, 1, 4999999999, 5000000000, 5000000001, std.i64.MAX]
+        let ns = times[t.pick(times.len())]
+        let strong = bounded(x, 0.0)
+        let weak = bounded(y, 0.0)
+        let r = Rumble.new(x, y, std.time.Duration { ns })
+        sanitize_stick(x).to_bits() == bounded(x, -1.0).to_bits() &&
+            sanitize_trigger(x).to_bits() == strong.to_bits() && match r.drive() {
+                .None => ns <= 0 || strong + weak == 0.0,
+                .Some(d) => ns > 0 && strong + weak > 0.0 && d.duration.ns == std.num.min(ns, 5000000000) &&
+                    d.strong.to_bits() == strong.to_bits() && d.weak.to_bits() == weak.to_bits()
+            }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn poll_burst(mut g: Gamepads<BrowserGamepadBackend>) -> u64 { g.poll().len() }
+
+test "verify allocation-free polls after warming both browser buffers" {
+    let g = Gamepads.with_backend(BrowserGamepadBackend.new())
+    sample_controls(mut g.backend, false, false)
+    let _ = g.poll()
+    for frame in 0..6 {
+        for i in 0..32 { sample_controls(mut g.backend, i % 2 == 0, i % 2 == 0) }
+        let count = if frame < 2 { g.poll().len() } else { poll_burst(mut g) }
+        assert count == 64
+    }
+    g.release()
+}

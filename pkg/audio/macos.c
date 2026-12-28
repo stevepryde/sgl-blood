@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include <AudioToolbox/AudioToolbox.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -167,10 +168,44 @@ static OSStatus read_source(void *ctx, SInt64 pos, UInt32 size, void *out, UInt3
     return noErr;
 }
 
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Validate every source channel of an IEEE float WAV before AudioToolbox
+// downmixes multichannel inputs to stereo.
+static bool valid_wav_floats(const uint8_t *bytes, size_t len) {
+    if (len < 44 || memcmp(bytes, "RIFF", 4) || memcmp(bytes + 8, "WAVE", 4)) return true;
+    uint16_t fmt = 0, bps = 0;
+    const uint8_t *data = NULL;
+    size_t data_len = 0;
+    for (size_t pos = 12; pos + 8 <= len;) {
+        uint32_t sz = rd32(bytes + pos + 4);
+        if (sz > len - (pos + 8)) break;
+        if (!memcmp(bytes + pos, "fmt ", 4) && sz >= 16) {
+            fmt = rd16(bytes + pos + 8);
+            bps = rd16(bytes + pos + 22);
+        } else if (!memcmp(bytes + pos, "data", 4)) {
+            data = bytes + pos + 8;
+            data_len = sz;
+        }
+        pos += 8 + (size_t)sz + (sz & 1u);
+    }
+    if (!data || fmt != 3 || bps != 32) return true;
+    for (size_t i = 0; i < data_len / 4; ++i) {
+        float sample;
+        memcpy(&sample, data + 4 * i, 4);
+        if (!isfinite(sample) || fabsf(sample) > 1.0f) return false;
+    }
+    return true;
+}
+
 // Decode synchronously while the borrowed input is live. Grow by actual
 // frames read, never by a file-supplied duration or packet count.
 typedef struct { uint64_t frames; uint32_t rate; } Info;
 uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
+    if (!len || !valid_wav_floats(bytes, len)) return 0;
     Source src = {bytes, len};
     AudioFileID file = NULL;
     ExtAudioFileRef decoder = NULL;
@@ -178,12 +213,14 @@ uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
     UInt32 size = sizeof(fmt);
     Entry *e = calloc(1, sizeof(*e));
     if (!e) return 0;
-    if (!len || AudioFileOpenWithCallbacks(&src, read_source, NULL, size_of_source, NULL, 0, &file)
+    if (AudioFileOpenWithCallbacks(&src, read_source, NULL, size_of_source, NULL, 0, &file)
         || ExtAudioFileWrapAudioFileID(file, false, &decoder)
         || ExtAudioFileGetProperty(decoder, kExtAudioFileProperty_FileDataFormat, &size, &fmt)
         || !(fmt.mSampleRate >= 1 && fmt.mSampleRate <= UINT32_MAX)) goto fail;
     fmt = stereo(fmt.mSampleRate);
     if (ExtAudioFileSetProperty(decoder, kExtAudioFileProperty_ClientDataFormat, size, &fmt)) goto fail;
+    // Lossy formats can overshoot full scale even when their input was normalized.
+    bool wav = len >= 12 && !memcmp(bytes, "RIFF", 4) && !memcmp(bytes + 8, "WAVE", 4);
     size_t capacity = 0;
     for (;;) {
         UInt32 n = 4096;
@@ -194,9 +231,13 @@ uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
             if (!pcm) goto fail;
             e->pcm = pcm;
         }
-        AudioBufferList list = {1, {{2, n*8, e->pcm + 2*e->frames}}};
+        float *samples = e->pcm + 2*e->frames;
+        AudioBufferList list = {1, {{2, n*8, samples}}};
         if (ExtAudioFileRead(decoder, &n, &list)) goto fail;
         if (!n) break;
+        for (UInt32 i = 0; i < 2*n; ++i) {
+            if (!isfinite(samples[i]) || (wav && fabsf(samples[i]) > 1.0f)) goto fail;
+        }
         e->frames += n;
     }
     if (!e->frames) goto fail;

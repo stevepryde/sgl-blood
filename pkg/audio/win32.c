@@ -7,6 +7,7 @@
 #include <audioclient.h>
 #include <mmreg.h>
 #include <ksmedia.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -308,6 +309,11 @@ uint64_t sgl_audio_decode(const uint8_t *bytes, size_t len, Info *info) {
                 s[c] = (float)v / 8388608.0f;
             } else {
                 memcpy(&s[c], p, 4);
+                if (!isfinite(s[c]) || fabsf(s[c]) > 1.0f) {
+                    free(e->pcm);
+                    free(e);
+                    return 0;
+                }
             }
         }
         e->pcm[2 * i] = s[0];
