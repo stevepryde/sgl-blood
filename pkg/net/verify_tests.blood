@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.net
+
+// One lane, five single-fragment messages, window reduced to four slots.
+// A bit represents an absolute sequence number. Only a cumulative ACK slides
+// the window. [base,sent) is outstanding. Each unmarked sequence can have
+// one copy in flight, including a retry before feedback arrives. Fair runs
+// exclude expiry of the connection and close deadline.
+@derive(Copy, Eq, Hash)
+priv enum LinkPhase { Request, Challenge, Confirm, Accept, Open, Closing, Closed }
+@derive(Copy, Eq, Hash)
+priv struct LinkState {
+    phase: LinkPhase = .Request, admitted: u64 = 0, base: u64 = 0,
+    sent: u64 = 0, in_flight: u64 = 0, lost_first: bool = false,
+    marked: u64 = 0, received: u64 = 0, delivered: u64 = 0, full: bool = false
+}
+priv fn LinkState.held(s: LinkState) -> bool { (s.received & (1u64 << s.delivered)) != 0 }
+@derive(Copy, Show)
+priv enum LinkAction { Handshake, Admit, Send, Drop(u64), Retry(u64), Data(u64), Ack, Poll, Close, Disconnect, Done }
+@derive(Copy)
+priv struct LinkModel { stuck: bool = false, no_retry: bool = false }
+impl verify.Named<LinkAction> for LinkModel {
+    fn action_name(_m: LinkModel, a: LinkAction) -> str { std.text.show(a) }
+}
+impl verify.Model<LinkState,LinkAction> for LinkModel {
+    fn init(_m: LinkModel, mut out: Vec<LinkState>) { out.push(LinkState {}) }
+    fn actions(m: LinkModel, s: LinkState, mut out: Vec<LinkAction>) {
+        if s.phase == .Closed { out.push(.Done); return }
+        if s.phase != .Open && s.phase != .Closing { out.push(.Handshake); return }
+        if s.phase == .Open {
+            if s.admitted < 5 { out.push(.Admit) }
+            out.push(.Close)
+        } else if s.base == s.admitted { out.push(.Disconnect) }
+        if s.sent < s.admitted && s.sent < s.base+4 { out.push(.Send) }
+        for i in s.base..s.sent {
+            let bit = 1u64 << i
+            if (s.in_flight & bit) != 0 {
+                out.push(.Data(i))
+                out.push(.Drop(i))
+            } else if !m.no_retry && (s.marked & bit) == 0 { out.push(.Retry(i)) }
+        }
+        if s.base != s.delivered || s.marked != s.received { out.push(.Ack) }
+        if s.full { out.push(.Poll) }
+    }
+    fn step(m: LinkModel, s: LinkState, a: LinkAction) -> Option<LinkState> {
+        let n = s
+        match a {
+            .Done => {},
+            .Handshake => {
+                n.phase = match s.phase {
+                    .Request => .Challenge, .Challenge => .Confirm, .Confirm => .Accept,
+                    .Accept => .Open, _ => return .None
+                }
+            },
+            .Admit => { n.admitted += 1 },
+            .Send => { n.in_flight |= 1u64 << s.sent; n.sent += 1 },
+            .Drop(i) => {
+                n.in_flight &= ~(1u64 << i)
+                if i == 0 && s.delivered == 0 { n.lost_first = true }
+            },
+            .Retry(i) => { n.in_flight |= 1u64 << i },
+            .Data(i) => { n.in_flight &= ~(1u64 << i); n.received |= 1u64 << i },
+            .Ack => {
+                n.base = s.delivered
+                n.marked = s.received
+                // Retire redundant copies once the sender has feedback.
+                n.in_flight &= ~s.received
+            },
+            .Poll => { if !m.stuck || !s.held() { n.full = false } },
+            .Close => { n.phase = .Closing },
+            .Disconnect => { n.phase = .Closed }
+        }
+        if !n.full && n.held() { n.delivered += 1; n.full = true }
+        .Some(n)
+    }
+    fn check(_m: LinkModel, s: LinkState, mut broken: Vec<verify.FailureId>) {
+        let prefix = (1u64 << s.delivered)-1
+        if s.base > s.delivered || s.delivered > s.sent || s.sent > s.admitted || s.sent > s.base+4 ||
+           (s.received & prefix) != prefix || ((s.received | s.in_flight) >> s.sent) != 0 ||
+           (s.marked & s.received) != s.marked || (s.in_flight & s.marked) != 0 {
+            broken.push(verify.FailureId.invariant("UDP",.Custom("window or FIFO gap")))
+        }
+        if s.phase == .Closed && s.delivered != s.admitted {
+            broken.push(verify.FailureId.invariant("UDP",.Custom("premature close")))
+        }
+    }
+}
+@derive(Copy)
+priv enum LinkPredicate { Connecting, Established, Pending, Drained, Held, Clear, Closing, Closed }
+@derive(Copy, Eq)
+priv enum LinkLaw { Control, Send, Retry(u64), Arrival(u64), Feedback, Caller }
+impl verify.Temporal<LinkState,LinkAction,LinkPredicate,LinkLaw> for LinkModel {
+    fn holds(_m: LinkModel, p: LinkPredicate, s: LinkState) -> bool {
+        match p {
+            .Connecting => s.phase == .Request, .Established => s.phase == .Open,
+            .Pending => s.delivered < s.admitted, .Drained => s.delivered == s.admitted,
+            .Held => s.held(), .Clear => !s.held(),
+            .Closing => s.phase == .Closing, .Closed => s.phase == .Closed
+        }
+    }
+    fn law(_m: LinkModel, a: LinkAction) -> Option<LinkLaw> {
+        match a {
+            .Handshake | .Disconnect => .Some(.Control), .Data(i) => .Some(.Arrival(i)),
+            .Send => .Some(.Send), .Retry(i) => .Some(.Retry(i)),
+            .Ack => .Some(.Feedback), .Poll => .Some(.Caller), _ => .None
+        }
+    }
+    fn law_bit(_m: LinkModel, law: LinkLaw) -> u8 {
+        match law {
+            .Control => 0, .Feedback => 1, .Caller => 2, .Send => 3,
+            .Arrival(i) => 4+i.to_u8(), .Retry(i) => 9+i.to_u8()
+        }
+    }
+    fn properties(_m: LinkModel, mut props: Vec<verify.Property<LinkPredicate>>, mut fair: Vec<verify.Fairness<LinkLaw>>) {
+        props.push(.LeadsTo { trigger: .Connecting, response: .Established })
+        props.push(.LeadsTo { trigger: .Held, response: .Clear })
+        props.push(.LeadsTo { trigger: .Pending, response: .Drained })
+        props.push(.LeadsTo { trigger: .Closing, response: .Closed })
+        fair.push(.Weak { law: .Caller })
+        fair.push(.Strong { law: .Control })
+        fair.push(.Strong { law: .Feedback })
+        fair.push(.Weak { law: .Send })
+        for i in 0..5u64 {
+            fair.push(.Weak { law: .Retry(i) })
+            fair.push(.Strong { law: .Arrival(i) })
+        }
+    }
+}
+
+// Replay each edge against the real receiver. The harness supplies the
+// remote sender and handshake. Only observed ACKs and actual payloads
+// determine what has arrived, what was delivered and what can be retired.
+priv struct LinkDriver {
+    phase: LinkPhase = .Request, admitted: u64 = 0, base: u64 = 0, marked: u64 = 0,
+    sent: u64 = 0, in_flight: u64 = 0, lost_first: bool = false,
+    rx: Receiver = Receiver {}, delivered: u64 = 0, config: EndpointConfig, bypass_limit: bool = false
+}
+priv fn LinkDriver.arrivals(d: LinkDriver) -> u64 {
+    let a = d.rx.ack()
+    let at = a.next.to_u64()
+    let bits = ((1u64 << at)-1) | (a.bits.to_u64() << (at+1))
+    if a.held { bits |= 1u64 << at }
+    bits
+}
+impl verify.Sut<LinkState,LinkAction> for LinkDriver {
+    fn reset(mut d: LinkDriver) {
+        d.phase = .Request
+        d.admitted = 0
+        d.base = 0
+        d.marked = 0
+        d.sent = 0
+        d.in_flight = 0
+        d.lost_first = false
+        d.rx = Receiver {}
+        d.delivered = 0
+    }
+    fn apply(mut d: LinkDriver, a: LinkAction) fails { verify.Refused } {
+        match a {
+            .Handshake => {
+                d.phase = match d.phase {
+                    .Request => .Challenge, .Challenge => .Confirm, .Confirm => .Accept,
+                    .Accept => .Open, _ => fail verify.Refused {}
+                }
+            },
+            .Close => { d.phase = .Closing },
+            .Disconnect => { d.phase = .Closed },
+            .Admit => { d.admitted += 1 },
+            .Send => { d.in_flight |= 1u64 << d.sent; d.sent += 1 },
+            .Drop(i) => {
+                d.in_flight &= ~(1u64 << i)
+                if i == 0 && d.rx.next == 0 { d.lost_first = true }
+            },
+            .Retry(i) => { d.in_flight |= 1u64 << i },
+            .Ack => {
+                d.base = d.rx.ack().next.to_u64()
+                d.marked = d.arrivals()
+                d.in_flight &= ~d.marked
+            },
+            .Done => {},
+            .Data(_) | .Poll => {
+                if a is .Data(i) {
+                    d.in_flight &= ~(1u64 << i)
+                    let item = WireItem { delivery: RELIABLE_ORDERED, sequence: i.to_u16(), fragment: .Whole, start: 0, end: 1 }
+                    if (try d.rx.receive(item,[i.to_u8()],64)) is .Err(_) { fail verify.Refused {} }
+                } else { d.rx.usage = InboundUsage {} }
+                if d.bypass_limit { d.rx.usage = InboundUsage {} }
+                let usage = PollUsage {}
+                let msgs: Vec<Message> = []
+                if (try d.rx.consume(d.config,Lane { value: 0 },mut usage,mut msgs)) is .Err(_) { fail verify.Refused {} }
+                for msg in msgs {
+                    if msg.payload.len() != 1 || msg.payload[0].to_u64() != d.delivered { fail verify.Refused {} }
+                    d.delivered += 1
+                }
+            }
+        }
+    }
+    fn observe(d: LinkDriver) -> LinkState {
+        LinkState { phase: d.phase, admitted: d.admitted, base: d.base, marked: d.marked,
+            sent: d.sent, in_flight: d.in_flight, lost_first: d.lost_first,
+            received: d.arrivals(), delivered: d.delivered, full: d.rx.usage.messages > 0 }
+    }
+}
+test "verify UDP fair delivery, HELD recovery and graceful drain" {
+    let sp = verify.spec<LinkModel,LinkState,LinkAction>(LinkModel {})
+    let g = sp.explore(max_states: .Some(30000),deadlock: true)
+    let recovered = false
+    for i in 0..g.states_len() {
+        let .Some(s) = g.get_cloned(i) else { continue }
+        if s.lost_first && s.delivered > 0 { recovered = true; break }
+    }
+    assert recovered
+    sp.liveness(g,.{})
+    let driver = LinkDriver { config: settings() }
+    driver.config.reliable.lanes[0].inbound_messages = 1
+    sp.conform(g,mut driver,.{})
+    driver.bypass_limit = true
+    verify.breaks("forget inbound usage between datagrams",sp.try_conform(g,mut driver,.{}),kind: .Some(.ConformDrift)).assert_caught()
+    let stuck = verify.spec<LinkModel,LinkState,LinkAction>(LinkModel { stuck: true })
+    let stalled = stuck.explore(max_states: .Some(30000),deadlock: true)
+    verify.breaks("never release HELD",stuck.try_liveness(stalled,.{}),kind: .Some(.Liveness)).assert_caught()
+    let no_retry = verify.spec<LinkModel,LinkState,LinkAction>(LinkModel { no_retry: true })
+    let lost = no_retry.try_explore(max_states: .Some(30000),deadlock: true)
+    verify.breaks("never retry lost data",lost.verdict,kind: .Some(.Deadlock)).assert_caught()
+}
+
+// A finite disturbance followed by a healthy link. Close while the final
+// batch is outstanding so losing every disconnect notice isn't required
+// to be distinguishable from silence.
+priv fn swarm_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check
+    fails { SimulatedConfigError, EndpointError, SendError } {
+    let faults: verify.SwarmMask = verify.swarm_fault_mask(mut t,9)
+    let link = SimulatedConfig {
+        one_way_latency_ms: 10, jitter_ms: 3,
+        loss_per_10k: if faults.enabled(0) { 1800 } else { 0 },
+        duplicate_per_10k: if faults.enabled(1) { 6000 } else { 0 },
+        reorder_per_10k: if faults.enabled(2) { 5000 } else { 0 }, reorder_extra_ms: 85
+    }
+    let corrupt = faults.enabled(3)
+    let slow = faults.enabled(4)
+    let split = faults.enabled(5)
+    let snapshots = faults.enabled(6)
+    let bursts = faults.enabled(7)
+    let close = faults.enabled(8)
+    let config = settings()
+    config.handshake_retry_ms = 100
+    config.close_grace_ms = 6000
+    if slow { config.reliable.lanes[0].inbound_messages = 1 }
+    let net = SimulatedNetwork.new(link,t.draw<u64>())?
+    defer net.release()
+    let server = ServerEndpoint.new(net.transport(server_addr()),config,[7;32])?
+    defer server.release()
+    let client = ClientEndpoint.connect(net.transport(client_addr()),server_addr(),config,0,93)?
+    defer client.release()
+    let sent: Vec<Vec<u8>> = []
+    let got = [0u64;2]
+    let latest = 0u8
+    let connected = false
+    let peer: Option<ConnectionId> = .None
+    let ended = false
+    let local_end = false
+    let injected = false
+    let first_lost = false
+    let first_retried = false
+    let rounds = 3+t.pick(4)
+    let large = 1151+t.pick(2400)
+    let cadence = 25+t.pick(35)
+    let closing = false
+    for tick in 0..160u64 {
+        let now = cadence*tick
+        if tick == 28 { net.state.with_mutex { mut n => n.config.loss_per_10k = 0 } }
+        for event in client.poll(now) {
+            match event {
+                .Connected => {
+                    reach.always("one client connection",!connected && !local_end)
+                    connected = true
+                },
+                .Disconnected { reason } => {
+                    reach.always("local close once",connected && closing && !local_end && reason == .Local)
+                    local_end = true
+                },
+                _ => reach.unreachable("unexpected client event")
+            }
+        }
+        if connected && !closing && !reach.failed() {
+            if corrupt && !injected {
+                // An otherwise authentic disconnect with a damaged version
+                // must be ignored. Put it directly in the due queue so loss
+                // cannot mask a parser accepting the wrong version.
+                let bad = header(config.magic,DISCONNECT,client.endpoint.peers[0].nonces)
+                bad[3] ^= 128
+                net.state.with_mutex { mut n =>
+                    n.pending.push(Datagram { src: client_addr(), dst: server_addr(), due: now, bytes: bad.clone() })
+                }
+                injected = true
+            }
+            if sent.len() < rounds || (sent.len() == rounds && tick >= 28) {
+                let id = sent.len().to_u8()+1
+                let payload = Vec.filled(if split && id == 2 { large } else { 3 },id)
+                for i in 1..payload.len() { payload[i] = (i%251).to_u8() }
+                client.send(RELIABLE_ORDERED,payload,now)?
+                sent.push(move payload)
+                client.send(.Reliable(Lane { value: 1 }),[99,id],now)?
+                for j in 1..4u8 {
+                    if snapshots { client.send(.LatestState,[(id-1)*3+j],now)? }
+                    if bursts { client.send(.Unreliable(Lane { value: 2 }),[id,j],now)? }
+                }
+                if close && sent.len() > rounds {
+                    closing = true
+                    client.disconnect(now)
+                }
+            }
+        }
+        client.flush(now)
+        // Lane zero starts with a single whole message. A committed send
+        // with no client datagram queued before the server polls lost every
+        // copy. Track that same flight until a retry is committed.
+        if got[0] == 0 {
+            for p in client.endpoint.peers {
+                for f in p.lanes[0].tx.flights {
+                    if f.seq != 0 { continue }
+                    if f.first == now {
+                        let queued = false
+                        net.state.with_mutex { mut n =>
+                            for d in n.pending { if d.src == client_addr() { queued = true } }
+                        }
+                        first_lost = !queued
+                    }
+                    if first_lost && f.repeated { first_retried = true }
+                }
+            }
+        }
+        if slow && tick < 28 && tick%4 != 0 { continue }
+        for event in server.poll(now) {
+            match event {
+                .Connected { conn } => {
+                    reach.always("one server connection",peer is .None && !ended)
+                    peer = .Some(conn)
+                },
+                .Message { conn, delivery, payload } => {
+                    reach.always("message between connection and terminal",peer == .Some(conn) && !ended)
+                    match delivery {
+                        .Reliable(lane) => {
+                            let i = lane.index()
+                            if !reach.always("reliable lane and count",i < 2 && got[i] < sent.len()) { return .Pass }
+                            let k = got[i]
+                            let exact = if i == 0 { payload == sent[k] }
+                                else { payload.len() == 2 && payload[0] == 99 && payload[1].to_u64() == k+1 }
+                            reach.always("reliable FIFO and exact bytes",exact)
+                            reach.sometimes("lost packet retried and delivered",i == 0 && k == 0 && first_retried && exact)
+                            reach.sometimes("fragmented reassembly",exact && payload.len() > 1150)
+                            got[i] += 1
+                        },
+                        .LatestState => {
+                            if !reach.always("coalesced latest offers increase strictly",snapshots && payload.len() == 1 &&
+                                payload[0] > latest && payload[0]%3 == 0 && payload[0].to_u64() <= 3*sent.len()) { return .Pass }
+                            latest = payload[0]
+                            reach.sometimes("coalesced latest burst",latest >= 3)
+                        },
+                        .Unreliable(lane) => {
+                            reach.always("unreliable belongs to burst",bursts && lane.index() == 2 && payload.len() == 2 &&
+                                payload[0] > 0 && payload[0].to_u64() <= sent.len() && payload[1] > 0 && payload[1] <= 3)
+                        }
+                    }
+                },
+                .Disconnected { conn, reason } => {
+                    reach.always("terminal follows drain",closing && peer == .Some(conn) && !ended &&
+                        reason == .Peer && got == [rounds+1;2])
+                    ended = true
+                }
+            }
+        }
+        for p in server.endpoint.peers {
+            reach.sometimes("HELD observed",p.lanes[0].rx.ack().held)
+        }
+        server.flush(now)
+        if reach.failed() { return .Pass }
+        if tick > 36 && got == [rounds+1;2] && (!close || (ended && local_end)) { break }
+    }
+    reach.sometimes("handshake",connected && peer is .Some(_))
+    reach.sometimes("corrupt disconnect ignored",injected && got[0] > 0)
+    reach.sometimes("clean close",ended && local_end)
+    reach.always("eventual drain",got == [rounds+1;2] && ended == close && local_end == close)
+    .Pass
+}
+priv fn swarm_check(mut t: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
+    try { swarm_trial(mut t,mut reach)? } catch {
+        SimulatedConfigError.InvalidBounds => verify.Check.Fail { op: "swarm", kind: .Custom("network"), detail: "invalid link" },
+        EndpointError.InvalidConfig | EndpointError.WrongRole | EndpointError.NonceZero | EndpointError.ZeroCookieKey | EndpointError.PeerIdExhausted =>
+            verify.Check.Fail { op: "swarm", kind: .Custom("endpoint"), detail: "setup failed" },
+        SendError.UnknownConnection | SendError.Disconnected | SendError.PayloadTooLarge | SendError.WouldBlock =>
+            verify.Check.Fail { op: "swarm", kind: .Custom("admission"), detail: "send refused" }
+    }
+}
+@derive(Copy)
+priv struct SwarmJudge {}
+impl verify.Judge for SwarmJudge {
+    fn run(_j: SwarmJudge, mut tr: verify.Trial) -> verify.Check {
+        let t = tr.take_tape()
+        let reach = verify.ReachTracker.new()
+        let result = swarm_check(mut t,mut reach)
+        tr.put_tape(move t)
+        if reach.immediate_failure() is .Some(f) {
+            let site = match f { .Contract { name, .. } | .Mismatch { name, .. } => name.clone() }
+            return .Fail { op: "swarm", kind: .Custom(move site), detail: f.detail() }
+        }
+        move result
+    }
+}
+test "verify UDP swarm under loss, duplication, corruption and backpressure" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes,"HELD observed")
+    reach.expect(.Sometimes,"lost packet retried and delivered")
+    reach.expect(.Sometimes,"fragmented reassembly")
+    reach.expect(.Sometimes,"coalesced latest burst")
+    let proof = verify.simulate_with("udp",verify.CampaignOptions { seed: 411, trials: 100 },mut reach) { mut t, mut r =>
+        swarm_check(mut t,mut r)
+    }
+    proof.assert_ok()
+    let harvest = verify.sweep("udp",verify.CampaignOptions { seed: 412, trials: 80 },.HarvestAll,SwarmJudge {})
+    assert harvest.internal_error() is .None
+    assert harvest.reports.is_empty() && harvest.secondary.is_empty()
+}
+
+// Build masked and unmasked binary frames independently of the native
+// writer, including the short/extended length boundary.
+priv fn binary_seed(data: [u8], masked: bool, key: [u8;4]) -> Vec<u8> {
+    let frame: Vec<u8> = [130]
+    if data.len() < 126 { frame.push(data.len().to_u8()) }
+    else { frame.push(126); frame.push_u16_be(data.len().to_u16()) }
+    if masked {
+        frame[1] |= 128
+        frame.push_bytes(key)
+        for i in 0..data.len() { frame.push(data[i] ^ key[i%4]) }
+    } else { frame.push_bytes(data) }
+    move frame
+}
+// Pair each semantic seed with the low tag bits and lane specified by
+// netcode.md. UDP packs the lane above the tag, WS gives it its own byte.
+priv fn wire_seed_item(mut t: std.Tape) -> (Envelope,u8,u8) {
+    let lane = Lane { value: t.pick(4) }
+    let size = t.pick(300)
+    let bytes = Vec.filled(size,0u8)
+    for i in 0..size { bytes[i] = t.draw<u8>() }
+    let e = Envelope { delivery: .Reliable(lane), payload: move bytes }
+    let tag: u8 = match t.pick(6) {
+        0 => { e.delivery = .LatestState; e.sequence = t.draw<u64>() | 1; 1 },
+        1 => { e.delivery = .Unreliable(lane); 2 },
+        2 => { e.fragment = .First(size.to_u32()+1); 12 },
+        3 => { e.fragment = .Middle; 8 },
+        4 => { e.fragment = .Last; 0 },
+        _ => 4
+    }
+    (move e,tag,if tag == 1 { 0 } else { lane.value.to_u8() })
+}
+priv fn udp_spec_header(magic: [u8;3], kind: u8, n: Nonces) -> Vec<u8> {
+    let b = Vec.filled(21,0u8)
+    for i in 0..3 { b[i] = magic[i] }
+    b[3] = 3
+    b[4] = kind
+    std.bytes.store_u64_le_slice(mut b,5,n.client)
+    std.bytes.store_u64_le_slice(mut b,13,n.server)
+    move b
+}
+priv fn udp_wire_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let magic = settings().magic
+    let n = Nonces { client: t.draw<u64>(), server: t.draw<u64>() }
+    let kind = 1+t.pick(6).to_u8()
+    let control = udp_spec_header(magic,kind,n)
+    if header(magic,kind,n) != control { return false }
+    let .Some(c) = parse_packet(control,magic) else { return false }
+    if c.kind != kind || c.nonces != n || c.acks != [.None;4] || !c.items.is_empty() { return false }
+    let acks: [Option<Ack>;4] = [.None;4]
+    let data = udp_spec_header(magic,7,n)
+    for i in 0..4 {
+        if t.pick(2) != 0 {
+            let a = Ack { next: t.draw<u16>(), bits: t.draw<u32>() & 0x7fffffff, held: t.pick(2) != 0 }
+            acks[i] = .Some(a)
+            data[4] |= 1u8 << (4+i.to_u8())
+            let at = data.len()
+            data.push_bytes([0;6])
+            std.bytes.store_u16_le_slice(mut data,at,a.next)
+            std.bytes.store_u32_le_slice(mut data,at+2,a.bits | if a.held { 0x80000000 } else { 0 })
+        }
+    }
+    let start = data.len()
+    let (e,tag,lane) = wire_seed_item(mut t)
+    let seq = t.draw<u16>()
+    data.push_bytes([tag | (lane << 4),0,0,0,0])
+    std.bytes.store_u16_le_slice(mut data,start+1,seq)
+    std.bytes.store_u16_le_slice(mut data,start+3,e.payload.len().to_u16())
+    if e.fragment is .First(total) {
+        data.push_bytes([0;4])
+        std.bytes.store_u32_le_slice(mut data,start+5,total)
+    }
+    let payload_at = data.len()
+    data.push_bytes(e.payload)
+    let encoded = begin_payload(magic,n,acks)
+    push_item(mut encoded,e.delivery,seq,e.fragment,e.payload)
+    if encoded != data { return false }
+    let .Some(p) = parse_packet(data,magic) else { return false }
+    if read_nonces(data,magic) != .Some(n) || p.kind != 7 || p.nonces != n || p.acks != acks || p.items.len() != 1 { return false }
+    let x = p.items[0]
+    if x.delivery != e.delivery || x.sequence != seq || x.fragment != e.fragment ||
+       x.start != payload_at || x.end != data.len() || !std.slice.eq(data.view_of()[x.start..x.end],e.payload) { return false }
+    reach.reachable("UDP accepted")
+    match t.pick(7) {
+        0 => return true,
+        1 => { data.truncate(t.pick(start)) },
+        2 => { data.truncate(start+1+t.pick(data.len()-start-1)) },
+        3 => { data[start] |= 3 },
+        4 => { data[start] |= 128 },
+        5 => { data[start+4] = 255 },
+        _ => { data[3] ^= 1 }
+    }
+    reach.sometimes("UDP refused",parse_packet(data,magic) is .None)
+}
+priv fn websocket_wire_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let magic = settings().magic
+    let (e,tag,lane) = wire_seed_item(mut t)
+    let data = Vec.filled(18,0u8)
+    for i in 0..3 { data[i] = magic[i] }
+    data[3] = 2
+    data[4] = tag
+    data[5] = lane
+    std.bytes.store_u64_be_slice(mut data,6,e.sequence)
+    std.bytes.store_u32_be_slice(mut data,14,e.payload.len().to_u32())
+    if e.fragment is .First(total) {
+        data.push_bytes([0;4])
+        std.bytes.store_u32_be_slice(mut data,18,total)
+    }
+    data.push_bytes(e.payload)
+    let .Ok(encoded) = try encode_envelope(magic,e) else { return false }
+    if encoded != data { return false }
+    let .Ok(decoded) = try decode_envelope(magic,data) else { return false }
+    if decoded != e { return false }
+    let client = t.pick(2) == 0
+    let frame = binary_seed(data,client,[t.draw<u8>(),t.draw<u8>(),t.draw<u8>(),t.draw<u8>()])
+    let .Ok(.Some(f)) = try read_frame(frame,client) else { return false }
+    if !f.fin || f.opcode != 2 || f.consumed != frame.len() || f.data != data { return false }
+    match t.pick(3) {
+        0 => { frame.truncate(t.pick(frame.len())); if !((try read_frame(frame,client)) is .Ok(.None)) { return false } },
+        1 => { frame[0] |= 64; if !((try read_frame(frame,client)) is .Err(.ProtocolViolation)) { return false } },
+        _ => { if !((try read_frame(frame,!client)) is .Err(.ProtocolViolation)) { return false } }
+    }
+    let expected: Option<EnvelopeError> = match t.pick(11) {
+        0 => .None,
+        1 => { data.truncate(t.pick(18)); .Some(.Truncated) },
+        2 => { data[t.pick(3)] ^= 1; .Some(.BadMagic) },
+        3 => { data[3] ^= 1; .Some(.UnsupportedVersion) },
+        4 => { data[4] = 3; .Some(.UnknownDelivery) },
+        5 => { data[5] = 4; .Some(.InvalidLane) },
+        6 => { data[4] |= 16; .Some(.InvalidFlags) },
+        7 => { data[14] = 1; .Some(.TooLarge) },
+        8 => { data.push(0); .Some(.LengthMismatch) },
+        9 => {
+            for i in 6..14 { data[i] = 0 }
+            if e.delivery != .LatestState { data[13] = 1 }
+            .Some(.InvalidSequence)
+        },
+        _ => {
+            data[4] = 12
+            for i in 6..14 { data[i] = 0 }
+            data.truncate(18)
+            data.push_u32_be(e.payload.len().to_u32())
+            data.push_bytes(e.payload)
+            .Some(.InvalidTotal)
+        }
+    }
+    let result = try decode_envelope(magic,data)
+    reach.sometimes("WS accepted",result is .Ok(_))
+    reach.sometimes("short envelope",result is .Err(.Truncated))
+    reach.sometimes("bad magic",result is .Err(.BadMagic))
+    reach.sometimes("wrong version",result is .Err(.UnsupportedVersion))
+    reach.sometimes("unknown delivery",result is .Err(.UnknownDelivery))
+    reach.sometimes("invalid lane",result is .Err(.InvalidLane))
+    reach.sometimes("reserved flags",result is .Err(.InvalidFlags))
+    reach.sometimes("oversize",result is .Err(.TooLarge))
+    reach.sometimes("length mismatch",result is .Err(.LengthMismatch))
+    reach.sometimes("wrong sequence",result is .Err(.InvalidSequence))
+    reach.sometimes("impossible total",result is .Err(.InvalidTotal))
+    match result { .Ok(v) => expected is .None && v == e, .Err(err) => expected == .Some(err) }
+}
+test "verify UDP v3 and WS v2 structured wire mutations" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 413,trials: 240) { mut t => udp_wire_case(mut t,mut reach) }
+    verify.property(seed: 414,trials: 240) { mut t => websocket_wire_case(mut t,mut reach) }
+    reach.assert_all()
+}
+
+priv fn damage_wire(mut t: std.Tape, mut bytes: Vec<u8>) {
+    let changes = t.pick(7)
+    for _ in 0..changes { bytes[t.pick(bytes.len())] = t.draw<u8>() }
+    if t.pick(2) == 0 { bytes.truncate(t.pick(bytes.len())) }
+}
+test "fuzz UDP v3 and WS v2 codecs never trap" (seed: u64, mut t: std.Tape) {
+    let magic = settings().magic
+    let (e,_,_) = wire_seed_item(mut t)
+    let udp = begin_payload(magic,Nonces { client: seed, server: t.draw<u64>() },[.None;4])
+    push_item(mut udp,e.delivery,t.draw<u16>(),e.fragment,e.payload)
+    damage_wire(mut t,mut udp)
+    let nonces = read_nonces(udp,magic)
+    assert nonces is .None || udp.len() >= 21
+    if parse_packet(udp,magic) is .Some(p) {
+        for item in p.items { assert item.start <= item.end && item.end <= udp.len() }
+    }
+    let .Ok(ws) = try encode_envelope(magic,e) else { assert false; return }
+    let client = t.pick(2) == 0
+    let frame = binary_seed(ws,client,[1,2,3,4])
+    damage_wire(mut t,mut ws)
+    damage_wire(mut t,mut frame)
+    if (try decode_envelope(magic,ws)) is .Ok(v) { assert v.payload.len() <= ws.len()-18 }
+    if (try read_frame(frame,client)) is .Ok(.Some(f)) {
+        assert f.consumed <= frame.len() && f.data.len() <= MAX_WEBSOCKET_FRAME_BYTES
+        let _ = try decode_envelope(magic,f.data)
+    }
+}
+
+// Model both routes jointly: flush publishes both pending queues.
+// Inputs carry the return value or the entire observed poll batch.
+@derive(Eq, Hash)
+priv struct MuxQueue {
+    pending: Vec<u8> = [], ready: Vec<u8> = [], closed: bool = false, ended: bool = false
+}
+@derive(Eq, Hash)
+priv struct MuxState { routes: [MuxQueue;2] = [MuxQueue {},MuxQueue {}] }
+priv enum MuxOp { Send(u64,u8,Option<SendError>), Flush, Close(u64), Poll(u64,Vec<ClientEvent>) }
+@derive(Copy)
+priv struct MuxModel {}
+impl verify.Named<MuxOp> for MuxModel {
+    fn action_name(_m: MuxModel, op: MuxOp) -> str {
+        match op {
+            .Send(i,b,_) => "send $b to $i", .Flush => "flush", .Close(i) => "close $i",
+            .Poll(i,batch) => "poll $i (${batch.len()} events)"
+        }
+    }
+}
+impl verify.Model<MuxState,MuxOp> for MuxModel {
+    fn init(_m: MuxModel, mut out: Vec<MuxState>) { out.push(MuxState {}) }
+    // The history supplies the calls.
+    fn actions(_m: MuxModel, _s: MuxState, mut _out: Vec<MuxOp>) {}
+    fn step(_m: MuxModel, s: MuxState, op: MuxOp) -> Option<MuxState> {
+        let n = s.clone()
+        match op {
+            .Send(i,b,error) => {
+                if s.routes[i].closed {
+                    if error != .Some(.UnknownConnection) { return .None }
+                } else {
+                    if error is .Some(_) { return .None }
+                    n.routes[i].pending.push(b)
+                }
+            },
+            .Flush => {
+                for box in mut n.routes {
+                    let pending = std.mem.replace(mut box.pending,[])
+                    box.ready.append_move(move pending)
+                }
+            },
+            .Close(i) => {
+                n.routes[i].closed = true
+                n.routes[i].ready.push_bytes(s.routes[i].pending)
+                n.routes[i].pending.clear()
+            },
+            .Poll(i,batch) => {
+                let expected: Vec<ClientEvent> = []
+                for byte in s.routes[i].ready { expected.push(.Message { delivery: RELIABLE_ORDERED, payload: [byte] }) }
+                if s.routes[i].closed && !s.routes[i].ended {
+                    expected.push(.Disconnected { reason: .Peer })
+                    n.routes[i].ended = true
+                }
+                if expected != batch { return .None }
+                n.routes[i].ready.clear()
+            }
+        }
+        .Some(move n)
+    }
+}
+priv struct MuxHistory {
+    routes: [ConnectionId;2], clock: u64 = 0, calls: Vec<verify.Call<MuxOp>> = []
+}
+priv fn MuxHistory.tick(mut h: MuxHistory) -> u64 { h.clock += 1; h.clock }
+priv fn MuxHistory.record(mut h: MuxHistory, actor: u16, start: u64, move op: MuxOp) {
+    let end = h.tick()
+    h.calls.push(verify.Call.completed(actor,start,end,0,move op))
+}
+priv fn MuxHistory.send(mut h: MuxHistory, mut mux: ServerIoMux, i: u64, byte: u8) {
+    let start = h.tick()
+    let error: Option<SendError> = match try mux.send(h.routes[i],RELIABLE_ORDERED,[byte],start) {
+        .Ok(_) => .None, .Err(e) => .Some(e)
+    }
+    h.record(0,start,.Send(i,byte,error))
+}
+priv fn MuxHistory.flush(mut h: MuxHistory, mut mux: ServerIoMux) {
+    let start = h.tick()
+    mux.flush(start)
+    h.record(0,start,.Flush)
+}
+priv fn MuxHistory.poll(mut h: MuxHistory, mut client: MemoryClientIo, i: u64) {
+    let start = h.tick()
+    let batch = client.poll(start)
+    h.record(i.to_u16()+1,start,.Poll(i,move batch))
+}
+test "verify linearizable mux delivery across overlapping memory polls and flushes" {
+    let (a,x) = memory_duplex()
+    defer a.release()
+    let (b,y) = memory_duplex()
+    defer b.release()
+    let mux = ServerIoMux.new()
+    defer mux.release()
+    mux.push(.Memory(move x))
+    mux.push(.Memory(move y))
+    let routes = mux.poll(0)
+    let .Connected { conn: first } = routes[0] else { assert false; return }
+    let .Connected { conn: second } = routes[1] else { assert false; return }
+    assert a.poll(0)[0] is .Connected && b.poll(0)[0] is .Connected
+    let h = MuxHistory { routes: [first,second] }
+    h.send(mut mux,0,11)
+    h.send(mut mux,1,21)
+    h.poll(mut b,1)
+    h.flush(mut mux)
+    h.send(mut mux,0,12)
+    h.send(mut mux,1,22)
+    // A's poll has taken its batch but has not returned. The nested flush
+    // must be visible to B, and only the following poll of A.
+    let start = h.tick()
+    let batch: Vec<ClientEvent> = []
+    a.poll_each(start) { event =>
+        batch.push(event.clone())
+        h.flush(mut mux)
+        h.poll(mut b,1)
+    }
+    h.record(1,start,.Poll(0,move batch))
+    h.send(mut mux,0,13)
+    let closing = h.tick()
+    mux.disconnect(first,closing)
+    h.record(0,closing,.Close(0))
+    h.send(mut mux,0,14)
+    h.send(mut mux,1,23)
+    h.flush(mut mux)
+    h.poll(mut a,0)
+    h.poll(mut b,1)
+    h.poll(mut a,0)
+    let sp = verify.spec<MuxModel,MuxState,MuxOp>(MuxModel {})
+    sp.linearizable(h.calls.clone(),.{})
+    // Simulate a mux routing the second peer's reply to the first.
+    for call in mut h.calls {
+        if call.op is .Send(1,22,error) { call.op = .Send(0,22,error) }
+    }
+    let mutant = verify.spec<MuxModel,MuxState,MuxOp>(MuxModel {})
+    verify.breaks("cross-wire peer reply",mutant.try_linearizable(move h.calls,.{}),kind: .Some(.Linearizability)).assert_caught()
+}
