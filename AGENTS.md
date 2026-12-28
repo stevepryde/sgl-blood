@@ -5,6 +5,25 @@ This file is the primary entry point for AI coding agents working **with** or **
 > For human-facing overview, see [`README.md`](README.md).
 > For the original Rust SGL website and conceptual documentation, see [sgl.inspiredjourneys.dev](https://sgl.inspiredjourneys.dev).
 
+## Hard rule — never let experiments drive the design
+
+**Never let experiments drive the design.** Before experimenting, state the
+required behavior, the underlying model, the invariants it must preserve and
+the simplest architecture that satisfies them. Start from first principles
+and established practice. For a port, trace the reference implementation
+end to end and explain any deliberate departure.
+
+Use experiments to isolate a defect, falsify a hypothesis or verify a
+design. State the prediction and an independent way to tell if it is wrong.
+If the evidence contradicts the model, stop patching. Revisit the assumptions
+and design before changing the implementation. Never accumulate special cases,
+tuned constants or extra passes because individual experiments looked better.
+
+Before shipping, review the whole path again from first principles. Remove
+experimental machinery and any complexity that the design cannot justify.
+Verify the result on isolated cases and the real workload, including cases
+outside the original failure.
+
 ---
 
 ## 1. Repository Layout
