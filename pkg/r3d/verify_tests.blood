@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// Name opaque attempts in order of creation. Zero denotes no submission.
+// Only submitted cameras can supply a previous sample, and only if the
+// scene hasn't advanced without them.
+@derive(Copy,Eq,Hash,Show)
+priv enum AttemptOp { Begin, Prepare, Render, Skip, Omit, Reset, Resize, Format, Finish, Discard }
+@derive(Copy,Eq,Hash,Show)
+priv enum AttemptPhase { Idle, Open, Prepared, Both, Primary }
+@derive(Copy,Eq,Hash,Show)
+priv struct AttemptState {
+    serial: u32 = 0, phase: AttemptPhase = .Idle, finished: u32 = 0
+    camera: [u32;2] = [0;2], samples: [u32;2] = [0;2], valid: [bool;2] = [false;2]
+    reset: bool = false, small: bool = false, bgra: bool = false
+}
+@derive(Copy)
+priv struct AttemptModel {}
+impl verify.Named<AttemptOp> for AttemptModel {
+    fn action_name(_m: AttemptModel, a: AttemptOp) -> str { std.text.show(a) }
+}
+impl verify.Model<AttemptState,AttemptOp> for AttemptModel {
+    fn init(_m: AttemptModel, mut out: Vec<AttemptState>) { out.push(AttemptState {}) }
+    fn actions(_m: AttemptModel, s: AttemptState, mut out: Vec<AttemptOp>) {
+        match s.phase {
+            .Open => out.push(.Prepare),
+            .Prepared | .Primary => { out.push(.Finish); out.push(.Discard) },
+            .Both => {
+                out.push(.Finish)
+                if s.serial < 3 { out.push(.Discard) }
+                if s.serial == 2 && s.finished == 1 && !s.reset && !s.bgra {
+                    out.push(.Omit)
+                    out.push(.Render)
+                    out.push(.Begin)
+                }
+            },
+            .Idle => {
+                if s.serial >= 3 && !(s.serial == 3 && s.camera[1] == 1) { return }
+                out.push(.Render)
+                if s.serial == 0 { out.push(.Begin) }
+                if s.serial == 1 && s.camera[0] == 1 && !s.reset && !s.bgra {
+                    out.push(.Skip)
+                    out.push(.Reset)
+                    out.push(.Resize)
+                    out.push(.Format)
+                    out.push(.Omit)
+                }
+            }
+        }
+    }
+    fn step(_m: AttemptModel, s: AttemptState, a: AttemptOp) -> Option<AttemptState> {
+        let n = s
+        match a {
+            .Begin => { n.serial += 1; n.phase = .Open; n.valid = [false;2] },
+            .Prepare => { n.phase = .Prepared },
+            .Reset => { n.reset = true },
+            .Resize => { n.small = true; n.reset = true },
+            .Format => { n.bgra = true },
+            .Render | .Skip | .Omit => {
+                n.serial += 1
+                n.phase = if a is .Render { .Both } else { .Primary }
+                if s.camera[0] != 0 && s.camera[0] != s.finished { n.reset = true }
+                n.valid[0] = !s.reset && s.finished != 0 && s.camera[0] == s.finished
+                n.valid[1] = a is .Render && s.finished != 0 && s.camera[1] == s.finished
+            },
+            .Finish | .Discard => {
+                if a is .Finish {
+                    n.finished = s.serial
+                    let count = match s.phase { .Both => 2u64, .Primary => 1, _ => 0 }
+                    for i in 0..count {
+                        n.camera[i] = s.serial
+                        n.samples[i] = if s.valid[i] { s.samples[i]+1 } else { 1 }
+                    }
+                    if count > 0 { n.reset = false }
+                }
+                n.phase = .Idle
+                n.valid = [false;2]
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: AttemptModel, s: AttemptState, mut broken: Vec<verify.FailureId>) {
+        for i in 0..2 {
+            if s.samples[i] > s.camera[i] || s.camera[i] > s.finished || s.finished > s.serial {
+                broken.push(verify.FailureId.invariant("camera",.Custom("unsubmitted history")))
+            }
+        }
+    }
+}
+
+// Extern services are available only under provide. Replay observations
+// keyed by the full prefix so convergent edges are checked independently.
+priv struct AttemptReplay { path: Vec<AttemptOp> = [], samples: Map<Vec<AttemptOp>,AttemptState> }
+impl verify.Sut<AttemptState,AttemptOp> for AttemptReplay {
+    fn reset(mut d: AttemptReplay) { d.path.clear() }
+    fn apply(mut d: AttemptReplay, a: AttemptOp) fails { verify.Refused } {
+        d.path.push(a)
+        if !d.samples.contains(d.path) { fail verify.Refused {} }
+    }
+    fn observe(d: AttemptReplay) -> AttemptState { d.samples.lookup(d.path) ?? AttemptState {} }
+}
+
+priv fn ordinal(ids: [u64], token: Option<u64>) -> u32 {
+    if token.is_none() { return 0 }
+    for i in 0..ids.len { if token == .Some(ids[i]) { return i.to_u32()+1 } }
+    std.u32.MAX
+}
+
+priv fn observe_attempt(s: Scene, r: Renderer, views: [ViewFrame], ids: [u64]) -> AttemptState {
+    let state = AttemptState { serial:ids.len.to_u32(), finished:ordinal(ids,s.last_finished()),
+        reset:views[0].view.retry_cut, small:views[0].view.render_size() == [32u32;2],
+        bgra:views[0].view.output_format() == .Bgra8Unorm }
+    if s.frame.open.is_some() {
+        assert ordinal(ids,s.frame.open) == state.serial
+        state.phase = if s.frame.prepared { .Prepared } else { .Open }
+    }
+    if r.pending.is_some() {
+        assert r.pending == s.frame.open && s.frame.prepared
+        state.phase = if views[1].view.attempted == r.pending { .Both } else { .Primary }
+        assert views[0].view.attempted == r.pending
+    }
+    for i in 0..2 {
+        let v = views[i].view
+        state.camera[i] = ordinal(ids,v.last)
+        state.samples[i] = v.history.frames
+        if v.history.committed is .Some(c) {
+            assert c.elapsed_seconds == state.camera[i].to_f64() && c.eye.x == state.camera[i].to_f32()
+        } else { assert state.camera[i] == 0 }
+        if r.pending.is_some() && v.attempted == r.pending { state.valid[i] = v.stats().history_valid }
+    }
+    state
+}
+
+priv fn attempt_run(path: [AttemptOp], submit_discard: bool)
+    -> AttemptState needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError, std.NotFound } {
+    sgl.gpu_mock.Record.reset(67108864)
+    let gpu = UploadContext {device:1,queue:2}
+    let s = Scene.new(gpu,SceneOptions {})?
+    errdefer Scene.release(move s)
+    let r = Renderer.new(gpu)?
+    errdefer Renderer.release(move r)
+    let views = Vec.new<ViewFrame>()
+    errdefer release_views(move views)
+    let cfg = Settings.default()
+    cfg.preset = .Low
+    cfg.antialiasing = .Taa
+    views.push(test_frame(r,cfg,51)?)
+    views.push(test_frame(r,cfg,52)?)
+    let external = views[1].output
+    let screen = s.add_render_texture(RenderTexture.new([64;2]))?
+    let body = s.add_water_field(WaterBasin {resolution:4,extent:4.0},[])?
+    let _ = s.advance_water(body,0.01,[WaterImpulse {center:[0.5,0.5],radius:1.0,height:0.4}])?
+    let ids = Vec.new<u64>()
+    for op in path {
+        let old = s.sample_water(body,[0.5,0.5])?.height
+        let submit = op is .Finish || (op is .Discard && submit_discard)
+        match op {
+            .Begin => {
+                let id = s.begin_frame()
+                ids.push(id)
+                if r.pending.is_some() { assert !r.finish_frame(mut s,mut views) }
+                assert !s.finish_frame(id)
+            },
+            .Prepare => {
+                let _ = s.add_texture(scene_pixels())?
+                s.prepare_frame()?
+                assert s.frame_upload_bytes() > 0
+            },
+            .Reset => views[0].view.reset_history(),
+            .Format | .Resize => {
+                if op is .Resize { views[0].view.resize([32;2],1.0,cfg)? }
+                else { views[0].view.set_output_format(.Bgra8Unorm)? }
+                views[0].output = .External(PostOutput.texture(ViewTarget {view_id:53,
+                    size:views[0].view.render_size(),format:views[0].view.output_format()}))
+            },
+            .Render | .Skip | .Omit => {
+                let tick = ids.len()+1
+                if tick == 2 && s.last_finished().is_some() {
+                    let _ = s.advance_water(body,0.01,[WaterImpulse {center:[0.5,0.5],radius:1.0,height:0.1}])?
+                }
+                for f in mut views {
+                    f.input.elapsed_seconds = tick.to_f64()
+                    f.input.camera = test_camera(math.Vec3.X.scale(tick.to_f32()))
+                }
+                views[1].output = if op is .Skip { .RenderTexture(screen) } else { external }
+                if op is .Omit {
+                    let omitted = views.pop()?
+                    errdefer ViewFrame.release(move omitted)
+                    r.render(mut s,tick,mut views)?
+                    views.push(move omitted)
+                } else { r.render(mut s,tick,mut views)? }
+                let .Some(id) = s.frame.open else { fail .InvalidFrame }
+                ids.push(id)
+                if op is .Render {
+                    let missing = views.pop()?
+                    assert !r.finish_frame(mut s,mut views)
+                    views.push(move missing)
+                    let foreign = Scene.new(gpu,SceneOptions {})?
+                    let token = foreign.begin_frame()
+                    assert !s.finish_frame(token) && !r.finish_frame(mut foreign,mut views)
+                    assert foreign.discard_frame(token)
+                    Scene.release(move foreign)
+                }
+                assert (try views[0].view.resize([48;2],1.0,cfg)) is .Err(.InvalidFrame)
+                assert (try views[0].view.set_output_format(.Rgba8Unorm)) is .Err(.InvalidFrame)
+            },
+            .Finish | .Discard => {
+                let id = ids[ids.len()-1]
+                if r.pending.is_some() {
+                    if submit { assert r.finish_frame(mut s,mut views) }
+                    else { assert r.discard_frame(mut s,mut views) }
+                } else if submit { assert s.finish_frame(id) }
+                else { assert s.discard_frame(id) }
+                assert s.frame_upload_bytes() == 0 && !s.finish_frame(id)
+            }
+        }
+        if ids.len() > 1 { assert !s.finish_frame(ids[ids.len()-2]) }
+        let height = s.sample_water(body,[0.5,0.5])?.height
+        if submit { assert height > 0.0 } else { assert height == old }
+    }
+    let result = observe_attempt(s,r,views,ids)
+    if r.pending.is_some() { assert r.discard_frame(mut s,mut views) }
+    if s.frame.open is .Some(id) { assert s.discard_frame(id) }
+    release_views(move views)
+    Renderer.release(move r)
+    Scene.release(move s)
+    assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    result
+}
+
+test "verify frame settlement, cancelled camera resets and omitted views" {
+    let sp = verify.spec<AttemptModel,AttemptState,AttemptOp>(AttemptModel {})
+    let graph = sp.explore(max_states:.Some(200))
+    let d = AttemptReplay { samples:Map.new<Vec<AttemptOp>,AttemptState>() }
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        d.samples.insert([],attempt_run([],false)?)
+        for i in 0..graph.states_len() {
+            let .Some(state) = graph.get_cloned(i) else { fail SceneError.InvalidFrame }
+            let ops: Vec<AttemptOp> = []
+            sp.model.actions(state,mut ops)
+            for op in ops {
+                let path = graph.trace(verify.StateId.of(i))
+                path.push(op)
+                let sample = attempt_run(path,false)?
+                d.samples.insert(move path,sample)
+            }
+        }
+        sp.conform(graph,mut d,.{})
+        let path: Vec<AttemptOp> = [.Render,.Discard]
+        let mutant = attempt_run(path,true)?
+        d.samples.insert(move path,mutant)
+        verify.breaks("submit cancelled frame",sp.try_conform(graph,mut d,.{}),kind:.Some(.ConformDrift)).assert_caught()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_render(mut r: Renderer, mut s: Scene, mut views: [ViewFrame]) needs { sgl.gpu.Driver } fails { SceneError } {
+    r.render(mut s,1,mut views)?
+    assert r.finish_frame(mut s,mut views)
+}
+
+test "verify warmed lit geometry reuses heap and GPU resources on both frame parities" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let cfg = Settings.default()
+        cfg.preset = .Low
+        cfg.antialiasing = .Taa
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,cfg,51)?)
+        for _ in 0..5 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        let before = sgl.gpu_mock.Record.resources()
+        for _ in 0..2 {
+            steady_render(mut r,mut s,mut views)?
+            assert views[0].view.stats().counters.opaque_draws > 0 && views[0].view.stats().cascades == 2
+        }
+        assert sgl.gpu_mock.Record.resources() == before
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+// Build a flight-to-landing seed directly from the SGMT v1 wire contract.
+// Vary the joint stride and flight duration before corrupting one field.
+// The two lenient readers repair a corrupt input before passing it to the
+// decoder, modelling acceptance of data the caller was required to reject.
+@derive(Copy)
+priv enum TakeReader { Strict, NormalizeRotation, ClampScore }
+
+priv fn take_case(mut t: std.Tape, mut reach: verify.ReachTracker, reader: TakeReader) -> bool {
+    let joints = 1+t.pick(5)
+    let frames = 2+t.pick(6)
+    let warp = t.bool()
+    let data: Vec<u8> = b"SGMT"
+    data.push_u32_le(1+(joints.to_u32() << 16))
+    data.push_u32_le(frames.to_u32())
+    data.push_u32_le(if warp { 1 } else { 0 })
+    if warp { data.push_u32_le(0); data.push_u32_le(frames.to_u32()-1) }
+    let first = data.len()
+    let landing = 0u64
+    let score = t.pick(17).to_f32()/16.0
+    for i in 0..frames {
+        landing = data.len()
+        for k in 0..7 { data.push_u32_le((7*i+k).to_f32().to_bits()) }
+        if i+1 == frames {
+            data.push(1)
+            data.push_u32_le(score.to_bits())
+            data.push_u32_le((1.0f32-score).to_bits())
+        } else { data.push(0) }
+        for j in 0..joints {
+            for k in 0..4 {
+                data.push_u32_le(if k == (i+j)%4 { 1.0f32.to_bits() } else { 0 })
+            }
+        }
+    }
+    let result = try MotionTake.from_bytes(data,joints)
+    reach.sometimes("accepted warp",warp && result is .Ok(_))
+    reach.sometimes("accepted without warp",!warp && result is .Ok(_))
+    let .Ok(take) = move result else { return false }
+    if take.frames.len() != frames || take.joints() != joints || take.window.is_some() != warp { return false }
+    if take.window is .Some(w) && (w.start != 0 || w.end != frames-1) { return false }
+    if take.frames[0].contacts.is_some() || take.frames[frames-1].contacts != .Some([score,1.0-score]) { return false }
+    for i in 0..frames {
+        let base = (7*i).to_f32()
+        let f = take.frames[i]
+        if f.root.pos != math.Vec3.new(base,base+1.0,base+2.0) || f.root.yaw != base+3.0 ||
+            f.hip != math.Vec3.new(base+4.0,base+5.0,base+6.0) { return false }
+        let row = take.row(i)
+        if row.len != joints { return false }
+        for j in 0..joints {
+            let k = (i+j)%4
+            let want = math.Quat.from_xyzw(
+                if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 },
+                if k == 2 { 1.0 } else { 0.0 }, if k == 3 { 1.0 } else { 0.0 })
+            if row[j] != want { return false }
+        }
+    }
+    let end = t.pick(data.len())
+    if !((try MotionTake.from_bytes(data[..end],joints)) is .Err(.InvalidTake)) { return false }
+    let header_mismatch = data.clone()
+    header_mismatch.put_u32_le(4,1+((joints+1).to_u32() << 16))
+    if !((try MotionTake.from_bytes(header_mismatch,joints)) is .Err(.InvalidTake)) { return false }
+    if !((try MotionTake.from_bytes(data,joints+1)) is .Err(.InvalidTake)) { return false }
+    for mode in 0..14 {
+        let bad = data.clone()
+        let expected = joints
+        match mode {
+            0 => { bad[t.pick(4)] = 0 },
+            1 => { bad[4] = 2 },
+            2 => { bad[6] = 0; expected = 0 },
+            3 => {
+                // Keep the body length correct for the reduced frame count.
+                if warp { continue }
+                bad[8] = t.pick(2).to_u8()
+                bad.truncate(first+bad[8].to_u64()*(29+16*joints))
+            },
+            4 => { bad[12] = 2 },
+            5 | 6 | 7 => {
+                if !warp { continue }
+                if mode == 5 { bad[20] = 0 }
+                if mode == 6 { bad[16] = 1; bad[20] = 0 }
+                if mode == 7 { bad[20] = frames.to_u8() }
+            },
+            8 => { bad[first+28] = 2 },
+            9 => { bad.put_u32_le(landing+4*t.pick(7),std.f32.NAN.to_bits()) },
+            10 => {
+                let j = t.pick(joints)
+                let at = landing+37+16*j+4*((frames-1+j)%4)
+                let magnitude = (2+t.pick(8)).to_f32()
+                bad.put_u32_le(at,magnitude.to_bits())
+                if reader is .NormalizeRotation {
+                    // This seed has exactly one nonzero quaternion component.
+                    let v = std.f32.from_bits(std.bytes.load_u32_le(bad,at))
+                    bad.put_u32_le(at,(v/std.f32.abs(v)).to_bits())
+                }
+            },
+            11 | 12 => {
+                let at = landing+29+4*t.pick(2)
+                let v = if mode == 11 { -0.25f32 } else { 1.25f32 }
+                bad.put_u32_le(at,v.to_bits())
+                if reader is .ClampScore { bad.put_u32_le(at,std.num.clamp(v,0.0,1.0).to_bits()) }
+            },
+            _ => bad.push(0)
+        }
+        let rejected = (try MotionTake.from_bytes(bad,expected)) is .Err(.InvalidTake)
+        reach.sometimes("rejected malformed take",rejected)
+        if !rejected { return false }
+    }
+    true
+}
+
+test "verify SGMT v1 variable strides, contact flags, truncation and malformed fields" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed:707,trials:128) { mut t => take_case(mut t,mut reach,.Strict) }
+    reach.assert_all()
+    for reader in [TakeReader.NormalizeRotation,.ClampScore] {
+        let result = verify.check(seed:707,trials:4) { mut t => take_case(mut t,mut reach,reader) }
+        let name = if reader is .NormalizeRotation { "normalize non-unit SGMT rotation" } else { "clamp invalid SGMT support" }
+        verify.breaks(name,result,.{}).assert_caught()
+    }
+}
+
+// Two meshes share a textured shader material. The first mesh has two
+// independent users. The water receiver also pins the material directly.
+@derive(Copy,Eq,Hash,Show)
+priv enum DependencyOp {
+    Swap, BadSwap, Rebase, Shift, BadShift, Reload, DropInstance, DropScatter,
+    DropModel, DropOther, DropMaterial, DropTexture, Recycle, DropDecal,
+    DropImage, Detach, DropWater
+}
+@derive(Copy,Eq,Hash,Show)
+priv enum EditResult { Accepted, BusyModel, BusyMaterial, BusyTexture, BusyImage, BusyField, Stale, BadOrigin, BadPose }
+@derive(Copy,Eq,Hash,Show)
+priv struct Dependencies {
+    instance: bool = true, scatter: bool = true, swapped: bool = false
+    model: bool = true, other: bool = true, material: bool = true, texture: bool = true
+    decal: bool = true, image_live: bool = true, field: bool = true, caustics: bool = true
+    model_refs: u64 = 2, other_refs: u64 = 0, material_refs: u64 = 4, texture_refs: u64 = 1
+    origin: i32 = 0, reloaded: bool = false, result: EditResult = .Accepted
+}
+@derive(Copy)
+priv struct DependencyModel {}
+impl verify.Named<DependencyOp> for DependencyModel {
+    fn action_name(_m: DependencyModel, a: DependencyOp) -> str { std.text.show(a) }
+}
+impl verify.Model<Dependencies,DependencyOp> for DependencyModel {
+    fn init(_m: DependencyModel, mut out: Vec<Dependencies>) { out.push(Dependencies {}) }
+    fn actions(_m: DependencyModel, d: Dependencies, mut out: Vec<DependencyOp>) {
+        if d.result != .Accepted || !d.texture { return }
+        if !d.material { out.push(.DropTexture); return }
+        if !d.decal { if d.image_live { out.push(.DropImage) }; return }
+        if !d.field { return }
+        if d.origin != 0 {
+            out.push(.BadShift)
+            if d.origin == 4 { out.push(.Shift) }
+            return
+        }
+        if d.instance && d.scatter && !d.swapped && !d.reloaded {
+            out.push(.Rebase)
+            out.push(.Reload)
+            out.push(.DropImage)
+            out.push(.DropDecal)
+            out.push(.DropWater)
+            out.push(.DropTexture)
+        }
+        if d.instance {
+            out.push(.DropInstance)
+            if !d.swapped { out.push(.Swap); out.push(.BadSwap) }
+        }
+        if d.scatter { out.push(.DropScatter) }
+        if d.model { out.push(.DropModel) }
+        else {
+            out.push(.Recycle)
+            if d.other { out.push(.DropOther) }
+            if d.caustics { out.push(.Detach) } else { out.push(.DropWater) }
+        }
+        out.push(.DropMaterial)
+    }
+    fn step(_m: DependencyModel, d: Dependencies, a: DependencyOp) -> Option<Dependencies> {
+        let n = d
+        match a {
+            .Swap => { n.swapped = true; n.model_refs -= 1; n.other_refs += 1 },
+            .BadSwap => n.result = .BadPose,
+            .Rebase => n.origin = 4,
+            .Shift => n.origin += 3,
+            .BadShift => n.result = .BadOrigin,
+            .Reload => n.reloaded = true,
+            .DropInstance => {
+                n.instance = false
+                if d.swapped { n.other_refs -= 1 } else { n.model_refs -= 1 }
+                n.swapped = false
+            },
+            .DropScatter => { n.scatter = false; n.model_refs -= 1; n.material_refs -= 1 },
+            .DropModel => {
+                if d.model_refs > 0 { n.result = .BusyModel }
+                else { n.model = false; n.material_refs -= 1 }
+            },
+            .DropOther => {
+                if d.other_refs > 0 { n.result = .BusyModel }
+                else { n.other = false; n.material_refs -= 1 }
+            },
+            .DropMaterial => {
+                if d.material_refs > 0 { n.result = .BusyMaterial }
+                else { n.material = false; n.texture_refs -= 1 }
+            },
+            .DropTexture => {
+                if d.texture_refs > 0 { n.result = .BusyTexture } else { n.texture = false }
+            },
+            .Recycle => { n.model = true; n.material_refs += 1; n.result = .Stale },
+            .DropDecal => n.decal = false,
+            .DropImage => {
+                if d.decal { n.result = .BusyImage } else { n.image_live = false }
+            },
+            .Detach => { n.caustics = false; n.material_refs -= 1 },
+            .DropWater => {
+                if d.caustics { n.result = .BusyField } else { n.field = false }
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: DependencyModel, d: Dependencies, mut broken: Vec<verify.FailureId>) {
+        if (!d.model && d.model_refs > 0) || (!d.other && d.other_refs > 0) ||
+            (!d.material && d.material_refs > 0) || (!d.texture && d.texture_refs > 0) ||
+            (!d.field && d.caustics) || (!d.image_live && d.decal) {
+            broken.push(verify.FailureId.invariant("scene",.Custom("dangling dependency")))
+        }
+    }
+}
+
+priv struct EditReplay { path: Vec<DependencyOp> = [], samples: Map<Vec<DependencyOp>,Dependencies> }
+impl verify.Sut<Dependencies,DependencyOp> for EditReplay {
+    fn reset(mut d: EditReplay) { d.path.clear() }
+    fn apply(mut d: EditReplay, a: DependencyOp) fails { verify.Refused } {
+        d.path.push(a)
+        if !d.samples.contains(d.path) { fail verify.Refused {} }
+    }
+    fn observe(d: EditReplay) -> Dependencies { d.samples.lookup(d.path) ?? Dependencies {} }
+}
+
+priv struct EditIds {
+    texture: TextureId, shader: ShaderId, mat: MaterialId, model: ModelId, other: ModelId
+    instance: InstanceId, scatter: ScatterId, image_id: DecalImageId, decal: DecalId, field: WaterBodyId
+}
+priv fn edit_scene(mut s: Scene) -> EditIds needs { sgl.gpu.Driver } fails { SceneError } {
+    let texture = s.add_texture(scene_pixels())?
+    let shader = s.add_shader(mock_shader(.Material),[])?
+    let a = AssetMaterial.default()
+    a.base_texture = .Some(MaterialTexture.new(0))
+    let v = SurfaceMaterial.authored(a)
+    v.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+    let mat = s.add_material(a,v,[texture])?
+    s.set_shader_parameters(mat,[7u8;16])?
+    let model = s.add_model(prepare_triangle(mat,false)?)?
+    let other = s.add_model(prepare_triangle(mat,false)?)?
+    let instance = s.add_instance(InstanceState.new(model),.Static)?
+    let scatter = s.add_scatter(model,[ScatterInstance.new(math.Mat4.IDENTITY)])?
+    let image_id = s.add_decal_image(scene_pixels())?
+    let decal = s.add_decal(Decal.new(image_id))?
+    let field = s.add_water_field(WaterBasin {resolution:4,extent:4.0},[])?
+    s.set_water_caustics(.Some(WaterCaustics {field,receiver:mat,origin:math.Vec3.ZERO,extent:4.0,depths:[1.0,2.0]}))?
+    EditIds {texture,shader,mat,model,other,instance,scatter,image_id,decal,field}
+}
+
+priv fn apply_edit(mut s: Scene, mut ids: EditIds, op: DependencyOp) needs { sgl.gpu.Driver } fails { SceneError } {
+    match op {
+        .Swap => s.set_world_instance_model(ids.instance,ids.other,WorldPlacement {world:[11.0,0.0,0.0]})?,
+        .BadSwap => s.set_world_instance_model(ids.instance,ids.other,WorldPlacement {pose:math.Mat4.ZERO})?,
+        .Rebase => s.set_render_origin([4.0,0.0,0.0])?,
+        .Shift => s.move_origin([3.0,0.0,0.0])?,
+        .BadShift => s.move_origin([1.0,0.0,std.f64.NAN])?,
+        .Reload => {
+            let next = mock_shader(.Material)
+            next.layout.size = 32
+            s.replace_shader(ids.shader,next)?
+        },
+        .DropInstance => s.remove_instance(ids.instance)?,
+        .DropScatter => s.remove_scatter(ids.scatter)?,
+        .DropModel => s.remove_model(ids.model)?,
+        .DropOther => s.remove_model(ids.other)?,
+        .DropMaterial => s.remove_material(ids.mat)?,
+        .DropTexture => s.remove_texture(ids.texture)?,
+        .Recycle => {
+            let stale = ids.model
+            ids.model = s.add_model(prepare_triangle(ids.mat,false)?)?
+            assert ids.model.index == stale.index && ids.model.generation != stale.generation
+            s.remove_model(stale)?
+        },
+        .DropDecal => s.remove_decal(ids.decal)?,
+        .DropImage => s.remove_decal_image(ids.image_id)?,
+        .Detach => s.set_water_caustics(.None)?,
+        .DropWater => s.remove_water_body(ids.field)?
+    }
+}
+
+priv fn dependencies(s: Scene, ids: EditIds, result: EditResult) -> Dependencies
+    needs { sgl.gpu_mock.Record } fails { SceneError } {
+    let origin = s.render_origin()
+    let d = Dependencies {result,origin:origin[0].to_i32(),instance:s.instances.slots.len() != 0,
+        scatter:s.scatter.slots.len() != 0,model:s.models.slots.find(ids.model.index,ids.model.generation).is_some(),
+        other:s.models.slots.find(ids.other.index,ids.other.generation).is_some(),
+        material:s.materials.slots.len() != 0,texture:s.sources.textures.slots.len() != 0,
+        decal:s.decals.slots.len() != 0,image_live:s.atlas.images.len() != 0,
+        field:s.water.bodies.len() != 0,caustics:s.water.caustics.is_some(),
+        reloaded:s.sources.shaders.get_view(ids.shader)?.validated.layout.size == 32}
+    assert origin == [d.origin.to_f64(),0.0,0.0]
+    if d.instance {
+        let item = s.instance(ids.instance)?
+        d.swapped = item.model == ids.other
+        assert d.swapped || item.model == ids.model
+        let world = if d.swapped { 11.0f32 } else { 0.0f32 }
+        assert item.pose.w_axis.x == world-d.origin.to_f32()
+    }
+    if d.field { assert s.water_body(ids.field)?.basin.origin.x == -d.origin.to_f32() }
+    if d.decal { assert s.decal(ids.decal)?.position.x == -d.origin.to_f32() }
+    d.model_refs = if d.model { s.models.get_view(ids.model)?.references } else { 0 }
+    d.other_refs = if d.other { s.models.get_view(ids.other)?.references } else { 0 }
+    d.material_refs = if d.material { s.material(ids.mat)?.references } else { 0 }
+    d.texture_refs = if d.texture { s.sources.textures.get_view(ids.texture)?.references } else { 0 }
+    if d.material {
+        let word = sgl.gpu_mock.Record.word(s.material(ids.mat)?.this_frame,0)
+        assert word == (if d.reloaded { 0u32 } else { 0x07070707u32 })
+    }
+    d
+}
+
+priv fn edit_run(path: [DependencyOp], mut reach: verify.ReachTracker) -> Dependencies
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    sgl.gpu_mock.Record.reset(1048576)
+    let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+    errdefer Scene.release(move s)
+    let ids = edit_scene(mut s)?
+    let result: EditResult = .Accepted
+    for op in path {
+        result = match try apply_edit(mut s,mut ids,op) {
+            .Ok(_) => .Accepted,
+            .Err(.ModelInUse) => .BusyModel,
+            .Err(.MaterialInUse) => .BusyMaterial,
+            .Err(.ShaderResourceInUse) => .BusyField,
+            .Err(.TextureInUse) => .BusyTexture,
+            .Err(.DecalImageInUse) => .BusyImage,
+            .Err(.UnknownModel) => .Stale,
+            .Err(.InvalidOrigin) => .BadOrigin,
+            .Err(.InvalidPose) => .BadPose,
+            .Err(e) => fail e
+        }
+    }
+    let sample = dependencies(s,ids,result)?
+    reach.sometimes("ModelInUse",result == .BusyModel)
+    reach.sometimes("MaterialInUse",result == .BusyMaterial)
+    reach.sometimes("ShaderResourceInUse",result == .BusyField)
+    reach.sometimes("recycled model rejects stale handle",result == .Stale && sample.model)
+    Scene.release(move s)
+    assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    sample
+}
+
+test "verify scene dependencies, stale generations, shader and placement edits" {
+    let sp = verify.spec<DependencyModel,Dependencies,DependencyOp>(DependencyModel {})
+    let graph = sp.explore(max_states:.Some(400))
+    let d = EditReplay { samples:Map.new<Vec<DependencyOp>,Dependencies>() }
+    let reach = verify.ReachTracker.new()
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        d.samples.insert([],edit_run([],mut reach)?)
+        for i in 0..graph.states_len() {
+            let .Some(state) = graph.get_cloned(i) else { fail SceneError.InvalidFrame }
+            let ops: Vec<DependencyOp> = []
+            sp.model.actions(state,mut ops)
+            for op in ops {
+                let path = graph.trace(verify.StateId.of(i))
+                path.push(op)
+                let sample = edit_run(path,mut reach)?
+                d.samples.insert(move path,sample)
+            }
+        }
+    }
+    sp.conform(graph,mut d,.{})
+    reach.assert_all()
+}
+
+// Measure each successful operation, then interrupt each individual driver
+// creation on a fresh scene. A failed prepare may retain reusable buffers,
+// but must neither publish simulation state nor consume the open attempt.
+@derive(Copy,Eq,Show)
+priv enum FaultSite { Shader, Caustics, Asset, Atlas, Prepare }
+@derive(Copy)
+priv struct FaultRun {
+    site: FaultSite, offset: u32, allocations: u32, allocation_error: bool,
+    intact: bool, recovered: bool, created: u32, released: u32
+}
+priv struct FaultJudge { runs: Vec<FaultRun> = [] }
+impl verify.Judge for FaultJudge {
+    fn run(j: FaultJudge, mut _tr: verify.Trial) -> verify.Check {
+        for run in j.runs {
+            let where = "${std.text.show(run.site)} allocation ${run.offset}"
+            if run.created != run.released {
+                return .Fail {op:"release",kind:.Custom("GPU leak"),detail:move where}
+            }
+            if run.allocation_error != (run.offset != 0) || !run.intact || !run.recovered {
+                return .Fail {op:"scene",kind:.Custom("allocation rollback or retry"),detail:move where}
+            }
+        }
+        .Pass
+    }
+}
+
+priv fn fault_operation(mut s: Scene, mut ids: EditIds, site: FaultSite)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    match site {
+        .Shader => apply_edit(mut s,mut ids,.Reload)?,
+        .Caustics => s.set_water_caustics(.Some(WaterCaustics {field:ids.field,receiver:ids.mat,
+            origin:math.Vec3.ZERO,extent:4.0,depths:[2.0,3.0]}))?,
+        .Asset => {
+            let asset = s.add_asset(upload_asset())?
+            assert s.models.get_view(asset.model)?.meshes[0].material == asset.materials[0]
+        },
+        .Atlas => s.atlas.upload(s.gpu)?,
+        .Prepare => s.prepare_frame()?
+    }
+}
+
+priv fn fault_run(site: FaultSite, offset: u32) -> FaultRun
+    needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    sgl.gpu_mock.Record.reset(1048576)
+    let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+    errdefer Scene.release(move s)
+    let ids = edit_scene(mut s)?
+    s.atlas.upload(s.gpu)?
+    let atlas = s.atlas.sampled
+    let rect = s.atlas.rect(ids.image_id,false)?
+    let added = ids.image_id
+    if site == .Atlas {
+        let pixels = Image.Rgba8(image.Image {w:64,h:64,pixels:Vec.filled(16384,150u8)})
+        added = s.add_decal_image(pixels)?
+        let _ = s.add_decal(Decal.new(added))?
+    }
+    let attempt = 0u64
+    if site == .Prepare {
+        let _ = s.advance_water(ids.field,0.01,[WaterImpulse {center:[0.5,0.5],radius:1.0,height:0.4}])?
+        attempt = s.begin_frame()
+    }
+    let before = dependencies(s,ids,.Accepted)?
+    let program = s.sources.shaders.get_view(ids.shader)?.source_revision
+    let group = s.material(ids.mat)?.group
+    let caustic = s.water.caustic_view
+    let first = sgl.gpu_mock.Record.created()
+    if offset != 0 { sgl.gpu_mock.Record.fail_at(first+offset) }
+    let result = try fault_operation(mut s,mut ids,site)
+    sgl.gpu_mock.Record.fail_at(0)
+    let allocations = sgl.gpu_mock.Record.created()-first
+    let allocation_error = result is .Err(.GpuAllocation)
+    let intact = true
+    if result is .Err(e) {
+        if !allocation_error { fail e }
+        intact = dependencies(s,ids,.Accepted)? == before &&
+            s.sources.shaders.get_view(ids.shader)?.source_revision == program && s.material(ids.mat)?.group == group &&
+            s.water.caustic_view == caustic && s.water.caustics is .Some(c) && c.depths == [1.0,2.0] &&
+            s.atlas.sampled == atlas && s.atlas.rect(ids.image_id,false)? == rect &&
+            s.models.slots.len() == 2 && s.materials.slots.len() == 1 && s.sources.textures.slots.len() == 1 &&
+            s.last_finished().is_none() && s.sample_water(ids.field,[0.5,0.5])?.height == 0.0
+        if site == .Prepare { intact = intact && !s.finish_frame(attempt) }
+        fault_operation(mut s,mut ids,site)?
+    }
+    let recovered = match site {
+        .Shader => s.sources.shaders.get_view(ids.shader)?.source_revision != program &&
+            dependencies(s,ids,.Accepted)?.reloaded && s.material(ids.mat)?.group != group,
+        .Caustics => s.water.caustics is .Some(c) && c.depths == [2.0,3.0] && s.water.caustic_view != caustic,
+        .Asset => s.models.slots.len() == 3 && s.materials.slots.len() == 2 && s.sources.textures.slots.len() == 2,
+        .Atlas => s.atlas.sampled != atlas && s.estimate_decal_image_upload_bytes(ids.image_id,false)? == 0 &&
+            s.estimate_decal_image_upload_bytes(added,false)? == 0,
+        .Prepare => s.finish_frame(attempt) && s.last_finished() == .Some(attempt) &&
+            s.sample_water(ids.field,[0.5,0.5])?.height > 0.0 && s.frame_upload_bytes() == 0
+    }
+    Scene.release(move s)
+    FaultRun {site,offset,allocations,allocation_error,intact,recovered,
+        created:sgl.gpu_mock.Record.created(),released:sgl.gpu_mock.Record.released()}
+}
+
+test "verify scene allocation failure at every edit, atlas, asset and prepare site" {
+    let judge = FaultJudge {}
+    let reach = verify.ReachTracker.new()
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for site in [FaultSite.Shader,.Caustics,.Asset,.Atlas,.Prepare] {
+            let label = match site { .Shader => "shader", .Caustics => "caustics", .Asset => "asset", .Atlas => "atlas", .Prepare => "prepare" }
+            let baseline = fault_run(site,0)?
+            let count = baseline.allocations
+            judge.runs.push(baseline)
+            for i in 0..count {
+                let run = fault_run(site,i+1)?
+                reach.sometimes("GpuAllocation recovered: $label",run.allocation_error && run.recovered)
+                reach.sometimes("rollback intact: $label",run.allocation_error && run.intact)
+                judge.runs.push(run)
+            }
+        }
+    }
+    // One trial deliberately visits the complete matrix, including baselines.
+    verify.campaign("r3d",verify.CampaignOptions {seed:708,trials:1},judge).assert_ok()
+    reach.assert_all()
+}
