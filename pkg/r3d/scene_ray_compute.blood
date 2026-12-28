@@ -27,23 +27,26 @@ fn RayProgram.release(mut p: RayProgram) needs { sgl.gpu.Driver } {
         p = RayProgram {}
     }
 }
-fn RayProgram.run(p: RayProgram, device: u64, encoder: u64, resources: [u64;3], grid: [u32;2], mut cache: CachedGroup) needs { sgl.gpu.Driver } fails { SceneError } {
+fn RayProgram.dispatch(p: RayProgram, device: u64, pass: u64, resources: [u64;3], grid: [u32;2], mut cache: CachedGroup) needs { sgl.gpu.Driver } fails { SceneError } {
     if std.num.max(grid[0],grid[1]).to_u64() > sgl.gpu.Driver.limit(device,8) { fail .DeviceLimit }
     let group = cache.get(device,p.layout,[0,if p.view {3} else {1},resources[0],0,0,
         1,1,resources[1],0,0,2,1,resources[2],0,0])?
-    let pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
-    if pass == 0 { fail .GpuAllocation }
     sgl.gpu.Driver.set_compute_pipeline(pass,p.pipeline)
     sgl.gpu.Driver.set_compute_group(pass,0,group)
     sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
-    sgl.gpu.Driver.end_compute(pass)
+}
+fn RayProgram.run(p: RayProgram, device: u64, encoder: u64, resources: [u64;3], grid: [u32;2], mut cache: CachedGroup) needs { sgl.gpu.Driver } fails { SceneError } {
+    let pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
+    if pass == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.end_compute(pass)
+    p.dispatch(device,pass,resources,grid,mut cache)?
 }
 fn ray_grid(n: u32) -> [u32;2] {
     let groups = (n-1)/64+1
     let width = std.num.min(65535u32,groups)
     [width,(groups+width-1)/width]
 }
-fn RayBake.encode(mut b: RayBake, gpu: UploadContext, encoder: u64, clock: RayEmissionContext) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+fn RayBake.prepare(mut b: RayBake, gpu: UploadContext, clock: RayEmissionContext) needs { sgl.gpu.Driver } fails { SceneError } {
     if b.program.pipeline == 0 {
         let target = sgl.gpu.Driver.limit(gpu.device,30)
         let code = if target == 0 { emission_program(b.validated.source) } else { native_program("BakeEmission",b.validated.source) }
@@ -58,11 +61,21 @@ fn RayBake.encode(mut b: RayBake, gpu: UploadContext, encoder: u64, clock: RayEm
     b.packed.reset()
     clock.write_bytes(mut b.packed.buf)
     b.context.replace_slice(gpu,b.packed.bytes(),64,16)?
+}
+fn RayBake.encode_pass(mut b: RayBake, gpu: UploadContext, pass: u64, clock: RayEmissionContext) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    b.prepare(gpu,clock)?
+    b.program.dispatch(gpu.device,pass,[b.target.view_id,b.context.buffer,b.uniform.buffer],[(b.size[0]+7)/8,(b.size[1]+7)/8],mut b.group)?
+    b.target.view_id
+}
+fn RayBake.encode(mut b: RayBake, gpu: UploadContext, encoder: u64, clock: RayEmissionContext) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    b.prepare(gpu,clock)?
     b.program.run(gpu.device,encoder,[b.target.view_id,b.context.buffer,b.uniform.buffer],[(b.size[0]+7)/8,(b.size[1]+7)/8],mut b.group)?
     b.target.view_id
 }
 fn RayEmission.encode(mut e: RayEmission, gpu: UploadContext, encoder: u64, source: Mirror, resources: ShaderResources, baked: bool) needs { sgl.gpu.Driver } fails { SceneError } {
     let mip = 0u64
+    let pass = 0u64
+    defer { if pass != 0 { sgl.gpu.Driver.end_compute(pass) } }
     for i in 0..e.images.len() {
         let img = e.images[i]
         if img.chain.len() == 0 || (!img.dirty && img.buffer_revision == source.revision) { continue }
@@ -73,11 +86,23 @@ fn RayEmission.encode(mut e: RayEmission, gpu: UploadContext, encoder: u64, sour
         match img.source {
             .Managed(id) => {
                 let slot = e.resolve(id)?
-                output = if baked { e.bakes.values[slot].target.view_id } else { e.bakes.values[slot].encode(gpu,encoder,e.clock)? }
+                if baked {
+                    output = e.bakes.values[slot].target.view_id
+                } else {
+                    if pass == 0 {
+                        pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
+                        if pass == 0 { fail .GpuAllocation }
+                    }
+                    output = e.bakes.values[slot].encode_pass(gpu,pass,e.clock)?
+                }
             }
             .External(id) => { output = resources.get_view(id)?.handle }
         }
         if e.refresh.pipeline == 0 { e.refresh = RayProgram.compile(gpu.device,builtin_source(gpu.device,.RayEmission,"","refresh",false),"refresh",[10,8,1])? }
+        if pass == 0 {
+            pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
+            if pass == 0 { fail .GpuAllocation }
+        }
         let src = 0u32
         loop {
             if mip == e.mips.len() { e.mips.push(RayMip {}) }
@@ -86,7 +111,7 @@ fn RayEmission.encode(mut e: RayEmission, gpu: UploadContext, encoder: u64, sour
             e.mips[mip].params.replace_slice(gpu,e.packed.bytes(),64,16)?
             let params = e.mips[mip].params.buffer
             if src != 0 { w = std.num.max(1u32,w/2); h = std.num.max(1u32,h/2) }
-            e.refresh.run(gpu.device,encoder,[output,source.buffer,params],[(w+7)/8,(h+7)/8],mut e.mips[mip].group)?
+            e.refresh.dispatch(gpu.device,pass,[output,source.buffer,params],[(w+7)/8,(h+7)/8],mut e.mips[mip].group)?
             mip += 1
             if w == 1 && h == 1 { break }
             src = dst

@@ -28,6 +28,7 @@ enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
     NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
     id<MTLBinaryArchive> archive;
     NSURL *archiveURL;
+    bool archiveDirty;
     atomic_bool failed;
     SglBuffer accelScratch; // Tracked scratch shared by serial builds on the host queue.
 }
@@ -153,11 +154,15 @@ typedef struct {
     SglBuffer index;
     NSUInteger offset;
     MTLIndexType type;
+    __unsafe_unretained id usedTlasVertex;
+    __unsafe_unretained id usedTlasFragment;
 } SglRenderPass;
 typedef struct {
     id<MTLComputeCommandEncoder> metal;
     SglComputePipeline *pipeline;
     SglBindings bound;
+    __unsafe_unretained id usedTlas;
+    __unsafe_unretained id usedMapTable;
 } SglComputePass;
 @interface SglEncoder : NSObject {
   @public

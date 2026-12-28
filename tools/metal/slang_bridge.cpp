@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -12,6 +13,8 @@
 #include <regex>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -281,6 +284,123 @@ bool macros(std::string &lines, std::vector<slang::PreprocessorMacroDesc> &defs)
     }
     return true;
 }
+
+struct MslHash {
+    uint64_t a = 14695981039346656037ULL;
+    uint64_t b = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+    void feed(const void *data, size_t n) {
+        const auto *p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < n; ++i) {
+            a = (a ^ p[i]) * 1099511628211ULL;
+            b = (b ^ static_cast<uint64_t>(p[i] + (i & 255u))) * 0x100000001b3ULL;
+            b ^= b >> 33;
+        }
+    }
+    void feedStr(const char *s) {
+        size_t n = s ? std::strlen(s) : 0;
+        feed(&n, sizeof(n));
+        if (n) feed(s, n);
+    }
+};
+
+std::string mslCacheDir() {
+    const char *env = std::getenv("SGL_PIPELINE_CACHE");
+    if (env && (!*env || !std::strcmp(env, "0") || !std::strcmp(env, "off"))) return {};
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    return std::string(home) + "/.cache/sgl-blood/msl";
+}
+
+void ensureDir(const std::string &path) {
+    for (size_t i = 1; i < path.size(); ++i) {
+        if (path[i] == '/') ::mkdir(path.substr(0, i).c_str(), 0755);
+    }
+    ::mkdir(path.c_str(), 0755);
+}
+
+struct MslCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t engine_layout;
+    uint32_t workgroup_size[3];
+    uint32_t bindings_len;
+    uint32_t msl_len;
+};
+constexpr uint32_t MSL_CACHE_MAGIC = 0x4D534C43u; // "MSLC"
+constexpr uint32_t MSL_CACHE_VERSION = 1u;
+
+std::string mslCacheFile(const uint8_t *src, size_t len, uint32_t stage, const char *entry, const char *overrides) {
+    std::string dir = mslCacheDir();
+    if (dir.empty()) return {};
+    MslHash h;
+    uint32_t v = MSL_CACHE_VERSION;
+    h.feed(&v, sizeof(v));
+    h.feed(&stage, sizeof(stage));
+    h.feedStr(entry);
+    h.feedStr(overrides ? overrides : "");
+    h.feed(&len, sizeof(len));
+    h.feed(src, len);
+    char name[48];
+    std::snprintf(name, sizeof(name), "/%016llx%016llx.sglmsl",
+                  static_cast<unsigned long long>(h.a), static_cast<unsigned long long>(h.b));
+    return dir + name;
+}
+
+bool loadMslCache(const std::string &path, SglMslResult *out) {
+    if (path.empty()) return false;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    MslCacheHeader hdr{};
+    bool ok = std::fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+              hdr.magic == MSL_CACHE_MAGIC && hdr.version == MSL_CACHE_VERSION &&
+              hdr.bindings_len <= 1024 && hdr.msl_len > 0 && hdr.msl_len <= (16u << 20);
+    if (ok) {
+        if (hdr.bindings_len) {
+            out->bindings = static_cast<SglMslBinding *>(std::malloc(hdr.bindings_len * sizeof(SglMslBinding)));
+            ok = out->bindings && std::fread(out->bindings, sizeof(SglMslBinding), hdr.bindings_len, f) == hdr.bindings_len;
+        }
+        if (ok) {
+            out->msl_source = static_cast<char *>(std::malloc(hdr.msl_len + 1));
+            ok = out->msl_source && std::fread(out->msl_source, 1, hdr.msl_len, f) == hdr.msl_len;
+            if (ok) out->msl_source[hdr.msl_len] = 0;
+        }
+        if (ok) {
+            out->entry_name = strdup("sglMain");
+            ok = out->entry_name != nullptr;
+        }
+    }
+    std::fclose(f);
+    if (!ok) {
+        sgl_msl_free(out);
+        return false;
+    }
+    out->engine_layout = hdr.engine_layout;
+    for (int i = 0; i < 3; ++i) out->workgroup_size[i] = hdr.workgroup_size[i];
+    out->bindings_len = hdr.bindings_len;
+    out->msl_len = hdr.msl_len;
+    return true;
+}
+
+void saveMslCache(const std::string &path, const SglMslResult *res) {
+    if (path.empty() || !res || !res->msl_source || !res->msl_len) return;
+    auto slash = path.find_last_of('/');
+    if (slash != std::string::npos) ensureDir(path.substr(0, slash));
+    std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    MslCacheHeader hdr{};
+    hdr.magic = MSL_CACHE_MAGIC;
+    hdr.version = MSL_CACHE_VERSION;
+    hdr.engine_layout = res->engine_layout;
+    for (int i = 0; i < 3; ++i) hdr.workgroup_size[i] = res->workgroup_size[i];
+    hdr.bindings_len = static_cast<uint32_t>(res->bindings_len);
+    hdr.msl_len = static_cast<uint32_t>(res->msl_len);
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+              (!hdr.bindings_len || std::fwrite(res->bindings, sizeof(SglMslBinding), hdr.bindings_len, f) == hdr.bindings_len) &&
+              std::fwrite(res->msl_source, 1, hdr.msl_len, f) == hdr.msl_len;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
+}
 } // namespace
 
 extern "C" void sgl_msl_free(SglMslResult *result) {
@@ -321,6 +441,9 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         std::string lines(overrides ? overrides : "");
         std::vector<slang::PreprocessorMacroDesc> defs;
         if (!macros(lines, defs)) return fail(out, "invalid Slang overrides");
+
+        std::string cachePath = mslCacheFile(src, len, stage, entry, overrides);
+        if (loadMslCache(cachePath, out)) return 1;
 
         auto &api = compiler();
         // Slang global sessions and their children require external synchronization.
@@ -387,6 +510,7 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         out->entry_name = strdup(name);
         if (!out->msl_source || !out->entry_name) return fail(out, "allocation failed");
         out->msl_len = std::strlen(out->msl_source);
+        saveMslCache(cachePath, out);
         return 1;
     } catch (...) {
         return fail(out, "Slang translation failed");

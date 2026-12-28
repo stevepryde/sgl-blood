@@ -387,14 +387,24 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
         markImmutable(desc.buffers, layouts, count, &p->plan, NULL, 0);
         NSError *err = nil;
         if (d->archive) {
-            if (![d->archive addComputePipelineFunctionsWithDescriptor:desc error:&err])
-                NSLog(@"sgl.metal archive: %@", err);
             desc.binaryArchives = @[ d->archive ];
+            p->state = [d->metal newComputePipelineStateWithDescriptor:desc
+                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                            reflection:nil
+                                                                 error:nil];
+            if (!p->state) {
+                if (![d->archive addComputePipelineFunctionsWithDescriptor:desc error:&err])
+                    NSLog(@"sgl.metal archive: %@", err);
+                else
+                    d->archiveDirty = true;
+            }
         }
-        p->state = [d->metal newComputePipelineStateWithDescriptor:desc
-                                                           options:MTLPipelineOptionNone
-                                                        reflection:nil
-                                                             error:&err];
+        if (!p->state) {
+            p->state = [d->metal newComputePipelineStateWithDescriptor:desc
+                                                               options:MTLPipelineOptionNone
+                                                            reflection:nil
+                                                                 error:&err];
+        }
         if (!p->state)
             return fail(d, err.localizedDescription);
         MTLSize axis = d->metal.maxThreadsPerThreadgroup;
@@ -501,14 +511,19 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
         memcpy(&p->slope, &s[8], 4);
         if (!isfinite(p->slope) || !attributes(desc, attrs, an))
             return 0;
+        bool hasColorWrite = false;
         for (size_t i = 0; i < tn; i += 3) {
             uint32_t f = targets[i], blend = targets[i + 1], mask = targets[i + 2];
             bool validBlend = extended ? blend <= 11 : (blend <= 3 || blend == 12);
             if (f > 21 || f == 6 || !validBlend || mask > 15 ||
                 (!f && (!extended || blend || mask)))
                 return 0;
-            if (f)
-                target(desc.colorAttachments[i / 3], f, blend, !extended && !mask ? 15 : mask);
+            if (f) {
+                uint32_t effMask = !extended && !mask ? 15 : mask;
+                if (effMask != 0)
+                    hasColorWrite = true;
+                target(desc.colorAttachments[i / 3], f, blend, effMask);
+            }
         }
         MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
         if (s[4] == 6 || s[4] == 23) {
@@ -544,12 +559,27 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
         if (fn)
             markImmutable(desc.fragmentBuffers, layouts, count, &p->fragment, NULL, 0);
         NSError *err = nil;
-        if (d->archive) {
-            if (![d->archive addRenderPipelineFunctionsWithDescriptor:desc error:&err])
-                NSLog(@"sgl.metal archive: %@", err);
+        // Metal's binary archive serializer rejects pipelines whose fragment
+        // stage is absent or eliminated (depth-only / zero color write mask)
+        // on Apple Silicon ("expecting 'fragment' stage"), discarding the
+        // entire archive on exit. Probe the archive first so warm runs never
+        // re-add existing entries or re-serialize on exit.
+        if (d->archive && desc.fragmentFunction && hasColorWrite) {
             desc.binaryArchives = @[ d->archive ];
+            p->state = [d->metal newRenderPipelineStateWithDescriptor:desc
+                                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                           reflection:nil
+                                                                error:nil];
+            if (!p->state) {
+                if (![d->archive addRenderPipelineFunctionsWithDescriptor:desc error:&err])
+                    NSLog(@"sgl.metal archive: %@", err);
+                else
+                    d->archiveDirty = true;
+            }
         }
-        p->state = [d->metal newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!p->state) {
+            p->state = [d->metal newRenderPipelineStateWithDescriptor:desc error:&err];
+        }
         if (!p->state)
             return fail(d, err.localizedDescription);
         return owned(p);

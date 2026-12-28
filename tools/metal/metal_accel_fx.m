@@ -184,9 +184,13 @@ void sgl_metal_bind_accel_resources(SglEncoder *e, uint32_t stage, SglSlot slot,
         SglMapTable *table = object;
         [compute setBuffer:table->arguments offset:0 atIndex:slot.index];
         // MTLResourceUsageRead replaces deprecated MTLResourceUsageSample on macOS 13+.
-        if (table->textures)
-            [compute useResources:table->textures count:table->owners.count usage:MTLResourceUsageRead];
-        else {
+        if (table->textures) {
+            if (e->compute.usedMapTable != table) {
+                [compute useResources:table->textures count:table->owners.count usage:MTLResourceUsageRead];
+                e->compute.usedMapTable = table;
+            }
+        } else if (e->compute.usedMapTable != table) {
+            e->compute.usedMapTable = table;
             // Sampler IDs in the argument buffer are not MTLResources.
             [e->command addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)done;
@@ -223,17 +227,27 @@ void sgl_metal_bind_accel_resources(SglEncoder *e, uint32_t stage, SglSlot slot,
     NSUInteger n = page ? page->children.count : 0;
     if (stage == 4) {
         [compute setAccelerationStructure:t->accel atBufferIndex:slot.index];
-        if (n)
+        if (n && e->compute.usedTlas != page) {
             [compute useResources:page->blasPtrs count:n usage:MTLResourceUsageRead];
+            e->compute.usedTlas = page;
+        }
     } else {
         id<MTLRenderCommandEncoder> render = e->render.metal;
-        if (stage == 1)
+        if (stage == 1) {
             [render setVertexAccelerationStructure:t->accel atBufferIndex:slot.index];
-        else
+            if (n && e->render.usedTlasVertex != page) {
+                [render useResources:page->blasPtrs count:n usage:MTLResourceUsageRead
+                              stages:MTLRenderStageVertex];
+                e->render.usedTlasVertex = page;
+            }
+        } else {
             [render setFragmentAccelerationStructure:t->accel atBufferIndex:slot.index];
-        if (n)
-            [render useResources:page->blasPtrs count:n usage:MTLResourceUsageRead
-                          stages:stage == 1 ? MTLRenderStageVertex : MTLRenderStageFragment];
+            if (n && e->render.usedTlasFragment != page) {
+                [render useResources:page->blasPtrs count:n usage:MTLResourceUsageRead
+                              stages:MTLRenderStageFragment];
+                e->render.usedTlasFragment = page;
+            }
+        }
     }
 }
 

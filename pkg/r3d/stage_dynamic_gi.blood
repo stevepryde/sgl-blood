@@ -186,16 +186,6 @@ pub fn DynamicGiStage.placement(s: DynamicGiStage, scene: Scene, eye: math.Vec3)
     let .Some(placement) = s.grid.placement(world,origin) else { fail .InvalidFrame }
     move placement
 }
-priv fn edits_overlap(changes: [Edit], lo: [f32;3], span: f32) -> bool {
-    for edit in changes {
-        let min_c = array3(edit.bounds[0])
-        let max_c = array3(edit.bounds[1])
-        if max_c[0] >= lo[0] && min_c[0] <= lo[0]+span &&
-            max_c[1] >= lo[1] && min_c[1] <= lo[1]+span &&
-            max_c[2] >= lo[2] && min_c[2] <= lo[2]+span { return true }
-    }
-    false
-}
 priv fn placement_cascades_equal(a: VoxelPlacement, b: VoxelPlacement) -> bool {
     if a.cells != b.cells || a.uniform.n != b.uniform.n || a.uniform.count != b.uniform.count { return false }
     for i in 0..a.uniform.count.to_u64() {
@@ -205,6 +195,45 @@ priv fn placement_cascades_equal(a: VoxelPlacement, b: VoxelPlacement) -> bool {
     }
     true
 }
+priv fn brick_span(lo: f32, hi: f32, origin: f32, span: f32, side: u64) -> Option<(u64,u64)> {
+    let extent = origin+span*side.to_f32()
+    if hi < origin || lo > extent || lo > hi || lo.is_nan() || hi.is_nan() { return .None }
+    let b0 = if lo <= origin { 0u64 } else {
+        let k = std.f32.ceil((lo-origin)/span).to_i64()-1
+        if k <= 0 { 0u64 } else if k.to_u64() >= side { return .None } else { k.to_u64() }
+    }
+    let b1 = if hi >= extent { side-1 } else {
+        let k = std.f32.floor((hi-origin)/span).to_i64()
+        if k < 0 { return .None } else if k.to_u64() >= side { side-1 } else { k.to_u64() }
+    }
+    if b0 > b1 { return .None }
+    .Some((b0,b1))
+}
+priv fn mark_brick_edits(changes: [Edit], origin: [f32;3], span: f32, side: u64, mut structural: [u64;4], mut surface: [u64;4]) {
+    for edit in changes {
+        let min_c = array3(edit.bounds[0])
+        let max_c = array3(edit.bounds[1])
+        let .Some((x0,x1)) = brick_span(min_c[0],max_c[0],origin[0],span,side) else { continue }
+        let .Some((y0,y1)) = brick_span(min_c[1],max_c[1],origin[1],span,side) else { continue }
+        let .Some((z0,z1)) = brick_span(min_c[2],max_c[2],origin[2],span,side) else { continue }
+        let x_bits = ((1u64 << (x1-x0+1))-1) << x0
+        for bz in z0..(z1+1) {
+            for by in y0..(y1+1) {
+                let row = (by+side*bz)*side
+                let w = row/64
+                let shift = row%64
+                if edit.structural {
+                    structural[w] |= x_bits << shift
+                    if shift+side > 64 && w+1 < 4 { structural[w+1] |= x_bits >> (64-shift) }
+                } else {
+                    surface[w] |= x_bits << shift
+                    if shift+side > 64 && w+1 < 4 { surface[w+1] |= x_bits >> (64-shift) }
+                }
+            }
+        }
+    }
+}
+priv fn mask_bit(m: [u64;4], bit: u64) -> bool { (m[bit/64] & (1u64 << (bit%64))) != 0 }
 fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: Scene, placement: VoxelPlacement, mask: u32) -> GiPlan {
     s.dirty_scratch.clear()
     s.relight_scratch.clear()
@@ -223,43 +252,39 @@ fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: Scene, placement: VoxelPlac
     for i in 0..count {
         let c = placement.uniform.cascades[i]
         let span = 8.0*c.cell
+        let structural_mask = [0u64;4]
+        let surface_mask = [0u64;4]
+        let light_mask_s = [0u64;4]
+        let light_mask_u = [0u64;4]
+        if edits is .Some(changes) {
+            mark_brick_edits(changes,c.origin,span,side,mut structural_mask,mut surface_mask)
+        }
+        if !base_global_relight && light_edits is .Some(lchanges) {
+            mark_brick_edits(lchanges,c.origin,span,side,mut light_mask_s,mut light_mask_u)
+        }
         for j in 0..side*side*side {
             let base = [(j%side).to_u32()*8,(j/side%side).to_u32()*8,(j/side/side).to_u32()*8]
             let entering = false
-            let lo = c.origin
             for axis in 0..3 {
                 if has_old && same_mask {
                     let delta = placement.cells[i][axis].saturating_sub(old_cells[i][axis])
                     let offset = base[axis].to_i64()
                     if delta < -offset || delta >= s.grid.n.to_i64()-offset { entering = true }
                 }
-                lo[axis] += c.cell*base[axis].to_f32()
             }
             if entering {
                 scrolled += 1
                 if i+1 == count { outer_scrolled = true }
             }
-            let hit_structural = false
-            let hit_surface = false
-            if edits is .Some(changes) {
-                for edit in changes {
-                    let min_c = array3(edit.bounds[0])
-                    let max_c = array3(edit.bounds[1])
-                    if max_c[0] >= lo[0] && min_c[0] <= lo[0]+span &&
-                        max_c[1] >= lo[1] && min_c[1] <= lo[1]+span &&
-                        max_c[2] >= lo[2] && min_c[2] <= lo[2]+span {
-                        if edit.structural { hit_structural = true; break }
-                        hit_surface = true
-                    }
-                }
-            } else { hit_structural = true }
+            let hit_structural = if edits.is_none() { true } else { mask_bit(structural_mask,j) }
+            let hit_surface = if edits.is_none() { false } else { mask_bit(surface_mask,j) }
             if hit_structural { structural_dirty = true }
             if entering || hit_structural || hit_surface {
                 for v in base { s.dirty_scratch.push_u32_le(v) }
                 s.dirty_scratch.push_u32_le(i.to_u32())
             }
             if !base_global_relight && !structural_dirty {
-                let hit_light = if light_edits is .Some(lchanges) { edits_overlap(lchanges,lo,span) } else { false }
+                let hit_light = mask_bit(light_mask_s,j) || mask_bit(light_mask_u,j)
                 if entering || hit_surface || hit_light {
                     for v in base { s.relight_scratch.push_u32_le(v) }
                     s.relight_scratch.push_u32_le(i.to_u32())

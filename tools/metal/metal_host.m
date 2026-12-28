@@ -77,7 +77,7 @@ void sgl_host_gpu_close(uint64_t h) {
         sgl_host_gpu_poll(h, 1);
         sgl_host_capture_stop(h);
         SglDevice *d = host->device;
-        if (d->archive) {
+        if (d->archive && d->archiveDirty) {
             NSError *error = nil;
             NSURL *dir = d->archiveURL.URLByDeletingLastPathComponent;
             NSString *tmpName = [NSString stringWithFormat:@".%@.tmp.%d.%lu",
