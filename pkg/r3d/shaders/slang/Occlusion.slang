@@ -190,13 +190,13 @@ float3 specular_occlusion_bent(SpecularLobe lobe,bool coat,float non_directional
 // without a bent normal (ambient occlusion off, probe captures, ray hits and
 // blended surfaces), both fall back to `specular_occlusion`. Full visibility
 // occludes nothing: the multi-bounce fit would raise a white metal's by 1e-4.
-float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0) {
+float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0,float3 voxel_specular=float3(0.)) {
  let occlusion=specular_occlusion_bent(lobe,coat,material_visibility,ambient_occlusion,f0);
  var sky_occlusion=occlusion;
  if (sky_visibility<1.) {
   sky_occlusion=specular_occlusion_bent(lobe,coat,material_visibility*sky_visibility,ambient_occlusion,f0);
  }
- return probes*occlusion+sky*sky_occlusion;
+ return probes*occlusion+sky*sky_occlusion+voxel_specular*occlusion;
 }
 
 // The share of the specular multiple scattering indirect light carries that

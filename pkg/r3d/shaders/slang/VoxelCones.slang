@@ -158,13 +158,14 @@ float4 voxel_diffuse(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUni
 // the exit plane. At most 3*48 cell crossings and one grid exit per
 // cascade. Return accumulated visibility on exhaustion.
 static const uint SKY_CROSSINGS = VOXEL_CASCADES*(3u*48u+1u);
-float voxel_sky_ray(Texture3D<float4> atlas,VoxelGiUniform g,float3 receiver,float3 geometry,float3 start,float3 d) {
+float4 voxel_sky_ray(Texture3D<float4> atlas,VoxelGiUniform g,float3 receiver,float3 geometry,float3 start,float3 d) {
  let n=int(asuint(g.eye_n.w));
  let step=int3(sign(d));
  let face=int3(0,2,4)+select(d>float3(0.), int3(1), int3(0));
  let inv=1./max(abs(d),float3(1e-20));
  let geom_axis=max(max(abs(geometry.x),abs(geometry.y)),abs(geometry.z));
  var visibility=1.;
+ var radiance=float3(0.);
  var origin=start;
  var distance=0.;
  var c=0u;
@@ -227,39 +228,53 @@ float voxel_sky_ray(Texture3D<float4> atlas,VoxelGiUniform g,float3 receiver,flo
   // A single opaque signed face blocks the ray from that side.
   // A zero component is tangent and must not see a parallel floor.
   var opacity=0.;
-  if (step.x!=0) { opacity=atlas[p+int3(face.x*n,0,0)].a; }
-  if (step.y!=0) { opacity=max(opacity,atlas[p+int3(face.y*n,0,0)].a); }
-  if (step.z!=0) { opacity=max(opacity,atlas[p+int3(face.z*n,0,0)].a); }
+  var hit_rgb=float3(0.);
+  if (step.x!=0) {
+   let t=atlas[p+int3(face.x*n,0,0)];
+   opacity=t.a;
+   hit_rgb=t.rgb;
+  }
+  if (step.y!=0) {
+   let t=atlas[p+int3(face.y*n,0,0)];
+   if (t.a>opacity) { opacity=t.a; hit_rgb=t.rgb; }
+  }
+  if (step.z!=0) {
+   let t=atlas[p+int3(face.z*n,0,0)];
+   if (t.a>opacity) { opacity=t.a; hit_rgb=t.rgb; }
+  }
+  radiance+=visibility*hit_rgb;
   visibility*=1.-opacity;
-  if (visibility<=0.) { return 0.; }
+  if (visibility<=0.) { return float4(radiance,0.); }
   distance=min(next.x,min(next.y,next.z));
   let crossed=next<=float3(distance);
   cell+=select(crossed, step, int3(0));
  }
- return visibility;
+ return float4(radiance,visibility);
 }
 
-// Glossy specular sky occlusion cone. Smoothly integrates visibility
-// over the GGX lobe aperture (tan half-angle = alpha) so normal-mapped
-// rough surfaces never snap discontinuously across voxel boundaries.
+// Glossy specular sky occlusion and voxel reflection cone. Smoothly
+// integrates both lit voxel radiance and sky visibility over the GGX lobe
+// aperture (tan half-angle = alpha) with transverse bilinear filtering at
+// every mip including level 0 so grazing glossy reflections stay smooth.
 // At most SKY_CONE_STEPS taps; unvisited space stays transparent.
-static const uint SKY_CONE_STEPS = 32u;
-float3 voxel_sky_cone_tap(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,uint c,float3 receiver,float3 p,float3 d,float3 geometry,float cone_alpha,uint level) {
+static const uint SKY_CONE_STEPS = 40u;
+struct VoxelSkyTap { float4 value; float share; bool skip; };
+VoxelSkyTap voxel_sky_cone_tap(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,uint c,float3 receiver,float3 p,float3 d,float3 geometry,float cone_alpha,uint level) {
  let grid=g.cascades[c];
  let side=grid.origin_cell.w*float(asuint(g.eye_n.w));
  let inside=all(p>=grid.origin_cell.xyz) && all(p<grid.origin_cell.xyz+float3(side));
- if (!inside) { return float3(0.); }
+ if (!inside) { return VoxelSkyTap(float4(0.),0.,false); }
  var share=1.;
  if (c+1u<g.count) {
   let limit=.5*float(asuint(g.eye_n.w));
   let r=voxel_radius(g,p)/grid.origin_cell.w;
   share=1.-smoothstep(limit-2.,limit,r);
-  if (share==0.) { return float3(0.); }
+  if (share==0.) { return VoxelSkyTap(float4(0.),0.,false); }
  }
  // Keep the sample's normal-axis coordinate clear of the receiver's own
  // mip cell so grazing glossy cones never self-occlude on an opaque floor,
- // while snapping the axial coordinate to its texel centre so one-cell
- // shells never dilute along depth.
+ // while snapping only the axial coordinate to its texel centre so one-cell
+ // shells never dilute along depth and transverse silhouettes filter smoothly.
  let s=float(asuint(g.eye_n.w)>>level);
  let inv_dims=float3(1./(s*float(VOXEL_FACES)),1./(s*float(g.count)),1./s);
  let raw_coord=((p-grid.origin_cell.xyz)/side)*s;
@@ -280,29 +295,33 @@ float3 voxel_sky_cone_tap(Texture3D<float4> atlas,SamplerState linearValue,Voxel
   let bit=low.x+2u*low.y+4u*low.z;
   if ((bits&(1u<<bit))==0u) {
    let unlifted=all(int3(floor(raw_coord))==cell);
-   return float3(0.,share,select(unlifted, 1., 0.));
+   return VoxelSkyTap(float4(0.),share,unlifted);
   }
  }
  let ax=clamp(floor(coord)+.5,float3(.5),float3(s-.5))+float3(0.,s*float(c),0.);
- let uvw=select(level==0u, ax, clamp(coord,float3(.5),float3(s-.5))+float3(0.,s*float(c),0.));
+ let uvw=clamp(coord,float3(.5),float3(s-.5))+float3(0.,s*float(c),0.);
  let f=float3(0.,2.,4.)+select(d>float3(0.), float3(1.), float3(0.));
- let a=atlas.SampleLevel(linearValue, (float3(ax.x,uvw.y,uvw.z)+float3(s*f.x,0.,0.))*inv_dims, float(level)).a;
- let b=atlas.SampleLevel(linearValue, (float3(uvw.x,ax.y,uvw.z)+float3(s*f.y,0.,0.))*inv_dims, float(level)).a;
- let z=atlas.SampleLevel(linearValue, (float3(uvw.xy,ax.z)+float3(s*f.z,0.,0.))*inv_dims, float(level)).a;
- let projected=float3(a,b,z)*smoothstep(float3(0.),float3(.05),abs(d)+float3(cone_alpha));
+ let a=atlas.SampleLevel(linearValue, (float3(ax.x,uvw.y,uvw.z)+float3(s*f.x,0.,0.))*inv_dims, float(level));
+ let b=atlas.SampleLevel(linearValue, (float3(uvw.x,ax.y,uvw.z)+float3(s*f.y,0.,0.))*inv_dims, float(level));
+ let z=atlas.SampleLevel(linearValue, (float3(uvw.xy,ax.z)+float3(s*f.z,0.,0.))*inv_dims, float(level));
+ let mask=smoothstep(float3(0.),float3(.05),abs(d)+float3(cone_alpha));
+ let projected=float3(a.a,b.a,z.a)*mask;
  let alpha=saturate(projected.x+projected.y+projected.z);
- return float3(share*alpha,share,0.);
+ let w=abs(d)+float3(1e-5);
+ let area=dot(projected,w);
+ let rgb=(a.rgb*(mask.x*w.x)+b.rgb*(mask.y*w.y)+z.rgb*(mask.z*w.z))*(alpha/max(area,1e-20));
+ return VoxelSkyTap(share*float4(rgb,alpha),share,false);
 }
-float voxel_sky_cone(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 receiver,float3 geometry,float3 start,float3 d,float alpha) {
+float4 voxel_sky_cone(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 receiver,float3 geometry,float3 start,float3 d,float alpha) {
  let base=g.cascades[0].origin_cell.w;
  let outer=g.cascades[g.count-1u];
  let max_dist=outer.origin_cell.w*float(asuint(g.eye_n.w))*1.732051;
  let limit=.5*float(asuint(g.eye_n.w));
  let aperture=2.*alpha;
  var dist=0.;
- var opacity=0.;
+ var accum=float4(0.);
  for(var i=0u;i<SKY_CONE_STEPS;i++){
-  if (opacity>=.995 || dist>max_dist) { break; }
+  if (accum.a>=.995 || dist>max_dist) { break; }
   let p=start+d*dist;
   let r=voxel_radius(g,p);
   let c_r=uint(r>=limit*base)+uint(r>=2.*limit*base)+uint(r>=4.*limit*base);
@@ -313,7 +332,7 @@ float voxel_sky_cone(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUni
   let mip=uint(max(0.,round_even(log2(diameter/min_cell))));
   let level=min(VOXEL_LAST_MIP,mip);
   let a=voxel_sky_cone_tap(atlas,linearValue,g,c,receiver,p,d,geometry,alpha,level);
-  if (a.z>0. && a.y>=1.) {
+  if (a.skip && a.share>=1.) {
    let grid=g.cascades[c];
    let rel=(p-grid.origin_cell.xyz)/min_cell;
    let b0=floor(rel*.25)*4.;
@@ -326,21 +345,21 @@ float voxel_sky_cone(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUni
    dist+=max(min_cell,skip);
    continue;
   }
-  var tap=a.x;
-  if (a.y<.995 && tap<.995 && c+1u<g.count) {
+  var tap=a.value;
+  if (a.share<.995 && tap.a<.995 && c+1u<g.count) {
    let b=voxel_sky_cone_tap(atlas,linearValue,g,c+1u,receiver,p,d,geometry,alpha,max(level,1u)-1u);
-   tap+=(1.-a.y)*b.x;
+   tap+=(1.-a.share)*b.value;
   }
-  opacity=opacity+(1.-opacity)*tap;
-  dist+=max(min_cell,.5*diameter);
+  accum=voxel_over(accum,tap);
+  dist+=max(.5*min_cell,.5*diameter);
  }
- return 1.-saturate(opacity);
+ return float4(accum.rgb,1.-saturate(accum.a));
 }
 
 // Mirrors trace an exact mip-0 DDA ray; rougher surfaces trace a
 // roughness-matched glossy cone so normal-mapped materials integrate
-// sky occlusion smoothly across edges.
-float voxel_sky(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 p,float3 geometry,float4 sky) {
+// sky occlusion and voxel reflection radiance smoothly across edges.
+float4 voxel_sky(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 p,float3 geometry,float4 sky) {
  let cell=voxel_pitch(g,p);
  let start=voxel_start(p,geometry,cell);
  if (sky.w<=1e-4) {

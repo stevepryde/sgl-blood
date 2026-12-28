@@ -220,6 +220,7 @@ priv const WGSL_DYNAMIC_GI_RECEIVER: str = r#"// Only transport crosses the half
 // environment scale and local illumination belong to its own pixel.
 struct GiTransport {
  bounce:vec4<f32>,
+ specular:vec3<f32>,
  visibility:f32,
 }
 fn gi_coverage(p:vec3<f32>)->f32{
@@ -231,18 +232,20 @@ fn gi_sky_active()->bool{
  return (frame.flags&(FRAME_SKY_ENVIRONMENT|FRAME_AMBIENT_FLOOR))!=0u;
 }
 fn gi_transport_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,trace_sky:bool)->GiTransport{
- if gi_coverage(p)==0. { return GiTransport(vec4(0.),1.); }
+ if gi_coverage(p)==0. { return GiTransport(vec4(0.),vec3(0.),1.); }
  let g=frame.dynamic_gi;
  let v=voxel_diffuse(dynamic_gi_atlas,linear_sampler,g,p,normal,geometry);
- if !trace_sky { return GiTransport(v,1.); }
- return GiTransport(v,voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky));
+ if !trace_sky { return GiTransport(v,vec3(0.),1.); }
+ let s=voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky);
+ return GiTransport(v,s.rgb,s.a);
 }
 fn gi_transport(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>)->GiTransport{
  return gi_transport_sky(p,geometry,normal,sky,gi_sky_active());
 }
 fn gi_receiver(p:vec3<f32>,normal:vec3<f32>,scale:f32,sky_gate:f32,t:GiTransport)->VolumeLight{
+ let share=gi_coverage(p);
  let escaped=gi_ambient(normal,scale)*(1.-saturate(t.bounce.a))*sky_gate;
- return VolumeLight(t.bounce.rgb+escaped,t.visibility,gi_coverage(p));
+ return VolumeLight(t.bounce.rgb+escaped,t.specular*share,t.visibility,share);
 }
 fn dynamic_gi_irradiance_sky(p:vec3<f32>,geometry:vec3<f32>,normal:vec3<f32>,sky:vec4<f32>,scale:f32,sky_gate:f32)->VolumeLight{
  return gi_receiver(p,normal,scale,sky_gate,gi_transport(p,geometry,normal,sky));
@@ -414,13 +417,14 @@ fn voxel_diffuse(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f3
 // the exit plane. At most 3*48 cell crossings and one grid exit per
 // cascade. Return accumulated visibility on exhaustion.
 const SKY_CROSSINGS=VOXEL_CASCADES*(3u*48u+1u);
-fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>)->f32{
+fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>)->vec4<f32>{
  let n=i32(g.n);
  let step=vec3<i32>(sign(d));
  let face=vec3(0,2,4)+select(vec3(0),vec3(1),d>vec3(0.));
  let inv=1./max(abs(d),vec3(1e-20));
  let geom_axis=max(max(abs(geometry.x),abs(geometry.y)),abs(geometry.z));
  var visibility=1.;
+ var radiance=vec3(0.);
  var origin=start;
  var distance=0.;
  var c=0u;
@@ -483,39 +487,53 @@ fn voxel_sky_ray(atlas:texture_3d<f32>,g:VoxelGiUniform,receiver:vec3<f32>,geome
   // A single opaque signed face blocks the ray from that side.
   // A zero component is tangent and must not see a parallel floor.
   var opacity=0.;
-  if step.x!=0 { opacity=textureLoad(atlas,p+vec3(face.x*n,0,0),0).a; }
-  if step.y!=0 { opacity=max(opacity,textureLoad(atlas,p+vec3(face.y*n,0,0),0).a); }
-  if step.z!=0 { opacity=max(opacity,textureLoad(atlas,p+vec3(face.z*n,0,0),0).a); }
+  var hit_rgb=vec3(0.);
+  if step.x!=0 {
+   let t=textureLoad(atlas,p+vec3(face.x*n,0,0),0);
+   opacity=t.a;
+   hit_rgb=t.rgb;
+  }
+  if step.y!=0 {
+   let t=textureLoad(atlas,p+vec3(face.y*n,0,0),0);
+   if t.a>opacity { opacity=t.a; hit_rgb=t.rgb; }
+  }
+  if step.z!=0 {
+   let t=textureLoad(atlas,p+vec3(face.z*n,0,0),0);
+   if t.a>opacity { opacity=t.a; hit_rgb=t.rgb; }
+  }
+  radiance+=visibility*hit_rgb;
   visibility*=1.-opacity;
-  if visibility<=0. { return 0.; }
+  if visibility<=0. { return vec4(radiance,0.); }
   distance=min(next.x,min(next.y,next.z));
   let crossed=next<=vec3(distance);
   cell+=select(vec3(0),step,crossed);
  }
- return visibility;
+ return vec4(radiance,visibility);
 }
 
-// Glossy specular sky occlusion cone. Smoothly integrates visibility
-// over the GGX lobe aperture (tan half-angle = alpha) so normal-mapped
-// rough surfaces never snap discontinuously across voxel boundaries.
+// Glossy specular sky occlusion and voxel reflection cone. Smoothly
+// integrates both lit voxel radiance and sky visibility over the GGX lobe
+// aperture (tan half-angle = alpha) with transverse bilinear filtering at
+// every mip including level 0 so grazing glossy reflections stay smooth.
 // At most SKY_CONE_STEPS taps; unvisited space stays transparent.
-const SKY_CONE_STEPS=32u;
-fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->vec3<f32> {
+const SKY_CONE_STEPS=40u;
+struct VoxelSkyTap { value:vec4<f32>, share:f32, skip:bool }
+fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u32,receiver:vec3<f32>,p:vec3<f32>,d:vec3<f32>,geometry:vec3<f32>,cone_alpha:f32,level:u32)->VoxelSkyTap {
  let grid=g.cascades[c];
  let side=grid.cell*f32(g.n);
  let inside=all(p>=grid.origin) && all(p<grid.origin+vec3(side));
- if !inside { return vec3(0.); }
+ if !inside { return VoxelSkyTap(vec4(0.),0.,false); }
  var share=1.;
  if c+1u<g.count {
   let limit=.5*f32(g.n);
   let r=voxel_radius(g,p)/grid.cell;
   share=1.-smoothstep(limit-2.,limit,r);
-  if share==0. { return vec3(0.); }
+  if share==0. { return VoxelSkyTap(vec4(0.),0.,false); }
  }
  // Keep the sample's normal-axis coordinate clear of the receiver's own
  // mip cell so grazing glossy cones never self-occlude on an opaque floor,
- // while snapping the axial coordinate to its texel centre so one-cell
- // shells never dilute along depth.
+ // while snapping only the axial coordinate to its texel centre so one-cell
+ // shells never dilute along depth and transverse silhouettes filter smoothly.
  let s=f32(g.n>>level);
  let inv_dims=vec3(1./(s*f32(VOXEL_FACES)),1./(s*f32(g.count)),1./s);
  let raw_coord=((p-grid.origin)/side)*s;
@@ -536,29 +554,33 @@ fn voxel_sky_cone_tap(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,c:u3
   let bit=low.x+2u*low.y+4u*low.z;
   if (bits&(1u<<bit))==0u {
    let unlifted=all(vec3<i32>(floor(raw_coord))==cell);
-   return vec3(0.,share,select(0.,1.,unlifted));
+   return VoxelSkyTap(vec4(0.),share,unlifted);
   }
  }
  let ax=clamp(floor(coord)+.5,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
- let uvw=select(clamp(coord,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.),ax,level==0u);
+ let uvw=clamp(coord,vec3(.5),vec3(s-.5))+vec3(0.,s*f32(c),0.);
  let f=vec3(0.,2.,4.)+select(vec3(0.),vec3(1.),d>vec3(0.));
- let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))*inv_dims,f32(level)).a;
- let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))*inv_dims,f32(level)).a;
- let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))*inv_dims,f32(level)).a;
- let projected=vec3(a,b,z)*smoothstep(vec3(0.),vec3(.05),abs(d)+vec3(cone_alpha));
+ let a=textureSampleLevel(atlas,linear,(vec3(ax.x,uvw.y,uvw.z)+vec3(s*f.x,0.,0.))*inv_dims,f32(level));
+ let b=textureSampleLevel(atlas,linear,(vec3(uvw.x,ax.y,uvw.z)+vec3(s*f.y,0.,0.))*inv_dims,f32(level));
+ let z=textureSampleLevel(atlas,linear,(vec3(uvw.xy,ax.z)+vec3(s*f.z,0.,0.))*inv_dims,f32(level));
+ let mask=smoothstep(vec3(0.),vec3(.05),abs(d)+vec3(cone_alpha));
+ let projected=vec3(a.a,b.a,z.a)*mask;
  let alpha=saturate(projected.x+projected.y+projected.z);
- return vec3(share*alpha,share,0.);
+ let w=abs(d)+vec3(1e-5);
+ let area=dot(projected,w);
+ let rgb=(a.rgb*(mask.x*w.x)+b.rgb*(mask.y*w.y)+z.rgb*(mask.z*w.z))*(alpha/max(area,1e-20));
+ return VoxelSkyTap(share*vec4(rgb,alpha),share,false);
 }
-fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>,alpha:f32)->f32 {
+fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver:vec3<f32>,geometry:vec3<f32>,start:vec3<f32>,d:vec3<f32>,alpha:f32)->vec4<f32> {
  let base=g.cascades[0].cell;
  let outer=g.cascades[g.count-1u];
  let max_dist=outer.cell*f32(g.n)*1.732051;
  let limit=.5*f32(g.n);
  let aperture=2.*alpha;
  var dist=0.;
- var opacity=0.;
+ var accum=vec4(0.);
  for(var i=0u;i<SKY_CONE_STEPS;i++){
-  if opacity>=.995 || dist>max_dist { break; }
+  if accum.a>=.995 || dist>max_dist { break; }
   let p=start+d*dist;
   let r=voxel_radius(g,p);
   let c_r=u32(r>=limit*base)+u32(r>=2.*limit*base)+u32(r>=4.*limit*base);
@@ -569,7 +591,7 @@ fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver
   let mip=u32(max(0.,round(log2(diameter/min_cell))));
   let level=min(VOXEL_LAST_MIP,mip);
   let a=voxel_sky_cone_tap(atlas,linear,g,c,receiver,p,d,geometry,alpha,level);
-  if a.z>0. && a.y>=1. {
+  if a.skip && a.share>=1. {
    let grid=g.cascades[c];
    let rel=(p-grid.origin)/min_cell;
    let b0=floor(rel*.25)*4.;
@@ -582,21 +604,21 @@ fn voxel_sky_cone(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,receiver
    dist+=max(min_cell,skip);
    continue;
   }
-  var tap=a.x;
-  if a.y<.995 && tap<.995 && c+1u<g.count {
+  var tap=a.value;
+  if a.share<.995 && tap.a<.995 && c+1u<g.count {
    let b=voxel_sky_cone_tap(atlas,linear,g,c+1u,receiver,p,d,geometry,alpha,max(level,1u)-1u);
-   tap+=(1.-a.y)*b.x;
+   tap+=(1.-a.share)*b.value;
   }
-  opacity=opacity+(1.-opacity)*tap;
-  dist+=max(min_cell,.5*diameter);
+  accum=voxel_over(accum,tap);
+  dist+=max(.5*min_cell,.5*diameter);
  }
- return 1.-saturate(opacity);
+ return vec4(accum.rgb,1.-saturate(accum.a));
 }
 
 // Mirrors trace an exact mip-0 DDA ray; rougher surfaces trace a
 // roughness-matched glossy cone so normal-mapped materials integrate
-// sky occlusion smoothly across edges.
-fn voxel_sky(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>)->f32{
+// sky occlusion and voxel reflection radiance smoothly across edges.
+fn voxel_sky(atlas:texture_3d<f32>,linear:sampler,g:VoxelGiUniform,p:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>)->vec4<f32>{
  let cell=voxel_pitch(g,p);
  let start=voxel_start(p,geometry,cell);
  if sky.w<=1e-4 {
@@ -1356,9 +1378,14 @@ fn source_lobes_decoded(base:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,mate
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
 // frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
 // cascades' directional `sky_visibility`.
-fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>)->vec3<f32> {
+struct ResolvedGi {
+ light:vec4<f32>,
+ specular:vec3<f32>,
+}
+fn source_occluded_environment(world:vec3<f32>,lobe:SpecularLobe,coat:bool,environment_scale:f32,tile:u32,material_occlusion:f32,ambient_occlusion:vec4<f32>,sky_visibility:f32,f0:vec3<f32>,voxel_specular:vec3<f32>)->vec3<f32> {
  let environment=source_environment(world,lobe.direction,lobe.roughness,environment_scale,tile);
- return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0);
+ let fill=voxel_specular*(environment.sky_share*saturate(env.intensity));
+ return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0,fill);
 }
 fn source_world(z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera)->vec3<f32> {
  let uv=(vec2<f32>(id)+vec2(0.5))/vec2<f32>(size);
@@ -1417,7 +1444,7 @@ struct CompletedSource {
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.
-fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f32>,base_normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>)->CompletedSource {
+fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f32>,base_normal:vec3<f32>,coat_normal:vec3<f32>,view:vec3<f32>,material:GBufferMaterial,f0:vec4<f32>,aniso:vec4<f32>,environment_scale:f32,z:f32,id:vec2<u32>,size:vec2<u32>,camera:SourceCamera,traced:f32,occlusion:vec4<f32>,voxel_specular:vec3<f32>)->CompletedSource {
  var incoming=scene;
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
@@ -1444,7 +1471,7 @@ fn complete_source(scene:vec3<f32>,alpha:f32,ambient:GBufferAmbient,world:vec3<f
     if lobe==SPECULAR_COAT && material.coat<=0. {
      continue;
     }
-    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
+    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb,voxel_specular)*lobes[lobe].response;
     incident+=environment;
     if lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced) {
      incoming+=environment;
@@ -1486,7 +1513,7 @@ fn source_probes(p:vec2<u32>)->u32 {
 // Wicked's TiledLighting loads each bucket of the tile as it walks it.
 fn source_environment(world:vec3<f32>,direction:vec3<f32>,rough:f32,sky_scale:f32,tile:u32)->EnvironmentSpecular {
  if !application_environment_enabled {
-  return EnvironmentSpecular(vec3(0.),vec3(0.));
+  return EnvironmentSpecular(vec3(0.),vec3(0.),0.);
  }
  var sum=ProbeSum(vec3(0.),0.);
  for(var bucket=0u;bucket<collection_buckets();bucket++) {
@@ -1550,6 +1577,7 @@ struct CompletionOutput {
  var scene=max(vec3(0.),c.rgb);
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=vec4(0.);
+ var voxel_specular=vec3(0.);
  if z>0. {
   world=source_world(z,id,size,source_camera);
   f0=textureLoad(source_f0,p,0);
@@ -1570,15 +1598,18 @@ struct CompletionOutput {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   deferred=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale,source_camera);
+   let resolved_gi=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale,source_camera);
+   deferred=resolved_gi.light;
+   voxel_specular=resolved_gi.specular;
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {
    ambient=gbuffer_ambient(stored,c.a);
+   voxel_specular=source_inline_specular(world,base_normal,coat_normal,view,material,aniso,ambient.sky_visibility);
   }
  }
  source_deferred_keep(p,deferred);
- let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,source_camera,env.traced,occlusion);
+ let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,source_camera,env.traced,occlusion,voxel_specular);
  return CompletionOutput(completed.color,completed.incident,completed.traced_fallback);
 }
 
@@ -1661,10 +1692,10 @@ fn source_sky(base:vec3<f32>,geometry:vec3<f32>,v:vec3<f32>,m:GBufferMaterial,an
  return specular_dominant_sky_direction(base,geometry,geometry,v,m.roughness,m.coat,m.coat_roughness,aniso);
 }
 @group(1) @binding(5) var half_light:texture_2d<f32>;
-@group(1) @binding(6) var half_sky:texture_2d<f32>;
+@group(1) @binding(6) var half_sky:texture_2d<u32>;
 struct HalfGi {
  @location(0) bounce:vec4<f32>,
- @location(1) sky:vec4<f32>,
+ @location(1) sky:vec4<u32>,
 }
 // Negative alpha means no representative. Integer pairs encode its
 // offset in the 2x2 block, leaving [0,1] for sky visibility.
@@ -1691,27 +1722,39 @@ const GI_BLOCK=4u;
    sky=source_sky(base,geometry,view,gbuffer_material(textureLoad(receiver_material,p,0)),gbuffer_anisotropy(anisotropy));
   }
   let t=gi_transport_sky(world,geometry,base,sky,need_sky);
-  return HalfGi(min(vec4(65504.),t.bounce),vec4(octahedral_encode(sky.xyz),sky.w,t.visibility+2.*f32(i)));
+  let spec=min(vec3(65504.),t.specular);
+  return HalfGi(
+   min(vec4(65504.),t.bounce),
+   vec4<u32>(
+    pack2x16float(octahedral_encode(sky.xyz)),
+    pack2x16float(vec2(sky.w,t.visibility+2.*f32(i))),
+    pack2x16float(spec.rg),
+    pack2x16float(vec2(spec.b,0.))
+   )
+  );
  }
- return HalfGi(vec4(0.),vec4(0.,0.,0.,-1.));
+ return HalfGi(vec4(0.),vec4<u32>(0u,pack2x16float(vec2(0.,-1.)),0u,0u));
 }
 fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f32>,sky:vec4<f32>,need_sky:bool,camera:SourceCamera)->GiTransport {
  let dims=textureDimensions(half_light);
  if dims.x>1u {
   let home=id/2u;
   if all(home<dims) {
-   let home_sky=textureLoad(half_sky,home,0);
-   if home_sky.a>=0. {
-    let home_code=u32(home_sky.a*.5);
+   let raw=textureLoad(half_sky,home,0);
+   let home_meta=unpack2x16float(raw.y);
+   if home_meta.y>=0. {
+    let home_code=u32(home_meta.y*.5);
     let home_q=2u*home+vec2(home_code&1u,home_code>>1u);
     if all(home_q==id) {
-     return GiTransport(textureLoad(half_light,home,0),select(1.,saturate(home_sky.a-2.*f32(home_code)),need_sky));
+     let home_spec=vec3(unpack2x16float(raw.z),unpack2x16float(raw.w).x);
+     return GiTransport(textureLoad(half_light,home,0),select(vec3(0.),home_spec,need_sky),select(1.,saturate(home_meta.y-2.*f32(home_code)),need_sky));
     }
    }
   }
   let size=textureDimensions(source_scene);
   let inv_z=1./source_view_depth(world,camera);
   var visibility=0.;
+  var spec_sum=vec3(0.);
   var compatible=0.;
   var sum=vec4(0.);
   var support=0.;
@@ -1722,9 +1765,10 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
    if dx>parity.x || dy>parity.y { continue; }
    let tap=home+vec2(dx,dy);
    if any(tap>=dims) { continue; }
-   let value=textureLoad(half_sky,tap,0);
-   if value.a<0. { continue; }
-   let code=u32(value.a*.5);
+   let raw=textureLoad(half_sky,tap,0);
+   let meta=unpack2x16float(raw.y);
+   if meta.y<0. { continue; }
+   let code=u32(meta.y*.5);
    let q=2u*tap+vec2(code&1u,code>>1u);
    let kernel=saturate(vec2(1.)-.5*abs(vec2<f32>(q)-vec2<f32>(id)));
    let spatial=kernel.x*kernel.y;
@@ -1737,10 +1781,11 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
    if need_sky {
     // Require the two directions to fit the narrower GGX slope
     // (tan(theta) = alpha), allowing for octahedral roundoff.
-    let slope=min(value.z,sky.w);
+    let slope=min(meta.x,sky.w);
     let alignment=min(.999,inverseSqrt(1.+slope*slope));
-    if dot(octahedral_decode(value.xy),sky.xyz)>=alignment && abs(value.z-sky.w)<=.15 {
-     visibility+=weight*(value.a-2.*f32(code));
+    if dot(octahedral_decode(unpack2x16float(raw.x)),sky.xyz)>=alignment && abs(meta.x-sky.w)<=.15 {
+     visibility+=weight*(meta.y-2.*f32(code));
+     spec_sum+=weight*vec3(unpack2x16float(raw.z),unpack2x16float(raw.w).x);
      compatible+=weight;
     }
    }
@@ -1749,18 +1794,19 @@ fn source_transport(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry:vec3<f3
   if support>.01 {
    let bounce=sum/support;
    if !need_sky {
-    return GiTransport(bounce,1.);
+    return GiTransport(bounce,vec3(0.),1.);
    }
    if compatible>.01 {
-    return GiTransport(bounce,saturate(visibility/compatible));
+    return GiTransport(bounce,spec_sum/compatible,saturate(visibility/compatible));
    }
-   if gi_coverage(world)==0. { return GiTransport(bounce,1.); }
-   return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
+   if gi_coverage(world)==0. { return GiTransport(bounce,vec3(0.),1.); }
+   let s=voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky);
+   return GiTransport(bounce,s.rgb,s.a);
   }
  }
  return gi_transport_sky(world,geometry,base,sky,need_sky);
 }
-fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
+fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->ResolvedGi {
  let need_sky=source_needs_sky();
  var sky=vec4(0.,0.,1.,1.);
  if need_sky {
@@ -1771,7 +1817,17 @@ fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_no
  let gi=gi_receiver(world,base,environment_scale,1.-field.a,t);
  let indirect=grid_indirect(field,base,environment_scale,gi);
  let floor_light=frame_ambient_floor(world,camera.eye.xyz,base,indirect.a);
- return vec4(indirect.rgb+floor_light,indirect.a);
+ let spec=select(vec3(0.),gi.specular*(1.-field.a),(frame.flags&FRAME_SKY_ENVIRONMENT)!=0u);
+ return ResolvedGi(vec4(indirect.rgb+floor_light,indirect.a),spec);
+}
+fn source_inline_specular(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,sky_visibility:f32)->vec3<f32> {
+ if sky_visibility>=.999 || (frame.flags&FRAME_SKY_ENVIRONMENT)==0u { return vec3(0.); }
+ let share=gi_coverage(world);
+ if share<=0. { return vec3(0.); }
+ let sky=source_sky(base,geometry_normal,v,material,aniso);
+ let s=voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry_normal,sky);
+ let field=grid_sample(world,geometry_normal);
+ return s.rgb*(share*(1.-field.a));
 }
 // Keeps pixel `p`'s deferred light `light` (0 where it has none) for
 // diagnostics.
@@ -1786,8 +1842,11 @@ fn source_deferred_keep(p:vec2<i32>,light:vec4<f32>) {
 priv const WGSL_SOURCE_GI_NONE: str = r#"// Source completion of a view that defers no dynamic GI sample
 // (source_gi.wgsl's counterpart): no pixel is deferred, so nothing calls
 // for the light and nothing keeps it.
-fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->vec4<f32> {
- return vec4(0.,0.,0.,1.);
+fn source_resolved_light(id:vec2<u32>,world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,environment_scale:f32,camera:SourceCamera)->ResolvedGi {
+ return ResolvedGi(vec4(0.,0.,0.,1.),vec3(0.));
+}
+fn source_inline_specular(world:vec3<f32>,base:vec3<f32>,geometry_normal:vec3<f32>,v:vec3<f32>,material:GBufferMaterial,aniso:vec4<f32>,sky_visibility:f32)->vec3<f32> {
+ return vec3(0.);
 }
 fn source_deferred_keep(p:vec2<i32>,light:vec4<f32>) {}
 "#

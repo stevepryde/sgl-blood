@@ -742,13 +742,14 @@ LightSample directional_light_sample(uint index,float3 position,float3 normal,fl
 // runtime light grid and ambient.
 struct SurfaceIrradiance {
  float3 light;
+ float3 specular;
  float sky_visibility;
  bool deferred;
 };
 SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,bool deferred,float4 field) {
  // A mapped coat replaces the geometry normal in the G-buffer.
  if (deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped)) {
-  return SurfaceIrradiance(float3(0.),1.,true);
+  return SurfaceIrradiance(float3(0.),float3(0.),1.,true);
  }
  var sky=float4(normal,1.);
  if (dot(normal,s.normal)>=0.) {
@@ -763,7 +764,8 @@ SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,
  if ((view.flags&VIEW_PROBE_CAPTURE)==0u) {
   light+=frame_ambient_floor(s.position,view.eye_mip_bias.xyz,normal,sky_visibility)*under_coat;
  }
- return SurfaceIrradiance(light,sky_visibility,false);
+ let spec=select((frame.flags&FRAME_SKY_ENVIRONMENT)!=0u, gi.specular*(1.-field.a), float3(0.));
+ return SurfaceIrradiance(light,spec,sky_visibility,false);
 }
 // The indirect light a surface's transmitted lobe takes
 // (surface_transmitted_brdf): the irradiance on its other side by the same
@@ -935,7 +937,8 @@ Shaded shade_visible(Surface s,ShadeContext context,SurfaceReflectance reflectan
    // (occlusion_environment).
    let is_coat=clearcoat_enabled && lobe==SPECULAR_COAT;
    let resolved=probe_environment(s.position,lobes[lobe].direction,lobes[lobe].roughness);
-   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0);
+   let fill=irradiance.specular*(resolved.sky_share*saturate(frame.reflection_intensity));
+   let occluded=occlusion_environment(lobes[lobe],is_coat,resolved.probes,resolved.sky,visibility,irradiance.sky_visibility,base_lobe.f0,fill);
    let environment=occluded*select(anisotropy_enabled, s.environment_scale, 1.);
    if (lobe==specular_traced_lobe(coat) && specular_traces(lobes[lobe].roughness,traced.cutoff*traced.cutoff)) {
     let fade=specular_trace_fade(lobes[lobe].roughness,traced.cutoff,traced.fade);
