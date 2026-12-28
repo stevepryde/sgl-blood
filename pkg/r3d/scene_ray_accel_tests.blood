@@ -192,3 +192,75 @@ test "scene acceleration retries a failed BLAS and uses the selected displaced v
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "GI-only acceleration sleeps across idle frames and wakes for edits or a secondary tracer" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let rigid = view_model(mut s,false)?
+        let _ = view_place(mut s,rigid,-2.0)?
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let skin = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let actor = s.add_instance(InstanceState.new(skin),.Moving)?
+        let shader = s.add_shader(mock_shader(.Material),[])?
+        let surface = SurfaceMaterial.default()
+        surface.shader = .Some(MaterialShader {shader,displacement_bound:0.25})
+        let displacing = s.add_material(AssetMaterial.default(),surface,[])?
+        let model = s.add_model(PreparedModel.with_ray_displacement(ray_tetrahedron(displacing)?)?)?
+        let displaced = view_place(mut s,model,-3.0)?
+        s.use_material_ray_displacement(displaced)?
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let settings = ray_settings()
+        settings.world_space_reflections = .Off
+        settings.ray_traced_shadows = false
+        views.push(test_frame(r,settings,51)?)
+        for frame in 0..14 {
+            if frame == 2 { s.set_instance_deformation(actor,[math.Mat4.from_translation(math.Vec3.X)],[])? }
+            if frame == 5 { s.set_shader_parameters(displacing,[1u8;16])? }
+            if frame == 7 {
+                settings.world_space_reflections = .All
+                settings.hardware_ray_tracing = false
+                views.push(test_frame(r,settings,52)?)
+            }
+            if frame == 8 { views[1].settings.hardware_ray_tracing = true }
+            if frame == 9 {
+                views[1].settings.world_space_reflections = .Off
+                views[1].settings.ray_traced_shadows = true
+            }
+            if frame == 10 { views[1].settings.ray_traced_shadows = false }
+            if frame == 11 {
+                // Shift coordinates only. Republish the field without injection.
+                s.move_origin([1.0,0.0,0.0])?
+                views[0].input.camera = test_camera(math.Vec3.NEG_X)
+            }
+            if frame == 12 { views[0].input.visibility_mask = 1 }
+
+            let start = sgl.gpu_mock.Record.dispatches()
+            let builds = sgl.gpu_mock.Record.accel_builds()
+            let bottom = sgl.gpu_mock.Record.blas_builds()
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            r.render(mut s,1,mut views)?
+            let .Some(gi) = r.gi else { fail SceneError.InvalidFrame }
+            let refresh = frame == 0 || frame == 5 || frame == 6 || frame == 12
+            let trace = refresh || frame == 8 || frame == 9
+            assert gi.reused == (!refresh && frame != 11)
+            let tlas = s.trace_tlas(true)
+            assert (tlas != 0) == trace
+            assert sgl.gpu_mock.Record.accel_builds()-builds == (if trace {1} else {0})
+            // Only the first frame builds the rigid BLAS. Each tracing
+            // frame must rebuild both the skin and displaced stream.
+            assert sgl.gpu_mock.Record.blas_builds()-bottom == (if frame == 0 {3} else if trace {2} else {0})
+            if trace { assert traced_groups(start,tlas) == 1 }
+            if frame == 7 { assert s.models.geometry.rays.header.static_root != 0 }
+            if frame == 1 || frame == 5 { assert r.discard_frame(mut s,mut views) }
+            else { assert r.finish_frame(mut s,mut views) }
+            if frame == 4 { assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources }
+        }
+    }
+}

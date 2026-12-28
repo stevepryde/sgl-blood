@@ -776,7 +776,7 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         let d_before_reuse = sgl.gpu_mock.Record.dispatches()
         gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let p1 = stage.placement(s,math.Vec3.ZERO)?
-        assert stage.try_reuse(s,p1,input.visibility_mask)
+        assert stage.prepare_plan(s,p1,input.visibility_mask).reuse
         assert stage.reused && stage.atlas() == atlas0 && sgl.gpu_mock.Record.dispatches() == d_before_reuse
         stage.settle(true)
         // Frame 2: moving a short-range GI light triggers incremental compact_relight (0 dirty voxel bricks).
@@ -784,7 +784,7 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         s.set_light(gi_light_id,gi_light)?
         gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let p2 = stage.placement(s,math.Vec3.ZERO)?
-        assert !stage.try_reuse(s,p2,input.visibility_mask)
+        assert !stage.prepare_plan(s,p2,input.visibility_mask).reuse
         stage.encode_frame(s,1,move p2,f,input.visibility_mask,true)?
         assert stage.dirty_bricks == 0 && !stage.relight_all && stage.relight_bricks_count > 0 && stage.relight_bricks_count < 256
         let relit = stage.relight_bricks_count
@@ -795,7 +795,7 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let retry = stage.placement(s,math.Vec3.ZERO)?
         let warm = sgl.gpu_mock.Record.created()
-        assert !stage.try_reuse(s,retry,input.visibility_mask)
+        assert !stage.prepare_plan(s,retry,input.visibility_mask).reuse
         let start = sgl.gpu_mock.Record.dispatches()
         stage.encode_frame(s,1,move retry,f,input.visibility_mask,true)?
         // The discarded encoder never populated the alternate atlas. After
@@ -818,7 +818,7 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         input.directional_lights[0] = .None
         gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
         let unchanged = stage.placement(s,math.Vec3.ZERO)?
-        assert stage.try_reuse(s,unchanged,input.visibility_mask) && stage.atlas() == trial
+        assert stage.prepare_plan(s,unchanged,input.visibility_mask).reuse && stage.atlas() == trial
         stage.settle(true)
         // Frame 3: inner-cascade scroll dirties and relights only entering slab bricks, not all 256.
         gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
@@ -832,5 +832,136 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         views.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+// Count actual static passes, restored tiles and moving mesh draws. The
+// frame atlas restores one fullscreen triangle per changed face.
+priv fn local_work(mut s: Scene, mut stage: ShadowsStage, mut pipelines: GeometryPipelines, frame: u64,
+    input: FrameInput) -> (u32,u32,u32) needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    let attempt = s.begin_frame()
+    s.prepare_frame()?
+    let start = sgl.gpu_mock.Record.passes()
+    let inputs = local_shadow_inputs(input,PrimarySunUniform {},DisabledLayers.default())
+    stage.local_casters(s,1,frame,mut pipelines,input.visibility_mask,math.Vec3.ZERO,true,inputs)?
+    stage.settle(true)
+    assert s.finish_frame(attempt)
+    let layers = 0u32
+    let copies = 0u32
+    let draws = 0u32
+    for i in start.to_u64()..sgl.gpu_mock.Record.passes().to_u64() {
+        let target = sgl.gpu_mock.Pass3D {}
+        sgl.gpu_mock.Record.pass_3d(i.to_u32(),mut target)
+        if target.depth == stage.static_view { layers += 1; continue }
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(i.to_u32(),mut pass)
+        for j in 0..pass.draws.to_u64() {
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(i.to_u32(),j.to_u32(),mut draw)
+            if draw.indexed != 0 { draws += 1 } else { copies += 1 }
+        }
+    }
+    (layers,copies,draws)
+}
+test "local atlas tracks only reaching static shading and moving geometry per cube face" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:1}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let stage = ShadowsStage.new(gpu,128,384)?
+        defer stage.release()
+        let pipelines = GeometryPipelines.new()
+        defer pipelines.release()
+        let h = Handles {}
+        defer h.release()
+        let frame = h.stage_buffer(1,FrameUniform.BYTE_SIZE,72)?
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let light = Light.default()
+        light.casts_shadow = true
+        light.range = 6.0
+        let _ = s.add_light(light)?
+        let plain = view_model(mut s,false)?
+        let wall = view_place(mut s,plain,-4.0)?
+        let mat = s.models.get_view(plain)?.meshes[0].material
+        let skin = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let state = InstanceState.new(skin)
+        state.pose = math.Mat4.from_translation(math.Vec3.new(-0.5,-0.5,-2.0))
+        let actor = s.add_instance(state,.Moving)?
+        let asset = mock_shader(.Material)
+        asset.reads_time = true
+        let shader = s.add_shader(asset,[])?
+        let surface = SurfaceMaterial.default()
+        surface.shader = .Some(MaterialShader {shader,displacement_bound:0.2})
+        let shaded = s.add_material(AssetMaterial.default(),surface,[])?
+        let model = s.add_model(prepare_triangle(shaded,false)?)?
+        let far = view_place(mut s,model,-20.0)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,6,1)
+        input.elapsed_seconds = 1.0
+        s.set_shader_parameters(shaded,[1u8;16])?
+        let other = InstanceState.new(model)
+        other.pose = math.Mat4.from_translation(math.Vec3.Z.scale(30.0))
+        s.set_instance(far,other)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,0,0)
+        state.pose.w_axis.z = -3.0
+        s.set_instance(actor,state)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,1,1)
+        s.set_instance_deformation(actor,[math.Mat4.from_translation(math.Vec3.X.scale(0.1))],[])?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,1,1)
+        state.pose.w_axis.z = 3.0
+        s.set_instance(actor,state)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,2,1)
+        state.capture_visible = false
+        s.set_instance(actor,state)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,1,0)
+        let placement = s.instance(wall)?.placement.clone()
+        placement.casts_shadows = false
+        s.set_world_instance(wall,move placement)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        other.pose = math.Mat4.from_translation(math.Vec3.new(-0.5,-0.5,-3.0))
+        s.set_instance(far,other)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        input.elapsed_seconds = 2.0
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,0,0)
+        surface.alpha = .Mask {cutoff:0.5}
+        surface.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        s.set_material(shaded,AssetMaterial.default(),surface,[])?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        s.set_shader_parameters(shaded,[2u8;16])?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        input.elapsed_seconds = 3.0
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        // Adding an untangented mesh sharing the masked shader changes its
+        // binding_flags without advancing mat.revision and must refresh the face.
+        let untangented_mesh = prepare_triangle(shaded,false)?
+        untangented_mesh.meshes[0].tangents = false
+        let untangented = s.add_model(move untangented_mesh)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        s.remove_model(untangented)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        // Swap two same-mesh static casters whose (generation, edit) pairs have
+        // equal XOR: the face must still redraw rather than colliding in cache.
+        let swap_a = view_place(mut s,plain,30.0)?
+        let spacer = view_place(mut s,plain,30.0)?
+        s.remove_instance(spacer)?
+        let swap_b = view_place(mut s,plain,-3.0)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        let b_gen = swap_b.generation
+        let b_edit = s.instances.slots.values[s.instances.slots.locations[swap_b.index.to_u64()].dense].edit
+        let far_plain = InstanceState.new(plain)
+        far_plain.pose = math.Mat4.from_translation(math.Vec3.Z.scale(30.0))
+        s.set_instance(swap_b,far_plain)?
+        let near_plain = InstanceState.new(plain)
+        near_plain.pose = math.Mat4.from_translation(math.Vec3.new(-0.5,-0.5,-3.0))
+        s.set_instance(swap_a,near_plain)?
+        let a_edit = s.instances.slots.values[s.instances.slots.locations[swap_a.index.to_u64()].dense].edit
+        assert (swap_a.generation ^ a_edit) == (b_gen ^ b_edit)
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        s.remove_instance(swap_a)?
+        s.remove_instance(swap_b)?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,1,0)
+        s.move_origin([1.0,0.0,0.0])?
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,6,1)
     }
 }

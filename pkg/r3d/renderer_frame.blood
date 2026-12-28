@@ -125,18 +125,23 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
     s.set_ray_time(input.elapsed_seconds)?
     let reflections = effective.world_space
     let hardware = effective.hardware_ray_tracing
+    let trace = hardware && (effective.world_space != .Off || effective.ray_traced_shadows)
     let portable = !hardware
     let mask = input.visibility_mask
     for i in 1..views.len {
         let settings = views[i].settings
         settings.diagnostics.disable = primary.diagnostics.disable
         let secondary = views[i].resolve(r,s,settings)
+        trace = trace || (secondary.hardware_ray_tracing && (secondary.world_space != .Off || secondary.ray_traced_shadows))
         hardware = hardware || secondary.hardware_ray_tracing
         portable = portable || !secondary.hardware_ray_tracing
         if secondary.world_space == .All || reflections == .Off { reflections = secondary.world_space }
         mask |= views[i].input.visibility_mask
     }
     s.models.geometry.rays.accel.requested = hardware
+    // Only the primary view updates the shared GI atlas. Defer GI-only
+    // admission until emission and displaced residency have recorded edits.
+    s.models.geometry.rays.accel.idle = hardware && !trace
     s.models.geometry.rays.accel.mixed = hardware && portable
     s.set_ray_consumers(effective.dynamic_gi.is_some(),reflections)
     s.set_ray_visibility_mask(mask)
@@ -159,7 +164,7 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
     let baked = r.producers.encode(mut s,encoder)?
     MipChainsStage.refresh_from(mut s,encoder,baked)?
     r.deform.encode(s,encoder)?
-    PrepareStage.encode_acceleration_structures(mut s,encoder)
+    if trace { PrepareStage.encode_acceleration_structures(mut s,encoder) }
     for index in order {
         views[index].view.attempted = .Some(attempt)
         views[index].view.select_scene(s.identity)
@@ -172,7 +177,7 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
         else if r.gi is .Some(g) && g.pending is .Some(p) && r.gi_tier == effective.dynamic_gi {
             SceneLight {atlas:g.atlas(),uniform:p.placement.uniform.clone()}
         } else { fail .InvalidFrame }
-    } else { r.illuminate(s,encoder,input,effective,sizes,mut views[0].view.raster)? }
+    } else { r.illuminate(mut s,encoder,input,effective,sizes,mut views[0].view.raster)? }
     for index in order {
         let output = destination(s,views[index])?
         let settings = views[index].settings
@@ -184,7 +189,7 @@ pub fn Renderer.render(mut r: Renderer, mut s: Scene, encoder: u64, mut views: [
     }
 }
 struct SceneLight { atlas: u64, uniform: VoxelGiUniform = VoxelGiUniform {} }
-fn Renderer.illuminate(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, e: EffectiveConfig,
+fn Renderer.illuminate(mut r: Renderer, mut s: Scene, encoder: u64, input: FrameInput, e: EffectiveConfig,
     sizes: ViewSizes, mut raster: RasterStages) -> SceneLight needs { sgl.gpu.Driver } fails { SceneError } {
     let .Some(tier) = e.dynamic_gi else { return SceneLight {atlas:r.neutral} }
     if r.gi_tier != e.dynamic_gi {
@@ -198,11 +203,27 @@ fn Renderer.illuminate(mut r: Renderer, s: Scene, encoder: u64, input: FrameInpu
     let placement = g.placement(s,input.camera.eye)?
     let uniform = placement.uniform.clone()
     gi_lighting_key(mut g.lighting_key_buf,s,input,e.local_lights)
-    g.hardware = s.trace_tlas(e.hardware_ray_tracing) != 0
+    // Compare against the hardware atlas even when no other pass needed a
+    // TLAS. On a miss, key the update by the path actually available.
+    let deferred = e.hardware_ray_tracing && s.models.geometry.rays.accel.idle
+    g.hardware = deferred || s.trace_tlas(e.hardware_ray_tracing) != 0
     g.lighting_key_buf.push_u32_le(flag(g.hardware,1))
-    if g.try_reuse(s,placement,input.visibility_mask) {
-        return SceneLight {atlas:g.atlas(),uniform:move uniform}
+    let plan = g.prepare_plan(s,placement,input.visibility_mask)
+    if deferred && (plan.relight_all || g.relight_bricks_count != 0) {
+        // The complete portable tree is already uploaded. Keep it intact,
+        // as for a mixed frame, including on allocation fallback.
+        s.models.geometry.rays.accel.idle = false
+        s.models.geometry.rays.accel.mixed = true
+        s.models.geometry.rays.plan_accel(s.gpu,s.instances.slots,s.models.slots,s.materials)?
+        PrepareStage.encode_acceleration_structures(mut s,encoder)
+        if s.trace_tlas(true) == 0 {
+            g.hardware = false
+            gi_lighting_key(mut g.lighting_key_buf,s,input,e.local_lights)
+            g.lighting_key_buf.push_u32_le(0)
+            plan = g.prepare_plan(s,placement,input.visibility_mask)
+        }
     }
+    if plan.reuse { return SceneLight {atlas:g.atlas(),uniform:move uniform} }
     let history = ViewHistory {}
     let context = FrameContext.prepare_into(mut history,input,e.clone(),sizes.render,sizes.output,s.render_origin(),Jitter {},0.0,s.light_grid(),uniform.clone(),std.mem.replace(mut r.gi_cascades,Cascades {}))
     defer r.gi_cascades = move context.shadow.cascades
@@ -228,6 +249,6 @@ fn Renderer.illuminate(mut r: Renderer, s: Scene, encoder: u64, input: FrameInpu
         raster.sky_prepared = true
         sgl.gpu.Driver.copy_buffer(encoder,raster.sky.axes,0,g.frame_uniform.buffer,752,96)
     }
-    g.encode_frame(s,encoder,move placement,bindings,input.visibility_mask,e.local_lights)?
+    g.encode_plan(s,encoder,move placement,bindings,input.visibility_mask,e.local_lights,plan)?
     SceneLight {atlas:g.atlas(),uniform:move uniform}
 }

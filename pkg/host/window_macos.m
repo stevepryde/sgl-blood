@@ -229,13 +229,19 @@ static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height,
     push_event(owner, (SglHostEvent){.kind = SGL_HOST_EVENT_OCCLUDED, .a = occ ? 1u : 0u});
 }
 
+- (void)windowDidChangeBackingProperties:(NSNotification *)note {
+    // A screen change can alter the scale without changing the pixel size.
+    [self windowDidResize:note];
+}
+
 - (void)windowDidResize:(NSNotification *)note {
     (void)note;
     if (!owner) return;
     NSSize backing = [self convertRectToBacking:self.bounds].size;
+    if (backing.width < 1.0 || backing.height < 1.0) return;
     float scale = (float)MAX(1.0, self.window.backingScaleFactor);
-    uint32_t bw = (uint32_t)MAX(1.0, backing.width);
-    uint32_t bh = (uint32_t)MAX(1.0, backing.height);
+    uint32_t bw = (uint32_t)backing.width;
+    uint32_t bh = (uint32_t)backing.height;
     if (bw != owner->width || bh != owner->height || scale != owner->scale) {
         owner->configured = false;
         push_event(owner, (SglHostEvent){

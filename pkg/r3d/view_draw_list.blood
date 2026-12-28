@@ -153,9 +153,48 @@ fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool,
     for batch in list.batches { list.stats.add(batch.mobility,1,(batch.count/3).to_u64()*batch.instances.to_u64()) }
 }
 @derive(Copy)
-struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64 }
+struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64, mesh_index: u64 = 0 }
 priv fn mix_caster(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211) }
-fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, casters: Casters, skip_clustered_static: bool) fails { SceneError } {
+// Raw stage callers supply only a GPU frame buffer. Without the CPU
+// uniforms, conservatively refresh only faces that read those inputs.
+@derive(Copy)
+struct LocalShadowInputs { time: u64, sun: u64, maps: u64, attempt: u64 }
+fn local_shadow_inputs(input: FrameInput, sun: PrimarySunUniform, disable: DisabledLayers) -> LocalShadowInputs {
+    let h = 0u64
+    for i in 0..3 {
+        h = mix_caster(h,sun.sun_dir[i].to_bits().to_u64())
+        h = mix_caster(h,sun.sun_color[i].to_bits().to_u64())
+    }
+    let maps = flag(disable.normal_maps,1) | flag(disable.bump_maps,2)
+    LocalShadowInputs {time:input.elapsed_seconds.to_bits(),sun:h,maps:maps.to_u64(),attempt:std.sync.next_unique_id()}
+}
+fn LocalShadowInputs.material(inputs: LocalShadowInputs, scene: Scene, mat: Material, seed: u64) -> u64 fails { SceneError } {
+    let h = mix_caster(seed,mat.revision)
+    let masked = mat.values.alpha is .Mask {..}
+    if masked && mat.coverage_moves { h = mix_caster(h,inputs.time) }
+    if masked && mat.values.emission_render_texture.is_some() { h = mix_caster(h,inputs.attempt) }
+    let .Some(binding) = mat.values.shader else { return h }
+    if !masked && binding.displacement_bound == 0.0 { return h }
+    let shader = scene.sources.shaders.get_view(binding.shader)?
+    h = mix_caster(h,mat.params_revision)
+    h = mix_caster(h,shader.source_revision)
+    h = mix_caster(h,shader.input_revision)
+    if shader.validated.reads_time || shader.validated.vertex_reads_time { h = mix_caster(h,inputs.time) }
+    if masked {
+        h = mix_caster(h,inputs.maps)
+        h = mix_caster(h,mat.binding_flags().to_u64())
+        if shader.validated.reads_sun { h = mix_caster(h,inputs.sun) }
+    }
+    for id in shader.current {
+        let field = scene.resources.get_view(id)?
+        // Simulations write their wave buffers on the GPU without a CPU
+        // resource edit. Only casters using those buffers need a refresh.
+        let simulated = field.kind == .Ocean || (field.water && field.kind == .Buffer)
+        h = mix_caster(h,if simulated { inputs.attempt } else { field.revision })
+    }
+    h
+}
+fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, casters: Casters, inputs: LocalShadowInputs) fails { SceneError } {
     out.clear()
     let options = DrawOptions {population:.LocalShadow,mask,casters}
     let slots = scene.instances.slots
@@ -165,46 +204,30 @@ fn gather_local_casters(mut out: Vec<LocalCaster>, scene: Scene, mask: u32, cast
         let item = slots.values[slot.dense]
         if !options.shows(item,InstanceId {index:object,generation:slot.generation}) { continue }
         let model = scene.models.get_view(item.model)?
-        let p = item.placement
         let deforming = model.deforms()
-        if skip_clustered_static && item.mobility == .Static && !deforming { continue }
-        let any = false
-        let masked = false
-        let world = [math.Vec3.ZERO;2]
+        let h = mix_caster(mix_caster(0x9e3779b97f4a7c15u64,slot.generation),model.blas_revision)
+        h = mix_caster(h,item.edit)
+        if deforming { h = mix_caster(h,item.deformation.revision) }
+        if item.mobility != .Static {
+            for col in matrix_columns(item.pose) { for v in col { h = mix_caster(h,v.to_bits().to_u64()) } }
+        }
         for i in 0..model.meshes.len() {
             let m = model.meshes[i]
             if m.ranges.nodes.is_empty() { continue }
             let mat = scene.materials.get_view(m.material)?
-            let blended = p.blends(mat.values)
-            if !options.accepts(mat,blended) { continue }
-            if mat.values.alpha is .Mask {..} { masked = true }
+            if !options.accepts(mat,item.placement.blends(mat.values)) { continue }
             let b = if deforming { item.deformation.bounds[i] } else { m.ranges.nodes[0].bounds }
-            let wb = posed_bounds(grown(b,mat.values.displacement()),item.pose)
-            world = if any { union_bounds(world,wb) } else { wb }
-            any = true
+            let bounds = posed_bounds(grown(b,mat.values.displacement()),item.pose)
+            let key = inputs.material(scene,mat,mix_caster(h,i))?
+            out.push(LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds,pose_hash:key,mesh_index:i})
         }
-        if !any { continue }
-        let h = 14695981039346656037u64
-        if item.mobility != .Static {
-            h = mix_caster(h,slot.generation)
-            h = mix_caster(h,item.model.index.to_u64())
-            let cols = matrix_columns(item.pose)
-            for col in cols { for v in col { h = mix_caster(h,v.to_bits().to_u64()) } }
-            // Deformation and masked alpha overrides can change coverage
-            // without moving the bounds. The slot generation distinguishes
-            // replacements with equal edit counters.
-            if deforming { h = mix_caster(h,item.deformation.revision) }
-            if masked { h = mix_caster(h,item.edit) }
-            if h == 0 { h = 1 }
-        }
-        out.push(LocalCaster {dense:slot.dense,object,mirrored:item.pose.determinant() < 0.0,bounds:world,pose_hash:h})
     }
 }
-fn face_moving_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
+fn face_caster_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
     let h = 0u64
     for c in casters {
         if !within_light(c.bounds,pos,range) || !frustum.reaches(c.bounds) { continue }
-        h = (h ^ c.pose_hash).wrapping_mul(1099511628211)
+        h = mix_caster(h,c.pose_hash)
         if h == 0 { h = 1 }
     }
     h
@@ -266,29 +289,28 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
         let deforming = model.deforms()
         let is_static = item.mobility == .Static
         if use_clusters && is_static && !deforming { continue }
-        for i in 0..model.meshes.len() {
-            let m = model.meshes[i]
-            if m.ranges.nodes.is_empty() { continue }
-            let mat = scene.materials.get_view(m.material)?
-            let blended = p.blends(mat.values)
-            if !options.accepts(mat,blended) { continue }
-            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
-            let key = DrawKey {material:m.material,class,mirrored:c.mirrored,deforming,
-                stationary:is_static,visibility_group:p.visibility_group|mat.values.visibility_group,
-                shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
-            let span = m.ranges.nodes[0].indices
-            let geom = if deforming {
-                IndexedGeometry {positions:pool.source.mirror.buffer,offset:4*item.deformation.positions.to_u64()+12*m.first.to_u64(),
-                    bytes:12*m.vertex_count.to_u64(),indices:idx_buf,index_offset:4*(m.indices.start+span.start)}
-            } else {
-                IndexedGeometry {positions:pos_buf,offset:0,bytes:pos_cap,indices:idx_buf,index_offset:0,
-                    direct:true,index_bytes:idx_cap,base_vertex:m.positions.start.to_i32()}
-            }
-            let first_idx = if deforming { span.start.to_u32() } else { (m.indices.start+span.start).to_u32() }
-            let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(span.len()/3).to_u32(),
-                first_vertex:geom.base_vertex.to_u32()}
-            list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
+        let i = c.mesh_index
+        let m = model.meshes[i]
+        if m.ranges.nodes.is_empty() { continue }
+        let mat = scene.materials.get_view(m.material)?
+        let blended = p.blends(mat.values)
+        if !options.accepts(mat,blended) { continue }
+        let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+        let key = DrawKey {material:m.material,class,mirrored:c.mirrored,deforming,
+            stationary:is_static,visibility_group:p.visibility_group|mat.values.visibility_group,
+            shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
+        let span = m.ranges.nodes[0].indices
+        let geom = if deforming {
+            IndexedGeometry {positions:pool.source.mirror.buffer,offset:4*item.deformation.positions.to_u64()+12*m.first.to_u64(),
+                bytes:12*m.vertex_count.to_u64(),indices:idx_buf,index_offset:4*(m.indices.start+span.start)}
+        } else {
+            IndexedGeometry {positions:pos_buf,offset:0,bytes:pos_cap,indices:idx_buf,index_offset:0,
+                direct:true,index_bytes:idx_cap,base_vertex:m.positions.start.to_i32()}
         }
+        let first_idx = if deforming { span.start.to_u32() } else { (m.indices.start+span.start).to_u32() }
+        let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(span.len()/3).to_u32(),
+            first_vertex:geom.base_vertex.to_u32()}
+        list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
     }
     finish_draw_list(mut list,mut drawn,false,[])?
 }
