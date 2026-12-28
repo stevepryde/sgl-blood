@@ -15,7 +15,7 @@ For conceptual documentation and background on SGL's design, also see **[sgl.ins
 
 | Document | Contents |
 | --- | --- |
-| **[Getting Started](getting-started.md)** | Installing Blood 0.0.25, running workspace checks/tests, native & Wasm toolchains, and adding SGL packages to a game |
+| **[Getting Started](getting-started.md)** | Installing Blood 0.0.26, running workspace checks/tests, native & Wasm toolchains, and adding SGL packages to a game |
 | **[Building & Examples](examples.md)** | Native 3D rendering, motion playback, both WebGPU examples, Velox, Thalassa and the GPU benchmark |
 | **[R3D Examples](r3d-examples.md)** | Run headless GPU regressions, generate shaders and debug rendering |
 | **[Architecture](architecture.md)** | Package dependency layering, host ownership model, `sgl.gpu` native/browser/mock adapters, Slang compilation, and platform support status |
