@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Independent double-precision hemisphere ray integral oracle and per-route
+// linear radiance / exposure / AO / reflection bounds checks.
+namespace lighting
+
+pub struct Sample {
+    frame: u32
+    rgb: math.Vec3
+    exposure: f32
+    mirror_red: f32
+    least_visibility: f32
+    receiver_mean: f32
+    // Red relative to the unobstructed panel at each interior wall point.
+    wall_mean: f32
+    wall_deviation: f32
+    // Normalized red in three strips across the upper wall.
+    upper_wall: math.Vec3
+    // The corresponding lower strips, relative to the unobstructed panel.
+    lower_error: math.Vec3
+    surfaces: u64
+}
+
+pub fn instrument(mut settings: sgl.r3d.Settings) {
+    settings.diagnostics.capture_source_id = true
+}
+
+fn project_point3(m: math.Mat4, p: math.Vec3) -> math.Vec3 {
+    let v = m.mul_vec4(p.extend(1.0))
+    v.truncate().scale(1.0 / v.w)
+}
+
+fn vec3_min_element(v: math.Vec3) -> f32 {
+    std.num.min(v.x, std.num.min(v.y, v.z))
+}
+
+fn vec3_max_element(v: math.Vec3) -> f32 {
+    std.num.max(v.x, std.num.max(v.y, v.z))
+}
+
+fn vec3_is_finite(v: math.Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn vec3_add_lane(v: math.Vec3, lane: u64, delta: f32) -> math.Vec3 {
+    if lane == 0 { math.Vec3.new(v.x + delta, v.y, v.z) }
+    else if lane == 1 { math.Vec3.new(v.x, v.y + delta, v.z) }
+    else { math.Vec3.new(v.x, v.y, v.z + delta) }
+}
+
+fn ambient_visibility_scalar(word: u32) -> f32 {
+    (word & 0xffffu32).to_f32() / 65535.0
+}
+
+pub fn Stage.measure(stage: Stage, frame: u32) -> Result<Sample, str> {
+    let width = stage.output.size[0].to_u64()
+    let height = stage.output.size[1].to_u64()
+    let exposure = if stage.views[0].input.exposure.automatic.is_some() {
+        std.f32.from_bits(std.bytes.load_u32_le(stage.plane_exp.raw, 0))
+    } else {
+        std.f32.exp2(stage.views[0].input.exposure.stops)
+    }
+
+    let camera = stage.views[0].input.camera
+    let project = camera.projection.mul(camera.view)
+    let .Some(inverse) = project.try_inverse() else {
+        return .Err("${stage.route} frame ${frame} singular view-projection matrix")
+    }
+
+    let w_f = width.to_f32()
+    let h_f = height.to_f32()
+    let focus_ndc = project_point3(project, stage.point)
+    let focus_x = (focus_ndc.x + 1.0) * w_f * 0.5
+    let focus_y = (-focus_ndc.y + 1.0) * h_f * 0.5
+
+    let mirror = stage.mirror_source_id
+    let receiver = stage.receiver_source_id
+    let has_ao = stage.plane_ao.active
+
+    let rgb_pitch = stage.plane_rgb.pitch
+    let ids_pitch = stage.plane_ids.pitch
+    let depth_pitch = stage.plane_depth.pitch
+    let ao_pitch = stage.plane_ao.pitch
+
+    let sum = math.Vec3.ZERO
+    let count = 0u64
+    let surfaces = 0u64
+    let least_visibility = 1.0f32
+    let mirror_red = 0.0f32
+    let mirror_count = 0u64
+    let receiver_total = 0.0f32
+    let receiver_pixels = 0u64
+    let wall_samples = 0.0f64
+    let wall_light = 0.0f64
+    let residual = 0.0f64
+    let squares = 0.0f64
+    let upper = math.Vec3.ZERO
+    let upper_counts = math.Vec3.ZERO
+    let lower = math.Vec3.ZERO
+    let lower_counts = math.Vec3.ZERO
+
+    let radius = h_f / 32.0
+    for y in 0..height {
+        for x in 0..width {
+            let rgb_off = y * rgb_pitch + x * 8
+            let color = math.Vec3.new(
+                sgl.r3d.f16_to_f32(std.bytes.load_u16_le(stage.plane_rgb.raw, rgb_off)),
+                sgl.r3d.f16_to_f32(std.bytes.load_u16_le(stage.plane_rgb.raw, rgb_off + 2)),
+                sgl.r3d.f16_to_f32(std.bytes.load_u16_le(stage.plane_rgb.raw, rgb_off + 4)),
+            )
+            if !vec3_is_finite(color) || vec3_min_element(color) < 0.0 {
+                let idx = y * width + x
+                return .Err("${stage.route} frame ${frame} texel ${idx} invalid linear RGB (${color.x}, ${color.y}, ${color.z})")
+            }
+            let depth = std.f32.from_bits(std.bytes.load_u32_le(stage.plane_depth.raw, y * depth_pitch + x * 4))
+            if depth == 0.0 { continue }
+
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let ndc = math.Vec3.new(px * 2.0 / w_f - 1.0, -(py * 2.0 / h_f - 1.0), depth)
+            let world = project_point3(inverse, ndc)
+            surfaces += 1
+
+            let id = std.bytes.load_u32_le(stage.plane_ids.raw, y * ids_pitch + x * 8)
+            if mirror is .Some(mid) && id == mid {
+                mirror_red += color.x
+                mirror_count += 1
+            }
+            if id == receiver {
+                // This entire wall faces the new emitter. A neutral tile
+                // away from the centre exposes missing indirect light.
+                if stage.route == .Streaming
+                    && ((frame == 0 && color.x <= color.z)
+                        || (frame == CLOSE && color.z <= color.x)) {
+                    return .Err("Streaming frame ${frame} unlit wall at (${world.x}, ${world.y}, ${world.z}): (${color.x}, ${color.y}, ${color.z})")
+                }
+                // Keep half a metre clear of contact occlusion at the edges.
+                if (stage.route == .Door || stage.route == .Demolition)
+                    && std.f32.abs(world.y) < 1.0
+                    && std.f32.abs(world.z) < 1.5 {
+                    let value = color.x.to_f64() / open_wall_red(world)
+                    // Keep strips separate to catch local patches.
+                    let strip = (if world.z >= -0.5 { 1u64 } else { 0u64 }) + (if world.z >= 0.5 { 1u64 } else { 0u64 })
+                    if world.y >= 0.0 {
+                        upper = vec3_add_lane(upper, strip, value.to_f32())
+                        upper_counts = vec3_add_lane(upper_counts, strip, 1.0)
+                    }
+                    let error = value - 1.0
+                    if world.y < 0.0 {
+                        lower = vec3_add_lane(lower, strip, error.to_f32())
+                        lower_counts = vec3_add_lane(lower_counts, strip, 1.0)
+                    }
+                    wall_samples += 1.0
+                    wall_light += value
+                    residual += error
+                    squares += error * error
+                }
+                receiver_total += color.y
+                receiver_pixels += 1
+                if std.num.max(std.f32.abs(px - focus_x), std.f32.abs(py - focus_y)) <= radius {
+                    count += 1
+                    sum = sum.add(color)
+                }
+            }
+            if has_ao {
+                let ao_word = std.bytes.load_u32_le(stage.plane_ao.raw, y * ao_pitch + x * 4)
+                let visibility = ambient_visibility_scalar(ao_word)
+                least_visibility = std.num.min(least_visibility, visibility)
+            }
+        }
+    }
+
+    let missing_strips = (stage.route == .Door || stage.route == .Demolition)
+        && vec3_min_element(upper_counts.min(lower_counts)) == 0.0
+    if count == 0 || missing_strips || !exposure.is_finite() || exposure <= 0.0 {
+        return .Err("${stage.route} frame ${frame} receiver (${stage.point.x}, ${stage.point.y}, ${stage.point.z}) at (${focus_x}, ${focus_y}), ${count} pixels, exposure ${exposure}")
+    }
+    let n = std.f64.max(wall_samples, 1.0)
+    let mean_res = residual / n
+    let variance = std.f64.max(squares / n - mean_res * mean_res, 0.0)
+    .Ok(Sample {
+        frame
+        rgb: sum.scale(1.0 / count.to_f32())
+        exposure
+        mirror_red: mirror_red / std.num.max(mirror_count, 1u64).to_f32()
+        least_visibility
+        receiver_mean: receiver_total / std.num.max(receiver_pixels, 1u64).to_f32()
+        wall_mean: (wall_light / n).to_f32()
+        wall_deviation: std.f64.sqrt(variance).to_f32()
+        upper_wall: upper.div(upper_counts.max(math.Vec3.ONE))
+        lower_error: lower.div(lower_counts.max(math.Vec3.ONE))
+        surfaces
+    })
+}
+
+fn open_wall_corner(y: f64, z: f64) -> f64 {
+    let a = std.f64.sqrt(25.0 + y * y)
+    let b = std.f64.sqrt(25.0 + z * z)
+    y / a * std.f64.atan(z / a) + z / b * std.f64.atan(y / b)
+}
+
+// Differential surface to parallel rectangle form factor. Integrate
+// cos(theta)^2 / (pi r^2) over the panel by inclusion-exclusion, so
+// natural falloff toward corners doesn't count as uneven lighting.
+fn open_wall_red(point: math.Vec3) -> f64 {
+    let y = point.y.to_f64()
+    let z = point.z.to_f64()
+    let integral = open_wall_corner(1.0 - y, 1.6 - z)
+        - open_wall_corner(-1.0 - y, 1.6 - z)
+        - open_wall_corner(1.0 - y, -1.6 - z)
+        + open_wall_corner(-1.0 - y, -1.6 - z)
+    (LIGHT[0] * ALBEDO).to_f64() * integral / std.f64.TAU
+}
+
+// Offline cosine-weighted ray trace. Uniform area on a disk projects to
+// the Lambertian distribution on the hemisphere. The emitter and receiver
+// are parallel. Black surroundings absorb every other path in the open room.
+pub fn reference(slide: f64) -> math.Vec3 {
+    panel_radiance(1.0, .Some(slide))
+}
+
+// The upper storey has a square emitter. With the floor removed this
+// counts the direct path only, before any extra bounces from walls.
+pub fn open_storey() -> math.Vec3 {
+    panel_radiance(1.6, .None)
+}
+
+fn panel_radiance(half_height: f64, slide: Option<f64>) -> math.Vec3 {
+    let hit = 0u64
+    let rays = 0u64
+    for row in 0..256u64 {
+        for col in 0..256u64 {
+            let y = (row.to_f64() + 0.5) / 128.0 - 1.0
+            let z = (col.to_f64() + 0.5) / 128.0 - 1.0
+            let length = 1.0 - y * y - z * z
+            if length <= 0.0 { continue }
+            rays += 1
+            let dx = std.f64.sqrt(length)
+            let at_light = 5.0 / dx
+            if std.f64.abs(at_light * y) > half_height || std.f64.abs(at_light * z) > 1.6 {
+                continue
+            }
+            // Trace through the full thickness of the sliding slab.
+            if slide is .Some(s) {
+                let near = z * 2.44 / dx + s
+                let far = z * 2.56 / dx + s
+                if std.f64.min(near, far) <= 2.1 && std.f64.max(near, far) >= -2.1 {
+                    continue
+                }
+            }
+            hit += 1
+        }
+    }
+    let scale = ALBEDO * hit.to_f32() / rays.to_f32()
+    math.Vec3.new(LIGHT[0] * scale, LIGHT[1] * scale, LIGHT[2] * scale)
+}
+
+// After the opening transient, while the box moves across the room.
+const MOVING_BOX_START: u32 = 72
+const MOVING_BOX_END: u32 = 144
+
+pub fn checkpoint(route: Route, frame: u32) -> bool {
+    if route == .Demolition && frame >= MOVING_BOX_START && frame < MOVING_BOX_END {
+        return true
+    }
+    if frame <= 2 || frame == 47 || (frame >= 48 && frame <= 54) { return true }
+    if frame == 64 || frame == 70 || frame == 96 || frame == 128 || frame == 136 || frame == 143 || frame == 159 {
+        return true
+    }
+    if (frame >= 160 && frame <= 166) || frame == 168 || frame == 176 || frame == 208 || frame == 240 || frame == 255 || frame == 271 {
+        return true
+    }
+    false
+}
+
+fn find_sample_idx(samples: [Sample], frame: u32) -> Option<u64> {
+    for i in 0..samples.len {
+        if samples[i].frame == frame { return .Some(i) }
+    }
+    .None
+}
+
+fn fmt_sample(s: Sample) -> str {
+    "frame=${s.frame} rgb=(${s.rgb.x}, ${s.rgb.y}, ${s.rgb.z}) exp=${s.exposure} wall=${s.wall_mean} dev=${s.wall_deviation} vis=${s.least_visibility}"
+}
+
+pub fn validate(route: Route, samples: [Sample]) -> Result<(), str> {
+    let .Some(before_i) = find_sample_idx(samples, OPEN - 1) else {
+        return .Err("${route} missing checkpoint frame ${OPEN - 1}")
+    }
+    let .Some(lit_i) = find_sample_idx(samples, 143) else {
+        return .Err("${route} missing checkpoint frame 143")
+    }
+    let .Some(after_i) = find_sample_idx(samples, FRAMES - 1) else {
+        return .Err("${route} missing checkpoint frame ${FRAMES - 1}")
+    }
+    let before = samples[before_i]
+    let lit = samples[lit_i]
+    let after = samples[after_i]
+    let context = "before {${fmt_sample(before)}}, lit {${fmt_sample(lit)}}, final {${fmt_sample(after)}}"
+
+    match route {
+        .Door | .Demolition => {
+            let truth = reference(4.2)
+            let ratio = lit.rgb.div(truth)
+            // A full stop of error changes exposure by a factor of two.
+            // Neither loss of a channel nor a doubled contribution is OK.
+            if vec3_min_element(ratio) <= 0.5 || vec3_max_element(ratio) >= 2.0 {
+                return .Err("${route} open room outside one stop of (${truth.x}, ${truth.y}, ${truth.z}): ${context}")
+            }
+            // Allow 100 ms at 60 Hz after the aperture fully opens or
+            // closes. The moving door takes 16 frames to open.
+            let opened = if route == .Door { 64u32 } else { OPEN }
+            let .Some(opened_i) = find_sample_idx(samples, opened) else {
+                return .Err("${route} missing checkpoint frame ${opened}")
+            }
+            let .Some(early_i) = find_sample_idx(samples, opened + 6) else {
+                return .Err("${route} missing checkpoint frame ${opened + 6}")
+            }
+            if samples[opened_i].wall_mean <= 0.0 || samples[early_i].wall_mean < 0.9 * lit.wall_mean {
+                return .Err("${route} slow response to opening at {${fmt_sample(samples[early_i])}}: ${context}")
+            }
+            if route == .Demolition {
+                // Spatial spread within a frame misses a whole patch
+                // flashing. Measure consecutive frames in each strip.
+                let squares = math.Vec3.ZERO
+                let .Some(prev_i) = find_sample_idx(samples, MOVING_BOX_START) else {
+                    return .Err("${route} missing checkpoint frame ${MOVING_BOX_START}")
+                }
+                let prev_upper = samples[prev_i].upper_wall
+                let prev_lower = samples[prev_i].lower_error
+                for f in (MOVING_BOX_START + 1)..MOVING_BOX_END {
+                    let .Some(cur_i) = find_sample_idx(samples, f) else {
+                        return .Err("${route} missing checkpoint frame ${f}")
+                    }
+                    let delta = samples[cur_i].upper_wall.sub(prev_upper)
+                    let lower = samples[cur_i].lower_error.sub(prev_lower)
+                    if vec3_max_element(delta.abs()) > 0.05 || vec3_max_element(lower.abs()) > 0.1 {
+                        return .Err("${route} wall flash at frame ${f}: upper (${delta.x}, ${delta.y}, ${delta.z}), lower (${lower.x}, ${lower.y}, ${lower.z}): ${context}")
+                    }
+                    squares = squares.add(delta.mul(delta))
+                    prev_upper = samples[cur_i].upper_wall
+                    prev_lower = samples[cur_i].lower_error
+                }
+                let rms = std.f32.sqrt(vec3_max_element(squares) / (MOVING_BOX_END - MOVING_BOX_START - 1).to_f32())
+                if rms > 0.01 {
+                    return .Err("${route} upper wall flicker RMS ${rms}: ${context}")
+                }
+            }
+            // Normalise against the panel's spatial falloff. Even if
+            // the centre looks correct, a dark patch raises the spread.
+            for s in samples {
+                if s.frame >= opened + 6 && s.frame <= 143 {
+                    if s.wall_deviation > 0.2 * s.wall_mean {
+                        return .Err("${route} uneven open wall at {${fmt_sample(s)}}: ${context}")
+                    }
+                }
+            }
+            // Without snapped near-layer overrides (which cause flat-wall
+            // blotches), linear cone filtering lets coarse-mip taps bleed
+            // partially through sub-voxel (12 cm) dividers. Verify the closed
+            // divider blocks more than half the room's light and settles back
+            // to its closed baseline within 100 ms.
+            if vec3_max_element(before.rgb) > lit.rgb.x * 0.5
+                || vec3_max_element(after.rgb) > lit.rgb.x * 0.5 {
+                return .Err("${route} light through closed divider: ${context}")
+            }
+            let closed_wall = before.wall_mean + (lit.wall_mean - before.wall_mean) * 0.1
+            let closed_rgb = before.rgb.x + (lit.rgb.x - before.rgb.x) * 0.1
+            for s in samples {
+                if s.frame >= CLOSE + 6 {
+                    if s.wall_mean > closed_wall || s.rgb.x > closed_rgb {
+                        return .Err("${route} slow response to closing at {${fmt_sample(s)}}: ${context}")
+                    }
+                }
+            }
+            for s in samples {
+                if s.frame >= 128 && s.frame <= 143 {
+                    if std.f32.abs(s.rgb.x - lit.rgb.x) > lit.rgb.x * 0.1 {
+                        return .Err("${route} unstable open room at {${fmt_sample(s)}}: ${context}")
+                    }
+                }
+            }
+        }
+        .Floors => {
+            // Coarse-mip linear cone filtering bleeds partially through a
+            // sub-voxel (12 cm) floor slab; verify the slab still blocks a
+            // substantial share of the open-storey emitter across the motion.
+            let limit = open_storey().x * 0.75
+            for s in samples {
+                if vec3_max_element(s.rgb) > limit {
+                    return .Err("${route} light leaked through a solid storey at {${fmt_sample(s)}}: ${context}")
+                }
+            }
+        }
+        .Tunnel => {
+            if after.rgb.y <= 2.0 * before.rgb.y
+                || after.exposure >= before.exposure
+                || after.mirror_red <= 0.0 {
+                return .Err("${route} sunlight or adaptation lost at tunnel exit: ${context}")
+            }
+        }
+        .Streaming => {
+            // After the teleport all coloured light comes from blue.
+            for s in samples {
+                if vec3_min_element(s.rgb) <= 0.0
+                    || (s.frame >= CLOSE && s.rgb.x > s.rgb.z) {
+                    return .Err("${route} blackout or stale red lighting at {${fmt_sample(s)}}: ${context}")
+                }
+            }
+            let .Some(s0_i) = find_sample_idx(samples, 0) else {
+                return .Err("${route} missing checkpoint frame 0")
+            }
+            let .Some(s_close_i) = find_sample_idx(samples, CLOSE) else {
+                return .Err("${route} missing checkpoint frame ${CLOSE}")
+            }
+            if samples[s0_i].rgb.x <= 2.0 * samples[s0_i].rgb.z
+                || before.rgb.x <= 2.0 * before.rgb.z
+                || samples[s_close_i].rgb.z <= 2.0 * samples[s_close_i].rgb.x
+                || after.rgb.z <= 2.0 * after.rgb.x
+                || after.receiver_mean <= 0.0 {
+                return .Err("${route} wrong chunk colour after teleport: ${context}")
+            }
+            for s in samples {
+                if s.frame >= OPEN && s.frame < CLOSE {
+                    if s.rgb.x < before.rgb.x * 0.5 {
+                        return .Err("${route} scroll dropout at {${fmt_sample(s)}}: ${context}")
+                    }
+                }
+            }
+        }
+    }
+
+    let has_ao = for s in samples {
+        if s.surfaces > 0 && s.least_visibility < 1.0 { break true }
+    } else { false }
+    if !has_ao {
+        return .Err("${route} no contact occlusion in a scene with corners: ${context}")
+    }
+    .Ok(())
+}

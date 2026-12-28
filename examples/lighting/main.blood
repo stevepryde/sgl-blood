@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Run the five lighting regression routes, write an MP4 replay, or measure
+// uninstrumented 1080p GPU pass timings. See README.md for details.
+namespace lighting
+
+struct Options {
+    destination: str = "out/lighting"
+    capture: bool = false
+    timing: bool = false
+    hardware: bool = false
+    routes: Vec<Route> = []
+    help: bool = false
+}
+
+fn println(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("lighting: stdout write failed") }
+}
+
+fn backend_name(device: u64) -> str needs { sgl.gpu.Driver } {
+    match sgl.gpu.Driver.limit(device, 30) {
+        1 => "Metal"
+        2 => "Vulkan"
+        3 => "D3D12"
+        _ => "WebGPU"
+    }
+}
+
+fn hardware_rt_supported(device: u64) -> bool needs { sgl.gpu.Driver } {
+    for limit in 18u32..23 {
+        if sgl.gpu.Driver.limit(device, limit) == 0 { return false }
+    }
+    true
+}
+
+fn parse_options(args: [str]) -> Result<Options, str> {
+    let options = Options {}
+    for r in ROUTES { options.routes.push(r) }
+    let i = 0u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg == "--output" {
+            if i >= args.len { return .Err("missing output directory") }
+            options.destination = args[i].clone()
+            i += 1
+        } else if arg == "--video" {
+            options.capture = true
+        } else if arg == "--timing" {
+            options.timing = true
+        } else if arg == "--hardware-ray-tracing" {
+            options.hardware = true
+        } else if arg == "--route" {
+            if i >= args.len { return .Err("missing route") }
+            let name = args[i]
+            i += 1
+            let .Some(target) = parse_route(name) else {
+                return .Err("expected one of door, floors, tunnel, demolition, streaming")
+            }
+            let filtered = Vec.new<Route>()
+            for r in options.routes {
+                if r == target { filtered.push(r) }
+            }
+            options.routes = move filtered
+            if options.routes.is_empty() {
+                return .Err("expected one of door, floors, tunnel, demolition, streaming")
+            }
+        } else if arg == "--help" || arg == "-h" {
+            options.help = true
+            return .Ok(move options)
+        } else {
+            return .Err("unknown option ${arg}. Use --route door|floors|tunnel|demolition|streaming, --output DIR, --video, --timing or --hardware-ray-tracing")
+        }
+    }
+    if options.timing && options.capture {
+        return .Err("video readback interferes with timings, run separately")
+    }
+    .Ok(move options)
+}
+
+fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn json_f32(v: f32) -> str {
+    if v.is_finite() { "${v}" } else { "null" }
+}
+
+fn json_f64(v: f64) -> str {
+    if v.is_finite() { "${v}" } else { "null" }
+}
+
+fn json_vec3(v: math.Vec3) -> str {
+    "[${json_f32(v.x)}, ${json_f32(v.y)}, ${json_f32(v.z)}]"
+}
+
+fn sort_f64(mut values: Vec<f64>) {
+    let n = values.len()
+    for i in 1..n {
+        let key = values[i]
+        let j = i
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = key
+    }
+}
+
+struct PassGroup {
+    name: str
+    values: Vec<f64> = []
+}
+
+fn add_pass_value(mut groups: Vec<PassGroup>, name: str, ms: f64) {
+    for g in mut groups {
+        if g.name == name {
+            g.values.push(ms)
+            return
+        }
+    }
+    let vals = Vec.new<f64>()
+    vals.push(ms)
+    groups.push(PassGroup { name: name.clone(), values: move vals })
+}
+
+fn drain_timings(host: sgl.host.Gpu, timing_cap: u32, mut slot_timings: [sgl.r3d.GpuTiming; 4],
+    mut last_tick: u64, mut frames: Vec<sgl.r3d.FrameTime>) needs { sgl.host.Native } {
+    let _ = host.poll_timings()
+    while host.read_timing(timing_cap) is .Some(sample) {
+        if slot_timings[sample.slot.to_u64()].decode(sample.ticks, sample.period_ns.to_f64(), last_tick) is .Some(ft) {
+            last_tick = ft.last
+            frames.push(move ft)
+        }
+    }
+}
+
+fn format_issues_json(issues: [str]) -> str {
+    if issues.len == 0 { return "[]" }
+    let out = "[\n"
+    for idx in 0..issues.len {
+        let comma = if idx + 1 < issues.len { "," } else { "" }
+        out = "${out}    ${json_str(issues[idx])}${comma}\n"
+    }
+    "${out}  ]"
+}
+
+fn format_timing_report(label: str, backend: str, actual: bool, size: [u32; 2],
+    frames: [sgl.r3d.FrameTime], issues: [str]) -> (str, str) {
+    let groups = Vec.new<PassGroup>()
+    for f in frames {
+        add_pass_value(mut groups, "whole frame", f.total_ms)
+        for p in f.passes {
+            add_pass_value(mut groups, p.name, p.ms)
+        }
+    }
+
+    let whole_summary = "{}"
+    let gpu_ms_json = "{\n"
+    for gi in 0..groups.len() {
+        let vals = groups[gi].values.clone()
+        sort_f64(mut vals)
+        let n = vals.len()
+        let median = (vals[(n - 1) / 2] + vals[n / 2]) / 2.0
+        let p95_idx = (n * 95 + 99) / 100 - 1
+        let p95 = vals[p95_idx]
+        let max_v = vals[n - 1]
+        let entry = "{\"samples\": ${n}, \"median\": ${json_f64(median)}, \"p95\": ${json_f64(p95)}, \"max\": ${json_f64(max_v)}}"
+        if groups[gi].name == "whole frame" { whole_summary = entry.clone() }
+        let comma = if gi + 1 < groups.len() { "," } else { "" }
+        gpu_ms_json = "${gpu_ms_json}    ${json_str(groups[gi].name)}: ${entry}${comma}\n"
+    }
+    gpu_ms_json = "${gpu_ms_json}  }"
+
+    let frame_ms_json = "[\n"
+    for fi in 0..frames.len {
+        let comma = if fi + 1 < frames.len { "," } else { "" }
+        let f_idx = frames[fi].frame.to_f64() - 1.0
+        frame_ms_json = "${frame_ms_json}    [${json_f64(f_idx)}, ${json_f64(frames[fi].total_ms)}]${comma}\n"
+    }
+    frame_ms_json = "${frame_ms_json}  ]"
+
+    let json = "{\n  \"route\": ${json_str(label)},\n  \"device\": ${json_str(backend)},\n  \"backend\": ${json_str(backend)},\n  \"hardware_ray_tracing\": ${actual},\n  \"size\": [${size[0]}, ${size[1]}],\n  \"frames\": ${FRAMES},\n  \"frame_ms\": ${frame_ms_json},\n  \"gpu_ms\": ${gpu_ms_json},\n  \"issues\": ${format_issues_json(issues)}\n}\n"
+    (move json, move whole_summary)
+}
+
+fn format_validation_report(route: Route, label: str, backend: str, actual: bool,
+    size: [u32; 2], samples: [Sample], issues: [str]) -> str {
+    let samples_json = "[\n"
+    for si in 0..samples.len {
+        let s = samples[si]
+        let comma = if si + 1 < samples.len { "," } else { "" }
+        let entry = "    {\"frame\": ${s.frame}, \"rgb\": ${json_vec3(s.rgb)}, \"exposure\": ${json_f32(s.exposure)}, \"wall_mean\": ${json_f32(s.wall_mean)}, \"wall_deviation\": ${json_f32(s.wall_deviation)}, \"upper_wall\": ${json_vec3(s.upper_wall)}, \"lower_error\": ${json_vec3(s.lower_error)}, \"mirror_red\": ${json_f32(s.mirror_red)}, \"receiver_mean\": ${json_f32(s.receiver_mean)}, \"min_visibility\": ${json_f32(s.least_visibility)}, \"surfaces\": ${s.surfaces}}"
+        samples_json = "${samples_json}${entry}${comma}\n"
+    }
+    samples_json = "${samples_json}  ]"
+
+    let ref_line = if route == .Door || route == .Demolition {
+        "  \"reference_open\": ${json_vec3(reference(4.2))},\n"
+    } else {
+        ""
+    }
+
+    "{\n  \"route\": ${json_str(label)},\n  \"device\": ${json_str(backend)},\n  \"backend\": ${json_str(backend)},\n  \"hardware_ray_tracing\": ${actual},\n  \"size\": [${size[0]}, ${size[1]}],\n  \"frames\": ${FRAMES},\n  \"samples\": ${samples_json},\n${ref_line}  \"issues\": ${format_issues_json(issues)}\n}\n"
+}
+
+fn abort_writer(move opt: Option<sgl.capture.VideoWriter>) needs { std.sys.Fs, std.sys.Process } {
+    if move opt is .Some(w) { sgl.capture.VideoWriter.abort(move w) }
+}
+
+fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let host = sgl.host.Gpu.open_headless() ?? {
+        std.sys.Stdio.eprintln("lighting: failed to open headless GPU")
+        return 1
+    }
+    defer { sgl.host.Gpu.release(move host) }
+
+    let device = host.device()
+    let gpu = sgl.r3d.UploadContext { device, queue: host.queue() }
+    let backend = backend_name(device)
+
+    if options.hardware && !hardware_rt_supported(device) {
+        std.sys.Stdio.eprintln("lighting: hardware ray queries unavailable on this adapter")
+        return 1
+    }
+
+    let timing_cap = sgl.r3d.MAX_TIMED_PASSES * 2
+    if options.timing {
+        if !host.has_timestamps() {
+            std.sys.Stdio.eprintln("lighting: GPU timestamps unavailable on this adapter")
+            return 1
+        }
+        if (try host.init_timings(timing_cap)).is_err() {
+            std.sys.Stdio.eprintln("lighting: failed to initialize GPU timings")
+            return 1
+        }
+    }
+
+    if (try std.sys.Fs.make_dir_all(options.destination)).is_err() {
+        std.sys.Stdio.eprintln("lighting: failed to create output directory ${options.destination}")
+        return 1
+    }
+
+    let size = if options.timing {
+        [1920u32, 1080u32]
+    } else if options.capture {
+        [576u32, 384u32]
+    } else {
+        SIZE
+    }
+
+    let failed = false
+    for route in options.routes {
+        let label = route.label()
+        let renderer = sgl.r3d.Renderer.new(gpu) ?? {
+            std.sys.Stdio.eprintln("lighting: Renderer.new failed for ${label}")
+            return 1
+        }
+        defer { sgl.r3d.Renderer.release(move renderer) }
+
+        let config = default_settings()
+        config.hardware_ray_tracing = options.hardware
+        if !options.timing {
+            instrument(mut config)
+            config.diagnostics.dynamic_gi = !options.hardware
+        }
+
+        let stage = Stage.new(gpu, renderer, route, size, config) ?? {
+            std.sys.Stdio.eprintln("lighting: Stage.new failed for ${label}")
+            return 1
+        }
+        defer { Stage.release(move stage) }
+
+        let writer: Option<sgl.capture.VideoWriter> = if options.capture {
+            let mp4 = "${options.destination}/${label}.mp4"
+            let w = sgl.capture.VideoWriter.open(sgl.capture.VideoConfig.new(size[0], size[1], 60, mp4)) ?? {
+                std.sys.Stdio.eprintln("lighting: VideoWriter.open failed for ${mp4}")
+                return 1
+            }
+            .Some(move w)
+        } else {
+            .None
+        }
+        defer { abort_writer(move writer) }
+
+        let samples = Vec.new<Sample>()
+        let timed_frames = Vec.new<sgl.r3d.FrameTime>()
+        let issues = Vec.new<str>()
+        let slot_timings: [sgl.r3d.GpuTiming; 4] = [
+            sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+            sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+        ]
+        let last_tick = 0u64
+
+        for frame in 0..FRAMES {
+            if options.timing {
+                drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
+                // Match the 3D benchmark's two submissions in flight.
+                while host.busy_timings() >= 2 {
+                    host.poll(true)
+                    drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
+                }
+            }
+            let timing_slot = if options.timing { host.acquire_timing() } else { Option<sgl.host.TimingSlot>.None }
+            let want_video = options.capture
+            let want_measure = !options.timing && (checkpoint(route, frame) || !options.capture || frame % 8 == 0)
+
+            let capture_mode: CaptureMode = if want_video && want_measure {
+                .VideoAndMeasure
+            } else if want_video {
+                .VideoOnly
+            } else if want_measure {
+                .MeasureOnly
+            } else {
+                .None
+            }
+
+            let .Ok(q_count) = try stage.draw(mut renderer, host, frame, timing_slot, timing_cap, capture_mode) else {
+                std.sys.Stdio.eprintln("lighting: draw failed on ${label} frame ${frame}")
+                return 1
+            }
+
+            if options.timing {
+                if timing_slot is .Some(ts) && q_count > 0 {
+                    slot_timings[ts.slot.to_u64()] = stage.views[0].timing.clone()
+                    host.submit_timing(ts.slot, q_count)
+                }
+                continue
+            }
+
+            if writer.take() is .Some(w) {
+                let write_res = try w.write_frame(stage.video_rgba)
+                let old = std.mem.replace(mut writer, .Some(move w))
+                abort_writer(move old)
+                if write_res.is_err() {
+                    std.sys.Stdio.eprintln("lighting: VideoWriter.write_frame failed on ${label} frame ${frame}")
+                    return 1
+                }
+            }
+
+            if want_measure {
+                match stage.measure(frame) {
+                    .Ok(s) => samples.push(move s)
+                    .Err(msg) => {
+                        issues.push(msg)
+                        break
+                    }
+                }
+            }
+        }
+
+        if writer.take() is .Some(w) {
+            if (try sgl.capture.VideoWriter.finish(move w)).is_err() {
+                std.sys.Stdio.eprintln("lighting: VideoWriter.finish failed on ${label}")
+                return 1
+            }
+        }
+
+        if host.has_error() {
+            issues.push("GPU reported a device or validation error")
+        }
+
+        let actual = options.hardware && stage.scene.ray_tracing_stats().hardware > 0
+        if actual != options.hardware {
+            issues.push("requested ray path did not run")
+        }
+
+        let json_text = ""
+        if options.timing {
+            for _ in 0..8 {
+                host.poll(true)
+                drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
+                if host.busy_timings() == 0 { break }
+            }
+            if timed_frames.is_empty() {
+                std.sys.Stdio.eprintln("lighting: no GPU timestamps returned for ${label}")
+                return 1
+            }
+            let (report_json, whole_summary) = format_timing_report(label, backend, actual, size, timed_frames, issues)
+            json_text = move report_json
+            println("${label} ${whole_summary} GPU ms")
+        } else {
+            if issues.is_empty() {
+                if validate(route, samples) is .Err(err) {
+                    issues.push(err)
+                }
+            }
+            json_text = format_validation_report(route, label, backend, actual, size, samples, issues)
+        }
+
+        for issue in issues {
+            std.sys.Stdio.eprintln(issue)
+            failed = true
+        }
+
+        let suffix = if options.timing { "-timings" } else { "" }
+        let out_path = "${options.destination}/${label}${suffix}.json"
+        if (try std.sys.Fs.write(out_path, std.bytes.of_str(json_text))).is_err() {
+            std.sys.Stdio.eprintln("lighting: failed to write ${out_path}")
+            return 1
+        }
+        println(out_path)
+    }
+
+    if failed {
+        std.sys.Stdio.eprintln("lighting regression")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { sgl.host.Native, sgl.gpu.Driver } {
+        let options = match parse_options(std.os.args()) {
+            .Ok(o) => move o
+            .Err(err) => {
+                std.sys.Stdio.eprintln("lighting: ${err}")
+                return 1
+            }
+        }
+        if options.help {
+            println("lighting [--route door|floors|tunnel|demolition|streaming] [--output DIR] [--video] [--timing] [--hardware-ray-tracing]")
+            return 0
+        }
+        run(options)
+    }
+}

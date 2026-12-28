@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Native interactive window + headless --still PNG capture binary for the SGL3D Feature Lab.
+namespace feature_lab_native
+
+// Canonical macOS virtual key codes matching sgl.host's cross-platform event mapping.
+const KEY_9: u32 = 25
+const KEY_0: u32 = 29
+const KEY_O: u32 = 31
+const KEY_MINUS: u32 = 27
+const KEY_EQUAL: u32 = 24
+
+priv struct Options {
+    still: Option<u32> = .None
+    preset: u32 = feature_lab.PRESET_OVERVIEW
+    width: u32 = 1280
+    height: u32 = 720
+    out_path: str = ""
+    config: feature_lab.LabConfig = feature_lab.LabConfig.default()
+    help: bool = false
+}
+
+priv fn parse_u32_range(text: str, start: u64, end: u64) -> Option<u32> {
+    if start >= end { return .None }
+    let val = 0u64
+    for i in start..end {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        val = val * 10 + (b - 48u8).to_u64()
+        if val > 16384 { return .None }
+    }
+    .Some(val.to_u32())
+}
+
+priv fn parse_size(text: str) -> Option<(u32, u32)> {
+    let n = text.len()
+    let split = 0u64
+    let found = false
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == 120u8 || b == 88u8 {
+            if found { return .None }
+            split = i
+            found = true
+        }
+    }
+    if !found || split == 0 || split + 1 >= n { return .None }
+    let w = parse_u32_range(text, 0, split) ?? return .None
+    let h = parse_u32_range(text, split + 1, n) ?? return .None
+    if w == 0 || h == 0 { return .None }
+    .Some((w, h))
+}
+
+priv fn apply_disable(mut config: feature_lab.LabConfig, name: str) -> bool {
+    match name {
+        "dynamic_gi" | "gi" => { config.dynamic_gi = false; true }
+        "ambient_occlusion" | "ao" => { config.ambient_occlusion = false; true }
+        "reflections" => { config.reflections = false; true }
+        "water_caustics" | "caustics" | "water" => { config.water_caustics = false; true }
+        "atmosphere" | "fog" => { config.atmosphere = false; true }
+        "bloom" => { config.bloom = false; true }
+        "shadows" => { config.shadows = false; true }
+        "stylized" | "toon" => { config.stylized = false; true }
+        "antialiasing" | "aa" => { config.antialiasing = .Off; true }
+        _ => false
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: feature_lab [OPTIONS]")
+    std.sys.Stdio.eprintln("  --still <preset>        Render a headless PNG still and exit")
+    std.sys.Stdio.eprintln("  --preset <preset>       Starting preset (overview|gi|ao|reflections|water|fog|bloom|toon|shadows|sky)")
+    std.sys.Stdio.eprintln("  --size WxH              Output or window size (default 1280x720)")
+    std.sys.Stdio.eprintln("  --out PATH              PNG output path for --still")
+    std.sys.Stdio.eprintln("  --disable <feature>     Disable a feature (dynamic_gi|ambient_occlusion|reflections|water_caustics|atmosphere|bloom|shadows|stylized|antialiasing)")
+    std.sys.Stdio.eprintln("Interactive controls: drag to orbit, scroll/+/- to zoom, 1-9/0 presets, R reset, O auto-orbit, F fullscreen, Esc quit")
+}
+
+priv fn parse_args() -> Option<Options> needs { std.sys.Stdio, std.sys.Env } {
+    let opts = Options {}
+    let args = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.help = true
+            return .Some(opts)
+        } else if arg == "--still" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("feature_lab: --still requires a preset name")
+                return .None
+            }
+            i += 1
+            let .Some(id) = feature_lab.preset_id_from_name(args[i]) else {
+                std.sys.Stdio.eprintln("feature_lab: unknown preset '${args[i]}'")
+                return .None
+            }
+            opts.still = .Some(id)
+            opts.preset = id
+        } else if arg == "--preset" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("feature_lab: --preset requires a preset name")
+                return .None
+            }
+            i += 1
+            let .Some(id) = feature_lab.preset_id_from_name(args[i]) else {
+                std.sys.Stdio.eprintln("feature_lab: unknown preset '${args[i]}'")
+                return .None
+            }
+            opts.preset = id
+        } else if arg == "--size" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("feature_lab: --size requires WxH")
+                return .None
+            }
+            i += 1
+            let .Some((w, h)) = parse_size(args[i]) else {
+                std.sys.Stdio.eprintln("feature_lab: invalid size '${args[i]}'")
+                return .None
+            }
+            opts.width = w
+            opts.height = h
+        } else if arg == "--out" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("feature_lab: --out requires a path")
+                return .None
+            }
+            i += 1
+            opts.out_path = args[i].clone()
+        } else if arg == "--disable" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("feature_lab: --disable requires a feature name")
+                return .None
+            }
+            i += 1
+            if !apply_disable(mut opts.config, args[i]) {
+                std.sys.Stdio.eprintln("feature_lab: unknown feature '${args[i]}'")
+                return .None
+            }
+        } else {
+            std.sys.Stdio.eprintln("feature_lab: unknown argument '${arg}'")
+            return .None
+        }
+        i += 1
+    }
+    .Some(opts)
+}
+
+priv fn warm_up(
+    mut renderer: sgl.r3d.Renderer,
+    mut scene: sgl.r3d.Scene,
+    encoder: u64,
+    mut views: [sgl.r3d.ViewFrame],
+) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    if encoder == 0 {
+        std.sys.Stdio.eprintln("feature_lab: warmup encoder creation failed")
+        return false
+    }
+    defer sgl.host.Gpu.encoder_drop(encoder)
+    if (try renderer.compile(mut scene, encoder, mut views)) is .Err(err) {
+        let detail = match err {
+            .Shader(.Validate { message }) => message
+            .Shader(.Input { reason, .. }) => reason
+            .GpuAllocation => "GPU resource or pipeline creation failed"
+            .DeviceLimit => "device limit exceeded"
+            .InvalidFrame => "invalid frame"
+            _ => "scene compilation failed"
+        }
+        std.sys.Stdio.eprintln("feature_lab: pipeline warmup failed (${detail})")
+        return false
+    }
+    true
+}
+
+priv fn run_still(opts: Options, preset_id: u32) -> u8
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Fs, std.sys.Stdio } {
+    let host = sgl.host.Gpu.open_headless() ?? {
+        std.sys.Stdio.eprintln("feature_lab: failed to open headless GPU")
+        return 1
+    }
+    defer sgl.host.Gpu.release(move host)
+
+    let w = opts.width
+    let h = opts.height
+    let gpu = sgl.r3d.UploadContext { device: host.device(), queue: host.queue() }
+
+    let scene = sgl.r3d.Scene.new(gpu, sgl.r3d.SceneOptions {}) ?? {
+        std.sys.Stdio.eprintln("feature_lab: Scene.new failed")
+        return 1
+    }
+    defer sgl.r3d.Scene.release(move scene)
+
+    let lab = feature_lab.FeatureLab.new(mut scene) ?? {
+        std.sys.Stdio.eprintln("feature_lab: courtyard setup failed")
+        return 1
+    }
+    lab.config = opts.config
+    lab.preset(preset_id)
+    // Preserve any sun elevation override from preset while keeping disabled flags.
+    let settings = lab.config.settings()
+
+    let renderer = sgl.r3d.Renderer.new(gpu) ?? {
+        std.sys.Stdio.eprintln("feature_lab: Renderer.new failed")
+        return 1
+    }
+    defer sgl.r3d.Renderer.release(move renderer)
+
+    let tex = sgl.gpu.Driver.texture(
+        host.device(),
+        w,
+        h,
+        1,
+        sgl.gpu.TextureFormat.Rgba8UnormSrgb.code(),
+        1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC,
+    )
+    if tex == 0 {
+        std.sys.Stdio.eprintln("feature_lab: target texture allocation failed")
+        return 1
+    }
+    defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+
+    let view_h = sgl.gpu.Driver.view(tex, 0, 1)
+    if view_h == 0 {
+        std.sys.Stdio.eprintln("feature_lab: target view allocation failed")
+        return 1
+    }
+    defer sgl.gpu.Driver.release(sgl.gpu.VIEW, view_h)
+
+    let target = sgl.r3d.ViewTarget { texture: tex, view_id: view_h, size: [w, h], format: .Rgba8UnormSrgb }
+    let view = sgl.r3d.View.new(renderer, gpu, .Rgba8UnormSrgb, [w, h], 1.0, settings) ?? {
+        std.sys.Stdio.eprintln("feature_lab: View.new failed")
+        return 1
+    }
+    let aspect = w.to_f32() / h.to_f32()
+    let initial_input = lab.frame(mut scene, aspect, 0.0) ?? {
+        sgl.r3d.View.release(move view)
+        std.sys.Stdio.eprintln("feature_lab: initial frame setup failed")
+        return 1
+    }
+    let views: Vec<sgl.r3d.ViewFrame> = []
+    defer sgl.r3d.release_views(move views)
+    views.push(sgl.r3d.ViewFrame.new(
+        move view,
+        move initial_input,
+        settings,
+        .External(sgl.r3d.PostOutput.texture(target)),
+    ))
+
+    if !warm_up(mut renderer, mut scene, host.encoder_new(), mut views) { return 1 }
+    if host.has_error() {
+        std.sys.Stdio.eprintln("feature_lab: GPU error during warmup")
+        return 1
+    }
+
+    // Advance water ripples, embers, dynamic GI and temporal AA to a settled still.
+    let settle_frames = 24u32
+    let dt = 1.0f32 / 60.0
+    for i in 0..settle_frames {
+        let step_dt = if i == 0 { 0.0f32 } else { dt }
+        let input = lab.frame(mut scene, aspect, step_dt) ?? {
+            std.sys.Stdio.eprintln("feature_lab: frame ${i} preparation failed")
+            return 1
+        }
+        views[0].input = move input
+        views[0].settings = lab.config.settings()
+        let enc = host.encoder_new()
+        if enc == 0 {
+            std.sys.Stdio.eprintln("feature_lab: encoder_new failed")
+            return 1
+        }
+        let rec_ok = (try renderer.render(mut scene, enc, mut views)).is_ok()
+        let submitted = if rec_ok { host.encoder_submit(enc) } else { sgl.host.Gpu.encoder_drop(enc); false }
+        if submitted {
+            let _ = renderer.finish_frame(mut scene, mut views)
+        } else {
+            let _ = renderer.discard_frame(mut scene, mut views)
+            std.sys.Stdio.eprintln("feature_lab: render/submit failed at frame ${i}")
+            return 1
+        }
+    }
+
+    let enc = host.encoder_new()
+    if enc == 0 {
+        std.sys.Stdio.eprintln("feature_lab: readback encoder_new failed")
+        return 1
+    }
+    let rb = sgl.r3d.Readback.encode(host.device(), enc, target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        std.sys.Stdio.eprintln("feature_lab: Readback.encode failed")
+        return 1
+    }
+    defer sgl.r3d.Readback.release(move rb)
+
+    if !host.encoder_submit(enc) {
+        std.sys.Stdio.eprintln("feature_lab: readback submit failed")
+        return 1
+    }
+
+    let raw = Vec.filled(rb.bytes, 0u8)
+    if !host.read_buffer(rb.buffer, rb.bytes, mut raw) {
+        std.sys.Stdio.eprintln("feature_lab: read_buffer failed")
+        return 1
+    }
+    if host.has_error() {
+        std.sys.Stdio.eprintln("feature_lab: GPU error during readback")
+        return 1
+    }
+
+    let decoded = rb.decode(sgl.r3d.PostOutput.texture(target), raw) ?? {
+        std.sys.Stdio.eprintln("feature_lab: Readback.decode failed")
+        return 1
+    }
+    let png = image.png_encode(image.Image {
+        w: decoded.width,
+        h: decoded.height,
+        pixels: move decoded.rgba8,
+    }) ?? {
+        std.sys.Stdio.eprintln("feature_lab: PNG encode failed")
+        return 1
+    }
+
+    let pname = feature_lab.preset_name(preset_id)
+    let out_path = if opts.out_path == "" { "out/feature_lab_${pname}.png" } else { opts.out_path }
+    if (try std.sys.Fs.write_atomic(out_path, png)) is .Err(_) {
+        std.sys.Stdio.eprintln("feature_lab: failed to write '${out_path}'")
+        return 1
+    }
+    try {
+        std.sys.Stdio.write_out("feature_lab: wrote ${out_path} (${w}x${h}, preset=${pname})\n")?
+    } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn key_to_preset(code: u32) -> Option<u32> {
+    if code == sgl.host.KEY_1 { return .Some(0) }
+    if code == sgl.host.KEY_2 { return .Some(1) }
+    if code == sgl.host.KEY_3 { return .Some(2) }
+    if code == sgl.host.KEY_4 { return .Some(3) }
+    if code == sgl.host.KEY_5 { return .Some(4) }
+    if code == sgl.host.KEY_6 { return .Some(5) }
+    if code == sgl.host.KEY_7 { return .Some(6) }
+    if code == sgl.host.KEY_8 { return .Some(7) }
+    if code == KEY_9 { return .Some(8) }
+    if code == KEY_0 { return .Some(9) }
+    .None
+}
+
+priv fn run_window(opts: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } {
+    let initial_name = feature_lab.preset_name(opts.preset)
+    let win = sgl.host.Window.open(sgl.host.WindowConfig {
+        title: "SGL3D Feature Lab — ${initial_name}",
+        width: opts.width,
+        height: opts.height,
+    }) ?? {
+        std.sys.Stdio.eprintln("feature_lab: failed to open window")
+        return 1
+    }
+    defer sgl.host.Window.release(move win)
+
+    let size = win.size()
+    let fmt = win.surface_format()
+    let scale = win.backing_scale()
+    let gpu = sgl.r3d.UploadContext { device: win.device(), queue: win.queue() }
+
+    let scene = sgl.r3d.Scene.new(gpu, sgl.r3d.SceneOptions {}) ?? {
+        std.sys.Stdio.eprintln("feature_lab: Scene.new failed")
+        return 1
+    }
+    defer sgl.r3d.Scene.release(move scene)
+
+    let lab = feature_lab.FeatureLab.new(mut scene) ?? {
+        std.sys.Stdio.eprintln("feature_lab: courtyard setup failed")
+        return 1
+    }
+    lab.config = opts.config
+    let active_preset = opts.preset
+    lab.preset(active_preset)
+    let settings = lab.config.settings()
+
+    let renderer = sgl.r3d.Renderer.new(gpu) ?? {
+        std.sys.Stdio.eprintln("feature_lab: Renderer.new failed")
+        return 1
+    }
+    defer sgl.r3d.Renderer.release(move renderer)
+
+    let view = sgl.r3d.View.new(renderer, gpu, fmt, size, scale, settings) ?? {
+        std.sys.Stdio.eprintln("feature_lab: View.new failed")
+        return 1
+    }
+    let aspect = size[0].to_f32() / size[1].to_f32()
+    let init_input = lab.frame(mut scene, aspect, 0.0) ?? {
+        sgl.r3d.View.release(move view)
+        return 1
+    }
+    let views: Vec<sgl.r3d.ViewFrame> = []
+    defer sgl.r3d.release_views(move views)
+    views.push(sgl.r3d.ViewFrame.new(
+        move view,
+        move init_input,
+        settings,
+        .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget { view_id: 0, size, format: fmt })),
+    ))
+
+    // Warm up pipelines against a temporary render attachment matching the swapchain format.
+    {
+        let tex = sgl.gpu.Driver.texture(gpu.device, size[0], size[1], 1, fmt.code(), 1, sgl.gpu.TEX_RENDER_ATTACHMENT)
+        if tex == 0 {
+            std.sys.Stdio.eprintln("feature_lab: warmup texture failed")
+            return 1
+        }
+        defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+        let vid = sgl.gpu.Driver.view(tex, 0, 1)
+        if vid == 0 {
+            std.sys.Stdio.eprintln("feature_lab: warmup view failed")
+            return 1
+        }
+        defer sgl.gpu.Driver.release(sgl.gpu.VIEW, vid)
+        let prev = views[0].output
+        defer views[0].output = prev
+        views[0].output = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
+            texture: tex, view_id: vid, size, format: fmt
+        }))
+        if !warm_up(mut renderer, mut scene, win.encoder_new(), mut views) { return 1 }
+    }
+    if win.has_error() {
+        std.sys.Stdio.eprintln("feature_lab: GPU error during warmup")
+        return 1
+    }
+
+    let events: Vec<sgl.host.Event> = []
+    let last_ns = sgl.host.now_ns()
+    let dragging = false
+    let last_x = 0.0f32
+    let last_y = 0.0f32
+    let running = true
+    let wait_secs = 0.0
+
+    while running {
+        events.clear()
+        win.poll_events(mut events, wait_secs)
+        wait_secs = 0.0
+        for ev in events {
+            match ev {
+                .CloseRequested => running = false
+                .MouseButton { button, down, x, y, .. } => {
+                    if button == 0 {
+                        dragging = down
+                        last_x = x
+                        last_y = y
+                    }
+                }
+                .PointerMove { x, y, .. } => {
+                    if dragging {
+                        let inv = 0.006 / std.num.max(scale, 1.0)
+                        lab.config.auto_orbit = false
+                        lab.orbit((x - last_x) * inv, (y - last_y) * inv, 0.0)
+                        last_x = x
+                        last_y = y
+                    }
+                }
+                .Scroll { dy, .. } => {
+                    if dy != 0.0 {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.0, 0.0, std.num.clamp(-dy * 0.08, -0.25, 0.25))
+                    }
+                }
+                .Key { code, down, repeat, .. } => {
+                    if !down { continue }
+                    if code == sgl.host.KEY_ESC && !repeat {
+                        running = false
+                    } else if (code == sgl.host.KEY_F || code == sgl.host.KEY_F11) && !repeat {
+                        win.toggle_fullscreen()
+                    } else if code == sgl.host.KEY_R && !repeat {
+                        lab.config = opts.config
+                        lab.preset(active_preset)
+                    } else if code == KEY_O && !repeat {
+                        lab.config.auto_orbit = !lab.config.auto_orbit
+                    } else if code == sgl.host.KEY_LEFT {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.12, 0.0, 0.0)
+                    } else if code == sgl.host.KEY_RIGHT {
+                        lab.config.auto_orbit = false
+                        lab.orbit(-0.12, 0.0, 0.0)
+                    } else if code == sgl.host.KEY_UP {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.0, 0.1, 0.0)
+                    } else if code == sgl.host.KEY_DOWN {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.0, -0.1, 0.0)
+                    } else if code == KEY_EQUAL {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.0, 0.0, -0.12)
+                    } else if code == KEY_MINUS {
+                        lab.config.auto_orbit = false
+                        lab.orbit(0.0, 0.0, 0.12)
+                    } else if !repeat {
+                        if key_to_preset(code) is .Some(pid) {
+                            active_preset = pid
+                            lab.preset(pid)
+                            let name = feature_lab.preset_name(pid)
+                            win.set_title("SGL3D Feature Lab — ${name}")
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !running { break }
+
+        match win.begin_frame() ?? return 1 {
+            .None => { wait_secs = 0.016 }
+            .Some(frame) => {
+                let now_ns = sgl.host.now_ns()
+                let dt = std.num.clamp(((now_ns - last_ns).to_f64() * 1e-9).to_f32(), 0.0, 0.08)
+                last_ns = now_ns
+
+                let sz = [frame.width, frame.height]
+                scale = frame.scale
+                let cur_settings = lab.config.settings()
+                if sz[0] != size[0] || sz[1] != size[1] {
+                    size = sz
+                }
+                if (try views[0].view.resize(size, scale, cur_settings)).is_err() {
+                    let _ = win.end_frame(move frame, false)
+                    return 1
+                }
+                let frame_aspect = size[0].to_f32() / size[1].to_f32()
+                let input = match try lab.frame(mut scene, frame_aspect, dt) {
+                    .Ok(inp) => move inp
+                    .Err(_) => {
+                        let _ = win.end_frame(move frame, false)
+                        return 1
+                    }
+                }
+                views[0].input = move input
+                views[0].settings = cur_settings
+                views[0].output = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
+                    view_id: frame.target_view, size, format: frame.format
+                }))
+
+                let rec_ok = (try renderer.render(mut scene, frame.encoder, mut views)).is_ok()
+                let res = win.end_frame(move frame, rec_ok)
+                if res.was_submitted() {
+                    let _ = renderer.finish_frame(mut scene, mut views)
+                } else {
+                    let _ = renderer.discard_frame(mut scene, mut views)
+                }
+                if !res.is_ok() { running = false }
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { sgl.host.Native, sgl.gpu.Driver } {
+        let .Some(opts) = parse_args() else {
+            print_usage()
+            return 2
+        }
+        if opts.help {
+            print_usage()
+            return 0
+        }
+        match opts.still {
+            .Some(preset_id) => run_still(opts, preset_id)
+            .None => run_window(opts)
+        }
+    }
+}

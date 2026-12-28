@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Five self-contained 272-frame lighting regression routes for native replay,
+// bounds validation, video capture and uninstrumented GPU pass timing.
+namespace lighting
+
+@derive(Copy, Eq, Show)
+pub enum Route { Door, Floors, Tunnel, Demolition, Streaming }
+
+pub const ROUTES: [Route; 5] = [.Door, .Floors, .Tunnel, .Demolition, .Streaming]
+pub const SIZE: [u32; 2] = [96, 64]
+pub const OPEN: u32 = 48
+pub const CLOSE: u32 = 160
+pub const FRAMES: u32 = 272
+pub const LIGHT: [f32; 3] = [8.0, 4.0, 2.0]
+pub const ALBEDO: f32 = 0.6
+
+pub fn Route.label(r: Route) -> str {
+    match r {
+        .Door => "door"
+        .Floors => "floors"
+        .Tunnel => "tunnel"
+        .Demolition => "demolition"
+        .Streaming => "streaming"
+    }
+}
+
+fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn parse_route(name: str) -> Option<Route> {
+    if eq_ascii_icase(name, "door") { .Some(.Door) }
+    else if eq_ascii_icase(name, "floors") { .Some(.Floors) }
+    else if eq_ascii_icase(name, "tunnel") { .Some(.Tunnel) }
+    else if eq_ascii_icase(name, "demolition") { .Some(.Demolition) }
+    else if eq_ascii_icase(name, "streaming") { .Some(.Streaming) }
+    else { .None }
+}
+
+pub fn default_settings() -> sgl.r3d.Settings {
+    let s = sgl.r3d.Settings.default()
+    s.dynamic_gi = .High
+    s.scene_resolution = .Full
+    s.antialiasing = .Off
+    s.atmosphere = false
+    s.bloom = .Off
+    s.shadow_quality = .Low
+    s.ambient_occlusion = .High
+    s.screen_space_reflections = .Full
+    s
+}
+
+fn matte(rgb: [f32; 3]) -> sgl.r3d.SurfaceMaterial {
+    let m = sgl.r3d.SurfaceMaterial.default()
+    m.base = [rgb[0], rgb[1], rgb[2], 1.0]
+    m.metallic = 0.0
+    m.specular = 0.0
+    m.roughness = 1.0
+    move m
+}
+
+fn panel(rgb: [f32; 3]) -> sgl.r3d.SurfaceMaterial {
+    let m = matte([0.0; 3])
+    m.emission = rgb
+    move m
+}
+
+// Visible cutaway surfaces. The reference chamber must have no extra
+// bounce paths, even though the viewer needs to see the sliding panel.
+fn lining(rgb: [f32; 3]) -> sgl.r3d.SurfaceMaterial {
+    let m = matte([0.0; 3])
+    m.emission = rgb
+    m.emits_into_gi = false
+    move m
+}
+
+// Mirrors sgl.r3d's min-heap free-list slot allocator so we know the exact
+// 1-based SourceId (object_index + 1) written to DiagnosticTarget.SourceId.
+pub struct SlotTracker {
+    used: Vec<bool> = []
+}
+
+fn SlotTracker.alloc(mut t: SlotTracker) -> u32 {
+    for i in 0..t.used.len() {
+        if !t.used[i] {
+            t.used[i] = true
+            return i.to_u32() + 1
+        }
+    }
+    t.used.push(true)
+    t.used.len().to_u32()
+}
+
+fn SlotTracker.free(mut t: SlotTracker, source_id: u32) {
+    if source_id > 0 && source_id.to_u64() <= t.used.len() {
+        t.used[source_id.to_u64() - 1] = false
+    }
+}
+
+pub struct CapturedPlane {
+    raw: Vec<u8> = []
+    size: [u32; 2] = [0; 2]
+    pitch: u64 = 0
+    buffer: u64 = 0
+    active: bool = false
+}
+
+fn CapturedPlane.encode(mut p: CapturedPlane, target: sgl.r3d.ViewTarget,
+    mut ring: sgl.r3d.ReadbackRing, device: u64, enc: u64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Ok((buffer, bytes, pitch)) = try ring.encode(device, enc, target) else {
+        fail .InvalidFrame
+    }
+    p.buffer = buffer
+    p.size = target.size
+    p.pitch = pitch.to_u64()
+    p.active = true
+    if p.raw.len() != bytes { p.raw.resize_u8(bytes, 0) }
+}
+
+fn CapturedPlane.read(mut p: CapturedPlane, host: sgl.host.Gpu)
+    needs { sgl.host.Native } fails { sgl.r3d.SceneError } {
+    if !p.active { return }
+    let bytes = p.raw.len()
+    if !host.read_buffer(p.buffer, bytes, mut p.raw) { fail .InvalidFrame }
+    p.buffer = 0
+}
+
+pub linear struct Stage {
+    gpu: sgl.r3d.UploadContext
+    scene: sgl.r3d.Scene
+    views: Vec<sgl.r3d.ViewFrame>
+    output: sgl.r3d.ViewTarget
+    ring: sgl.r3d.ReadbackRing
+    ring_depth: u32 = 1
+    plane_rgb: CapturedPlane = CapturedPlane {}
+    plane_ids: CapturedPlane = CapturedPlane {}
+    plane_depth: CapturedPlane = CapturedPlane {}
+    plane_ao: CapturedPlane = CapturedPlane {}
+    plane_exp: CapturedPlane = CapturedPlane {}
+    plane_video: CapturedPlane = CapturedPlane {}
+    video_rgba: Vec<u8> = []
+    route: Route
+    receiver_source_id: u32
+    point: math.Vec3
+    mirror_source_id: Option<u32> = .None
+    barrier: Option<(sgl.r3d.InstanceId, u32)> = .None
+    prop: Option<sgl.r3d.InstanceId> = .None
+    chunk: Vec<(sgl.r3d.InstanceId, u32)> = []
+    thickness: f32 = 0.12
+    slots: SlotTracker = SlotTracker {}
+}
+
+fn create_output_target(device: u64, size: [u32; 2])
+    -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let texture = sgl.gpu.Driver.texture(device, size[0], size[1], 1,
+        sgl.gpu.TextureFormat.Rgba8Unorm.code(), 1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+    let view_id = sgl.gpu.Driver.view(texture, 0, 1)
+    if view_id == 0 { fail .GpuAllocation }
+    sgl.r3d.ViewTarget { texture, view_id, size, format: .Rgba8Unorm }
+}
+
+fn add_slab(mut scene: sgl.r3d.Scene, mut slots: SlotTracker, center: math.Vec3, size: math.Vec3,
+    material: sgl.r3d.SurfaceMaterial, mobility: sgl.r3d.Mobility)
+    -> (sgl.r3d.InstanceId, u32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let half = size.scale(0.5)
+    let mat_id = scene.add_material(sgl.r3d.AssetMaterial.default(), material, [])?
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(cuboid(half.neg(), half, mat_id))
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let state = sgl.r3d.InstanceState.new(model)
+    state.pose = math.Mat4.from_translation(center)
+    let id = scene.add_instance(state, mobility)?
+    let sid = slots.alloc()
+    (id, sid)
+}
+
+fn add_wall(mut scene: sgl.r3d.Scene, mut slots: SlotTracker, center: math.Vec3, size: math.Vec3,
+    material: sgl.r3d.SurfaceMaterial)
+    -> (sgl.r3d.InstanceId, u32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    add_slab(mut scene, mut slots, center, size, material, .Static)?
+}
+
+fn add_barrier(mut scene: sgl.r3d.Scene, mut slots: SlotTracker, thickness: f32, mobility: sgl.r3d.Mobility)
+    -> (sgl.r3d.InstanceId, u32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    add_slab(mut scene, mut slots, math.Vec3.ZERO, math.Vec3.new(thickness, 3.2, 4.2),
+        lining([0.12, 0.25, 0.31]), mobility)?
+}
+
+fn add_chunk(mut scene: sgl.r3d.Scene, mut slots: SlotTracker, blue: bool)
+    -> (u32, Vec<(sgl.r3d.InstanceId, u32)>) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let receiver = add_wall(mut scene, mut slots, math.Vec3.new(0.0, 0.0, -2.1),
+        math.Vec3.new(16.0, 4.0, 0.2), matte([ALBEDO; 3]))?
+    let color = if blue { [1.0f32, 3.0, 8.0] } else { LIGHT }
+    let chunk = Vec.new<(sgl.r3d.InstanceId, u32)>()
+    chunk.push(receiver)
+    chunk.push(add_wall(mut scene, mut slots, math.Vec3.new(0.0, 0.0, 2.6),
+        math.Vec3.new(16.0, 3.0, 0.2), panel(color))?)
+    chunk.push(add_wall(mut scene, mut slots, math.Vec3.new(0.0, -1.6, 0.0),
+        math.Vec3.new(16.0, 0.2, 5.0), matte([0.3; 3]))?)
+    for index in -3i32..4 {
+        chunk.push(add_wall(mut scene, mut slots,
+            math.Vec3.new(index.to_f32() * 2.0, -1.05, -0.75),
+            math.Vec3.new(0.5, 0.9, 0.5),
+            matte([0.32, 0.42, 0.52]))?)
+    }
+    (receiver.1, move chunk)
+}
+
+pub fn Stage.new(gpu: sgl.r3d.UploadContext, renderer: sgl.r3d.Renderer,
+    route: Route, size: [u32; 2], settings: sgl.r3d.Settings)
+    -> Stage needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let scene = sgl.r3d.Scene.new(gpu, sgl.r3d.SceneOptions {})?
+    errdefer { sgl.r3d.Scene.release(move scene) }
+    let slots = SlotTracker {}
+
+    let input = sgl.r3d.FrameInput.new(sgl.r3d.Camera {
+        view: math.Mat4.IDENTITY
+        projection: math.Mat4.IDENTITY
+        eye: math.Vec3.ZERO
+    })
+    input.backdrop = .Color([0.012, 0.019, 0.03])
+
+    let barrier: Option<(sgl.r3d.InstanceId, u32)> = .None
+    let prop: Option<sgl.r3d.InstanceId> = .None
+    let mirror_source_id: Option<u32> = .None
+    let chunk = Vec.new<(sgl.r3d.InstanceId, u32)>()
+    let receiver_source_id = 0u32
+    let point = math.Vec3.ZERO
+    let thickness = 0.12f32
+
+    match route {
+        .Door | .Demolition => {
+            let rec = add_wall(mut scene, mut slots, math.Vec3.new(2.6, 0.0, 0.0),
+                math.Vec3.new(0.2, 3.0, 4.0), matte([ALBEDO; 3]))?
+            receiver_source_id = rec.1
+            point.x = 2.5
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(-2.6, 0.0, 0.0),
+                math.Vec3.new(0.2, 2.0, 3.2), panel(LIGHT))?
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(0.0, 0.0, -2.1),
+                math.Vec3.new(5.4, 3.0, 0.2), lining([0.025, 0.037, 0.052]))?
+            for side in [-1.0f32, 1.0] {
+                let _ = add_wall(mut scene, mut slots, math.Vec3.new(0.0, side * 1.6, 0.0),
+                    math.Vec3.new(5.4, 0.2, 4.0), lining([0.063, 0.078, 0.095]))?
+                for index in 1u32..5 {
+                    let _ = add_wall(mut scene, mut slots,
+                        math.Vec3.new(side * index.to_f32() * 0.5, 0.0, -1.99),
+                        math.Vec3.new(0.012, 3.0, 0.01), lining([0.01; 3]))?
+                }
+            }
+            let mob: sgl.r3d.Mobility = if route == .Door { .MovingStructure } else { .Static }
+            barrier = .Some(add_barrier(mut scene, mut slots, thickness, mob)?)
+            if route == .Demolition {
+                let p = add_slab(mut scene, mut slots, math.Vec3.ZERO,
+                    math.Vec3.new(0.6, 0.8, 0.6), matte([0.2, 0.55, 0.7]), .MovingStructure)?
+                prop = .Some(p.0)
+            }
+        }
+        .Floors => {
+            let rec = add_wall(mut scene, mut slots, math.Vec3.new(0.0, -2.6, 0.0),
+                math.Vec3.new(4.0, 0.2, 4.0), matte([ALBEDO; 3]))?
+            receiver_source_id = rec.1
+            point.y = -2.5
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(0.0, 2.6, 0.0),
+                math.Vec3.new(3.2, 0.2, 3.2), panel(LIGHT))?
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(0.0, 0.0, -2.1),
+                math.Vec3.new(4.0, 5.4, 0.2), matte([0.4; 3]))?
+            barrier = .Some(add_wall(mut scene, mut slots, math.Vec3.ZERO,
+                math.Vec3.new(4.4, thickness, 4.4), matte([0.48; 3]))?)
+            for step in 0u32..8 {
+                let offset = step.to_f32()
+                let _ = add_wall(mut scene, mut slots,
+                    math.Vec3.new(-1.6, -2.35 + 0.3 * offset, 1.55 - 0.4 * offset),
+                    math.Vec3.new(0.7, 0.15, 0.42), matte([0.45, 0.24, 0.12]))?
+            }
+        }
+        .Tunnel => {
+            let rec = add_wall(mut scene, mut slots, math.Vec3.new(0.0, -0.1, 0.0),
+                math.Vec3.new(10.0, 0.2, 24.0), matte([0.45; 3]))?
+            receiver_source_id = rec.1
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(0.0, 3.1, 5.0),
+                math.Vec3.new(8.0, 0.2, 10.0), matte([0.45; 3]))?
+            for side in [-1.0f32, 1.0] {
+                let _ = add_wall(mut scene, mut slots, math.Vec3.new(side * 3.1, 1.5, 5.0),
+                    math.Vec3.new(0.2, 3.0, 10.0), matte([0.38, 0.45, 0.5]))?
+            }
+            let mirror_mat = sgl.r3d.SurfaceMaterial.default()
+            mirror_mat.metallic = 1.0
+            mirror_mat.roughness = 0.08
+            mirror_mat.base = [0.95; 4]
+            let mir = add_wall(mut scene, mut slots, math.Vec3.new(1.6, 0.0, -2.0),
+                math.Vec3.new(2.0, 0.04, 12.0), mirror_mat)?
+            mirror_source_id = .Some(mir.1)
+            let _ = add_wall(mut scene, mut slots, math.Vec3.new(1.6, 1.0, -4.0),
+                math.Vec3.new(1.0, 2.0, 0.5), panel([6.0, 0.4, 0.06]))?
+
+            let sun = sgl.r3d.DirectionalLight.default()
+            sun.direction = math.Vec3.new(0.1, -1.0, 0.1).normalize_or_zero()
+            sun.color = [1.0, 0.96, 0.86]
+            sun.illuminance = 12.0
+            sun.shadow = .Some(sgl.r3d.DirectionalShadow { distance: 30.0, cascades: 2 })
+            input.directional_lights[0] = .Some(sun)
+
+            let auto = sgl.r3d.AutoExposure.default()
+            auto.correction_max = 2.0
+            // Meter the road as middle grey in daylight: log2(0.18).
+            auto.compensation = sgl.r3d.CompensationCurve.new([[0.0, -2.4739312]]) ?? fail .InvalidFrame
+            input.exposure.automatic = .Some(move auto)
+
+            for z in [1.0f32, 4.0, 7.0] {
+                for side in [-1.0f32, 1.0] {
+                    let _ = add_wall(mut scene, mut slots, math.Vec3.new(side * 2.92, 1.5, z),
+                        math.Vec3.new(0.15, 3.0, 0.25), matte([0.16, 0.22, 0.28]))?
+                    let _ = add_wall(mut scene, mut slots, math.Vec3.new(side * 2.83, 1.55, z),
+                        math.Vec3.new(0.04, 2.0, 0.08), panel([0.15, 0.42, 0.55]))?
+                }
+            }
+        }
+        .Streaming => {
+            // A newly loaded chunk has no incident light history. A neutral
+            // diffuse fill keeps it visible without carrying over old colour.
+            input.hemisphere_light = sgl.r3d.HemisphereLight {
+                sky_color: [1.0; 3]
+                ground_color: [1.0; 3]
+                intensity: 1.0
+            }
+            let (rec_sid, built) = add_chunk(mut scene, mut slots, false)?
+            receiver_source_id = rec_sid
+            chunk = move built
+        }
+    }
+
+    let output = create_output_target(gpu.device, size)?
+    errdefer {
+        sgl.gpu.Driver.release(sgl.gpu.VIEW, output.view_id)
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE, output.texture)
+    }
+    let view = sgl.r3d.View.new(renderer, gpu, .Rgba8Unorm, size, 1.0, settings)?
+    let views = Vec.new<sgl.r3d.ViewFrame>()
+    views.push(sgl.r3d.ViewFrame.new(move view, move input, settings,
+        .External(sgl.r3d.PostOutput.texture(output))))
+
+    Stage {
+        gpu
+        scene: move scene
+        views: move views
+        output
+        ring: sgl.r3d.ReadbackRing.new(1)
+        ring_depth: 1
+        video_rgba: Vec.filled(size[0].to_u64() * size[1].to_u64() * 4, 0u8)
+        route
+        receiver_source_id
+        point
+        mirror_source_id
+        barrier
+        prop
+        chunk: move chunk
+        thickness
+        slots: move slots
+    }
+}
+
+pub fn Stage.release(move stage: Stage) needs { sgl.gpu.Driver } {
+    let Stage { scene, views, output, ring, .. } = move stage
+    sgl.r3d.ReadbackRing.release(move ring)
+    sgl.r3d.release_views(move views)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, output.view_id)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, output.texture)
+    sgl.r3d.Scene.release(move scene)
+}
+
+fn Stage.move_to(mut stage: Stage, id: sgl.r3d.InstanceId, position: math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let state = sgl.r3d.InstanceState.new(stage.scene.instance(id)?.model)
+    state.pose = math.Mat4.from_translation(position)
+    stage.scene.set_instance(id, state)?
+}
+
+@derive(Copy, Eq)
+pub enum CaptureMode { None, VideoOnly, MeasureOnly, VideoAndMeasure }
+
+pub fn Stage.draw(mut stage: Stage, mut renderer: sgl.r3d.Renderer, host: sgl.host.Gpu,
+    frame: u32, timing_slot: Option<sgl.host.TimingSlot>, timing_cap: u32,
+    capture: CaptureMode)
+    -> u32 needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let want_video = capture == .VideoOnly || capture == .VideoAndMeasure
+    let want_measure = capture == .MeasureOnly || capture == .VideoAndMeasure
+    let travel = std.f32.clamp((frame.to_f32() - OPEN.to_f32()) / (CLOSE - OPEN).to_f32(), 0.0, 1.0)
+    let eye = math.Vec3.new(0.0, 0.0, 6.5)
+    let target = math.Vec3.ZERO
+    let cut = frame == 0
+
+    match stage.route {
+        .Door => {
+            let a = if frame > OPEN { frame - OPEN } else { 0u32 }
+            let b = if CLOSE > frame { CLOSE - frame } else { 0u32 }
+            let slide = std.num.min(std.num.min(a, b), 16u32)
+            if stage.barrier is .Some(bar) {
+                stage.move_to(bar.0, math.Vec3.NEG_Z.scale(4.2 * slide.to_f32() / 16.0))?
+            }
+        }
+        .Demolition => {
+            if frame == OPEN {
+                if stage.barrier.take() is .Some(bar) {
+                    stage.scene.remove_instance(bar.0)?
+                    stage.slots.free(bar.1)
+                }
+            }
+            if frame == CLOSE {
+                stage.barrier = .Some(add_barrier(mut stage.scene, mut stage.slots, stage.thickness, .Static)?)
+            }
+            if stage.prop is .Some(pid) {
+                stage.move_to(pid, math.Vec3.new(0.6 + travel, -1.1, 1.2 - 2.4 * travel))?
+            }
+        }
+        .Floors => {
+            eye = math.Vec3.new(1.2 * (travel - 0.5), 0.0, 7.5)
+        }
+        .Tunnel => {
+            eye = math.Vec3.new(0.0, 1.4, 8.0 - 10.0 * travel)
+            target = eye.add(math.Vec3.new(0.0, -1.4, -3.0))
+            stage.point = target
+        }
+        .Streaming => {
+            if frame == CLOSE {
+                for item in stage.chunk {
+                    stage.scene.remove_instance(item.0)?
+                    stage.slots.free(item.1)
+                }
+                stage.chunk.clear()
+                stage.scene.move_origin([32768.0, 0.0, 0.0])?
+                let (rec_sid, built) = add_chunk(mut stage.scene, mut stage.slots, true)?
+                stage.receiver_source_id = rec_sid
+                stage.chunk = move built
+                cut = true
+            }
+            let pan = if frame < CLOSE {
+                travel
+            } else {
+                (frame - CLOSE).to_f32() / (FRAMES - CLOSE).to_f32()
+            }
+            let x = 8.0 * pan - 4.0
+            eye = math.Vec3.new(x, 0.0, 1.8)
+            target = math.Vec3.new(x, 0.0, -2.0)
+            stage.point = target
+        }
+    }
+
+    let w = stage.output.size[0].to_f32()
+    let h = stage.output.size[1].to_f32()
+    stage.views[0].input.camera = sgl.r3d.Camera {
+        eye
+        view: math.Mat4.look_at_rh(eye, target, math.Vec3.Y)
+        projection: sgl.r3d.perspective(55.0 * std.f32.PI / 180.0, w / h, 0.05)
+    }
+    stage.views[0].input.elapsed_seconds = frame.to_f64() / 60.0
+    stage.views[0].input.frame_time_ms = 1000.0 / 60.0
+    stage.views[0].input.camera_cut = cut
+
+    if timing_slot is .Some(ts) {
+        let t = sgl.r3d.GpuTiming.new(ts.query_set, timing_cap)
+        t.begin_frame(frame.to_u64() + 1)
+        stage.views[0].timing = move t
+    } else {
+        stage.views[0].timing = sgl.r3d.GpuTiming.new(0, 0)
+    }
+
+    stage.plane_rgb.active = false
+    stage.plane_ids.active = false
+    stage.plane_depth.active = false
+    stage.plane_ao.active = false
+    stage.plane_exp.active = false
+    stage.plane_video.active = false
+
+    let enc = host.encoder_new()
+    if enc == 0 { fail .GpuAllocation }
+
+    let frames = std.mem.replace(mut stage.views, Vec.new<sgl.r3d.ViewFrame>())
+    defer {
+        let empty = std.mem.replace(mut stage.views, move frames)
+        sgl.r3d.release_views(move empty)
+    }
+
+    if (try renderer.render(mut stage.scene, enc, mut frames)) is .Err(err) {
+        sgl.host.Gpu.encoder_drop(enc)
+        fail err
+    }
+
+    if want_video || want_measure {
+        let has_ao = want_measure && frames[0].settings.ambient_occlusion != .Off
+        let has_exp = want_measure && frames[0].input.exposure.automatic.is_some()
+        let depth = (if want_video { 1u32 } else { 0u32 })
+            + (if want_measure { 3u32 } else { 0u32 })
+            + (if has_ao { 1u32 } else { 0u32 })
+            + (if has_exp { 1u32 } else { 0u32 })
+        if depth != stage.ring_depth {
+            let old = std.mem.replace(mut stage.ring, sgl.r3d.ReadbackRing.new(depth))
+            sgl.r3d.ReadbackRing.release(move old)
+            stage.ring_depth = depth
+        }
+        errdefer {
+            sgl.host.Gpu.encoder_drop(enc)
+            let _ = renderer.discard_frame(mut stage.scene, mut frames)
+        }
+        if want_video {
+            stage.plane_video.encode(stage.output, mut stage.ring, stage.gpu.device, enc)?
+        }
+        if want_measure {
+            let comp = frames[0].view.diagnostic_target(.Composite) ?? fail .InvalidFrame
+            let src_id = frames[0].view.diagnostic_target(.SourceId) ?? fail .InvalidFrame
+            let depth_t = frames[0].view.diagnostic_target(.Depth) ?? fail .InvalidFrame
+            stage.plane_rgb.encode(comp, mut stage.ring, stage.gpu.device, enc)?
+            stage.plane_ids.encode(src_id, mut stage.ring, stage.gpu.device, enc)?
+            stage.plane_depth.encode(depth_t, mut stage.ring, stage.gpu.device, enc)?
+            if has_ao {
+                let ao = frames[0].view.diagnostic_target(.AmbientOcclusion) ?? fail .InvalidFrame
+                stage.plane_ao.encode(ao, mut stage.ring, stage.gpu.device, enc)?
+            }
+            if has_exp {
+                let exp = frames[0].view.diagnostic_target(.Exposure) ?? fail .InvalidFrame
+                stage.plane_exp.encode(exp, mut stage.ring, stage.gpu.device, enc)?
+            }
+        }
+    }
+
+    if !host.encoder_submit(enc) {
+        let _ = renderer.discard_frame(mut stage.scene, mut frames)
+        fail .InvalidFrame
+    }
+    if !renderer.finish_frame(mut stage.scene, mut frames) {
+        fail .InvalidFrame
+    }
+    if want_video {
+        stage.plane_video.read(host)?
+        let row_bytes = stage.output.size[0].to_u64() * 4
+        let height = stage.output.size[1].to_u64()
+        let pitch = stage.plane_video.pitch
+        for y in 0..height {
+            let src_off = y * pitch
+            let dst_off = y * row_bytes
+            for x in 0..row_bytes {
+                stage.video_rgba[dst_off + x] = stage.plane_video.raw[src_off + x]
+            }
+        }
+    }
+    if want_measure {
+        stage.plane_rgb.read(host)?
+        stage.plane_ids.read(host)?
+        stage.plane_depth.read(host)?
+        stage.plane_ao.read(host)?
+        stage.plane_exp.read(host)?
+    }
+    frames[0].timing.query_count()
+}

@@ -25,6 +25,23 @@ BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/g
 out/gpu_scenarios
 ```
 
+### Lighting, Dynamic GI & Feature Lab
+
+```sh
+# 5-route dynamic GI lighting regression suite (272 frames + CPU ray-integral oracles)
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build lighting.main --release -o out/lighting
+out/lighting --output out/lighting-run
+out/lighting --route door --timing
+
+# Cornell-style dynamic diffuse GI room (optional --stripe, --timing, --counters)
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build dynamic_gi.main --release -o out/dynamic_gi
+out/dynamic_gi --out out/dynamic_gi.png
+
+# SGL3D Feature Lab (native interactive window or headless still)
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build feature_lab_native.main --release -o out/feature_lab
+out/feature_lab --still overview --size 1600x900 --out out/feature_lab_overview.png
+```
+
 For Vulkan diagnostics, run `SGL_VK_VALIDATION=1 out/gpu_scenarios`. Device setup
 requires `VK_LAYER_KHRONOS_validation` and `VK_EXT_debug_utils` when enabled.
 

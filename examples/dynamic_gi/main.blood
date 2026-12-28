@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dynamic_gi
+
+const HALF: f32 = 4.0
+const HEIGHT: f32 = 4.0
+const WALL: f32 = 0.2
+const WIDTH: u32 = 480
+const RENDER_HEIGHT: u32 = 320
+
+struct Options {
+    output: str = "out/sgl-3d-dynamic-gi.png"
+    frames: u32 = 120
+    quality: sgl.r3d.DynamicGiQuality = .High
+    timing: bool = false
+    counters: bool = false
+    stripe: bool = false
+    still: bool = false
+    scroll: bool = false
+    edit: Option<u32> = .None
+    hardware: bool = false
+    help: bool = false
+}
+
+fn println(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("dynamic_gi: stdout write failed") }
+}
+
+fn quality_label(q: sgl.r3d.DynamicGiQuality) -> str {
+    match q {
+        .Off => "Off"
+        .Low => "Low"
+        .Medium => "Medium"
+        .High => "High"
+        .Preset => "Preset"
+    }
+}
+
+fn backend_name(device: u64) -> str needs { sgl.gpu.Driver } {
+    match sgl.gpu.Driver.limit(device, 30) {
+        1 => "Metal"
+        2 => "Vulkan"
+        3 => "D3D12"
+        _ => "WebGPU"
+    }
+}
+
+fn hardware_rt_supported(device: u64) -> bool needs { sgl.gpu.Driver } {
+    for limit in 18u32..23 {
+        if sgl.gpu.Driver.limit(device, limit) == 0 { return false }
+    }
+    true
+}
+
+fn parse_options(args: [str]) -> Result<Options, str> {
+    let options = Options {}
+    let i = 0u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg == "--frames" {
+            if i >= args.len { return .Err("--frames requires a count") }
+            let n = args[i].parse_u64() ?? return .Err("--frames requires a valid integer")
+            if n == 0 || n > std.u32.MAX.to_u64() { return .Err("--frames must be at least one") }
+            options.frames = n.to_u32()
+            i += 1
+        } else if arg == "--quality" {
+            if i >= args.len { return .Err("--quality requires off, low, medium or high") }
+            let q = args[i]
+            i += 1
+            if q == "off" { options.quality = .Off }
+            else if q == "low" { options.quality = .Low }
+            else if q == "medium" { options.quality = .Medium }
+            else if q == "high" { options.quality = .High }
+            else { return .Err("--quality requires off, low, medium or high") }
+        } else if arg == "--timing" {
+            options.timing = true
+        } else if arg == "--counters" {
+            options.counters = true
+        } else if arg == "--stripe" {
+            options.stripe = true
+        } else if arg == "--still" {
+            options.still = true
+        } else if arg == "--scroll" {
+            options.scroll = true
+        } else if arg == "--hardware-ray-tracing" {
+            options.hardware = true
+        } else if arg == "--edit" {
+            if i >= args.len { return .Err("--edit requires a frame") }
+            let n = args[i].parse_u64() ?? return .Err("--edit requires a valid frame index")
+            if n > std.u32.MAX.to_u64() { return .Err("--edit frame index out of range") }
+            options.edit = .Some(n.to_u32())
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            options.help = true
+            return .Ok(move options)
+        } else if arg.starts_with("-") {
+            return .Err("unknown option ${arg}")
+        } else {
+            options.output = arg.clone()
+        }
+    }
+    if options.frames == 0 { return .Err("--frames must be at least one") }
+    .Ok(move options)
+}
+
+fn surface_material(base: [f32; 3], roughness: f32) -> sgl.r3d.SurfaceMaterial {
+    let m = sgl.r3d.SurfaceMaterial.default()
+    m.base = [base[0], base[1], base[2], 1.0]
+    m.metallic = 0.0
+    m.roughness = roughness
+    move m
+}
+
+fn add_surface(mut scene: sgl.r3d.Scene, surface: sgl.r3d.SurfaceMaterial)
+    -> sgl.r3d.MaterialId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    scene.add_material(sgl.r3d.AssetMaterial.default(), surface, [])?
+}
+
+fn build_room(mut scene: sgl.r3d.Scene, use_stripe: bool)
+    -> (sgl.r3d.ModelId, Option<Stripe>) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let h = HALF
+    let t = WALL
+    let top = HEIGHT
+    let win_bottom = 1.2f32
+    let win_top = 3.0f32
+    let win_half = 1.2f32
+
+    let floor_mat = surface_material([0.6, 0.6, 0.6], 0.8)
+    if use_stripe {
+        floor_mat.metallic = 1.0
+        floor_mat.roughness = 0.065
+    }
+    let m0 = add_surface(mut scene, floor_mat)?
+    let m1 = add_surface(mut scene, surface_material([0.75, 0.75, 0.75], 0.9))?
+    let m2 = add_surface(mut scene, surface_material([0.12, 0.55, 0.15], 0.9))?
+    let m3 = add_surface(mut scene, surface_material([0.7, 0.1, 0.08], 0.9))?
+
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(cuboid(math.Vec3.new(-h - t, -t, -h - t), math.Vec3.new(h + t, 0.0, h + t), m0))
+    meshes.push(cuboid(math.Vec3.new(-h - t, top, -h - t), math.Vec3.new(h + t, top + t, h + t), m0))
+    meshes.push(cuboid(math.Vec3.new(-h, 0.0, -h - t), math.Vec3.new(h, top, -h), m1))
+    meshes.push(cuboid(math.Vec3.new(-h, 0.0, h), math.Vec3.new(h, top, h + t), m1))
+    meshes.push(cuboid(math.Vec3.new(h, 0.0, -h - t), math.Vec3.new(h + t, top, h + t), m2))
+    // The red wall, around its window.
+    meshes.push(cuboid(math.Vec3.new(-h - t, 0.0, -h - t), math.Vec3.new(-h, win_bottom, h + t), m3))
+    meshes.push(cuboid(math.Vec3.new(-h - t, win_top, -h - t), math.Vec3.new(-h, top, h + t), m3))
+    meshes.push(cuboid(math.Vec3.new(-h - t, win_bottom, -h - t), math.Vec3.new(-h, win_top, -win_half), m3))
+    meshes.push(cuboid(math.Vec3.new(-h - t, win_bottom, win_half), math.Vec3.new(-h, win_top, h + t), m3))
+
+    let stripe: Option<Stripe> = .None
+    if use_stripe {
+        let panel_surface = surface_material([0.02; 3], 0.8)
+        let m4 = add_surface(mut scene, panel_surface.clone())?
+        meshes.push(cuboid(math.Vec3.new(-3.0, 0.5, -4.0), math.Vec3.new(3.0, 3.5, -3.95), m4))
+        stripe = .Some(Stripe.new(mut scene, m4, panel_surface)?)
+    }
+
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    (model, move stripe)
+}
+
+fn add_moving_box(mut scene: sgl.r3d.Scene, base: [f32; 3])
+    -> (sgl.r3d.InstanceState, sgl.r3d.InstanceId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mat = add_surface(mut scene, surface_material(base, 0.5))?
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    meshes.push(cuboid(math.Vec3.splat(-0.4), math.Vec3.splat(0.4), mat))
+    let model = scene.add_model(sgl.r3d.PreparedModel.new(move meshes)?)?
+    let state = sgl.r3d.InstanceState.new(model)
+    let id = scene.add_instance(state, .Moving)?
+    (state, id)
+}
+
+// A sky of even radiance, seen through the window: 16px cube faces in a
+// 336x64 cube-UV atlas, RGBA16F texels of (0.25, 0.375, 0.5, 1.0).
+fn sky() -> sgl.r3d.EnvironmentMap {
+    let panorama = Vec.with_capacity(4 * 2 * 4)
+    for _ in 0..8 {
+        panorama.push(64)
+        panorama.push(96)
+        panorama.push(128)
+        panorama.push(255)
+    }
+    let rgba16 = Vec.with_capacity(336 * 64 * 8)
+    for _ in 0..(336 * 64) {
+        rgba16.push_u16_le(0x3400)
+        rgba16.push_u16_le(0x3600)
+        rgba16.push_u16_le(0x3800)
+        rgba16.push_u16_le(0x3c00)
+    }
+    sgl.r3d.EnvironmentMap {
+        panorama: image.Image { w: 4, h: 2, pixels: move panorama }
+        filtered: sgl.r3d.PmremAtlas { width: 336, height: 64, rgba16: move rgba16 }
+    }
+}
+
+fn sort_f64(mut values: Vec<f64>) {
+    let n = values.len()
+    for i in 1..n {
+        let key = values[i]
+        let j = i
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = key
+    }
+}
+
+fn median_p95(mut values: Vec<f64>) -> (f64, f64) {
+    if values.is_empty() { return (0.0, 0.0) }
+    sort_f64(mut values)
+    let last = (values.len() - 1).to_f64()
+    let med_idx = std.f64.round(last * 0.5).to_u64()
+    let p95_idx = std.f64.round(last * 0.95).to_u64()
+    (values[med_idx], values[p95_idx])
+}
+
+fn fmt_fixed(value: f64, decimals: u64) -> str {
+    let scale = 1.0f64
+    for _ in 0..decimals { scale *= 10.0 }
+    let neg = value < 0.0
+    let scaled = std.f64.round(std.f64.abs(value) * scale).to_u64()
+    let factor = scale.to_u64()
+    let whole = scaled / factor
+    let frac = scaled % factor
+    let frac_s = "${frac}"
+    while frac_s.len() < decimals { frac_s = "0${frac_s}" }
+    let sign = if neg && scaled != 0 { "-" } else { "" }
+    "${sign}${whole}.${frac_s}"
+}
+
+fn pad_left(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = " ${out}" }
+    move out
+}
+
+fn is_gi_pass(name: str) -> bool {
+    name.starts_with("GI ") || name == "Deferred GI"
+}
+
+fn report_timings(times: [sgl.r3d.FrameTime]) needs { std.sys.Stdio } {
+    if times.len == 0 {
+        std.sys.Stdio.eprintln("no GPU timestamps returned")
+        return
+    }
+    let line = "dynamic GI per frame (ms):"
+    for frame in times {
+        let total = 0.0f64
+        for pass in frame.passes {
+            if is_gi_pass(pass.name) { total += pass.ms }
+        }
+        line = "${line} ${fmt_fixed(total, 2)}"
+    }
+    println(line)
+
+    let start = times.len / 2
+    let names = Vec.new<str>()
+    for idx in start..times.len {
+        for pass in times[idx].passes {
+            let found = for existing in names { if existing == pass.name { break true } } else { false }
+            if !found { names.push(pass.name.clone()) }
+        }
+    }
+    for name in names {
+        let values = Vec.new<f64>()
+        for idx in start..times.len {
+            for pass in times[idx].passes {
+                if pass.name == name { values.push(pass.ms) }
+            }
+        }
+        let (median, p95) = median_p95(mut values)
+        println("${pad_left(name, 32)}: median ${fmt_fixed(median, 3)} ms, p95 ${fmt_fixed(p95, 3)} ms")
+    }
+}
+
+fn drain_timings(host: sgl.host.Gpu, timing_cap: u32, mut slot_timings: [sgl.r3d.GpuTiming; 4],
+    mut last_tick: u64, mut times: Vec<sgl.r3d.FrameTime>) needs { sgl.host.Native } {
+    let _ = host.poll_timings()
+    while host.read_timing(timing_cap) is .Some(sample) {
+        if slot_timings[sample.slot.to_u64()].decode(sample.ticks, sample.period_ns.to_f64(), last_tick) is .Some(ft) {
+            last_tick = ft.last
+            times.push(move ft)
+        }
+    }
+}
+
+fn eye_at(frame_index: u32, scroll: bool) -> math.Vec3 {
+    let walk = if scroll { 2.4 * std.f32.sin(frame_index.to_f32() / 60.0 * 0.5) } else { 0.0 }
+    math.Vec3.new(0.6 + walk, 1.7, 3.6)
+}
+
+fn camera_at(eye: math.Vec3, projection: math.Mat4) -> sgl.r3d.Camera {
+    sgl.r3d.Camera {
+        eye
+        view: math.Mat4.look_at_rh(eye, eye.add(math.Vec3.new(-1.0, -0.4, -7.6)), math.Vec3.Y)
+        projection
+    }
+}
+
+fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio, std.sys.Fs } {
+    let host = sgl.host.Gpu.open_headless() ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to open headless GPU")
+        return 1
+    }
+    defer { sgl.host.Gpu.release(move host) }
+
+    let device = host.device()
+    let gpu = sgl.r3d.UploadContext { device, queue: host.queue() }
+    println("GPU: ${backend_name(device)}")
+
+    if options.hardware && !hardware_rt_supported(device) {
+        std.sys.Stdio.eprintln("dynamic_gi: warning: hardware ray queries unavailable on this device")
+    }
+
+    let scene = sgl.r3d.Scene.new(gpu, sgl.r3d.SceneOptions {}) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: Scene.new failed")
+        return 1
+    }
+    defer { sgl.r3d.Scene.release(move scene) }
+
+    let .Ok((room_model, stripe)) = try build_room(mut scene, options.stripe) else {
+        std.sys.Stdio.eprintln("dynamic_gi: room setup failed")
+        return 1
+    }
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(room_model), .Static) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to add room instance")
+        return 1
+    }
+
+    let box_colors: [[f32; 3]; 2] = [[0.8, 0.8, 0.78], [0.15, 0.3, 0.8]]
+    let box_states = Vec.new<sgl.r3d.InstanceState>()
+    let box_ids = Vec.new<sgl.r3d.InstanceId>()
+    for color in box_colors {
+        let .Ok((state, id)) = try add_moving_box(mut scene, color) else {
+            std.sys.Stdio.eprintln("dynamic_gi: failed to add moving box")
+            return 1
+        }
+        box_states.push(state)
+        box_ids.push(id)
+    }
+
+    // A lamp under the ceiling at the back, casting the boxes' shadows.
+    let lamp = sgl.r3d.Light.default()
+    lamp.position = math.Vec3.new(1.8, 3.4, -2.6)
+    lamp.shape = .Point { radius: sgl.r3d.LightShape.DEFAULT_RADIUS }
+    lamp.color = [1.0, 0.75, 0.45]
+    lamp.intensity = 25.0
+    lamp.range = 9.0
+    lamp.casts_shadow = true
+    let lamp_id = scene.add_light(lamp) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to add lamp")
+        return 1
+    }
+
+    let environment = scene.add_environment(sky()) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to add sky environment")
+        return 1
+    }
+
+    let size = [WIDTH, RENDER_HEIGHT]
+    let output_tex = sgl.gpu.Driver.texture(device, size[0], size[1], 1,
+        sgl.gpu.TextureFormat.Rgba8Unorm.code(), 1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if output_tex == 0 {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to create output texture")
+        return 1
+    }
+    defer { sgl.gpu.Driver.release(sgl.gpu.TEXTURE, output_tex) }
+    let output_view = sgl.gpu.Driver.view(output_tex, 0, 1)
+    if output_view == 0 {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to create output view")
+        return 1
+    }
+    defer { sgl.gpu.Driver.release(sgl.gpu.VIEW, output_view) }
+    let target = sgl.r3d.ViewTarget { texture: output_tex, view_id: output_view, size, format: .Rgba8Unorm }
+
+    let settings = sgl.r3d.Settings.default()
+    settings.dynamic_gi = options.quality
+    settings.hardware_ray_tracing = options.hardware
+    if options.stripe {
+        settings.world_space_reflections = .All
+        settings.screen_space_reflections = .Full
+    }
+    settings.diagnostics.dynamic_gi = options.counters
+
+    let renderer = sgl.r3d.Renderer.new(gpu) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: Renderer.new failed")
+        return 1
+    }
+    defer { sgl.r3d.Renderer.release(move renderer) }
+
+    let scene_view = sgl.r3d.View.new(renderer, gpu, .Rgba8Unorm, size, 1.0, settings) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: View.new failed")
+        return 1
+    }
+    let projection = sgl.r3d.perspective(65.0 * std.f32.PI / 180.0, size[0].to_f32() / size[1].to_f32(), 0.1)
+    let input = sgl.r3d.FrameInput.new(camera_at(eye_at(0, options.scroll), projection))
+    input.environment = .Map(environment)
+    // The sun shines in through the window, onto the floor and the green wall.
+    let sun = sgl.r3d.DirectionalLight.default()
+    sun.direction = math.Vec3.new(1.0, -0.55, -0.25).normalize_or_zero()
+    sun.color = [1.0, 0.9, 0.75]
+    sun.illuminance = 12.0
+    sun.shadow = .Some(sgl.r3d.DirectionalShadow { distance: 20.0, cascades: 2 })
+    input.directional_lights[0] = .Some(sun)
+    input.hemisphere_light = sgl.r3d.HemisphereLight {
+        sky_color: [0.3, 0.4, 0.55]
+        ground_color: [0.1, 0.08, 0.06]
+        intensity: 0.3
+    }
+    input.exposure.stops = 1.0
+
+    let views = Vec.new<sgl.r3d.ViewFrame>()
+    defer { sgl.r3d.release_views(move views) }
+    views.push(sgl.r3d.ViewFrame.new(move scene_view, move input, settings,
+        .External(sgl.r3d.PostOutput.texture(target))))
+
+    let timing_cap = sgl.r3d.MAX_TIMED_PASSES * 2
+    let timing_ready = options.timing && host.has_timestamps() && (try host.init_timings(timing_cap)).is_ok()
+    let slot_timings: [sgl.r3d.GpuTiming; 4] = [
+        sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+        sgl.r3d.GpuTiming.new(0, 0), sgl.r3d.GpuTiming.new(0, 0),
+    ]
+    let last_tick = 0u64
+    let times = Vec.new<sgl.r3d.FrameTime>()
+
+    for frame_index in 0..options.frames {
+        let phase = if options.still { 0.0f32 } else { frame_index.to_f32() / 60.0 * 0.8 }
+        if !options.still || frame_index == 0 {
+            if stripe.take() is .Some(s) {
+                defer { stripe = .Some(move s) }
+                if (try s.update(mut scene, phase * 2.0)) is .Err(_) {
+                    std.sys.Stdio.eprintln("dynamic_gi: stripe update failed")
+                    return 1
+                }
+            }
+        }
+        for idx in 0..box_ids.len() {
+            let angle = phase + idx.to_f32() * std.f32.PI
+            let pos = math.Vec3.new(
+                1.6 * std.f32.cos(angle),
+                0.4 + 0.5 * idx.to_f32(),
+                -1.0 + 1.6 * std.f32.sin(angle),
+            )
+            box_states[idx].pose = math.Mat4.from_translation(pos).mul(math.Mat4.from_rotation_y(angle))
+            if (try scene.set_instance(box_ids[idx], box_states[idx])) is .Err(_) {
+                std.sys.Stdio.eprintln("dynamic_gi: set_instance failed")
+                return 1
+            }
+        }
+        if options.scroll {
+            views[0].input.camera = camera_at(eye_at(frame_index, true), projection)
+        }
+        if options.edit is .Some(edit_frame) && edit_frame == frame_index {
+            let moved = lamp
+            moved.position = math.Vec3.new(-1.6, 3.4, -2.6)
+            if (try scene.set_light(lamp_id, moved)) is .Err(_) {
+                std.sys.Stdio.eprintln("dynamic_gi: set_light failed")
+                return 1
+            }
+        }
+        views[0].input.elapsed_seconds = frame_index.to_f64() / 60.0
+        views[0].input.camera_cut = frame_index == 0
+
+        if timing_ready {
+            drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut times)
+        }
+
+        let enc = host.encoder_new()
+        if enc == 0 {
+            std.sys.Stdio.eprintln("dynamic_gi: encoder_new failed")
+            return 1
+        }
+        let slot_opt = if timing_ready { host.acquire_timing() } else { Option<sgl.host.TimingSlot>.None }
+        if slot_opt is .Some(ts) {
+            let t = sgl.r3d.GpuTiming.new(ts.query_set, timing_cap)
+            t.begin_frame(frame_index.to_u64() + 1)
+            views[0].timing = move t
+        } else {
+            views[0].timing = sgl.r3d.GpuTiming.new(0, 0)
+        }
+        let rec_ok = (try renderer.render(mut scene, enc, mut views)).is_ok()
+        let submitted = if rec_ok { host.encoder_submit(enc) } else { sgl.host.Gpu.encoder_drop(enc); false }
+        if submitted {
+            let _ = renderer.finish_frame(mut scene, mut views)
+            if slot_opt is .Some(ts) {
+                let q = views[0].timing.query_count()
+                if q > 0 {
+                    slot_timings[ts.slot.to_u64()] = views[0].timing.clone()
+                    host.submit_timing(ts.slot, q)
+                }
+            }
+        } else {
+            let _ = renderer.discard_frame(mut scene, mut views)
+            std.sys.Stdio.eprintln("dynamic_gi: render or submit failed at frame ${frame_index}")
+            return 1
+        }
+        if timing_ready || options.counters {
+            host.poll(true)
+        }
+        if options.counters {
+            let st = views[0].view.stats()
+            let rt = scene.ray_tracing_stats()
+            println("frame=${frame_index} opaque_draws=${st.counters.opaque_draws} cull_dispatches=${st.counters.cull_dispatches} uniform_bytes=${st.counters.uniform_bytes} rt_hw=${rt.hardware} rt_portable=${rt.portable}")
+        }
+    }
+
+    if timing_ready {
+        for _ in 0..8 {
+            host.poll(true)
+            drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut times)
+            if host.busy_timings() == 0 { break }
+        }
+        report_timings(times)
+    }
+
+    // Read back the rendered frame and encode PNG.
+    let enc = host.encoder_new()
+    if enc == 0 {
+        std.sys.Stdio.eprintln("dynamic_gi: readback encoder_new failed")
+        return 1
+    }
+    let rb = sgl.r3d.Readback.encode(device, enc, target) ?? {
+        sgl.host.Gpu.encoder_drop(enc)
+        std.sys.Stdio.eprintln("dynamic_gi: Readback.encode failed")
+        return 1
+    }
+    defer { sgl.r3d.Readback.release(move rb) }
+    if !host.encoder_submit(enc) {
+        std.sys.Stdio.eprintln("dynamic_gi: readback submit failed")
+        return 1
+    }
+    let raw = Vec.filled(rb.bytes, 0u8)
+    if !host.read_buffer(rb.buffer, rb.bytes, mut raw) {
+        std.sys.Stdio.eprintln("dynamic_gi: read_buffer failed")
+        return 1
+    }
+    let out_frame = rb.decode(sgl.r3d.PostOutput.texture(target), raw) ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: Readback.decode failed")
+        return 1
+    }
+    let png = out_frame.encode_png() ?? {
+        std.sys.Stdio.eprintln("dynamic_gi: PNG encode failed")
+        return 1
+    }
+    if (try std.path.parent_in(std.path.host_flavor(), options.output)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {
+                std.sys.Stdio.eprintln("dynamic_gi: failed to create directory ${parent}")
+                return 1
+            }
+        }
+    }
+    if (try std.sys.Fs.write(options.output, png)) is .Err(_) {
+        std.sys.Stdio.eprintln("dynamic_gi: failed to write ${options.output}")
+        return 1
+    }
+    if host.has_error() {
+        std.sys.Stdio.eprintln("dynamic_gi: GPU reported an error")
+        return 1
+    }
+    println("Rendered ${options.frames} frames, ${size[0]}x${size[1]}, dynamic GI ${quality_label(options.quality)}; ${options.output}")
+    if options.hardware {
+        let rt = scene.ray_tracing_stats()
+        let in_effect = rt.hardware > 0
+        println("hardware ray tracing in effect: ${in_effect} (hw=${rt.hardware}, portable=${rt.portable})")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { sgl.host.Native, sgl.gpu.Driver } {
+        let options = match parse_options(std.os.args()) {
+            .Ok(o) => move o
+            .Err(err) => {
+                std.sys.Stdio.eprintln("dynamic_gi: ${err}")
+                return 1
+            }
+        }
+        if options.help {
+            println("dynamic_gi [output.png] [--frames N] [--quality off|low|medium|high] [--timing] [--counters] [--stripe] [--still] [--scroll] [--edit N] [--hardware-ray-tracing]")
+            return 0
+        }
+        run(options)
+    }
+}
