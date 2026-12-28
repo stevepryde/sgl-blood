@@ -41,6 +41,26 @@ blood test <package-name>                      # Run one package's tests (e.g. s
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>      # Bypass Blood test verdict cache when needed
 ```
 
+Nightly hardening (Bash with jq). Tape tests require the VM, so select native tests from Blood's inventory for sanitizers and guard pages.
+
+```bash
+set -eo pipefail
+blood test sgl.core gltf ktx2 bcdec font wgsl sgl.physics sgl.net sgl.capture --engine vm -k fuzz --fuzz 30s
+
+native_tests() {
+  local mode=$1
+  shift
+  blood test "$@" --all-reaching --list --json |
+    jq -ej '.choices[] | select(.engine == "native") | .name + "\u0000"' |
+    xargs -0 -r blood test --all-reaching "$mode"
+}
+
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r3d fidelity sgl.core sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
+native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d fidelity
+native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input
+native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.net gltf ktx2 bcdec font wgsl
+```
+
 Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
 
 ```sh
