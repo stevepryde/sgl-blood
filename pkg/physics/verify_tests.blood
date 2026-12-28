@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.physics
+
+// Small dyadic coordinates keep exact edges, ties and tangencies in the sample.
+priv fn offset(mut t: std.Tape) -> f32 { t.pick(33).to_f32() * 0.125 - 2.0 }
+
+@derive(Copy, Show)
+priv struct Probe {
+    start: [f32; 3], delta: [f32; 3], kind: u32, radius: f32,
+    mask: u32, sensors: bool, initial: bool
+}
+
+priv fn probe(mut t: std.Tape) -> Probe {
+    let d = [offset(mut t)*2.0, offset(mut t)*2.0, offset(mut t)*2.0]
+    if t.pick(6) == 0 { d = [0.0; 3] }
+    Probe { start: [offset(mut t), offset(mut t), offset(mut t)], delta: d,
+        kind: t.pick(3).to_u32(), radius: (1+t.pick(6)).to_f32()/8.0,
+        mask: (1+t.pick(7)).to_u32(), sensors: t.bool(), initial: t.bool() }
+}
+
+priv fn xyz(p: [f32; 3]) -> math.Vec3 { v3(p[0], p[1], p[2]) }
+
+priv fn probe_shape<V: Vector + std.Copy + std.Storable>(q: Probe) -> Shape<V> {
+    let r = q.radius
+    match q.kind {
+        0 => .Ball(r),
+        1 => .Box(native<V>(v3(r, 0.5*r, r))),
+        _ => .Capsule { half_axis: native<V>(v3(0.0, r, 0.0)), radius: 0.5*r }
+    }
+}
+
+priv fn record_hits<V: Vector + std.Copy + std.Storable, W: World>(
+    mut out: sgl.core.StateHasher, world: W, body: Shape<V>, q: Probe,
+) fails { Unanswered } {
+    let p = native<V>(xyz(q.start))
+    let d = native<V>(xyz(q.delta))
+    let f = QueryFilter { include_sensors: q.sensors, report_initial_overlap: q.initial }
+    for answer in [ray_with(p, d, world, q.mask, f)?, cast_with(body, p, d, world, q.mask, f)?] {
+        out.bool(answer is .Some(_))
+        if answer is .Some(h) {
+            out.write(h)
+            write_vec(mut out, p.plus(d.times(h.t)))
+        }
+    }
+}
+
+priv fn surface_result<W: World>(world: W, q: Probe) -> sgl.core.Digest fails { Unanswered } {
+    let out = sgl.core.StateHasher.new()
+    record_hits(mut out, world, probe_shape<math.Vec3>(q), q)?
+    let g = ground_under(xyz(q.start), 4.0, 6.0, world, q.mask)?
+    out.bool(g is .Some(_))
+    if g is .Some(hit) { out.write(hit) }
+    out.finish()
+}
+
+// The slice oracle has no spatial index. Rebuild each face in canonical
+// corner order with local coordinates relative to its bounding-box center.
+priv fn facet(id: u64, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Collider<math.Vec3> {
+    let p = [a, b, c]
+    p.sort_by { x, y => compare(x, y) }
+    let mid = v3(0.0, 0.0, 0.0)
+    for i in 0..3 {
+        let x = Vector.at(a, i)
+        let y = Vector.at(b, i)
+        let z = Vector.at(c, i)
+        mid.put(i, (min(x, min(y,z)) + max(x, max(y,z))) / 2.0)
+    }
+    let local = [p[0].sub(mid), p[1].sub(mid), p[2].sub(mid)]
+    Collider.new(id, Shape.Convex(Convex.hull(local, math.Quat.from_xyzw(0.0, 0.0, 0.0, 1.0))), mid)
+}
+
+@derive(Show)
+priv struct MeshCase {
+    points: Vec<f32>, ids: Vec<u64>, order: Vec<u64>, q: Probe
+}
+
+priv fn mesh_case(mut t: std.Tape) -> MeshCase {
+    let points: Vec<f32> = []
+    let ids: Vec<u64> = []
+    let order: Vec<u64> = []
+    let q = probe(mut t)
+    let n = 5 + t.pick(8)
+    // Two coincident faces above the other triangles exercise lower-id ties.
+    let x = if t.bool() { q.start[0] } else { offset(mut t) }
+    let z = q.start[2]
+    for i in 0..n {
+        if i < 2 {
+            points.append_copy([x-1.0, 3.0, z-1.0])
+            points.append_copy([x+1.0, 3.0, z-1.0])
+            points.append_copy([x, 3.0, z+1.0])
+            ids.push(9-i)
+        } else {
+            let a = offset(mut t)
+            let b = offset(mut t)
+            points.append_copy([a, offset(mut t), b])
+            points.append_copy([a+1.0+offset(mut t)*0.375, offset(mut t), b])
+            points.append_copy([a, offset(mut t), b+1.0+offset(mut t)*0.375])
+            ids.push(t.pick(16))
+        }
+        order.push(i)
+    }
+    // Swap with a strictly earlier face so the shuffled order always differs.
+    for i in 1..n {
+        let j = t.pick(i)
+        let old = order[j]
+        order[j] = order[i]
+        order[i] = old
+    }
+    MeshCase { points: move points, ids: move ids, order: move order, q }
+}
+
+priv fn mesh_point(s: MeshCase, i: u64) -> math.Vec3 {
+    v3(s.points[3*i], s.points[3*i+1], s.points[3*i+2])
+}
+
+priv fn mesh_results(s: MeshCase) -> Vec<sgl.core.Digest> fails { SurfaceError, Unanswered } {
+    let p = Vec.new<math.Vec3>()
+    for i in 0..s.points.len()/3 { p.push(mesh_point(s, i)) }
+    let ix: Vec<u32> = []
+    let ids: Vec<u64> = []
+    for i in s.order.view_of() {
+        for j in 0..3 { ix.push((3*i+j).to_u32()) }
+        ids.push(s.ids[i])
+    }
+    let mesh = TriangleSet.new(p, ix, ids)?
+    for i in 0..ix.len() { ix[i] = i.to_u32() }
+    let original = TriangleSet.new(p, ix, s.ids)?
+    let h = probe_shape<math.Vec3>(s.q).half_extents()
+    let lo = xyz(s.q.start).sub(h)
+    let hi = xyz(s.q.start).add(h)
+    let near_faces = Vec.new<sgl.core.Digest>()
+    let along_faces = Vec.new<sgl.core.Digest>()
+    mesh.visit_near(lo, hi) { c => near_faces.push(sgl.core.digest_of(c)) }?
+    mesh.visit_along(lo, hi, Vector.zero<math.Vec3>()) { c => along_faces.push(sgl.core.digest_of(c)) }?
+    near_faces.sort()
+    along_faces.sort()
+    if near_faces != along_faces { return [] }
+    [surface_result(mesh, s.q)?, surface_result(original, s.q)?]
+}
+
+priv fn mesh_slice(s: MeshCase, first_wins: bool) -> Vec<sgl.core.Digest> fails { Unanswered } {
+    let faces = Vec.new<Collider<math.Vec3>>()
+    // The first two faces coincide, so a first-wins mutant ignores face 1.
+    for i in 0..s.ids.len() {
+        if first_wins && i == 1 { continue }
+        let k = i*3
+        faces.push(facet(s.ids[i], mesh_point(s, k), mesh_point(s, k+1), mesh_point(s, k+2)))
+    }
+    let d = surface_result(faces, s.q)?
+    [d, d]
+}
+
+test "verify mesh BVH and shuffled faces against a triangle slice" {
+    verify.compare<MeshCase, Vec<sgl.core.Digest>>(verify.TrialOptions { seed: 301, trials: 150 },
+        { mut t => mesh_case(mut t) }, { s => mesh_results(s) ?? [] },
+        { s => mesh_slice(s, false) ?? [sgl.core.digest_of(0u64)] })
+}
+
+@derive(Show)
+priv struct GridCase {
+    cols: u64, rows: u64, spacing: f32, origin: [f32; 3], heights: Vec<f32>, ids: Vec<u64>, q: Probe
+}
+
+priv fn grid_case(mut t: std.Tape) -> GridCase {
+    let cols = 2+t.pick(5)
+    let rows = 2+t.pick(5)
+    let spacing = (1+t.pick(6)).to_f32()*0.5
+    let origin = [offset(mut t), offset(mut t), offset(mut t)]
+    let heights: Vec<f32> = []
+    let ids: Vec<u64> = []
+    for _ in 0..cols*rows { heights.push(offset(mut t)) }
+    let count = if t.bool() { 1u64 } else { (cols-1)*(rows-1) }
+    for _ in 0..count { ids.push(t.pick(32)) }
+    let q = probe(mut t)
+    let width = (cols-1).to_f32()*spacing
+    let depth = (rows-1).to_f32()*spacing
+    q.start = [origin[0]+width*t.pick(17).to_f32()/16.0, origin[1]+3.0, origin[2]+depth*t.pick(17).to_f32()/16.0]
+    match t.pick(5) {
+        0 => { q.start[0] = origin[0]-1.0; q.delta = [width+2.0, -5.0, 0.0] },
+        1 => { q.start[0] = origin[0]+width; q.delta = [0.0, -6.0, offset(mut t)] },
+        2 => { q.start[1] = origin[1]; q.delta = [0.0; 3] },
+        3 => { q.delta = [0.0, -6.0, 0.0] },
+        _ => { q.start[1] += offset(mut t) }
+    }
+    GridCase { cols, rows, spacing, origin, heights: move heights, ids: move ids, q }
+}
+
+priv fn grid_result(s: GridCase) -> Option<sgl.core.Digest> fails { SurfaceError, Unanswered } {
+    let w = HeightField.new(s.heights, s.cols, s.rows, s.spacing, xyz(s.origin), s.ids)?
+    let h = probe_shape<math.Vec3>(s.q).half_extents()
+    let lo = xyz(s.q.start).sub(h)
+    let hi = xyz(s.q.start).add(h)
+    let near_faces = Vec.new<sgl.core.Digest>()
+    let along_faces = Vec.new<sgl.core.Digest>()
+    w.visit_near(lo, hi) { c => near_faces.push(sgl.core.digest_of(c)) }?
+    w.visit_along(lo, hi, Vector.zero<math.Vec3>()) { c => along_faces.push(sgl.core.digest_of(c)) }?
+    near_faces.sort()
+    along_faces.sort()
+    if near_faces != along_faces { return .None }
+    .Some(surface_result(w, s.q)?)
+}
+
+priv fn grid_slice(s: GridCase, flip: bool) -> Option<sgl.core.Digest> fails { Unanswered } {
+    let p = Vec.new<math.Vec3>()
+    for i in 0..s.heights.len() {
+        p.push(xyz(s.origin).add(v3((i%s.cols).to_f32()*s.spacing, s.heights[i], (i/s.cols).to_f32()*s.spacing)))
+    }
+    let faces = Vec.new<Collider<math.Vec3>>()
+    for r in 0..s.rows-1 {
+        for c in 0..s.cols-1 {
+            let i = r*s.cols+c
+            let id = s.ids[(r*(s.cols-1)+c)%s.ids.len()]
+            let a = p[i]
+            let b = p[i+1]
+            let d = p[i+s.cols]
+            let e = p[i+s.cols+1]
+            if flip {
+                faces.push(facet(id, a, b, e))
+                faces.push(facet(id, a, d, e))
+            } else {
+                faces.push(facet(id, a, b, d))
+                faces.push(facet(id, e, b, d))
+            }
+        }
+    }
+    .Some(surface_result(faces, s.q)?)
+}
+
+test "verify height field clipping and diagonal against a triangle slice" {
+    verify.compare<GridCase, Option<sgl.core.Digest>>(verify.TrialOptions { seed: 302, trials: 180 },
+        { mut t => grid_case(mut t) }, { s => grid_result(s) ?? .None },
+        { s => grid_slice(s, false) ?? .None })
+}
+
+@derive(Copy, Show)
+priv struct TileCase { q: Probe, axes: u64, shift: u64, size: f32 }
+
+priv fn tile<V: Vector + std.Copy + std.Storable>(id: u64, shift: u64, size: f32, center: V) -> Collider<V> {
+    let code = (id + shift)%6
+    let shape: Shape<V> = match code {
+        0 => .Ball(size*0.375),
+        1 => .Capsule { half_axis: native<V>(v3(0.0, size*0.25, 0.0)), radius: size*0.25 },
+        _ => .Box(splat<V>(size*0.5))
+    }
+    let c = Collider.new(id, shape, center).with_layers((1+id%7).to_u32())
+    match code {
+        2 => c.with_kind(.Sensor),
+        3 => c.with_kind(.OneWay),
+        4 => c.with_cut(Cut.new(native<V>(v3(-1.0, 1.0, 0.0)), size*0.125)),
+        _ => c
+    }
+}
+
+impl CellColliders for TileCase {
+    fn cell_axes(s: TileCase) -> u64 { s.axes }
+    fn cell_colliders(s: TileCase, cell: sgl.core.IVec3, visit: Collider<math.Vec3> -> ()) {
+        if cell.x < -1 || cell.x > 1 || cell.y < -1 || cell.y > 1 || cell.z < -1 || cell.z > 1 { return }
+        let id = (cell.x+1 + 3*(cell.y+1) + 9*(cell.z+1)).to_u64()
+        let z = if s.axes == 2 { 0.0f32 } else { 0.5 }
+        visit(tile(id, s.shift, 1.0, v3(0.5, 0.5, z)))
+    }
+}
+
+priv fn tiles<V: Vector + std.Copy + std.Storable>(s: TileCase) -> Vec<Collider<V>> {
+    let list = Vec.new<Collider<V>>()
+    for id in 0..27 {
+        if s.axes == 2 && id/9 != 1 { continue }
+        let center = v3((id%3).to_f32()-0.5, (id/3%3).to_f32()-0.5, (id/9).to_f32()-0.5)
+        list.push(tile(id, s.shift, s.size, native<V>(center.scale(s.size))))
+    }
+    list
+}
+
+priv fn tile_result<V: Vector + std.Copy + std.Storable, W: World>(
+    w: W, q: Probe, body: Shape<V>,
+) -> sgl.core.Digest fails { Unanswered } {
+    let out = sgl.core.StateHasher.new()
+    record_hits(mut out, w, body, q)?
+    let p = native<V>(xyz(q.start))
+    let found = overlaps(body, p, w, q.mask)?
+    out.u64(found.len())
+    for c in found.view_of() { out.write(c) }
+    for id in sensors_at(body, p, w, q.mask)?.view_of() { out.u64(id) }
+    out.finish()
+}
+
+priv fn tile_results<V: Vector + std.Copy + std.Storable>(s: TileCase, indexed: bool) -> Vec<sgl.core.Digest> fails { Unanswered } {
+    let list = tiles<V>(s)
+    let body = probe_shape<V>(s.q)
+    if !indexed {
+        let d = tile_result(list.view_of(), s.q, body)?
+        return [d, d]
+    }
+    let set = ColliderSet.new<V>(0.75)
+    for c in list.view_of() { set.insert(c) }
+    let cells = CellWorld.new<V, TileCase>(s.size, s)
+    [tile_result(set, s.q, body)?, tile_result(cells, s.q, body)?]
+}
+
+test "verify 2D and 3D collider sets and cells against flat worlds" {
+    verify.compare<TileCase, Vec<sgl.core.Digest>>(verify.TrialOptions { seed: 303, trials: 240 },
+        { mut t => TileCase { q: probe(mut t), axes: 2+t.pick(2), shift: t.pick(6), size: if t.bool() { 1.0 } else { 2.0 } } },
+        { s => if s.axes == 2 { tile_results<math.Vec2>(s, true) ?? [] } else { tile_results<math.Vec3>(s, true) ?? [] } },
+        { s => if s.axes == 2 { tile_results<math.Vec2>(s, false) ?? [] } else { tile_results<math.Vec3>(s, false) ?? [] } })
+}
+
+// Sweep toward a wall spanning the whole transverse path. Every test shape
+// is symmetric in x, so even a sweep ending beyond the far face must hit
+// if its leading point crossed x=0. No second collision query is needed.
+priv fn wall_sweep<V: Vector + std.Copy + std.Storable>(q: Probe, body: Shape<V>, extent: f32) -> bool {
+    let p = native<V>(xyz(q.start))
+    let d = native<V>(xyz(q.delta))
+    let wall = [Collider.new(1, Shape.Box(native<V>(v3(0.5, 10.0, 10.0))), native<V>(v3(0.5, 0.0, 0.0)))]
+    let answer = try cast(body, p, d, wall[..], ALL_LAYERS)
+    match answer {
+        .Err(_) => false,
+        .Ok(.None) => q.start[0]+q.delta[0]+extent <= 0.0,
+        .Ok(.Some(hit)) => hit.t >= 0.0 && hit.t <= 1.0 && dot(hit.normal, d) < 0.0
+    }
+}
+
+test "verify swept shapes oppose motion and misses clear the wall" {
+    verify.property(seed: 304, trials: 220) { mut t =>
+        let q = probe(mut t)
+        q.start[0] = -1.0-offset(mut t).abs()
+        q.delta[0] = offset(mut t)*2.0+2.0
+        q.kind = t.pick(4).to_u32()
+        t.show("sweep", q)
+        let r = q.radius
+        if q.kind == 3 {
+            let poly = Convex.polygon([v2(-r,-r), v2(r,-r), v2(0.0,r)], 1.0, 0.0)
+            let hull = Convex.hull([v3(-r,-r,-r), v3(r,-r,-r), v3(0.0,r,-r), v3(0.0,0.0,r)],
+                math.Quat.from_xyzw(0.0, 0.0, 0.0, 1.0))
+            return wall_sweep(q, Shape.Convex(poly), r) && wall_sweep(q, Shape.Convex(hull), r)
+        }
+        let extent = if q.kind == 2 { 0.5*r } else { r }
+        wall_sweep(q, probe_shape<math.Vec2>(q), extent) && wall_sweep(q, probe_shape<math.Vec3>(q), extent)
+    }
+}
+
+test "verify mover stays finite and rejected cell walks are atomic" {
+    verify.property(seed: 305, trials: 150) { mut t =>
+        let q = probe(mut t)
+        let long = t.bool()
+        if long { q.delta[0] += 5000.0 }
+        t.show("movement", q)
+        let w = CellWorld.new<math.Vec2, Tiles>(1.0, Tiles {})
+        let state = MoverState { position: v2(q.start[0], q.start[1]), velocity: v2(q.delta[0], q.delta[1]),
+            floor: if q.initial { .Some(Floor { id: 7, normal: v2(0.0, 1.0) }) } else { .None } }
+        let before = sgl.core.digest_of(state)
+        let result = try move_and_slide(mut state, probe_shape<math.Vec2>(q), 1.0, w,
+            config_for(v2(0.0, 1.0)), MoverOptions { step_height: 0.25 })
+        match result {
+            .Err(Unanswered {}) => long && sgl.core.digest_of(state) == before,
+            .Ok(c) => !long && finite(state.position) && finite(state.velocity) &&
+                finite(c.effective) && match state.floor { .None => true, .Some(f) => finite(f.normal) }
+        }
+    }
+}
+
+priv fn vehicle(id: u64, q: Probe) -> sgl.physics.planar.Body {
+    sgl.physics.planar.Body { id, shape: probe_shape<math.Vec2>(q), position: v2(q.start[0], q.start[1]),
+        velocity: v2(q.delta[0], q.delta[1]), spin: q.delta[2], heading: v2(1.0, q.start[2]),
+        inverse_mass: 1.0, inverse_inertia: 1.0 }
+}
+
+priv fn valid_bump(mut t: std.Tape, unbounded: bool) -> bool {
+    let x = probe(mut t)
+    let y = probe(mut t)
+    let a = vehicle(1, x)
+    let b = vehicle(2, y)
+    let friction = t.pick(9).to_f32()/8.0
+    let normal = v2(1.0, offset(mut t))
+    let point = v2(offset(mut t), offset(mut t))
+    t.show("a", x)
+    t.show("b", y)
+    t.show("friction", friction)
+    t.show("normal y", normal.y)
+    t.show("point x", point.x)
+    t.show("point y", point.y)
+    // With no friction the initial normal solve is isolated. The later
+    // push-only correction in the frictional solve must not increase the limit.
+    let a0 = a
+    let b0 = b
+    let first = sgl.physics.planar.bump(mut a0, mut b0, point, normal, 0.5, 0.0)
+    let result = sgl.physics.planar.bump(mut a, mut b, point, normal, 0.5, if unbounded { 1e6 } else { friction })
+    finite(a.velocity) && finite(b.velocity) && a.spin.is_finite() && b.spin.is_finite() &&
+        result.normal_impulse.is_finite() && result.friction_impulse.abs() <= friction*first.normal_impulse + 1e-5
+}
+
+test "verify planar friction stays inside the contact impulse bound" {
+    verify.property(seed: 306, trials: 180) { mut t => valid_bump(mut t, false) }
+}
+
+priv fn invalid_dt(mut t: std.Tape) -> f32 {
+    match t.pick(5) {
+        0 => 0.0, 1 => -1.0, 2 => infinity(), 3 => -infinity(), _ => std.f32.from_bits(0x7fc00000)
+    }
+}
+
+test "verify planar contacts, invalid steps and ignored bodies" {
+    verify.property(seed: 307, trials: 160) { mut t =>
+        let x = probe(mut t)
+        let y = probe(mut t)
+        let a = vehicle(1, x)
+        let b = vehicle(2, y)
+        let dt = invalid_dt(mut t)
+        t.show("a", x)
+        t.show("b", y)
+        t.show("invalid dt", dt)
+        if sgl.physics.planar.time_of_impact(a, b, 1.0) is .Hit { fraction, .. } {
+            if !(fraction >= 0.0 && fraction <= 1.0) { return false }
+        }
+        if sgl.physics.planar.manifold(a, b) is .Some(m) {
+            if !finite(m.normal) || !m.depth.is_finite() || m.points().len() > 2 { return false }
+            for point in m.points() { if !finite(point) { return false } }
+        }
+        let bodies = [a, b]
+        let cfg = sgl.physics.planar.Settings.new(0.5, 0.25)
+        let hits = sgl.physics.planar.advance(mut bodies, dt, cfg, { _, _ => true })
+        if !hits.is_empty() || sgl.core.digest_of(bodies[0]) != sgl.core.digest_of(a) ||
+            sgl.core.digest_of(bodies[1]) != sgl.core.digest_of(b) { return false }
+
+        let fault = t.pick(5)
+        t.show("invalid field", fault)
+        match fault {
+            0 => { a.heading = v2(0.0, 0.0) },
+            1 => { a.spin = infinity() },
+            2 => { a.position.x = std.f32.from_bits(0x7fc00000) },
+            3 => { a.inverse_mass = -1.0 },
+            _ => { a.shape = .Ball(-1.0) }
+        }
+        if !(sgl.physics.planar.time_of_impact(a, b, 1.0) is .Separated) ||
+            sgl.physics.planar.manifold(a, b) is .Some(_) { return false }
+        let before = sgl.core.digest_of(a)
+        let other = sgl.core.digest_of(b)
+        let _ = sgl.physics.planar.bump(mut a, mut b, b.position, v2(1.0, 0.0), 0.5, 0.25)
+        if sgl.core.digest_of(a) != before || sgl.core.digest_of(b) != other { return false }
+        bodies = [a, b]
+        sgl.physics.planar.advance(mut bodies, 1.0, cfg, { _, _ => true }).is_empty() &&
+            sgl.core.digest_of(bodies[0]) == before
+    }
+}
+
+priv fn puck(id: u64, x: f32, speed: f32) -> sgl.physics.planar.Body {
+    sgl.physics.planar.Body { id, shape: .Ball(0.5), position: v2(x, 0.0), heading: v2(1.0, 0.0),
+        velocity: v2(speed, 0.0), spin: 0.0, inverse_mass: 1.0, inverse_inertia: 1.0 }
+}
+
+test "verify planar impact limits and filtered separation passes" {
+    verify.property(seed: 308, trials: 120) { mut t =>
+        let cap = t.pick(3)
+        let passes = t.pick(2)
+        let skip = 1+t.pick(3)
+        let gap = 0.625+t.pick(3).to_f32()/16.0
+        t.show("impact limit", cap)
+        t.show("separation limit", passes)
+        t.show("ignored id", skip)
+        t.show("spacing", gap)
+        let settings = sgl.physics.planar.Settings { restitution: 1.0, friction: 0.0,
+            max_impacts: cap, max_separation_passes: passes }
+        // Three independent head-on pairs. One is excluded by id, leaving
+        // enough approaching contacts to exhaust either positive limit.
+        let pairs = [puck(1, 0.0, 2.0), puck(4, 2.0, 0.0), puck(2, 8.0, 2.0),
+            puck(5, 10.0, 0.0), puck(3, 16.0, 2.0), puck(6, 18.0, 0.0)]
+        let hits = sgl.physics.planar.advance(mut pairs, 1.0, settings, { i, j => i != skip && j != skip })
+        if hits.len() != cap || pairs[2*(skip-1)].position.x != (skip-1).to_f32()*8.0+2.0 { return false }
+        for h in hits.view_of() {
+            if h.a == skip || h.b == skip || !(h.time >= 0.0 && h.time <= 1.0) { return false }
+        }
+        // In a chain, resolving (2,3) pushes 2 back into 1. A second
+        // pass would move 1 farther than half the initial penetration.
+        let chain = [puck(1, 0.0, 0.0), puck(2, gap, 0.0), puck(3, 2.0*gap, 0.0), puck(4, 2.0*gap, 0.0)]
+        let _ = sgl.physics.planar.advance(mut chain, 1.0, settings, { i, j => i != 4 && j != 4 })
+        if chain[3].position.x != 2.0*gap { return false }
+        if passes == 0 { return chain[0].position.x == 0.0 && chain[2].position.x == 2.0*gap }
+        (chain[0].position.x + 0.5*(1.0-gap)).abs() <= 0.005 && chain[2].position.x > 2.0*gap
+    }
+}
+
+test "verify oracles catch reversed diagonal, first face wins and unlimited friction" {
+    let diagonal = verify.check_compare<GridCase, Option<sgl.core.Digest>>(verify.TrialOptions { seed: 302, trials: 32 },
+        { mut t => grid_case(mut t) }, { s => grid_result(s) ?? .None }, { s => grid_slice(s, true) ?? .None })
+    let tie = verify.check_compare<MeshCase, Vec<sgl.core.Digest>>(verify.TrialOptions { seed: 301, trials: 32 },
+        { mut t => mesh_case(mut t) }, { s => mesh_results(s) ?? [] }, { s => mesh_slice(s, true) ?? [] })
+    let friction = verify.check(seed: 306, trials: 32) { mut t => valid_bump(mut t, true) }
+    verify.assert_all_break([
+        verify.breaks("opposite cell diagonal", diagonal, .{}),
+        verify.breaks("keep first coincident face", tie, .{}),
+        verify.breaks("remove friction limit", friction, .{})
+    ])
+}
+
+priv fn wild(mut t: std.Tape) -> f32 {
+    match t.pick(10) {
+        0 => 0.0, 1 => infinity(), 2 => std.f32.from_bits(0x7fc00000),
+        3 => std.f32.from_bits(0x7f7fffff), 4 => -1e30, 5 => std.f32.from_bits(1),
+        6 => std.f32.from_bits(t.draw<u32>()), _ => offset(mut t)
+    }
+}
+
+priv fn fuzz_surface<W: World>(w: W, p: math.Vec3, d: math.Vec3, r: f32) {
+    let f = QueryFilter { report_initial_overlap: true, include_sensors: true }
+    let _ = try ray_with(p, d, w, ALL_LAYERS, f)
+    let _ = try cast_with(Shape.Ball(r), p, d, w, ALL_LAYERS, f)
+    let _ = try ground_under(p, r, 2.0, w, ALL_LAYERS)
+}
+
+test "fuzz physics queries and planar advance never trap" (seed: u64, mut t: std.Tape) {
+    let p = v3(wild(mut t), wild(mut t), wild(mut t))
+    let d = v3(wild(mut t), wild(mut t), wild(mut t))
+    let r = wild(mut t)
+    let origin = v3(0.0, 0.0, 0.0)
+    let third = if t.bool() { p } else { v3(0.0, 0.0, 1.0) }
+    if (try TriangleSet.new([origin, v3(1.0, 0.0, 0.0), third], [0,1,2], [seed])) is .Ok(mesh) {
+        fuzz_surface(mesh, p, d, r)
+    }
+    let h = if t.bool() { wild(mut t) } else { 0.0f32 }
+    if (try HeightField.new([0.0,h,1.0,0.0], 2, 2, 1.0, origin, [seed])) is .Ok(field) {
+        fuzz_surface(field, p, d, r)
+    }
+    let w = [block(1, 0.0, 0.0, 1.0, 1.0)]
+    let state = MoverState { position: v2(p.x, p.y), velocity: v2(d.x, d.y) }
+    let shape = Shape.Capsule { half_axis: v2(wild(mut t), 0.0), radius: r }
+    let dt = if t.bool() { wild(mut t) } else { 1.0f32 }
+    if (try cast(shape, state.position, state.velocity, w[..], ALL_LAYERS)) is .Ok(.Some(hit)) {
+        assert hit.t >= 0.0 && hit.t <= 1.0
+    }
+    let _ = try move_and_slide(mut state, shape, dt, w[..], config_for(v2(0.0, 1.0)), MoverOptions {})
+    let a = vehicle(1, probe(mut t))
+    let b = vehicle(2, probe(mut t))
+    match seed%6 {
+        0 => { a.position = state.position },
+        1 => { b.shape = shape },
+        2 => { a.spin = r },
+        3 => { b.heading = v2(d.x, d.z) },
+        4 => { b.inverse_inertia = p.z },
+        _ => { a.velocity = state.velocity }
+    }
+    if sgl.physics.planar.time_of_impact(a, b, dt) is .Hit { fraction, .. } {
+        assert fraction >= 0.0 && fraction <= 1.0
+    }
+    let _ = sgl.physics.planar.manifold(a, b)
+    let _ = sgl.physics.planar.bump(mut a, mut b, state.position, state.velocity, 0.5, 0.25)
+    let bodies = [a, b]
+    let settings = sgl.physics.planar.Settings.new(0.5, 0.25)
+    settings.max_impacts = t.pick(5)
+    let impacts = sgl.physics.planar.advance(mut bodies, dt, settings, { _, _ => true })
+    assert impacts.len() <= settings.max_impacts
+    if !dt.is_finite() || dt <= 0.0 { assert impacts.is_empty() }
+}
