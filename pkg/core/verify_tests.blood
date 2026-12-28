@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.core
+
+// §7. Five operations allow a full history, an acknowledgment and slot reuse.
+// The game adds input + tick parity. A correction translates every later
+// state by the same amount, so the oracle need not implement replay.
+@derive(Copy, Eq, Hash)
+priv enum PredictionResult {
+    Ready, Predicted(u64), Full(u64), Exhausted,
+    Behind(u64,u64), Ahead(u64,u64), Reconciled(u64,bool)
+}
+@derive(Eq, Hash)
+priv struct Prediction {
+    depth: u64 = 0, tick: u64, oldest: u64, inputs: [i32;3] = [0;3], count: u64 = 0,
+    previous: i32 = 0, current: i32 = 0, fixes: u64 = 0, result: PredictionResult = .Ready
+}
+@derive(Copy, Show)
+priv enum PredictionAction { Predict(i32), Ack(u64,i32), Reset }
+@derive(Copy)
+priv struct PredictionModel { start: u64 }
+impl verify.Named<PredictionAction> for PredictionModel {
+    fn action_name(_m: PredictionModel, a: PredictionAction) -> str { std.text.show(a) }
+}
+impl verify.Model<Prediction,PredictionAction> for PredictionModel {
+    fn init(m: PredictionModel, mut out: Vec<Prediction>) {
+        out.push(Prediction { tick: m.start, oldest: m.start })
+    }
+    fn actions(_m: PredictionModel, s: Prediction, mut out: Vec<PredictionAction>) {
+        if s.depth == 5 { return }
+        out.push(.Predict(1))
+        out.push(.Predict(3))
+        out.push(.Ack(s.tick,99))
+        out.push(.Ack(s.oldest - 2,99))
+        out.push(.Ack(s.tick - 1,s.current))
+        out.push(.Ack(s.tick - 1,s.current + 7))
+        if s.count > 1 {
+            out.push(.Ack(s.oldest,12))
+        }
+        out.push(.Reset)
+    }
+    fn step(m: PredictionModel, s: Prediction, a: PredictionAction) -> Option<Prediction> {
+        let n = s.clone()
+        n.depth += 1
+        match a {
+            .Reset => {
+                n = Prediction { depth: n.depth, tick: m.start, oldest: m.start, fixes: s.fixes }
+            },
+            .Predict(x) => {
+                if s.count == 3 { n.result = .Full(3) }
+                else if s.tick == std.u64.MAX { n.result = .Exhausted }
+                else {
+                    n.result = .Predicted(s.tick)
+                    n.inputs[s.count] = x
+                    n.count += 1
+                    n.previous = s.current
+                    n.current += x + (s.tick % 2).to_i32()
+                    n.tick += 1
+                }
+            },
+            .Ack(t,v) => {
+                if t >= s.tick { n.result = .Ahead(t,s.tick) }
+                else if t < s.oldest - 1 { n.result = .Behind(t,s.oldest) }
+                else {
+                    n.oldest = t + 1
+                    n.count = s.tick - n.oldest
+                    n.inputs = [0;3]
+                    let at_ack = s.current
+                    for i in 0..n.count {
+                        n.inputs[i] = s.inputs[s.count - n.count + i]
+                        at_ack -= n.inputs[i] + ((n.oldest + i) % 2).to_i32()
+                    }
+                    let delta = v - at_ack
+                    n.result = .Reconciled(n.count,delta != 0)
+                    if delta != 0 {
+                        n.fixes += 1
+                        n.current += delta
+                        n.previous = if n.count == 0 { v } else { s.previous + delta }
+                    }
+                }
+            }
+        }
+        .Some(move n)
+    }
+    fn check(_m: PredictionModel, s: Prediction, mut broken: Vec<verify.FailureId>) {
+        if s.tick - s.oldest != s.count || s.count > 3 {
+            broken.push(verify.FailureId.invariant("predict",.Custom("history window")))
+        }
+    }
+}
+
+priv struct PredictionDriver {
+    start: u64, p: Predictor<i32,i32>, depth: u64 = 0,
+    result: PredictionResult = .Ready, ignore_ack: bool = false
+}
+impl verify.Sut<Prediction,PredictionAction> for PredictionDriver {
+    fn reset(mut d: PredictionDriver) {
+        d.p = Predictor.new<i32,i32>(0,d.start,3)
+        d.depth = 0
+        d.result = .Ready
+    }
+    fn apply(mut d: PredictionDriver, a: PredictionAction) fails { verify.Refused } {
+        d.depth += 1
+        d.result = match a {
+            .Reset => { d.p.reset(0,d.start); PredictionResult.Ready },
+            .Predict(x) => try {
+                PredictionResult.Predicted(d.p.predict(x,{ v,t,i => v + (t & 1).to_i32() + i })?)
+            } catch {
+                PredictError.HistoryFull(cap) => PredictionResult.Full(cap),
+                PredictError.TicksExhausted => PredictionResult.Exhausted
+            },
+            .Ack(t,v) => try {
+                let state = v
+                if d.ignore_ack && t == d.p.next_tick() - 1 { state = d.p.state().to_owned() }
+                let r = d.p.reconcile(t,state,{ y,tick,i => y + (tick & 1).to_i32() + i })?
+                PredictionResult.Reconciled(r.replayed,r.corrected)
+            } catch {
+                ReconcileError.Behind { acked_tick, oldest_pending } => PredictionResult.Behind(acked_tick,oldest_pending),
+                ReconcileError.Ahead { acked_tick, next_tick } => PredictionResult.Ahead(acked_tick,next_tick)
+            }
+        }
+    }
+    fn observe(d: PredictionDriver) -> Prediction {
+        let inputs: [i32;3] = [0;3]
+        for i in 0..d.p.pending().len() { inputs[i] = d.p.pending()[i] }
+        Prediction { depth: d.depth, tick: d.p.next_tick(), oldest: d.p.oldest_pending(),
+            count: d.p.pending().len(), inputs: inputs, current: d.p.state().to_owned(),
+            previous: d.p.sample().previous, fixes: d.p.corrections(), result: d.result }
+    }
+}
+test "verify predictor history, replay and tick exhaustion" {
+    for start in [8u64,std.u64.MAX - 2] {
+        let sp = verify.spec<PredictionModel,Prediction,PredictionAction>(PredictionModel { start: start })
+        let g = sp.explore(max_states: .Some(10000))
+        let d = PredictionDriver { start: start, p: Predictor.new<i32,i32>(0,start,3) }
+        sp.conform(g,mut d,.{})
+        d.ignore_ack = true
+        verify.breaks("ignore latest correction",sp.try_conform(g,mut d,.{}),kind: .Some(.ConformDrift)).assert_caught()
+    }
+}
+
+// §7. Model a sliding window, independent of the queue's circular storage.
+// Include the last response so two operations reaching the same window
+// cannot hide a wrong return value.
+@derive(Copy, Eq, Hash)
+priv enum QueueReply {
+    Ready, Queued, Late, Duplicate, Full(u64,u64,u64), Skipped(u64),
+    Received(u64,u32), Repeated(u64,u32), Missing(u64)
+}
+@derive(Eq, Hash)
+priv struct Window {
+    depth: u64 = 0, tick: u64, cells: [Option<u32>;3] = [.None;3], last: Option<u32> = .None,
+    gaps: u64 = 0, late: u64 = 0, count: u64 = 0, first: Option<u64> = .None,
+    end: Option<u64> = .None, reply: QueueReply = .Ready
+}
+@derive(Copy, Show)
+priv enum QueueAction { Push(u64,u32), Take, Skip(u64) }
+@derive(Copy)
+priv struct QueueModel { start: u64 }
+impl verify.Named<QueueAction> for QueueModel {
+    fn action_name(_m: QueueModel, a: QueueAction) -> str { std.text.show(a) }
+}
+impl verify.Model<Window,QueueAction> for QueueModel {
+    fn init(m: QueueModel, mut out: Vec<Window>) { out.push(Window { tick: m.start }) }
+    fn actions(_m: QueueModel, s: Window, mut out: Vec<QueueAction>) {
+        if s.depth == 4 { return }
+        out.push(.Take)
+        out.push(.Skip(s.tick - 1))
+        out.push(.Push(s.tick - 1,5))
+        out.push(.Push(s.tick,6))
+        out.push(.Push(s.tick,7))
+        if s.tick < std.u64.MAX { out.push(.Skip(s.tick + 1)) }
+        if s.tick <= std.u64.MAX - 2 {
+            out.push(.Push(s.tick + 2,8))
+            out.push(.Skip(s.tick + 2))
+        }
+        if s.tick <= std.u64.MAX - 3 { out.push(.Push(s.tick + 3,9)) }
+    }
+    fn step(_m: QueueModel, s: Window, a: QueueAction) -> Option<Window> {
+        let n = s.clone()
+        n.depth += 1
+        let shift = 0u64
+        match a {
+            .Push(t,x) => {
+                if t < s.tick { n.reply = .Late; n.late += 1 }
+                else if t - s.tick >= 3 { n.reply = .Full(t,s.tick,3) }
+                else if s.cells[t - s.tick] is .Some(_) { n.reply = .Duplicate }
+                else { n.cells[t - s.tick] = .Some(x); n.reply = .Queued }
+            },
+            .Skip(t) => {
+                shift = t.saturating_sub(s.tick)
+                n.tick = std.num.max(t,s.tick)
+            },
+            .Take => {
+                shift = 1
+                n.tick = s.tick.saturating_add(1)
+                if s.cells[0] is .Some(x) {
+                    n.last = .Some(x)
+                    n.reply = .Received(s.tick,x)
+                } else {
+                    n.gaps += 1
+                    n.reply = match s.last {
+                        .Some(x) => QueueReply.Repeated(s.tick,x),
+                        .None => QueueReply.Missing(s.tick)
+                    }
+                }
+            }
+        }
+        n.count = 0
+        n.first = .None
+        n.end = .None
+        for i in 0..3 {
+            if shift > 0 { n.cells[i] = if i + shift < 3 { s.cells[i + shift] } else { .None } }
+            if n.cells[i] is .Some(_) {
+                if n.count == 0 { n.first = .Some(n.tick + i) }
+                n.end = .Some(n.tick + i)
+                n.count += 1
+            }
+        }
+        if a is .Skip(_) { n.reply = .Skipped(s.count - n.count) }
+        .Some(move n)
+    }
+    fn check(_m: QueueModel, s: Window, mut broken: Vec<verify.FailureId>) {
+        if s.gaps + s.late + s.count > s.depth {
+            broken.push(verify.FailureId.invariant("queue",.Custom("more outcomes than operations")))
+        }
+    }
+}
+priv struct QueueDriver {
+    start: u64, q: InputQueue<u32>, depth: u64 = 0, reply: QueueReply = .Ready, overwrite: bool = false
+}
+impl verify.Sut<Window,QueueAction> for QueueDriver {
+    fn reset(mut d: QueueDriver) {
+        d.q = InputQueue.new<u32>(d.start,3)
+        d.depth = 0
+        d.reply = .Ready
+    }
+    fn apply(mut d: QueueDriver, a: QueueAction) fails { verify.Refused } {
+        d.depth += 1
+        d.reply = match a {
+            .Push(t,x) => try {
+                match d.q.push(t,x)? {
+                    .Queued => QueueReply.Queued,
+                    .Late => QueueReply.Late,
+                    .Duplicate => {
+                        if d.overwrite { d.q.slots[t % 3] = .Some(x) }
+                        QueueReply.Duplicate
+                    }
+                }
+            } catch { QueueFull { tick, next_tick, capacity } => QueueReply.Full(tick,next_tick,capacity) },
+            .Skip(t) => QueueReply.Skipped(d.q.skip_to(t)),
+            .Take => {
+                let (t,value) = d.q.take()
+                match value {
+                    .Received(x) => QueueReply.Received(t,x),
+                    .Repeated(x) => QueueReply.Repeated(t,x),
+                    .Missing => QueueReply.Missing(t)
+                }
+            }
+        }
+    }
+    fn observe(d: QueueDriver) -> Window {
+        let n = Window { depth: d.depth, tick: d.q.next_tick(), last: d.q.last, count: d.q.len(),
+            first: d.q.first_queued_tick(), end: d.q.last_queued_tick(),
+            gaps: d.q.gaps(), late: d.q.late(), reply: d.reply }
+        for i in 0..3 { n.cells[i] = d.q.slots[(n.tick % 3 + i) % 3] }
+        n
+    }
+}
+test "verify queue arrivals, skips, gaps and saturation" {
+    for start in [10u64,std.u64.MAX - 2] {
+        let sp = verify.spec<QueueModel,Window,QueueAction>(QueueModel { start: start })
+        let g = sp.explore(max_states: .Some(10000))
+        let d = QueueDriver { start: start, q: InputQueue.new<u32>(start,3) }
+        sp.conform(g,mut d,.{})
+        d.overwrite = true
+        verify.breaks("overwrite duplicates",sp.try_conform(g,mut d,.{}),kind: .Some(.ConformDrift)).assert_caught()
+    }
+}
+
+// §7. Four possible ticks, three seats. An unordered table keeps the
+// newest three distinct ticks. Positive values come from push, negative
+// ones from insert_recent so a missed replacement is observable.
+@derive(Copy, Eq, Hash)
+priv enum HistoryReply { Ready, Pushed, Added, Replaced, TooOld, Stale(u64,u64), Full(u64) }
+@derive(Copy, Eq, Hash)
+priv struct History {
+    values: [i32;4] = [0;4], count: u64 = 0, newest: Option<u64> = .None, reply: HistoryReply = .Ready
+}
+@derive(Copy, Show)
+priv enum HistoryAction { Push(u64), Insert(u64), Clear }
+@derive(Copy)
+priv struct HistoryModel {}
+impl verify.Named<HistoryAction> for HistoryModel {
+    fn action_name(_m: HistoryModel, a: HistoryAction) -> str { std.text.show(a) }
+}
+impl verify.Model<History,HistoryAction> for HistoryModel {
+    fn init(_m: HistoryModel, mut out: Vec<History>) { out.push(History {}) }
+    fn actions(_m: HistoryModel, _s: History, mut out: Vec<HistoryAction>) {
+        for t in 1..5 { out.push(.Push(t)); out.push(.Insert(t)) }
+        out.push(.Clear)
+    }
+    fn step(_m: HistoryModel, s: History, a: HistoryAction) -> Option<History> {
+        let n = s
+        match a {
+            .Clear => return .Some(History {}),
+            .Push(t) => {
+                if s.newest is .Some(last) {
+                    if t <= last { n.reply = .Stale(t,last); return .Some(n) }
+                }
+                if s.count == 3 { n.reply = .Full(3); return .Some(n) }
+                n.values[t-1] = t.to_i32()
+                n.reply = .Pushed
+            },
+            .Insert(t) => {
+                n.reply = if s.values[t-1] == 0 { HistoryReply.Added } else { HistoryReply.Replaced }
+                n.values[t-1] = -t.to_i32()
+                // With all four ticks present, tick 1 always loses.
+                if s.count == 3 && s.values[t-1] == 0 {
+                    n.values[0] = 0
+                    if t == 1 { n.reply = .TooOld }
+                }
+            }
+        }
+        n.count = 0
+        for i in 0..4 {
+            if n.values[i] != 0 { n.count += 1; n.newest = .Some(i+1) }
+        }
+        .Some(n)
+    }
+}
+priv struct HistoryDriver { b: SnapshotBuffer<i32>, reply: HistoryReply = .Ready }
+impl verify.Sut<History,HistoryAction> for HistoryDriver {
+    fn reset(mut d: HistoryDriver) {
+        d.b = SnapshotBuffer.new<i32>(3,Playback { delay_ticks: 0, max_extrapolation_ticks: 1 })
+        d.reply = .Ready
+    }
+    fn apply(mut d: HistoryDriver, a: HistoryAction) fails { verify.Refused } {
+        d.reply = match a {
+            .Clear => { d.b.clear(); HistoryReply.Ready },
+            .Push(t) => try { d.b.push(t,t.to_i32())?; HistoryReply.Pushed } catch {
+                SnapshotRejected.NotNewer { tick, newest } => HistoryReply.Stale(tick,newest),
+                SnapshotRejected.Full(limit) => HistoryReply.Full(limit)
+            },
+            .Insert(t) => match d.b.insert_recent(t,-t.to_i32()) {
+                .Added => HistoryReply.Added, .Replaced => HistoryReply.Replaced, .TooOld => HistoryReply.TooOld
+            }
+        }
+    }
+    fn observe(d: HistoryDriver) -> History {
+        let n = History { count: d.b.len(), newest: d.b.newest_tick(), reply: d.reply }
+        for (tick,value) in d.b.entries { n.values[tick-1] = value }
+        n
+    }
+}
+test "verify newest distinct snapshot retention" {
+    let sp = verify.spec<HistoryModel,History,HistoryAction>(HistoryModel {})
+    let g = sp.explore(max_states: .Some(2000))
+    let d = HistoryDriver { b: SnapshotBuffer.new<i32>(3,Playback { delay_ticks: 0, max_extrapolation_ticks: 1 }) }
+    sp.conform(g,mut d,.{})
+}
+
+// A unit-speed trajectory makes both sampling strategies independently
+// predictable. Keep the middle interval at [0,1] to observe alpha exactly.
+priv fn sample_trajectory(mut t: std.Tape) -> bool fails { SnapshotRejected } {
+    let first = t.pick(100)
+    let delay = t.pick(6)
+    let bound = t.pick(5)
+    let b = SnapshotBuffer.new<f32>(3,Playback { delay_ticks: delay, max_extrapolation_ticks: bound })
+    b.push(first,-1.0)?
+    b.push(first+1,0.0)?
+    b.push(first+2,1.0)?
+    let start = first + delay + 1
+    let alpha = match t.pick(5) {
+        0 => std.f32.from_bits(0x7fc00000), 1 => -1.0, 2 => 1.0, 3 => 2.0,
+        _ => t.pick(16).to_f32() / 16.0
+    }
+    let fraction = if alpha.is_nan() || alpha <= 0.0 { 0.0f32 }
+        else if alpha >= 1.0 { std.f32.from_bits(0x3f7fffff) } else { alpha }
+    let dt = 1 + t.pick(7)
+    let past = start + 1 + dt
+    let target = 1.0f32 + std.num.min(dt,bound).to_f32()
+    let expected = if dt > bound { Sampled.Held(target) } else { Sampled.Extrapolated(target) }
+    let original = b.entries.clone()
+    let ahead = b.sample_with(past,0.0,{ a,z,x => a+(z-a)*x },{ v,x => v+x })
+    let middle = b.sample_with(start,alpha,{ a,z,x => a+(z-a)*x },{ v,x => v+x })
+    if ahead != .Some(expected) || middle != .Some(.Interpolated(fraction)) ||
+        b.entries != original || b.extrapolations() != 0 { return false }
+    let consumed = b.sample(start,alpha,{ a,z,x => a+(z-a)*x })
+    if consumed != middle || b.len() != 2 || b.entries[0].0 != first+1 { return false }
+    let result = b.sample(past,0.0,{ a,z,x => a+(z-a)*x })
+    let held = b.sample_with(past+10,0.0,{ a,z,x => a+(z-a)*x },{ v,x => v+x })
+    result == ahead && held == .Some(.Held(1.0 + bound.to_f32())) && b.extrapolations() == 1 && b.len() == 2
+}
+test "verify read-only and consuming snapshot playback" {
+    verify.property(seed: 71,trials: 300) { mut t =>
+        sample_trajectory(mut t) ?? false
+    }
+}
+
+// §2. Account for a frame in whole steps and fractional nanoseconds.
+// Check conservation against the observed steps and discard report, then
+// drain retained debt on zero-time frames.
+priv fn clock_frames(mut t: std.Tape, lose_fraction: bool) -> bool {
+    let catch_up = t.pick(2) == 0
+    let budget = if catch_up { 1 + t.pick(4) } else { 1u64 }
+    let debt = if catch_up { t.pick(5) } else { 0u64 }
+    let policy = CatchUp { max_steps_per_frame: budget.to_u32(), max_debt_steps: debt.to_u32() }
+    let c = if catch_up { FixedClock.with_catch_up(8.0,policy) } else { FixedClock.with_hz(8.0) }
+    let unit = 125000000u64
+    let balance = 0u64
+    let frames: Vec<i64> = [(unit-1).to_i64(),t.pick(unit).to_i64(),std.i64.MIN,0,std.i64.MAX,std.i64.MAX,
+        t.pick(12*unit).to_i64(),t.draw<i64>(),0,0,0,0]
+    for elapsed in frames {
+        c.begin_frame(std.time.Duration { ns: elapsed })
+        let steps = 0u64
+        while c.step() {
+            steps += 1
+            if steps > budget { return false }
+        }
+        if lose_fraction { c.held -= c.held % unit }
+        c.finish()
+        let incoming = std.num.max(0,elapsed).to_u64()
+        let accepted = if catch_up { incoming } else { std.num.min(incoming,unit) }
+        let total = balance + accepted
+        let whole = total / unit
+        let remain = total % unit
+        if steps != std.num.min(whole,budget) || steps != c.steps_this_frame.to_u64() { return false }
+        balance = std.num.min(whole-steps,debt)*unit + remain
+        if c.held != balance { return false }
+        let lost = incoming - accepted + (whole-steps)*unit + remain - balance
+        if c.dropped_dt.ns != std.num.min(lost,std.i64.MAX.to_u64()).to_i64() { return false }
+        let fraction = (remain.to_f64() / unit.to_f64()).to_f32()
+        if !(c.alpha >= 0.0 && c.alpha < 1.0) || c.alpha != std.f32.min(fraction,std.f32.from_bits(0x3f7fffff)) {
+            return false
+        }
+    }
+    balance < unit
+}
+test "verify render and catch-up time conservation" {
+    verify.property(seed: 91,trials: 300) { mut t => clock_frames(mut t,false) }
+    let proof = verify.check(seed: 91,trials: 300) { mut t => clock_frames(mut t,true) }
+    verify.breaks("lose fractional time",proof,.{}).assert_caught()
+
+    // A drained frame cannot discard more than the incoming signed dt.
+    // Exercise the report's saturation separately by interrupting a frame
+    // before step(). At 2 ns per step the first stall leaves 3 ns, so the
+    // next discards MAX + 3 - 2 = MAX + 1 ns.
+    let c = FixedClock.with_catch_up(500000000.0,CatchUp { max_steps_per_frame: 1, max_debt_steps: 0 })
+    c.begin_frame(std.time.Duration { ns: std.i64.MAX })
+    c.begin_frame(std.time.Duration { ns: std.i64.MAX })
+    assert c.dropped_dt.ns == std.i64.MAX && c.step() && !c.step()
+    c.finish()
+}
+
+// §6. Use binary fractions to hit exact transitions. The initial zero
+// random pause makes an accidental draw on any invalid tick observable.
+priv fn sequence_edges(mut t: std.Tape) -> bool fails { SequenceError } {
+    let mode = match t.pick(4) {
+        0 => SequenceLoop.Once, 1 => SequenceLoop.Repeat,
+        2 => SequenceLoop.PingPongOnce, _ => SequenceLoop.PingPongRepeat
+    }
+    let once = mode == .Once || mode == .PingPongOnce
+    let ping = mode == .PingPongRepeat || mode == .PingPongOnce
+    let duration = (1 + t.pick(64)).to_f32() / 16.0
+    let b = AnimationSequence.builder()
+    b.loop_mode(mode)
+    b.random_pause(0.0,0.0)
+    b.play_frames([3,4,5],duration)
+    b.action(17)
+    let a = SequenceBuilder.build(move b)?
+    let rng = Rng.from_seed(t.draw<u64>())
+    let initial = rng.state
+    let invalid: Vec<f32> = [0.0,-duration,std.f32.from_bits(0x7f800000),std.f32.from_bits(0x7fc00000)]
+    for dt in invalid {
+        if a.tick(dt,mut rng) || a.current_frame() != .None || rng.state != initial { return false }
+    }
+    if a.tick(duration,mut rng) || a.current_frame() != .Some(4) || rng.state == initial { return false }
+    if a.tick(duration,mut rng) || a.current_frame() != .Some(5) { return false }
+    let edge = a.tick(duration,mut rng)
+    if a.take_action() != .Some(17) || a.take_action() != .None { return false }
+    if ping {
+        if edge || a.current_frame() != .Some(4) { return false }
+        if a.tick(duration,mut rng) || a.current_frame() != .Some(3) { return false }
+        edge = a.tick(duration,mut rng)
+    }
+    if edge != once || a.just_completed() != once || a.is_finished() != once { return false }
+    let frame = if ping && !once { 4u64 } else if mode == .Once { 5u64 } else { 3u64 }
+    let before = rng.state
+    if a.tick(invalid[t.pick(4)],mut rng) || a.just_completed() || rng.state != before ||
+        a.current_frame() != .Some(frame) { return false }
+
+    let bad = AnimationSequence.builder()
+    bad.play_frames([8],invalid[1+t.pick(3)])
+    let rejected = try { SequenceBuilder.build(move bad)?; false }
+        catch { SequenceError.BadDuration(0) => true, _ => ? }
+    if !rejected { return false }
+
+    // Every step emits a distinct action, so the FIFO exposes the exact
+    // number of advances made without consuming any time.
+    let z = AnimationSequence.builder()
+    z.loop_mode(if ping { SequenceLoop.PingPongRepeat } else { SequenceLoop.Repeat })
+    let count = 1 + t.pick(6)
+    for i in 0..count { z.action(i.to_u32()) }
+    let zero = SequenceBuilder.build(move z)?
+    if zero.tick(duration,mut rng) { return false }
+    let limit = if ping { count * 2 } else { count }
+    for _ in 0..limit { if zero.take_action() is .None { return false } }
+    zero.take_action() is .None && !zero.is_finished()
+}
+test "verify sequence transitions and zero-duration cycle limits" {
+    verify.property(seed: 29,trials: 250) { mut t =>
+        sequence_edges(mut t) ?? false
+    }
+}
+
+// §8. Playback must reproduce the original game inputs and independently
+// accumulated state digests, including the absence of unmarked checkpoints.
+priv fn replay_game(mut t: std.Tape) -> bool fails { ReplayError, ReplayDrift } {
+    let seed = t.draw<u64>()
+    let rec = Recorder.new<u32>("x",60,seed)?
+    let inputs: Vec<u32> = []
+    let marks: Vec<bool> = []
+    let runs = 0u32
+    let state = StateHasher.new()
+    let steps = t.pick(32)
+    for i in 0..steps {
+        let value = if i > 0 && t.pick(2) == 0 { inputs[i-1] } else { t.draw<u32>() }
+        if i == 0 || inputs[i-1] != value { runs += 1 }
+        inputs.push(value)
+        rec.push_step(value)
+        state.u32(value)
+        let marked = t.pick(3) == 0
+        marks.push(marked)
+        if marked { rec.record_digest(i,state.finish())? }
+    }
+    let recording = Recorder.finish(move rec)
+    let bytes = recording.to_bytes()?
+    // With a one-byte tag the run count starts at byte 30.
+    if std.bytes.load_u32_le(bytes,30) != runs { return false }
+    let decoded = Recording.from_bytes<u32>(bytes)?
+    let p = Replayer.new(move decoded,"x")?
+    if p.header().seed != seed || p.header().hz != 60 || p.total_steps() != steps { return false }
+    let played = StateHasher.new()
+    for i in 0..steps {
+        let .Some((step,value)) = p.next_step() else { return false }
+        if step != i || value != inputs[i] { return false }
+        played.u32(value.to_owned())
+        if p.verify_digest(i,played.finish())? != marks[i] { return false }
+    }
+    p.is_finished() && p.next_step() is .None
+}
+test "verify SGLR v1 run coalescing and checkpoint playback" {
+    verify.property(seed: 83,trials: 250) { mut t =>
+        replay_game(mut t) ?? false
+    }
+}
+
+// Construct a wire seed independently of Recording.to_bytes. One run,
+// two checkpoints. Offsets below follow the field sizes in §8.
+priv fn wire_seed(seed: u64, count: u32, value: u32) -> Vec<u8> {
+    let data: Vec<u8> = [83,71,76,82,1, 1,0,0,0,120]
+    data.push_u32_le(60)
+    data.push_u64_le(seed)
+    data.push_u64_le(count.to_u64())
+    data.push_u32_le(1)
+    data.push_u32_le(count)
+    data.push_u32_le(4)
+    data.push_u32_le(value)
+    data.push_u32_le(2)
+    for step in [0u64,count.to_u64()-1] {
+        data.push_u64_le(step)
+        for _ in 0..32 { data.push(step.to_u8()) }
+    }
+    data
+}
+
+@derive(Copy, Eq)
+priv enum WireOutcome {
+    Valid, Eof, Magic, Tag, TagLength, Hz, TooMany, RunLength, Payload, Total,
+    Order, Range, Trailing, InvalidInput, Other
+}
+priv fn wire_outcome(data: [u8]) -> WireOutcome {
+    try {
+        Recording.from_bytes<u32>(data)?
+        WireOutcome.Valid
+    } catch {
+        ReplayError.UnexpectedEof => WireOutcome.Eof,
+        ReplayError.BadMagic => WireOutcome.Magic,
+        ReplayError.InvalidVersionTag => WireOutcome.Tag,
+        ReplayError.VersionTagTooLong => WireOutcome.TagLength,
+        ReplayError.InvalidHz => WireOutcome.Hz,
+        ReplayError.TooManySteps => WireOutcome.TooMany,
+        ReplayError.InvalidRunLength => WireOutcome.RunLength,
+        ReplayError.InputTooLarge => WireOutcome.Payload,
+        ReplayError.StepCountMismatch { .. } => WireOutcome.Total,
+        ReplayError.UnsortedCheckpoints => WireOutcome.Order,
+        ReplayError.StepOutOfRange { .. } => WireOutcome.Range,
+        ReplayError.TrailingBytes(_) => WireOutcome.Trailing,
+        ReplayError.InvalidInput(_) => WireOutcome.InvalidInput,
+        ReplayError.UnsupportedFormatVersion(_) | ReplayError.DecodedBytesLimitExceeded |
+        ReplayError.VersionMismatch { .. } => WireOutcome.Other
+    }
+}
+priv fn wire_case(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let count = 2 + t.pick(30).to_u32()
+    let data = wire_seed(t.draw<u64>(),count,t.draw<u32>())
+    let expected = match t.pick(14) {
+        0 => WireOutcome.Valid,
+        1 => { data.truncate(t.pick(data.len())); WireOutcome.Eof },
+        2 => { data[t.pick(4)] = 0; WireOutcome.Magic },
+        3 => { data[9] = 255; WireOutcome.Tag },
+        4 => { data.put_u32_le(5,257 + t.pick(1000).to_u32()); WireOutcome.TagLength },
+        5 => { data.put_u32_le(10,0); WireOutcome.Hz },
+        6 => { data.put_u32_le(22,10000001 + t.pick(1000).to_u32()); WireOutcome.TooMany },
+        7 => { data.put_u32_le(34,0); WireOutcome.RunLength },
+        8 => { data.put_u32_le(38,65537 + t.pick(1000).to_u32()); WireOutcome.Payload },
+        9 => { data.put_u32_le(34,count+1); WireOutcome.Total },
+        10 => { data.put_u32_le(90,0); WireOutcome.Order },
+        11 => { data.put_u32_le(90,count); WireOutcome.Range },
+        12 => {
+            // Keep the checkpoint framing valid, but give u32 only three bytes.
+            data.put_u32_le(38,3)
+            try { data.remove(45)? } catch { std.NotFound { .. } => return false }
+            WireOutcome.InvalidInput
+        },
+        _ => { data.push(t.draw<u8>()); WireOutcome.Trailing }
+    }
+    let got = wire_outcome(data)
+    reach.sometimes("valid recording",got == .Valid)
+    reach.sometimes("truncated",got == .Eof)
+    reach.sometimes("oversized payload",got == .Payload)
+    reach.sometimes("oversized step count",got == .TooMany)
+    reach.sometimes("trailing bytes",got == .Trailing)
+    reach.sometimes("malformed u32",got == .InvalidInput)
+    reach.sometimes("duplicate checkpoint",got == .Order)
+    got == expected
+}
+test "verify SGLR v1 structured corruption returns the specified error" {
+    let reach = verify.ReachTracker.new()
+    verify.property(seed: 87,trials: 500) { mut t => wire_case(mut t,mut reach) }
+    reach.assert_all()
+}
+
+test "fuzz SGLR v1 decoder never traps" (seed: u64, mut t: std.Tape) {
+    let count = 2 + t.pick(30).to_u32()
+    let data = wire_seed(seed,count,t.draw<u32>())
+    let changes = t.pick(6)
+    for _ in 0..changes {
+        let i = t.pick(data.len())
+        data[i] = t.draw<u8>()
+    }
+    if t.pick(2) == 0 { data.truncate(t.pick(data.len())) }
+    else if t.pick(3) == 0 { data.push(t.draw<u8>()) }
+    let decoded = try Recording.from_bytes<u32>(data)
+    let sound = match decoded {
+        // Tag matching belongs to Replayer.new, never the decoder.
+        .Err(e) => !(e is .VersionMismatch { .. }),
+        .Ok(r) => {
+            let valid = r.header().hz > 0 && r.header().version_tag.len() <= 256 && r.steps().len() <= 10000000
+            for i in 0..r.checkpoints().len() {
+                if r.checkpoints()[i].step >= r.steps().len() { valid = false }
+                if i > 0 && r.checkpoints()[i-1].step >= r.checkpoints()[i].step { valid = false }
+            }
+            valid
+        }
+    }
+    assert sound
+}
