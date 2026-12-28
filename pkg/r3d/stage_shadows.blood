@@ -13,6 +13,15 @@ struct FaceCacheKey {
 }
 @derive(Copy, Eq)
 struct LightStamp { valid: bool = false, px: u32 = 0, py: u32 = 0, pz: u32 = 0, range_bits: u32 = 0 }
+@derive(Eq)
+struct CascadeCacheKey {
+    valid: bool = false, scene: u64 = 0, origin_rev: u64 = 0, static_rev: u64 = 0,
+    models_rev: u64 = 0, materials_rev: u64 = 0, mask: u32 = 0, map_flags: u32 = 0,
+    projection: [u32;16] = [0;16],
+    reads_time: bool = false, time_bits: u64 = 0,
+    reads_sun: bool = false, sun_bits: [u32;6] = [0;6],
+    params_rev: u64 = 0
+}
 
 pub struct ShadowsStage {
     priv static_lists: Vec<DrawList> = [], priv frame_lists: Vec<DrawList> = [],
@@ -32,6 +41,10 @@ pub struct ShadowsStage {
     priv local_pending: bool = false, priv atlas_written: bool = false, priv refresh_atlas: bool = false,
     priv face_camera_buf: u64 = 0, priv face_camera_cap: u64 = 0, priv face_groups: Vec<CachedGroup> = [],
     priv cascade_groups: [CachedGroup;4] = [CachedGroup {},CachedGroup {},CachedGroup {},CachedGroup {}],
+    priv cascade_frustums: Vec<Frustum> = [],
+    priv cascade_cached: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
+    priv cascade_pending: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
+    priv cascade_pending_valid: bool = false,
     priv local_static_drawn: DrawInstances = DrawInstances {}, priv local_frame_drawn: DrawInstances = DrawInstances {},
     priv previous: ShadowOwners = ShadowOwners {}, priv pending: ShadowOwners = ShadowOwners {},
     priv paths: Option<TracePaths> = .None, priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv bindings: ViewBindings = ViewBindings {},
@@ -73,17 +86,115 @@ pub fn ShadowsStage.new(gpu: UploadContext, cascade: u32, atlas_size: u32) -> Sh
 }
 pub fn ShadowsStage.encode(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, mut pipelines: GeometryPipelines) needs { sgl.gpu.Driver } fails { SceneError } {
     let unused = GpuTiming {}
-    s.encode_timed(scene,encoder,views,mut pipelines,mut unused)?
+    s.encode_timed(scene,encoder,views,[true;4],mut pipelines,mut unused)?
 }
 priv fn cascade_timing_name(i: u64) -> str {
     match i { 0 => "Directional shadow 0", 1 => "Directional shadow 1", 2 => "Directional shadow 2", _ => "Directional shadow 3" }
 }
-fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, mut pipelines: GeometryPipelines, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
+fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInput, frame: FrameContext,
+    disable: DisabledLayers, planning: bool) -> [bool;4] fails { SceneError } {
+    let count = frame.shadow.cascades.list.len()
+    if planning { return [true;4] }
+    for i in 0..4 { s.cascade_pending[i] = CascadeCacheKey {} }
+    s.cascade_pending_valid = true
+    if count == 0 { return [false;4] }
+    let mask = input.visibility_mask
+    s.cascade_frustums.clear()
+    let valid = [true;4]
+    let proj_bits = [[0u32;16];4]
+    for i in 0..count {
+        let cols = frame.shadow.cascades.list[i].clip_from_world
+        let finite_mat = true
+        for c in 0..4 {
+            for r in 0..4 {
+                let v = cols[c][r]
+                if !v.is_finite() { finite_mat = false }
+                proj_bits[i][c*4+r] = v.to_bits()
+            }
+        }
+        valid[i] = finite_mat
+        let f = ViewData.shadow_cascade(view_matrix(cols)).frustum(math.Mat4.IDENTITY)
+        f.planes[5] = math.Vec4.ZERO
+        f.abs_planes[5] = math.Vec4.ZERO
+        s.cascade_frustums.push(move f)
+    }
+    let reads_time = [false;4]
+    let reads_sun = [false;4]
+    let params_rev = [0u64;4]
+    let has_shaders = scene.sources.shaders.surfaces.len() > 0
+    for item in scene.instances.slots.values {
+        if !item.placement.capture_visible || !item.placement.casts_shadows { continue }
+        let model = scene.models.get_view(item.model)?
+        if item.mobility != .Static || model.deforms() {
+            let casts = for mesh in model.meshes {
+                let mat = scene.materials.get_view(mesh.material)?
+                let vis = item.placement.visibility_group|mat.values.visibility_group
+                if !item.placement.blends(mat.values) && mat.casts_shadow && (vis & mask) == vis { break true }
+            } else { false }
+            if !casts { continue }
+            for i in 0..count {
+                if valid[i] && s.cascade_frustums[i].reaches(item.bounds) { valid[i] = false }
+            }
+            continue
+        }
+        if !has_shaders { continue }
+        let .Some(cs) = model.caster_shading(item.placement,.Some(mask),scene.materials,scene.sources.shaders,scene.resources)? else { continue }
+        let rt_masked = for mesh in model.meshes {
+            let mat = scene.materials.get_view(mesh.material)?
+            if mat.values.alpha is .Mask {..} && mat.values.emission_render_texture.is_some() { break true }
+        } else { false }
+        let b = grown(item.bounds,item.displacement)
+        for i in 0..count {
+            if !valid[i] || !s.cascade_frustums[i].reaches(b) { continue }
+            if rt_masked { valid[i] = false }
+            else {
+                reads_time[i] = reads_time[i] || cs.reads_time
+                reads_sun[i] = reads_sun[i] || cs.reads_sun
+                params_rev[i] = std.num.max(params_rev[i],cs.parameters)
+            }
+        }
+    }
+    for p in scene.scatter.slots.values {
+        if !p.casts_shadows { continue }
+        for i in 0..count {
+            if valid[i] && s.cascade_frustums[i].reaches(p.bounds) { valid[i] = false }
+        }
+    }
+    let map_flags = flag(!disable.normal_maps,1) | flag(!disable.bump_maps,2)
+    let time_bits = input.elapsed_seconds.to_bits()
+    let sun = frame.uniform.primary_sun
+    let sun_bits = [sun.sun_dir[0].to_bits(),sun.sun_dir[1].to_bits(),sun.sun_dir[2].to_bits(),
+        sun.sun_color[0].to_bits(),sun.sun_color[1].to_bits(),sun.sun_color[2].to_bits()]
+    let draw = [false;4]
+    for i in 0..count {
+        let key = if valid[i] {
+            CascadeCacheKey {
+                valid:true,scene:scene.identity,origin_rev:scene.instances.origin.revision,
+                static_rev:scene.instances.static_edits.revision,models_rev:scene.models.revision,
+                materials_rev:scene.materials.revision,mask,map_flags,projection:proj_bits[i],
+                reads_time:reads_time[i],time_bits:if reads_time[i] { time_bits } else { 0 },
+                reads_sun:reads_sun[i],sun_bits:if reads_sun[i] { sun_bits } else { [0;6] },
+                params_rev:params_rev[i]
+            }
+        } else { CascadeCacheKey {} }
+        if key.valid && s.cascade_cached[i] == key {
+            draw[i] = false
+            s.cascade_pending[i] = move key
+        } else {
+            draw[i] = true
+            s.cascade_cached[i] = CascadeCacheKey {}
+            s.cascade_pending[i] = move key
+        }
+    }
+    draw
+}
+fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, cascade_draw: [bool;4], mut pipelines: GeometryPipelines, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
     let d = scene.gpu.device
     let positions = s.bindings.caster_group(d,scene.layouts,scene.models.geometry.positions.mirror.buffer)?
     let unclipped = sgl.gpu.Driver.limit(d,16) != 0
     s.indexed_cache.clear()
     for i in 0..views.cascades.len() {
+        if !cascade_draw[i] { continue }
         let slot = views.cascades[i]
         let frame = s.cascade_groups[i].get(d,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,slot.uniform.buffer,0,0,GROUP0_FRAME.to_u64(),1,views.frame.buffer,0,0])?
         let pass = shadow_pass_timed(encoder,s.layers[i],false,timing.reserve(cascade_timing_name(i)))?
@@ -552,7 +663,7 @@ fn local_scatter(scene: Scene, face: ShadowFace, draws: RasterDraws, mut pipelin
     mut slot: u64) needs { sgl.gpu.Driver } fails { SceneError } {
     let geo = scene.models.geometry
     for population in scene.scatter.slots.values {
-        if !within_light(population.bounds,face.position,face.range) || !face.view.frustum(math.Mat4.IDENTITY).reaches(population.bounds) { continue }
+        if !population.casts_shadows || !within_light(population.bounds,face.position,face.range) || !face.view.frustum(math.Mat4.IDENTITY).reaches(population.bounds) { continue }
         let model = scene.models.get_view(population.model)?
         for mesh in model.meshes {
             let material = scene.materials.get_view(mesh.material)?
@@ -704,6 +815,8 @@ fn ShadowsStage.settle_sample(mut s: ShadowsStage, outcome: FrameSettlement) nee
     }
     s.atlas_written = false
     s.local_pending = false
+    if commit && s.cascade_pending_valid { std.mem.swap(mut s.cascade_cached,mut s.cascade_pending) }
+    s.cascade_pending_valid = false
 }
 fn ShadowsStage.forget_scene(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
     for g in mut s.cascade_groups { g.release() }
@@ -715,6 +828,8 @@ fn ShadowsStage.forget_scene(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
     s.programs.release()
     if s.paths.take() is .Some(paths) { TracePaths.release(move paths) }
     s.refresh_atlas = true
+    for i in 0..4 { s.cascade_cached[i] = CascadeCacheKey {} }
+    s.cascade_pending_valid = false
 }
 pub fn ShadowsStage.release(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
     s.forget_scene()
