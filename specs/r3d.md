@@ -155,7 +155,10 @@ A planar receiver names a scene plane. Only a visible front-facing plane
 of a perspective view gets a picture. Use at most 255 distinct planes in
 scene order. Crop the mirrored lens to the receiver bounds, use an
 oblique near plane, exclude the receiver and stop at HDR composite.
-Reflected views do not recurse.
+For transmitting surfaces retain the crop's guard beyond the viewport
+so displaced normals can see nearby offscreen geometry. At the texture
+limit trim the guard while keeping the visible receiver and the selected
+pixel density. Reflected views do not recurse.
 
 The mirror, screen-space trace and environment supply alternatives for
 the same specular lobe. An opaque mirror replaces the screen-space trace
