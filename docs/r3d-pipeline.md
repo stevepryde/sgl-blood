@@ -24,12 +24,17 @@ Author [built-in passes](r3d-examples.md#change-a-built-in-shader) in
 Vulkan and Direct3D 12 compile the selected entry with pipeline constants
 on demand. Metal also uses Slang for custom R3D programs.
 
-WebGPU uses generated WGSL. For game callbacks, the browser assembler
-combines the generated functions with [renderer modules](../pkg/r3d/shaders/)
-and their [ordered dependencies](../pkg/r3d/shading_modules.blood).
-It emits each dependency once and moves enable directives before declarations.
-Geometry and caster programs select the material, shadow, water and instance
-providers for each pass. Applications register compiled assets through the scene.
+[The pack builder](../scripts/shaders.py) lowers the same Slang to WGSL for
+WebGPU. The browser loads `r3d.shaders.gz` and supplies shader assets on
+demand. Raster variants share code across layouts. WebGPU checks statically
+used resources, so the pack selects the fallback code for absent bindings
+before pipeline specialization.
+
+The scene registers compiled game assets. Blood inserts the selected
+callback between the pack's `_before` and `_after` fragments at pipeline
+creation. The game supplies its parameter record. The renderer supplies
+context types, helper functions and resource bindings. Custom trace stages
+already contain a complete portable WebGPU module.
 
 ### Uploads
 
@@ -42,9 +47,9 @@ Vertex buffers use their attribute offsets and strides, including the
 rectangle, a compressed quaternion frame and sRGB color in seven words.
 
 [Layout tests](../pkg/r3d/shading_layout_tests.blood) exercise field offsets against
-Naga and Rust layouts. [Program tests](../pkg/r3d/shading_tests.blood) compare
-digests of complete WGSL programs from the Rust debug build. The reference
-PBR shader includes the same normal-map roughness correction as SGL for Blood.
+Naga and Rust layouts. [Mock tests](../pkg/r3d/slang_sources_tests.blood)
+exercise pipeline selection, shader uploads and cache reuse without a pack.
+[Browser readbacks](examples.md#browser-webgpu) exercise the generated WGSL.
 
 ---
 
@@ -354,8 +359,7 @@ with the submission result, including `false` for abandoned attempts.
   room for coarse snapping and filtering even on the first split.
 - `view_clusters` supports camera tile candidates, one culled list,
   cubic world cells and logarithmic frustum slices. Slang passes read the
-  grid kind directly. For browser module composition with sliced grids,
-  pass `frustum_cluster_module()` to `compose_with`. The grid precedes
+  grid kind directly on every backend. The grid precedes
   three-word headers and light then decal indices. The separate fog
   buffer uses two-word headers and dense retained then transient indices.
 - `view_population`, `view_extras` and `view_draw_list` gather geometry,
@@ -531,7 +535,7 @@ bindings. No stage calls another stage.
 
 ### Voxel clipmap & cone-tracing invariants
 
-When modifying `Voxelize.slang` (`stage_gi.blood`) or `VoxelCones.slang` (`lighting.blood`), preserve these geometric invariants:
+When modifying `Voxelize.slang` or `VoxelCones.slang`, preserve these geometric invariants:
 
 - **8-cell brick snapping (`VOXEL_BRICK = 8`):** Cascade origins snap to `8 * cell`, so `eye` can sit up to `4 * cell` off cascade center. Never treat `0.5 * n * cell` from `eye` as the cascade bound (which clamps border texels and pops across brick snaps), and avoid unconditionally subtracting `4 * cell` from `0.5 * n` (which evicts `.Low` `n = 32` rays early). Bound cascade reach with the triangle-inequality radius `|p - eye| + |eye - center|` plus lifted sample clearance and `0.5 * pitch` trilinear support: it stays strictly inside `[0.5, side - 0.5]`, is $C^0$-continuous across brick snaps, and preserves full centered reach.
 - **3D space-diagonal step suprema:** Euclidean stepping (`dist += s * step_pitch`) inside $L_\infty$ clipmap cubes takes up to $\sqrt{3}\times$ as many steps along 3D space diagonals as along axis-aligned chords when empty-brick skipping is blocked. Size cone loop caps from the 3D space-diagonal global supremum across the widest preset (e.g. `576` steps for `.High` `48³ × 4` at `s = 0.35`), not 1D or 2D chords.
@@ -543,9 +547,8 @@ Call `settle` on stages and view history with the submission outcome.
 attempt. A failed attempt leaves the previous particle state, temporal
 history and GI atlas available for retry. Release each owner when done.
 
-The Layer 5a shaders embed 44 upstream WGSL sources.
-The composer resolves their dependencies, precision and portable trace
-providers. The stage tests use [`sgl.gpu_mock`](../pkg/gpu_mock/README.md) to inspect recorded commands,
+The shader pack supplies precision and trace variants.
+The stage tests use [`sgl.gpu_mock`](../pkg/gpu_mock/README.md) to inspect recorded commands,
 resource bindings, retries, allocation failures and handle lifetimes.
 
 ---
@@ -592,10 +595,6 @@ render size and active methods as it records the frame.
    resolution on cancellation and clears overlaid radiance on retry. Use
    `forget_inputs` when retiring bindings and `release` when done.
 
-Of the 22 upstream reflection WGSL files, `pkg/r3d/shaders/stage_reflections.blood`
-embeds 19 and `pkg/r3d/shaders/lighting.blood` already supplies the three source
-completion modules.
-
 ### Water, ocean, fog and transparency
 
 - After `Scene.begin_frame`, encode `WaterStage` and `OceanStage` once
@@ -628,8 +627,7 @@ completion modules.
   scene. If recording fails before preparation, discard the scene attempt
   directly. Release all four stages when retiring their owners.
 
-The 16 embedded WGSL files include separate simulation and waterline
-grids. See [`LICENSE-webgl-water.txt`](../pkg/r3d/LICENSE-webgl-water.txt) for the waterline shader attribution.
+Water simulation and the waterline pass use separate grids. See [`LICENSE-webgl-water.txt`](../pkg/r3d/LICENSE-webgl-water.txt) for the waterline shader attribution.
 
 ---
 

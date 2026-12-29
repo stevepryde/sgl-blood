@@ -4,8 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 
-from r3d_passes import blend, geometry, lit, pairs, refs, shade
-from r3d_shaders import metal_layout, replace
+from .r3d_passes import blend, geometry, lit, pairs, refs, shade
+from .r3d_shaders import metal_layout, replace
 
 
 RASTER = Path(__file__).resolve().parents[1] / "pkg/r3d/shaders/slang/Raster.slang"

@@ -5,7 +5,8 @@
 [[vk::binding(14, 3)]] Texture3D<float4> caustic_light;
 
 float3 water_radiance(uint index,float3 position,float3 radiance) {
- if (!SGL_CAUSTICS || index!=caustic_basin.light) {
+ if (!SGL_CAUSTICS) { return radiance; }
+ if (index!=caustic_basin.light) {
   return radiance;
  }
  let local=position-caustic_basin.origin;

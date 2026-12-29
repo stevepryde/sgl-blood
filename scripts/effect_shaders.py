@@ -4,7 +4,7 @@ import itertools
 import re
 from pathlib import Path
 
-from slang_source import native_parts
+from .slang_source import native_parts
 
 
 PKG = Path(__file__).resolve().parents[1] / "pkg"

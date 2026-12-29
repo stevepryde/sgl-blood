@@ -5,8 +5,8 @@ from functools import lru_cache
 from pathlib import Path
 import re
 
-from r3d_passes import lengths, passes, refs, specializations, wave5a, wave5e
-from slang_source import native_parts
+from .r3d_passes import lengths, passes, refs, specializations, wave5a, wave5e
+from .slang_source import native_parts
 
 source = Path(__file__).resolve().parents[1] / "pkg/r3d/shaders/slang"
 
@@ -374,7 +374,10 @@ def native_callbacks(pack):
 
 
 def build(pack):
-    if pack.target != "web":
+    if pack.target == "web":
+        from . import r3d_web
+        r3d_web.build(pack)
+    else:
         native_callbacks(pack)
     jobs = []
     for root, variants in passes.items():
@@ -405,5 +408,5 @@ def build(pack):
             else:
                 pack.add(key, text)
     if pack.target == "metal":
-        import r3d_raster
+        from . import r3d_raster
         r3d_raster.build(pack)

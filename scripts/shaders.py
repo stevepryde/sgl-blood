@@ -14,10 +14,11 @@ import zlib
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 
-from shader_compiler import Compiler, Metal, ROOT, SHADERS
-import effect_shaders
-import r3d_shaders
-import velox_shaders
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import effect_shaders, r3d_shaders, velox_shaders
+from scripts.shader_compiler import Compiler, Metal, ROOT, SHADERS
+from scripts.slang_source import native_parts
 
 ARCHIVE_ERRORS = (BadZipFile, zlib.error, EOFError, KeyError, ValueError, IndexError, TypeError)
 
@@ -30,6 +31,8 @@ def archive_name(target, examples):
     files.extend(ROOT / "scripts" / (name + ".py") for name in (
         "shaders", "shader_compiler", "slang_source", "slang_checks", "effect_shaders",
         "r3d_passes", "r3d_shaders", "velox_shaders"))
+    if target == "web":
+        files.extend(ROOT / "scripts" / file for file in ("r3d_web.py", "r3d_game.py", "r3d_web_shader.py"))
     if target == "metal":
         files.append(ROOT / "scripts/r3d_raster.py")
     if examples:
@@ -114,9 +117,7 @@ class Pack:
 
 
 def native_scenarios(pack):
-    sys.path.insert(0, str(ROOT))
     from scripts.r3d_game import compile_shader
-    from slang_source import native_parts
 
     root = ROOT / "examples/gpu_scenarios"
     # Resource kinds follow the authored slot order, as for compile-r3d-shader.py.

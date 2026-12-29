@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Compile game Slang as a library for the browser's R3D shader composer."""
+"""WebGPU interface lowering for R3D renderer and game modules."""
 from pathlib import Path
 import re
 import subprocess
@@ -18,6 +18,22 @@ CALLBACKS = {
     "sky": (("sky_layer", "float3", "float3", "SkyLayerContext", "SkyLayerParams"),),
     "emission": (("ray_emission", "float3", "float2", "RayEmissionContext", "RayEmissionParams"),),
 }
+
+
+def strip_non_io_attributes(wgsl):
+    # Slang only assigns distinct locations to records crossing a stage
+    # boundary. In subsets such as pulled shadows, Fragment is a local
+    # value, but still carries a placeholder @location(0) on every field.
+    interfaces = set()
+    for signature in re.findall(r"@(?:vertex|fragment)\s+fn\s+\w+\s*\(([^{}]*)\{", wgsl):
+        interfaces.update(re.findall(r"(?::|->)\s*(?:@\w+(?:\([^)]*\))?\s*)*(\w+)", signature))
+
+    def clean(record):
+        if record[1] in interfaces:
+            return record[0]
+        return re.sub(r"@(?:invariant\b|(?:builtin|location|interpolate)\([^)]*\))[ \t]*", "", record[0])
+
+    return re.sub(r"\bstruct\s+(\w+)\s*\{[^}]*\}", clean, wgsl)
 
 
 def _imports(prelude):

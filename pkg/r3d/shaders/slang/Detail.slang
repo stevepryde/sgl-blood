@@ -14,7 +14,8 @@ float3 detail_raw(float2 uv) {
 // Surface Gradient-Based Bump Mapping Framework (JCGT 2020, sec. 5).
 // Flat detail leaves even a tilted base normal alone.
 SurfaceNormalSample material_detail(Fragment i,bool front,SurfaceNormalSample base) {
- if (!SGL_DETAIL || !normal_maps_enabled) {
+ if (!SGL_DETAIL) { return base; }
+ if (!normal_maps_enabled) {
   return base;
  }
  let n=surface_geometry_normal(i,front);

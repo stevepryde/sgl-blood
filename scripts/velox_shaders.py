@@ -6,8 +6,8 @@ import re
 import subprocess
 import tempfile
 
-from slang_checks import check_shader, check_webgpu
-from slang_source import native_parts
+from .slang_checks import check_shader, check_webgpu
+from .slang_source import native_parts
 
 
 ROOT = Path(__file__).resolve().parents[1]

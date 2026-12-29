@@ -4,9 +4,11 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
-from velox_shaders import ROOT, compile_style
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.velox_shaders import ROOT, compile_style
 
 
 def main():

@@ -122,6 +122,6 @@ The build scripts regenerate [the selected pack](getting-started.md#shader-packs
 on a cache miss. Commit the Slang sources and any changes to the generator.
 Keep the ZIP, compiler cache and generated native objects in ignored `out/`.
 
-WebGPU also uses [browser shader modules](../pkg/r3d/shading_modules.blood)
-to compose custom callbacks. When changing a provider used there, exercise
-its [browser pipeline](examples.md#browser-webgpu) as well as the native scene.
+WebGPU uses [callback shells](../scripts/r3d_web.py) generated from the same
+Slang. Exercise the [browser pipeline](examples.md#browser-webgpu) as well
+as the native scene when changing a shared provider.
