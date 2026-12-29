@@ -51,6 +51,26 @@ bool IsMaskedReflectionSample(float4 MaskTexel)
     return MaskTexel.g > 0.5;
 }
 
+// DFX-58: tracing and spatial reuse must agree on the full-resolution
+// receiver, even when the preferred pixel of a half-resolution quad is masked.
+float4 SelectReflectionPixel(Texture2D<float4> Mask, int2 Ray, bool HalfResolution, int2 ViewportSize, out int2 Pixel)
+{
+    Pixel = Ray;
+    if (!HalfResolution) {
+        return HlslLoad(Mask, Pixel, 0);
+    }
+    let Preferred = ComputeHalfResolutionOffset(uint2(Ray));
+    for (var Offset = 0u; Offset < 4u; Offset++) {
+        let Index = (Preferred + Offset) & 3u;
+        Pixel = min(2 * Ray + int2(int(Index & 1u), int(Index >> 1u)), ViewportSize - 1);
+        let SampleMask = HlslLoad(Mask, Pixel, 0);
+        if (IsMaskedReflectionSample(SampleMask)) {
+            return SampleMask;
+        }
+    }
+    return float4(0.0);
+}
+
 bool IsMirrorReflection(float Roughness)
 {
     return Roughness < 0.01;

@@ -205,6 +205,53 @@ static const float2 SSR_SPATIAL_RECONSTRUCTION_POISSON[SSR_SPATIAL_RECONSTRUCTIO
     float2( 0.1564120, -0.8198990),
 };
 
+// Compare receivers in the centre's tangent plane. A grazing floor can
+// span many metres of camera Z while remaining on the same plane.
+float ReceiverWeight(int2 SampleCoord, float3 PositionWS, float3 NormalWS, float PlaneScale)
+{
+    int2 SourcePixel;
+    let Mask = SelectReflectionPixel(g_TextureMask, SampleCoord, SSR_OPTION_HALF_RESOLUTION,
+                                     int2(g_Camera.f4ViewportSize.xy), SourcePixel);
+    if (!IsMaskedReflectionSample(Mask)) { return 0.0; }
+    let SampleDepth = LoadDepth(SourcePixel);
+    if (IsBackground(SampleDepth, g_SSRAttribs.FarPlaneDepth)) { return 0.0; }
+
+    let CosN = max(dot(NormalWS, LoadNormalWS(SourcePixel)), 0.0);
+    let W2 = CosN * CosN;
+    let W4 = W2 * W2;
+    let W8 = W4 * W4;
+    let W16 = W8 * W8;
+    let WeightN = W16 * W16;
+    let SampleUV = (float2(SourcePixel) + 0.5) * g_Camera.f4ViewportSize.zw;
+    let SamplePositionWS = ScreenSpaceToWorldSpace(float3(SampleUV, SampleDepth));
+    let PlaneDist = abs(dot(SamplePositionWS - PositionWS, NormalWS));
+    return WeightN * exp(-PlaneDist / PlaneScale);
+}
+
+Reconstruction ReconstructCenter(float2 Position, float3 PositionWS, float Depth, float3 ViewWS,
+                                 float3 NormalWS, SpatialGgxTerms Ggx, float NdotV, float PlaneScale)
+{
+    let CenterCoord = ReconstructionTapCoord(Position, float2(0.0));
+    // Across a split quad the centre ray can belong to a different receiver.
+    if (SSR_OPTION_HALF_RESOLUTION && ReceiverWeight(CenterCoord, PositionWS, NormalWS, PlaneScale) <= 1e-6) {
+        return Reconstruction(float4(0.0), float2(0.0), Depth);
+    }
+    let Center = HlslLoad(g_TextureIntersectSpecular, CenterCoord, 0);
+    var CenterDisagreement = 0.0;
+    var CenterHitDistance = 0.0;
+    if (Center.a > 0.0)
+    {
+        CenterDisagreement = saturate(g_SourceMotionDisagreement.Load(int3(CenterCoord, 0)).r);
+        // The centre's spatial weight, at distance 0, is 1.
+        let WeightLength = ComputeWeightRayLengthPrepared(CenterCoord, ViewWS, NormalWS, Ggx, NdotV, 1.0);
+        if (WeightLength.x > 1.0e-6)
+        {
+            CenterHitDistance = WeightLength.y;
+        }
+    }
+    return Reconstruction(min(Center, float4(HALF_MAX)), float2(0.0, CenterDisagreement), ComputeResolvedDepth(PositionWS, Depth, CenterHitDistance));
+}
+
 Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
 {
     let Position = float2(PixelCoord) + 0.5;
@@ -218,6 +265,9 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     let NdotV = clamp(dot(NormalWS, ViewWS), 1e-4, 1.0);
     let Ggx = PrepareSpatialGgx(Roughness, NdotV);
 
+    let SurfaceCameraZ = DepthToCameraZ(Depth, g_Camera.mProj);
+    let PlaneScale = max(0.02 * abs(SurfaceCameraZ), 1e-4);
+
     // PROVENANCE.md DFX-66: a mirror's kernel radius is under 0.4 px (at
     // most SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS times saturate(5 * 0.01))
     // and its Poisson taps lie within 0.955 of its centre, so every tap
@@ -225,21 +275,7 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     // texel. Read it once.
     if (IsMirrorReflection(Roughness))
     {
-        let CenterCoord = ReconstructionTapCoord(Position, float2(0.0));
-        let Center = HlslLoad(g_TextureIntersectSpecular, CenterCoord, 0);
-        var CenterDisagreement = 0.0;
-        var CenterHitDistance = 0.0;
-        if (Center.a > 0.0)
-        {
-            CenterDisagreement = saturate(g_SourceMotionDisagreement.Load(int3(CenterCoord, 0)).r);
-            // The centre's spatial weight, at distance 0, is 1.
-            let WeightLength = ComputeWeightRayLengthPrepared(CenterCoord, ViewWS, NormalWS, Ggx, NdotV, 1.0);
-            if (WeightLength.x > 1.0e-6)
-            {
-                CenterHitDistance = WeightLength.y;
-            }
-        }
-        return Reconstruction(min(Center, float4(HALF_MAX)), float2(0.0, CenterDisagreement), ComputeResolvedDepth(PositionWS, Depth, CenterHitDistance));
+        return ReconstructCenter(Position, PositionWS, Depth, ViewWS, NormalWS, Ggx, NdotV, PlaneScale);
     }
     let RoughnessFactor = saturate(float(SSR_SPATIAL_RECONSTRUCTION_ROUGHNESS_FACTOR) * Roughness);
     let Radius = lerp(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, float(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor);
@@ -258,12 +294,13 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     var NearestSurfaceHitDistance = 0.0;
     var SourceDisagreement = 0.0;
 
-    // TODO: Try to implement sampling from https://youtu.be/MyTOGHqyquU?t=1043
     for (var SampleIdx = 0; SampleIdx < SSR_SPATIAL_RECONSTRUCTION_SAMPLES; SampleIdx++)
     {
         let Xi = RotateVector(Rotator, SSR_SPATIAL_RECONSTRUCTION_POISSON[SampleIdx]);
         let SampleCoord = ReconstructionTapCoord(Position, Radius * Xi);
-        let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx];
+        let SurfaceWeight = ReceiverWeight(SampleCoord, PositionWS, NormalWS, PlaneScale);
+        if (SurfaceWeight <= 1e-6) { continue; }
+        let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx] * SurfaceWeight;
         let WeightLength = ComputeWeightRayLengthPrepared(SampleCoord, ViewWS, NormalWS, Ggx, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);
         // DFX-16: tone-map before averaging so a single bright hit cannot dominate;
@@ -283,8 +320,13 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
         }
     }
 
+    // A thin glossy strip can lie between every Poisson tap.
+    if (PixelAreaStat.WeightSum <= 1e-6) {
+        return ReconstructCenter(Position, PositionWS, Depth, ViewWS, NormalWS, Ggx, NdotV, PlaneScale);
+    }
+
     Reconstruction Output = {};
-    let InvWeightSum = 1.0 / max(PixelAreaStat.WeightSum, 1e-6f);
+    let InvWeightSum = 1.0 / PixelAreaStat.WeightSum;
     Output.ResolvedRadiance = PixelAreaStat.ColorSum * InvWeightSum;
     // DFX-16: undo the tone mapping. DFX-46: at most HALF_MAX, which rounding
     // past it near luminance 1 would carry to +infinity in the RGBA16F target.

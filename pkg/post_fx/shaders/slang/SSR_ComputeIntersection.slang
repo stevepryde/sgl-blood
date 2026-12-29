@@ -76,12 +76,6 @@ float2 LoadRandomVector2D(int2 PixelCoord)
     return HlslLoad(g_TextureBlueNoise, PixelCoord & int2(127), 0).xy;
 }
 
-// The roughness (R) and eligibility (G) of a pixel.
-float4 LoadMask(int2 PixelCoord)
-{
-    return HlslLoad(g_TextureMask, PixelCoord, 0);
-}
-
 float3 LoadNormalWS(int2 PixelCoord)
 {
     return HlslLoad(g_TextureNormal, PixelCoord, 0).xyz;
@@ -159,13 +153,26 @@ bool AdvanceRay(float3 Origin,
     // We use the asuint comparison to avoid NaN / Inf logic, also we actually care about bitwise equality here to see if t_min is the t.z we fed into the min3 above.
     let SkippedTile = asuint(TMin) != asuint(T.z) && AboveSurface;
 
-    // Make sure to only advance the ray if we're still above the surface.
-    CurrentT = (AboveSurface ? TMin : CurrentT);
-
-    // Advance ray
-    Position = Origin + CurrentT * Direction;
+    // Preserve a depth-plane hit while descending without advancing.
+    // Recomputing its Z can lose more than the thickness at long range.
+    if (AboveSurface) {
+        CurrentT = TMin;
+        Position = Origin + CurrentT * Direction;
+        if (MovingAway && !SkippedTile) {
+            Position.z = SurfaceDepth;
+        }
+    }
 
     return SkippedTile;
+}
+
+// Keep the relative near-field tolerance, but stop widening the shell
+// around distant silhouettes. Traversal and hit confidence share its edge.
+static const float SSR_DEPTH_THICKNESS_MAX_Z = 4.0;
+
+float DepthThicknessThreshold(float DepthBufferThickness, float SurfaceZ)
+{
+    return DepthBufferThickness * min(max(SurfaceZ, 0.0) + FLT_EPS, SSR_DEPTH_THICKNESS_MAX_Z);
 }
 
 // DFX-18: whether a ray at the most detailed mip is behind the depth surface by at least the depth
@@ -184,7 +191,8 @@ bool IsBehindSurfaceThickness(float3 Position, float SurfaceDepth)
     let NDC = TexUVToNormalizedDeviceXY(Position.xy);
     let ViewRay = float3((NDC.x - Proj[2][0]) / Proj[0][0], (NDC.y - Proj[2][1]) / Proj[1][1], 1.0);
     let Delta = RayZ - SurfaceZ;
-    let Threshold = g_SSR.Attribs.DepthBufferThickness * (SurfaceZ + FLT_EPS);
+    let Threshold = DepthThicknessThreshold(g_SSR.Attribs.DepthBufferThickness, SurfaceZ);
+    if (Threshold <= 0.0) { return true; }
     return Delta * Delta * dot(ViewRay, ViewRay) >= Threshold * Threshold;
 }
 
@@ -366,9 +374,11 @@ float ValidateHit(float3 Hit, float2 HitPrev, float2 ScreenCoordUV, float3 Recei
         ? min(CalculateEdgeVignette(HitPrev.xy, ScreenSize), CalculateEdgeVignette(Hit.xy, ScreenSize))
         : CalculateEdgeVignette(Hit.xy, ScreenSize);
 
-    // We accept all hits that are within a reasonable minimum screen-space distance below the surface.
-    // Add constant in linear space to avoid growing of the reflections towards the reflected objects.
-    var Confidence = 1.0f - smoothstep(0.0f, DepthBufferThickness, Distance * (1.0 / (SurfaceVS.z + FLT_EPS)));
+    let Threshold = DepthThicknessThreshold(DepthBufferThickness, SurfaceVS.z);
+    if (Threshold <= 0.0 || Distance >= Threshold) {
+        return 0.0;
+    }
+    var Confidence = 1.0f - smoothstep(0.0f, Threshold, Distance);
     Confidence *= Confidence;
 
     return Vignette * Confidence;
@@ -424,29 +434,6 @@ TracedRay Miss()
     return TracedRay(float4(0.0), float4(0.0), 0.0);
 }
 
-float2 HalfResolutionPosition(float2 Block, uint SampleIdx)
-{
-    // DFX-45: a one-pixel side traces its pixel inside the frame.
-    return min(2.0 * floor(Block) + float2(float(SampleIdx & 1u), float(SampleIdx >> 1u)) + 0.5, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy - 0.5);
-}
-
-float2 SelectReflectiveHalfResolutionPixel(float2 Block)
-{
-    let Preferred = ComputeHalfResolutionOffset(uint2(Block));
-    // DFX-58: at most the quad's four pixels are considered, once each.
-    static const uint SSR_HALF_RESOLUTION_QUAD_PIXELS = 4u;
-    for (var Offset = 0u; Offset < SSR_HALF_RESOLUTION_QUAD_PIXELS; Offset++) {
-        let Position = HalfResolutionPosition(Block, (Preferred + Offset) & 3u);
-        let Pixel = int2(Position);
-        if (IsMaskedReflectionSample(LoadMask(Pixel))) {
-            return Position;
-        }
-    }
-    // A listed tile holds quads without an eligible pixel, for which the
-    // intersection reports a miss.
-    return HalfResolutionPosition(Block, Preferred);
-}
-
 // The tracer knows the exact source texel, including on a coarse receiver grid.
 // Validate its previous visibility independently of the reflector's depth.
 // `SourceDepth` is the texel's most detailed depth, which ValidateHit loaded (DFX-70),
@@ -474,16 +461,16 @@ float SourceHistoryWeight(int2 Pixel, float SourceDepth, float4 MotionRaw, float
 // Traces the ray of texel `Ray` of the ray textures.
 TracedRay TraceRay(int2 Ray)
 {
-    let Position = SSR_OPTION_HALF_RESOLUTION
-        ? SelectReflectiveHalfResolutionPixel(float2(Ray) + 0.5)
-        : float2(Ray) + 0.5;
-    let Mask = LoadMask(int2(Position));
+    int2 Receiver;
+    let Mask = SelectReflectionPixel(g_TextureMask, Ray, SSR_OPTION_HALF_RESOLUTION,
+                                     int2(cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy), Receiver);
     if (!IsMaskedReflectionSample(Mask)) {
         return Miss();
     }
 
+    let Position = float2(Receiver) + 0.5;
     let ScreenCoordUV = Position * cbCameraAttribs.g_CurrCamera.f4ViewportSize.zw;
-    let NormalWS = LoadNormalWS(int2(Position));
+    let NormalWS = LoadNormalWS(Receiver);
     // PROVENANCE.md DFX-52: a normal that is not unit length, outside the input contract, has
     // no tangent frame to sample a reflection from (a zero normal's is NaN); it reports a miss.
     if (!(abs(dot(NormalWS, NormalWS) - 1.0) <= SSR_NORMAL_LENGTH_SQ_TOLERANCE)) {

@@ -39,7 +39,8 @@ fn FxMirror.release(move m: FxMirror) needs { sgl.gpu.Driver } {
 // Reset illumination between probes so an old hit cannot stand in for a
 // missed ray. Read the texture directly. A linear copy can bleed a
 // neighbouring hit into a miss and leave only subnormal confidence.
-fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0, budget: u32 = 128,
+fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0,
+    attribs: sgl.post_fx.ScreenSpaceReflectionAttribs = sgl.post_fx.ScreenSpaceReflectionAttribs {},
     index: u32 = 0) needs { sgl.gpu.Driver, sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
     let enc = r.host.encoder_new()
     if enc == 0 { fail .GpuAllocation }
@@ -50,8 +51,7 @@ fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0, budget: u32 = 128
     let inputs = sgl.post_fx.SsrInputs {
         color: m.color.target.view_id, depth: m.depth.target.view_id, normal: m.normal.target.view_id,
         motion: m.motion.target.view_id, material: m.rough.target.view_id,
-        reset_accumulation: index == 0, frame_time: 1.0/60.0,
-        attribs: sgl.post_fx.ScreenSpaceReflectionAttribs { max_traversal_intersections: budget }
+        reset_accumulation: index == 0, frame_time: 1.0/60.0, attribs
     }
     if m.ssr.execute(mut m.ctx,enc,inputs) != .Ready {
         sgl.host.Gpu.encoder_drop(enc)
@@ -95,7 +95,7 @@ fn effects_budget(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
             m.normal.vector({ x,y =>
                 if x == 16 && y == 24 { [n.x,n.y,n.z,0.0] } else { [0.0,0.0,-1.0,0.0] }
             })
-            m.trace(mut r,0,budget)?
+            m.trace(mut r,0,sgl.post_fx.ScreenSpaceReflectionAttribs { max_traversal_intersections: budget })?
             let red = r.pixel(16,24)
             let alpha = r.pixel(16,24,3)
             let visible = budget >= 3 && end < 64.0
@@ -107,6 +107,161 @@ fn effects_budget(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
         }
     }
     true
+}
+
+// Aim through the left edge of the red column at z=16.2. Its surface
+// at z=16 is inside the old 40 cm shell but outside the 10 cm cap.
+// A miss is insufficient: the ray must reach the green wall beyond it.
+fn effects_thickness(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let ok = true
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed)?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        let origin = fx_point(cam,16.5,24.5,12.0)
+        let through = fx_point(cam,32.0,24.55,16.2)
+        let toward = through.add(origin.scale(-1.0)).normalize_or_zero()
+        let n = toward.add(origin.normalize_or_zero().scale(-1.0)).normalize_or_zero()
+        m.depth.scalar({ x,y =>
+            fx_depth(cam,if x == 16 && y == 24 { 12.0 } else if x == 32 { 16.0 } else { 20.0 })
+        })
+        m.normal.vector({ x,y =>
+            if x == 16 && y == 24 { [n.x,n.y,n.z,0.0] } else { [0.0,0.0,-1.0,0.0] }
+        })
+        m.rough.scalar({ x,y => if x == 16 && y == 24 { 0.0 } else { 1.0 } })
+        m.color.vector({ x,_ => if x == 32 { [1.0,0.0,0.0,1.0] } else { [0.0,1.0,0.0,1.0] } })
+        m.trace(mut r)?
+        let red = r.pixel(16,24)
+        let green = r.pixel(16,24,1)
+        if red != 0.0 || green <= 0.9 {
+            std.sys.Stdio.eprintln("SSR distant column reversed ${reversed}, red ${red}, green ${green}")
+            ok = false
+        }
+        // With a 40 cm shell the column is halfway through the fade.
+        // Squared confidence is about 0.25, allowing for the cell overshoot.
+        m.trace(mut r,0,sgl.post_fx.ScreenSpaceReflectionAttribs { depth_buffer_thickness: 0.1 })?
+        if !within("SSR column confidence",r.pixel(16,24),0.20,0.30) { return false }
+        m.trace(mut r,0,sgl.post_fx.ScreenSpaceReflectionAttribs { depth_buffer_thickness: 0.0 })?
+        if !within("SSR zero thickness",r.pixel(16,24,3),0.0,0.0) { return false }
+    }
+    ok
+}
+
+// Infinite reversed Z. A floor 1.2 m below the eye reflects a uniform
+// wall 9.8 km away. Every ray in the central band hits the wall from
+// in front, so descending the hierarchy must preserve full confidence.
+fn effects_far(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let m = FxMirror.new(r.gpu,true)?
+    defer { FxMirror.release(move m) }
+    m.cam.m_proj[10] = 0.0
+    m.cam.m_proj[14] = 0.1
+    m.cam.m_proj_inv[11] = 10.0
+    m.cam.m_proj_inv[15] = 0.0
+    m.cam.m_view_proj = m.cam.m_proj
+    m.cam.m_view_proj_inv = m.cam.m_proj_inv
+    m.cam.set_clip_planes(10000.0,0.1)
+    let cam = m.cam.clone()
+    m.depth.scalar({ _,y =>
+        fx_depth(cam,if y < 24 { 9800.0 } else { 1.2*24.0*cam.m_proj[5]/(y.to_f32()-23.5) })
+    })
+    m.normal.vector({ _,y => if y < 24 { [0.0,0.0,-1.0,0.0] } else { [0.0,1.0,0.0,0.0] } })
+    m.color.vector({ _,y => if y < 24 { [1.0;4] } else { [0.0;4] } })
+    // Slightly glossy so the mip selection applies. A subpixel kernel
+    // and a single unjittered frame keep each ray independently observable.
+    m.rough.scalar({ _,y => if y < 24 { 1.0 } else { 0.02 } })
+    let ok = true
+    for mip in [0u32,1] {
+        m.trace(mut r,0,sgl.post_fx.ScreenSpaceReflectionAttribs {
+            most_detailed_mip: mip, ggx_importance_sample_bias: 1.0, far_plane_depth: 0.1/10000.0
+        })?
+        let minimum = std.f32.INFINITY
+        for y in 30..42 {
+            for x in 28..36 { minimum = std.f32.min(minimum,r.pixel(x,y)) }
+        }
+        if !within("SSR 9.8 km wall mip ${mip}",minimum,0.99,1.01) { ok = false }
+    }
+    ok
+}
+
+// Two parallel floors meet the rays through row 36 at z=2 and z=8.
+// Reflection preserves projected X, so each floor sees only its own
+// half of the wall. Peak GGX sampling isolates spatial reuse from noise.
+fn effects_receivers(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let ok = true
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed)?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        m.split_floor(32)
+        m.rough.scalar({ x,y => if fx_floor_depth(x,y,32) < 12.0 { 0.15 } else { 1.0 } })
+        let peak = sgl.post_fx.ScreenSpaceReflectionAttribs { ggx_importance_sample_bias: 1.0 }
+        for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+            m.trace(mut r,flags,peak)?
+            let foreground = r.pixel(31,36)
+            let red = r.pixel(32,36)
+            let green = r.pixel(32,36,1)
+            if foreground <= 1.0 || red > 0.001 || green <= 0.5 {
+                std.sys.Stdio.eprintln("SSR glossy edge reversed ${reversed}, flags ${flags}, foreground ${foreground}, background RG ${red},${green}")
+                ok = false
+            }
+        }
+        // No full-resolution Poisson tap reaches this lone receiver.
+        // Its own ray must survive even when the entire kernel is rejected.
+        m.rough.scalar({ x,y => if x == 33 && y == 37 { 0.15 } else { 1.0 } })
+        for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+            m.trace(mut r,flags,peak)?
+            if !within("SSR isolated glossy green",r.pixel(33,37,1),0.9,1.01) { return false }
+        }
+
+        // The quad covering columns 30–31 traces the foreground at (30,41).
+        // The lone background pixel is 1.71 m below it at z=5.71 m, outside
+        // the plane tolerance. Disable bilateral blur to observe the fallback.
+        let direct = sgl.post_fx.ScreenSpaceReflectionAttribs {
+            ggx_importance_sample_bias: 1.0, bilateral_cleanup_spatial_sigma_factor: 0.25
+        }
+        m.split_floor(31)
+        for rough in [0.0f32,0.15] {
+            m.rough.scalar({ x,y => if x <= 31 && y == 41 { rough } else { 1.0 } })
+            m.trace(mut r,sgl.post_fx.HALF_RESOLUTION,direct)?
+            if !within("SSR split quad red",r.pixel(30,41),3.9,4.01) ||
+                !within("SSR split quad leakage",r.pixel(31,41),0.0,0.0) ||
+                !within("SSR split quad confidence",r.pixel(31,41,3),0.0,0.0) { ok = false }
+        }
+
+        // Equal depth and row put all five receivers on the centre's
+        // tangent plane. The centre reflects upward to green. Its neighbours
+        // reflect left to red, so only normal agreement separates the rays.
+        m.depth.scalar({ x,y => fx_depth(cam,if x >= 40 && x <= 44 && y == 36 { 2.0 } else { 12.0 }) })
+        m.normal.vector({ x,y =>
+            if x < 40 || x > 44 || y != 36 { [0.0,0.0,-1.0,0.0] }
+            else if x == 42 { [0.0,1.0,0.0,0.0] } else { [-1.0,0.0,0.0,0.0] }
+        })
+        m.rough.scalar({ x,y => if x >= 40 && x <= 44 && y == 36 { 0.15 } else { 1.0 } })
+        m.color.vector({ _,y => if y < 24 { [0.0,1.0,0.0,1.0] } else { [4.0,0.0,0.0,1.0] } })
+        m.trace(mut r,0,direct)?
+        if !within("SSR crease neighbour",r.pixel(40,36),3.9,4.01) ||
+            !within("SSR crease green",r.pixel(42,36,1),0.99,1.01) ||
+            !within("SSR crease red",r.pixel(42,36),0.0,0.001) { ok = false }
+    }
+    ok
+}
+
+fn FxMirror.split_floor(mut m: FxMirror, edge: u64) needs { sgl.gpu.Driver } {
+    let cam = m.cam.clone()
+    m.depth.scalar({ x,y => fx_depth(cam,fx_floor_depth(x,y,edge)) })
+    m.normal.vector({ x,y =>
+        if fx_floor_depth(x,y,edge) < 12.0 { [0.0,1.0,0.0,0.0] } else { [0.0,0.0,-1.0,0.0] }
+    })
+    m.color.vector({ x,_ => if x < edge { [4.0,0.0,0.0,1.0] } else { [0.0,1.0,0.0,1.0] } })
+}
+
+fn fx_floor_depth(x: u64, y: u64, edge: u64) -> f32 {
+    let z = if x < edge { 2.0f32 } else { 8.0f32 }
+    if y < 24 { return 12.0 }
+    std.f32.min(12.0,z*12.5/(y.to_f32()-23.5))
 }
 
 // The floor y=-1 and wall z=4*f project their seam to row 30.
@@ -133,7 +288,7 @@ fn effects_mirror(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
             // The previous source was four columns left of the hit.
             let left = if (flags.to_u32() & sgl.post_fx.PREVIOUS_FRAME) != 0 { 36u64 } else { 32u64 }
             for n in 0..3 {
-                m.trace(mut r,flags.to_u32(),128,n.to_u32())?
+                m.trace(mut r,flags.to_u32(),sgl.post_fx.ScreenSpaceReflectionAttribs {},n.to_u32())?
                 for y in 34..42 {
                     for x in 28..40 {
                         let alpha = r.pixel(x,y,3)
