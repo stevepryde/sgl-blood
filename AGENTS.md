@@ -33,7 +33,12 @@ roles when multi-model delegation is available:
 1. **Coordinator (Neon)** owns requirements, scope, contract gates, end-to-end
    verification, and integration. Apply small, already-specified drop-in fixes
    directly rather than adding an extra delegation hop; delegate substantial or
-   multi-file implementation work.
+   multi-file implementation work. **Pass the architect's exact, verbatim
+   findings, contracts, and review blockers directly to the implementer (and
+   record them verbatim in GitHub issues) — never paraphrase, summarize, or
+   substitute simplified formulas during handover.** Add only repo/verification
+   commands, existing test invariants, and settled user decisions alongside the
+   verbatim architect text.
 2. **Principal Architect & Adversarial Reviewer (Carbon, `thought_level: "high"`)**:
    - *Design gate (before coding):* trace the reference implementation and
      current path from first principles, state the mathematical model and
@@ -43,11 +48,12 @@ roles when multi-model delegation is available:
      precision edge cases, boundary clamping, loop/step suprema, steady-state
      allocations, and regression test falsifiability (confirm new tests would
      actually fail without the fix) — until verdict is `APPROVE`.
-3. **Implementer (Astra, `reasoningEffort: "high"`)** implements against the
-   locked contract and runs the required shader-pack, Blood, and GPU suites. On
-   any unexpected failure, stop and report the exact measurement instead of
-   weakening assertions or improvising patches; return to the architect to
-   revisit the model.
+3. **Implementer (Astra, `reasoningEffort: "high"`, or whichever model
+   implements)** reads the full GitHub issue and the architect's verbatim
+   contract directly, implements against it, and runs the required shader-pack,
+   Blood, and GPU suites. On any unexpected failure, stop and report the exact
+   measurement instead of weakening assertions or improvising patches; return to
+   the architect to revisit the model.
 
 ---
 
