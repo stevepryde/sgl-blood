@@ -268,7 +268,10 @@ pub struct GeometryPipelines {
     priv surface: Vec<DrawBinding> = []
     priv epoch: u64 = 0
     priv cache: Map<PipelineKey,u64> = Map.new<PipelineKey,u64>()
-    priv current: Option<PipelineFeatures> = .None, priv previous: Option<PipelineFeatures> = .None
+    priv active: Vec<PipelineFeatures> = [], priv previous: Vec<PipelineFeatures> = []
+    priv recorded: Vec<PipelineFeatures> = [], priv sampled: Vec<PipelineFeatures> = []
+    priv warmed: Vec<PipelineFeatures> = [], priv prepared: Vec<PipelineFeatures> = []
+    priv recording: bool = false
 }
 pub fn GeometryPipelines.new() -> GeometryPipelines { GeometryPipelines {} }
 pub fn GeometryPipelines.count(g: GeometryPipelines) -> u64 { g.cache.len() }
@@ -277,29 +280,75 @@ pub fn GeometryPipelines.release(mut g: GeometryPipelines) needs { sgl.gpu.Drive
     g = GeometryPipelines {}
 }
 
-// Repeating a specialization does not age the previous one. Shader removal
-// is independent of that policy, including when a slot has been reused.
+// A standalone caller supplies one specialization per update.
 pub fn GeometryPipelines.retain(mut g: GeometryPipelines, shaders: Shaders, features: PipelineFeatures) needs { sgl.gpu.Driver } {
-    if g.current != .Some(features) {
-        g.previous = g.current
-        g.current = .Some(features)
+    g.recorded.push(features)
+    g.retain_recorded(shaders)
+    g.recorded.clear()
+}
+
+// Both lists are deduplicated. Reordering cameras or repeating a frame
+// without an optional pass must not age the preceding specialization.
+priv fn features_contained(a: Vec<PipelineFeatures>, b: Vec<PipelineFeatures>) -> bool {
+    for features in a { if !b.contains(features) { return false } }
+    true
+}
+fn GeometryPipelines.retain_recorded(mut g: GeometryPipelines, shaders: Shaders) needs { sgl.gpu.Driver } {
+    let advanced = !g.recorded.is_empty() && !features_contained(g.recorded,g.active)
+    if advanced {
+        std.mem.swap(mut g.previous,mut g.active)
+        std.mem.swap(mut g.active,mut g.recorded)
     }
-    g.prune(shaders,true)
+    // A growing compile plan must not displace draws. Keep its completed
+    // features separately until the next change in the drawn configuration.
+    if !g.warmed.is_empty() {
+        std.mem.swap(mut g.prepared,mut g.warmed)
+        g.warmed.clear()
+    } else if advanced {
+        for features in g.prepared {
+            if !g.active.contains(features) { g.active.push(features) }
+        }
+        g.prepared.clear()
+    }
+    g.prune(shaders,!g.active.is_empty() || !g.prepared.is_empty())
+}
+
+// A capture can retry after discarding a restart at sample zero. Keep
+// submitted samples separate until the next submission selects the shot.
+fn GeometryPipelines.settle(mut g: GeometryPipelines, shaders: Shaders, outcome: FrameSettlement,
+    continuation: bool) needs { sgl.gpu.Driver } {
+    g.recording = false
+    if outcome != .Discard {
+        if continuation {
+            for features in g.sampled {
+                if !g.recorded.contains(features) { g.recorded.push(features) }
+            }
+        }
+        g.sampled.clear()
+        if outcome == .Sample { std.mem.swap(mut g.sampled,mut g.recorded) }
+        else { g.retain_recorded(shaders) }
+    }
+    g.recorded.clear()
+}
+fn PipelineKey.shader_current(k: PipelineKey, shaders: Shaders) -> bool {
+    let .Some(id) = k.shader else { return true }
+    let .Some(i) = shaders.surfaces.find(id.index,id.generation) else { return false }
+    let shader = shaders.surfaces.values[i]
+    shader.input_revision == k.revision && shader.source_revision == k.source_revision
 }
 fn GeometryPipelines.prune(mut g: GeometryPipelines, shaders: Shaders, age_features: bool) needs { sgl.gpu.Driver } {
-    let retired = Vec.new<PipelineKey>()
-    for k in g.cache.keys_view() {
-        let keep = !age_features || g.current == .Some(k.features) || g.previous == .Some(k.features)
-        if k.shader is .Some(id) {
-            let slot = shaders.surfaces.find(id.index,id.generation)
-            keep = keep && slot is .Some(i) && shaders.surfaces.values[i].input_revision == k.revision &&
-                shaders.surfaces.values[i].source_revision == k.source_revision
+    // Map.remove fills a hole with the last entry, already visited here.
+    let i = g.cache.len()
+    while i > 0 {
+        i -= 1
+        let k = g.cache.keys_view()[i]
+        let keep = !age_features || g.active.contains(k.features) || g.previous.contains(k.features) || g.prepared.contains(k.features)
+        if keep && k.shader_current(shaders) { continue }
+        let retired = k.clone()
+        if g.cache.remove(retired) is .Some(id) {
+            g.epoch = 0
+            sgl.gpu.Driver.release(sgl.gpu.PIPELINE,id)
         }
-        if !keep { retired.push(k.clone()) }
-    }
-    if !retired.is_empty() { g.epoch = 0 }
-    for k in retired {
-        if g.cache.remove(k) is .Some(id) { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,id) }
     }
 }
 
@@ -308,6 +357,13 @@ pub fn outline_layout(device: u64) -> u64 needs { sgl.gpu.Driver } {
 }
 pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
     k: PipelineKey) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    // Include hits from every camera, mirror, shadow and probe face.
+    let pipeline = g.lookup(device,layouts,shaders,k,!g.recording)?
+    if g.recording && !g.recorded.contains(k.features) { g.recorded.push(k.features) }
+    pipeline
+}
+fn GeometryPipelines.lookup(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
+    k: PipelineKey, standalone: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     if k.tier != layouts.tier { fail .InvalidFrame }
     let scene = layouts.scene
     if k.shader is .Some(id) {
@@ -316,8 +372,8 @@ pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: Bin
         if s.layout != 0 { scene = s.layout }
     }
     if g.cache.lookup(k) is .Some(hit) { return hit }
-    // A renderer can outlive many edits without an explicit retain pass.
-    if k.shader.is_some() && k.source_revision != 0 { g.prune(shaders,false) }
+    // Direct cache users may have no frame settlement.
+    if standalone && k.shader.is_some() && k.source_revision != 0 { g.prune(shaders,false) }
     let (vs,fs) = k.entries()
     let shader: ProgramShader = match k.shader {
         .Some(id) => {

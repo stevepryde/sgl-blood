@@ -399,11 +399,20 @@ to that cache. Record their use before replacing or releasing them.
   resource, including buffer ranges in its key.
 - Build a `PipelineKey` with `for_draw`, then select the pass's target
   layout, shadow mode and feature switches. `GeometryPipelines.get`
-  compiles misses. Call `retain` after shader removal or specialization
-  changes to discard stale revisions and keep the two latest feature sets.
-  Use `renderer.compile_step(scene,mut plan,budget)?` to warm the renderer's
+  compiles misses. At frame commit the renderer drops stale shader revisions
+  and keeps the current and preceding combinations of geometry features.
+  Draws from every camera, mirror, shadow and probe across all submitted
+  samples count together. Only a feature set absent from the current
+  combination advances history. Skipping optional passes, planning and
+  discarding attempts leave history intact. For a standalone cache, call
+  `retain` to keep the two latest distinct specializations.
+- Use `renderer.compile_step(scene,mut plan,budget)?` to warm the renderer's
   geometry cache or `plan.step` for a standalone cache. Each step spends
-  its budget on misses and leaves a failed slot pending for retry.
+  its budget on misses and leaves a failed slot pending for retry. On commit,
+  the renderer protects completed slots from plans stepped since the last
+  commit separately from draw history. A new batch replaces that protection.
+  When draw history next advances without a new batch, the protected features
+  join the new combination and age with it.
 - Each view shares one `PostFx` between Crystal SSR and TAA. The AA stage
   calls `PostFx.prepare` before rasterization and `prepare_taa` for TAA jitter.
   After marking planar coverage, call `PostFx.begin` once to upload both

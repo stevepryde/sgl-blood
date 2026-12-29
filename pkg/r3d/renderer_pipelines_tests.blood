@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv fn lit_pipeline(r: Renderer, shader: Option<ShaderId> = .None) -> PipelineKey fails { SceneError } {
+    for k in r.pipelines.cache.keys_view() {
+        if k.shader == shader && (k.pass is .Fused | .Lighting) { return k.clone() }
+    }
+    fail .InvalidFrame
+}
+
+test "renderer geometry pipelines age by distinct committed feature sets and ignore planning and discarded settings" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let first = lit_pipeline(r)?
+        let handle = r.pipelines.cache.lookup(first)
+        views[0].settings.diagnostics.disable.normal_maps = true
+        r.render(mut s,2,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.cache.lookup(first) == handle
+        views[0].settings.diagnostics.disable.bump_maps = true
+        let _ = r.compile(mut s,3,mut views)?
+        assert r.pipelines.cache.lookup(first) == handle
+        r.render(mut s,4,mut views)?
+        assert r.discard_frame(mut s,mut views)
+        assert r.pipelines.cache.lookup(first) == handle
+        views[0].settings.diagnostics.disable.bump_maps = false
+        // Once the sun cascades are cached, only a subset of the second
+        // frame's features is drawn. The first set must still be available.
+        for _ in 0..3 {
+            r.render(mut s,5,mut views)?
+            assert r.pipelines.cache.lookup(first) == handle
+            assert r.finish_frame(mut s,mut views)
+            assert r.pipelines.cache.lookup(first) == handle
+        }
+        for key in r.pipelines.cache.keys_view() { assert key.features.bump_maps }
+        views[0].settings.diagnostics.disable.instance_emission = true
+        r.render(mut s,6,mut views)?
+        assert r.pipelines.cache.lookup(first) == handle
+        assert r.finish_frame(mut s,mut views)
+        assert !r.pipelines.cache.contains(first)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines retire replaced and removed shaders only on commit" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let shader = s.add_shader(mock_shader(.Material),[])?
+        let surface = SurfaceMaterial.default()
+        surface.shader = .Some(MaterialShader {shader,displacement_bound:0.0})
+        let mat = s.add_material(AssetMaterial.default(),surface,[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = view_place(mut s,model,-2.0)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        for remove in [false,true] {
+            let old = lit_pipeline(r,.Some(shader))?
+            let handle = r.pipelines.cache.lookup(old)
+            let plan = CompilePlan.new()
+            plan.add(old)
+            assert r.compile_step(s,mut plan,0)? == .Ready
+            if remove {
+                s.set_material(mat,AssetMaterial.default(),SurfaceMaterial.default(),[])?
+                s.remove_shader(shader)?
+            } else { s.replace_shader(shader,mock_shader(.Material))? }
+            assert (try r.compile_step(s,mut plan,1)) is .Err(.UnknownShader)
+            assert r.pipelines.cache.lookup(old) == handle
+            let _ = r.compile(mut s,2,mut views)?
+            assert r.pipelines.cache.lookup(old) == handle
+            r.render(mut s,3,mut views)?
+            assert r.discard_frame(mut s,mut views)
+            assert r.pipelines.cache.lookup(old) == handle
+            r.render(mut s,4,mut views)?
+            assert r.pipelines.cache.lookup(old) == handle
+            assert r.finish_frame(mut s,mut views)
+            for key in r.pipelines.cache.keys_view() {
+                if key.shader == .Some(shader) { assert !remove && key.source_revision != old.source_revision }
+            }
+        }
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines reuse every camera mirror and shadow specialization" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        let model = view_model(mut s,false)?
+        // Keep the default caster specialization active even after the
+        // static shadow maps would otherwise become reusable.
+        let actor = InstanceState.new(model)
+        actor.pose = math.Mat4.from_translation(math.Vec3.new(-0.5,-0.5,-2.0))
+        let _ = s.add_instance(actor,.Moving)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        settings.shadow_quality = .High
+        settings.soft_shadows = .On
+        settings.planar_reflections = .Half
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        settings.shadow_quality = .Low
+        settings.planar_reflections = .Off
+        views.push(test_frame(r,settings,52)?)
+        for _ in 0..6 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        assert views[0].view.planar_reflections().len() == 1 && views[1].view.stats().counters.opaque_draws > 0
+        let sets = Set.new<PipelineFeatures>()
+        for key in r.pipelines.cache.keys_view() { let _ = sets.insert(key.features) }
+        assert sets.len() > 2
+        let resources = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        for _ in 0..4 {
+            r.render(mut s,2,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        assert sgl.gpu_mock.Record.resources() == resources
+        assert std.perf.heap_allocs() == heap
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines retain earlier capture samples through a cancelled restart" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let settings = Settings.default()
+        settings.preset = .Low
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let output = PostOutput.texture(ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm})
+        let c = CaptureSession.new(gpu,SceneOptions {},output,settings,input.clone())?
+        errdefer CaptureSession.release(move c)
+        let model = view_model(mut c.scene,false)?
+        let _ = view_place(mut c.scene,model,-2.0)?
+        let shot = CaptureRequest {frame:1,samples:2,seconds:0.0}
+        let _ = c.capture(1,shot,0,input.clone(),settings)?
+        assert c.finish_frame()
+        let first = lit_pipeline(c.renderer)?
+        let handle = c.renderer.pipelines.cache.lookup(first)
+        settings.diagnostics.disable.bump_maps = true
+        let _ = c.capture(2,shot,0,input.clone(),settings)?
+        assert c.discard_frame()
+        settings.diagnostics.disable.bump_maps = false
+        settings.diagnostics.disable.normal_maps = true
+        let _ = c.capture(3,shot,1,input.clone(),settings)?
+        assert c.finish_frame()
+        assert c.renderer.pipelines.cache.lookup(first) == handle
+        for k in c.renderer.pipelines.cache.keys_view() { assert k.features.bump_maps }
+        // The next shot still benefits from the preceding shot's first sample.
+        let next = CaptureRequest {frame:2,samples:1,seconds:0.0}
+        let _ = c.capture(4,next,0,input.clone(),settings)?
+        assert c.finish_frame()
+        assert c.renderer.pipelines.cache.lookup(first) == handle
+        CaptureSession.release(move c)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines finish a budgeted warmup across frames before the new settings are drawn" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        // Keep a preceding camera specialization in history while the
+        // plan grows across multiple feature sets.
+        views[0].settings.diagnostics.disable.bump_maps = true
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let first = lit_pipeline(r)?
+        let original = r.pipelines.cache.lookup(first)
+        views[0].settings.diagnostics.disable.bump_maps = false
+        for _ in 0..6 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        // Plan both camera configurations. Shadow casters still need
+        // their original, unspecialized pipelines when map flags change.
+        let plan = CompilePlan.new()
+        for key in r.pipelines.cache.keys_view() {
+            if key.pass.caster() { continue }
+            let next = key.clone()
+            next.features.normal_maps = false
+            plan.add(next)
+        }
+        let count = plan.slots().len()
+        assert count > 1
+        for i in 0..count {
+            let state = r.compile_step(s,mut plan,1)?
+            if i+1 == count { assert state == .Ready } else { assert state == .Pending }
+            if i == 0 {
+                r.render(mut s,2,mut views)?
+                assert r.discard_frame(mut s,mut views)
+            }
+            r.render(mut s,3,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        for _ in 0..3 {
+            r.render(mut s,4,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            assert r.pipelines.cache.lookup(first) == original
+        }
+        views[0].settings.diagnostics.disable.normal_maps = true
+        // Discard invalidated cull bind groups. Isolate geometry pipeline
+        // reuse from rebuilding those groups when the cascades redraw.
+        let pipelines_before = r.pipelines.count()
+        let handles = r.pipelines.cache.entries()
+        for slot in plan.slots() { assert r.pipelines.cache.contains(slot.key) }
+        let caster = for key in r.pipelines.cache.keys_view() {
+            if key.pass == .DirectionalShadow { break key.clone() }
+        } else { fail SceneError.InvalidFrame }
+        let shadow = r.pipelines.cache.lookup(caster)
+        let created = sgl.gpu_mock.Record.created().to_u64()
+        let start = sgl.gpu_mock.Record.passes().to_u64()
+        r.render(mut s,5,mut views)?
+        assert r.pipelines.count() == pipelines_before
+        for (key,handle) in handles { assert r.pipelines.cache.lookup(key) == .Some(handle) }
+        assert views[0].view.stats().counters.opaque_draws > 0
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.count() < pipelines_before && !r.pipelines.cache.contains(first)
+        assert r.pipelines.cache.lookup(caster) == shadow
+        // created includes transient pass handles. Each draw must bind a
+        // pipeline ID issued before this frame, even on a shadow cache miss.
+        for i in start..sgl.gpu_mock.Record.passes().to_u64() {
+            let pass = transparent_pass_at(i.to_u32())
+            for j in 0..pass.draws.to_u64() {
+                let draw = sgl.gpu_mock.Draw {}
+                sgl.gpu_mock.Record.draw(i.to_u32(),j.to_u32(),mut draw)
+                assert draw.pipeline <= created
+            }
+        }
+        // The other prepared camera variant survives the transition and
+        // expires when two new configurations have taken its place.
+        let alternate = first.clone()
+        alternate.features.normal_maps = false
+        assert r.pipelines.cache.contains(alternate)
+        views[0].settings.diagnostics.disable.instance_emission = true
+        r.render(mut s,6,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.cache.contains(alternate)
+        views[0].settings.diagnostics.disable.bump_maps = true
+        r.render(mut s,7,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert !r.pipelines.cache.contains(alternate)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "standalone geometry pipelines retire replaced shader revisions on compile plan misses" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let g = GeometryPipelines.new()
+        errdefer g.release()
+        let shader = s.add_shader(mock_shader(.Material),[])?
+        let old = PipelineKey {pass:.Opaque,tier:s.layouts.tier,shader:.Some(shader)}
+        let _ = g.get(gpu.device,s.layouts,s.sources.shaders,old)?
+        s.replace_shader(shader,mock_shader(.Material))?
+        let next = old.clone()
+        next.source_revision = s.sources.shaders.get_view(shader)?.source_revision
+        let plan = CompilePlan.new()
+        plan.add(next)
+        assert plan.step(mut g,gpu.device,s.layouts,s.sources.shaders,1)? == .Ready
+        assert !g.cache.contains(old) && g.cache.contains(next)
+        g.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines preserve both groups but retire a removed shader on an empty commit" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let instance = view_place(mut s,model,-2.0)?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        views[0].input.directional_lights[0] = .None
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let first = lit_pipeline(r)?
+        let original = r.pipelines.cache.lookup(first)
+        let second = first.clone()
+        second.features.normal_maps = false
+        let shader = s.add_shader(mock_shader(.Material),[])?
+        let custom = PipelineKey {pass:.Opaque,tier:s.layouts.tier,features:second.features,shader:.Some(shader)}
+        let plan = CompilePlan.new()
+        plan.add(custom)
+        assert r.compile_step(s,mut plan,1)? == .Ready
+        views[0].settings.diagnostics.disable.normal_maps = true
+        r.render(mut s,2,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let alternate = r.pipelines.cache.lookup(second)
+        assert alternate.is_some() && r.pipelines.cache.contains(custom)
+        s.remove_instance(instance)?
+        s.remove_shader(shader)?
+        r.render(mut s,3,mut views)?
+        assert views[0].view.stats().counters.opaque_draws == 0
+        assert r.pipelines.cache.contains(custom)
+        assert r.finish_frame(mut s,mut views)
+        assert !r.pipelines.cache.contains(custom)
+        assert r.pipelines.cache.lookup(first) == original && r.pipelines.cache.lookup(second) == alternate
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer geometry pipelines include probe faces recorded after the camera" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-2.0)?
+        let probe = s.add_live_specular_probe(scene_probe())?
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        // No camera shadow draw can keep the default probe features alive.
+        views[0].input.directional_lights[0] = .None
+        r.render(mut s,1,mut views)?
+        let camera = lit_pipeline(r)?
+        let original = r.pipelines.cache.lookup(camera)
+        assert r.finish_frame(mut s,mut views)
+        settings.diagnostics.disable.normal_maps = true
+        views[0].settings = settings
+        r.render(mut s,2,mut views)?
+        assert r.refresh_specular_probe(s,2,views[0].input,settings,probe,.Whole)? == .Published
+        let face = for key in r.pipelines.cache.keys_view() {
+            if key.pass == .ProbeCapture { break key.clone() }
+        } else { fail SceneError.InvalidFrame }
+        assert face.features != camera.features
+        let handle = r.pipelines.cache.lookup(face)
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.cache.lookup(face) == handle
+        r.render(mut s,3,mut views)?
+        assert r.refresh_next_dirty_probe(s,3,views[0].input,settings,.Whole)?.is_none()
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.cache.lookup(camera) == original
+        assert r.pipelines.cache.lookup(face) == handle
+        r.render(mut s,4,mut views)?
+        assert r.refresh_specular_probe(s,4,views[0].input,settings,probe,.Whole)? == .Published
+        assert r.finish_frame(mut s,mut views)
+        assert r.pipelines.cache.lookup(face) == handle
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
