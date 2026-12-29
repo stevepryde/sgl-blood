@@ -7,7 +7,12 @@ struct ShownPlane {
     id: PlanarReflectorId, plane: math.Vec4, clip: math.Vec4, camera: Camera, bounds: ReflectionRect,
     crop: ReflectionCrop, full: [u32;2], transmitting: bool, opaque: bool
 }
-fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPlane>, mut tested: Vec<PlanarReflectorId>) fails { SceneError } {
+struct PlaneCoverage {
+    id: PlanarReflectorId, plane: math.Vec4, allowance: f32, margin: Option<f32>
+    transmitting: bool = false, opaque: bool = false, retreat: f32 = 0.0, held: Option<[u32;2]> = .None
+    bounds: ReflectionRect = ReflectionRect {min:math.Vec2.ONE,max:math.Vec2.splat(-1.0)}
+}
+fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPlane>, mut coverage: Map<PlanarReflectorId,PlaneCoverage>) fails { SceneError } {
     shown.clear()
     let settings = f.settings
     let input = f.input
@@ -19,43 +24,55 @@ fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPl
     for i in 0..2 { full[i] = std.f32.ceil(size[i].to_f32()*scale).to_u32() }
     let vp = camera.projection.mul(camera.view)
     let margin = math.Vec2.new(2.0/size[0].to_f32(),2.0/size[1].to_f32())
-    tested.clear()
+    coverage.clear()
+    if s.surfaces.mirrors.is_empty() { return }
+    // Match projected_bounds' four padded side planes and near cap. It
+    // deliberately has no far cap, including for finite projections.
+    let scale = math.Vec3.new(1.0/(1.0+margin.x),1.0/(1.0+margin.y),1.0)
+    let frustum = Frustum.new(camera.view,math.Mat4.from_scale(scale).mul(camera.projection),math.Mat4.IDENTITY,[0.0;2])
+    frustum.planes[4] = math.Vec4.ZERO
     for surface in s.surfaces.mirrors {
-        if shown.len() == 255 { break }
         let id = surface.name.reflector
-        if tested.contains(id) { continue }
-        tested.push(id)
-        let d = s.planar_reflector(id)?
-        let n = d.normal.normalize_or_zero()
-        let plane = n.extend(-n.dot(d.origin))
-        let allowance = plane.dot(camera.eye.extend(1.0))-0.00000762939453*std.num.max(1.0f32,std.num.max(std.num.max(camera.eye.abs().x,std.num.max(camera.eye.abs().y,camera.eye.abs().z)),std.f32.abs(plane.w)))
-        if allowance <= 0.0 { continue }
-        let transmitting = false
-        let opaque = false
-        let retreat = 0.0f32
-        let bounds = ReflectionRect {min:math.Vec2.ONE,max:math.Vec2.splat(-1.0)}
-        for other in s.surfaces.mirrors {
-            if other.name.reflector != id || !other.enabled(input.visibility_mask) { continue }
-            let .Some(b) = projected_bounds(vp.mul(other.pose),other.bounds,margin) else { continue }
-            bounds.min = bounds.min.min(b.rect.min)
-            bounds.max = bounds.max.max(b.rect.max)
-            if other.name.displacement is .Some(delta) {
-                transmitting = true
-                retreat = std.num.max(retreat,delta*other.pose.transpose().mul_vec4(n.extend(0.0)).truncate().length())
-            } else { opaque = true }
+        // Reserve first-seen order even when only a later tile is visible.
+        let index = coverage.index_of_opt(id) ?? coverage.len()
+        if index == coverage.len() {
+            let d = s.planar_reflector(id)?
+            let n = d.normal.normalize_or_zero()
+            let plane = n.extend(-n.dot(d.origin))
+            let allowance = plane.dot(camera.eye.extend(1.0))-0.00000762939453*std.num.max(1.0f32,std.num.max(std.num.max(camera.eye.abs().x,std.num.max(camera.eye.abs().y,camera.eye.abs().z)),std.f32.abs(plane.w)))
+            coverage.insert(id,PlaneCoverage {id,plane,allowance,margin:d.clip_margin})
         }
+        if coverage.values_view()[index].allowance <= 0.0 || !surface.enabled(input.visibility_mask) { continue }
+        if !frustum.reaches(posed_bounds(surface.bounds,surface.pose)) { continue }
+        let .Some(b) = projected_bounds(vp.mul(surface.pose),surface.bounds,margin) else { continue }
+        coverage.with_value_mut(index) { mut entry =>
+            entry.bounds.min = entry.bounds.min.min(b.rect.min)
+            entry.bounds.max = entry.bounds.max.max(b.rect.max)
+            if surface.name.displacement is .Some(delta) {
+                entry.transmitting = true
+                let normal = entry.plane.truncate().extend(0.0)
+                entry.retreat = std.num.max(entry.retreat,delta*surface.pose.transpose().mul_vec4(normal).truncate().length())
+            } else { entry.opaque = true }
+        }
+    }
+    for old in f.view.mirrors {
+        if old.scene == s.identity && (old.submitted.is_some() || f.sample.is_some()) && coverage.index_of_opt(old.id) is .Some(index) {
+            coverage.with_value_mut(index) { mut entry => entry.held = .Some(old.picture.raster.targets.sizes.render) }
+        }
+    }
+    for entry in coverage.values_view() {
+        if shown.len() == 255 { break }
+        let transmitting = entry.transmitting
+        let opaque = entry.opaque
         if !transmitting && !opaque { continue }
+        let id = entry.id
+        let bounds = entry.bounds
+        let plane = entry.plane
         let needed = ReflectionRect {min:math.Vec2.new(-bounds.max.x,bounds.min.y),max:math.Vec2.new(-bounds.min.x,bounds.max.y)}
-        let held: Option<[u32;2]> = .None
-        for old in f.view.mirrors {
-            if old.scene == s.identity && old.id == id && (old.submitted.is_some() || f.sample.is_some()) {
-                held = .Some(old.picture.raster.targets.sizes.render)
-            }
-        }
-        let crop = needed.picture_crop(full,held,if transmitting { .Some(max_texture) } else { .None })
+        let crop = needed.picture_crop(full,entry.held,if transmitting { .Some(max_texture) } else { .None })
         let .Some(reflected) = reflected_camera(camera,plane,crop.rect) else { continue }
         let clip = plane
-        if !opaque { clip.w += std.num.min(allowance,d.clip_margin.unwrap_or(retreat)) }
+        if !opaque { clip.w += std.num.min(entry.allowance,entry.margin.unwrap_or(entry.retreat)) }
         let .Some(projection) = oblique(reflected.unclipped,reflected.camera.view,clip) else { continue }
         let eye = reflected.camera.clone()
         eye.projection = projection

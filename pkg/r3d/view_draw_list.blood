@@ -34,6 +34,7 @@ pub struct DrawBatch {
 struct ListedDraw { order: u64, geometry: Option<IndexedGeometry>, key: DrawKey, mobility: Mobility, entry: DrawInstance, depth: f32 }
 pub struct DrawList {
     batches: Vec<DrawBatch> = [], stats: GeometryStats = GeometryStats {},
+    priv selected: Set<InstanceId> = Set.new<InstanceId>()
     priv transmission_candidate: bool = false, priv draws: Vec<ListedDraw> = [], priv ranges: Vec<UploadSpan> = []
 }
 fn DrawList.clear(mut list: DrawList) {
@@ -44,16 +45,16 @@ fn DrawList.clear(mut list: DrawList) {
     list.transmission_candidate = false
 }
 fn collect_mesh(mut list: DrawList, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
-    view: ViewData, frustum: Frustum, options: DrawOptions, grow: f32, pool: GeometryPool, references: u64) {
+    view: ViewData, frustum: Frustum, clip: bool, options: DrawOptions, grow: f32, pool: GeometryPool, references: u64) {
     if mesh.ranges.nodes.is_empty() { return }
     let bounds = if key.deforming { item.deformation.bounds[index] } else { mesh.ranges.nodes[0].bounds }
     let expanded = grown(bounds,grow)
     if options.population == .LocalShadow && !within_light(posed_bounds(expanded,item.pose),options.position,options.range) { return }
-    if options.cull && !frustum.reaches(expanded) { return }
+    if clip && !frustum.reaches(expanded) { return }
     let depth = view_matrix(view.uniform.view).mul(item.pose).transform_point3(bounds[0].add(bounds[1]).scale(0.5)).z
     // Shared transparent geometry needs the same index range to batch.
     let clip_sections = options.population != .Blended || references == 1
-    if options.cull && !key.deforming && clip_sections {
+    if clip && !key.deforming && clip_sections {
         mesh.ranges.visible_in(frustum,grow,mut list.ranges)
         // Preserve one contiguous primitive stream for transparency.
         // Clip its ends without splitting a sorted draw at every gap.
@@ -83,34 +84,60 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
     list.draws.clear()
     list.transmission_candidate = false
     let slots = scene.instances.slots
-    let identity_frustum = view.frustum(math.Mat4.IDENTITY)
-    for slot in slots.locations {
+    let c = scene.instances.candidates
+    let world = view.frustum(math.Mat4.IDENTITY)
+    let blended = options.population == .Blended
+    let indexed = blended && c.current(scene.models,scene.materials)
+    let selection = options.population == .Selection
+    if selection { list.selected.clear() }
+    let count = if indexed { c.blended.len() } else if selection { options.selection.len() } else { slots.locations.len() }
+    let next = 0u64
+    while next < count {
+        let start = next
+        next += 1
+        let object = if indexed { c.blended[start].object } else if selection { options.selection[start].index } else { start.to_u32() }
+        if selection {
+            let id = options.selection[start]
+            if slots.find(object,id.generation).is_none() || !list.selected.insert(id) { continue }
+        }
+        let slot = slots.locations[object.to_u64()]
         if slot.generation == 0 { continue }
-        let object = slots.keys[slot.dense].index
+        // The candidate rebuild emits each object's meshes consecutively.
+        if indexed { while next < count && c.blended[next].object == object { next += 1 } }
         let item = slots.values[slot.dense]
-        if !options.shows(item,InstanceId {index:object,generation:slot.generation}) { continue }
-        // The shared caster gather also calls shows, before any one light
-        // is selected. Apply the range test only to a light-specific list.
-        if options.population == .LocalShadow && !within_light(item.bounds,options.position,options.range) { continue }
+        if !options.shows(item) { continue }
         let model = scene.models.get_view(item.model)?
         let p = item.placement
-        let has_frustum = false
+        let relation = if options.cull { world.classify(item.bounds) } else { Relation.Inside }
         let custom_frustum: Option<Frustum> = .None
         let mirrored = item.pose.determinant() < 0.0
-        for i in 0..model.meshes.len() {
+        let meshes = if indexed { next-start } else { model.meshes.len() }
+        for j in 0..meshes {
+            let i = if indexed { c.blended[start+j].mesh } else { j }
             let m = model.meshes[i]
-            let mat = scene.materials.get_view(m.material)?
-            let blended = p.blends(mat.values)
-            if !options.accepts(mat,blended) { continue }
-            if !has_frustum {
-                if item.pose != math.Mat4.IDENTITY { custom_frustum = .Some(view.frustum(item.pose)) }
-                has_frustum = true
+            // Instance bounds include deformation and maximum displacement,
+            // but an alternate level can extend beyond the base model.
+            let bounds = item.bounds
+            let reach = relation
+            if options.lod.is_some() && !m.lods.is_empty() && m.lod_union_bounds is .Some(levels) {
+                bounds = posed_bounds(grown(levels,item.displacement),item.pose)
+                if options.cull { reach = world.classify(bounds) }
             }
-            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+            if reach == .Outside && !blended { continue }
+            if options.population == .LocalShadow && !within_light(bounds,options.position,options.range) { continue }
+            let mat = scene.materials.get_view(m.material)?
+            let blended_mesh = p.blends(mat.values)
+            if !options.accepts(mat,blended_mesh) { continue }
+            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended_mesh { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
             // Preserve eligibility across camera culling and LOD changes.
-            if class == .Transmission && options.population == .Blended &&
+            if class == .Transmission && blended &&
                 !m.ranges.nodes.is_empty() && options.water_surface != .Some(m.material) {
                 list.transmission_candidate = true
+            }
+            if reach == .Outside { continue }
+            let clip = reach == .Crossing
+            if clip && custom_frustum.is_none() && item.pose != math.Mat4.IDENTITY {
+                custom_frustum = .Some(view.frustum(item.pose))
             }
             let key = DrawKey {material:m.material,class,mirrored,deforming:model.deforms(),
                 stationary:item.mobility == .Static,visibility_group:p.visibility_group|mat.values.visibility_group,
@@ -122,21 +149,20 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
                     let other = scene.models.get_view(alt.model)?
                     let references = std.num.max(model.references,other.references)
                     if custom_frustum is .Some(f) {
-                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry,references)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,f,clip,options,mat.values.displacement(),scene.models.geometry,references)
                     } else {
-                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry,references)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,world,clip,options,mat.values.displacement(),scene.models.geometry,references)
                     }
                     continue
                 }
             }
             if custom_frustum is .Some(f) {
-                collect_mesh(mut list,m,item,i,object,key,view,f,options,mat.values.displacement(),scene.models.geometry,model.references)
+                collect_mesh(mut list,m,item,i,object,key,view,f,clip,options,mat.values.displacement(),scene.models.geometry,model.references)
             } else {
-                collect_mesh(mut list,m,item,i,object,key,view,identity_frustum,options,mat.values.displacement(),scene.models.geometry,model.references)
+                collect_mesh(mut list,m,item,i,object,key,view,world,clip,options,mat.values.displacement(),scene.models.geometry,model.references)
             }
         }
     }
-    let blended = options.population == .Blended
     finish_draw_list(mut list,mut drawn,blended,options.barriers)?
 }
 fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool, barriers: [f32]) fails { SceneError } {
@@ -229,7 +255,7 @@ fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>,
         let object = slots.keys[slot.dense].index
         let item = slots.values[slot.dense]
         let id = InstanceId {index:object,generation:slot.generation}
-        if !options.shows(item,id) { continue }
+        if !options.shows(item) { continue }
         let model = scene.models.get_view(item.model)?
         let deforming = model.deforms()
         // A movable prop can rest for many frames beside an animated actor.
