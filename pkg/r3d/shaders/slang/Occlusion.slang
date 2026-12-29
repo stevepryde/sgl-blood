@@ -108,10 +108,8 @@ float3 specular_occlusion(float nv,float roughness,bool coat,float visibility,fl
 // Oat and Sander 2007, "Ambient Aperture Lighting"; Jimenez et al. 2016,
 // "Practical Real-Time Strategies for Accurate Indirect Occlusion", Section
 // 4.2; Apache-2.0, see LICENSE-filament.txt. Modified: translated to WGSL,
-// takes perceptual `roughness` and squares to linear `alpha`, clamps cosine
-// arguments into [-1, 1] / [0, 1], and early-outs to 1 without 0/0 division
-// when `visibility >= 1` or `alpha <= 0.01` where Filament's smooth-metal
-// `smoothstep(0.01, 0.09, alpha)` fade already yields 1).
+// takes perceptual `roughness` and squares to linear `alpha`, and clamps
+// cosine arguments into [-1, 1] / [0, 1]).
 static const float OCCLUSION_PI=3.14159265359;
 float occlusion_acos_fast_positive(float x) {
  let clamped=clamp(x,0.,1.);
@@ -134,13 +132,19 @@ float occlusion_acos_fast(float x) {
 // `specular_ao_lagarde` makes unbent cones reproduce `specular_ao_lagarde`
 // smoothly up to `visibility == 1` while preserving full directional opening
 // and wall occlusion from XeGTAO's bent normal.
+// For alpha <= 0.01 use Lagarde directly to avoid dividing by a tiny cone
+// radius. Blend from Lagarde to directional occlusion over alpha 0.01..0.09
+// so smooth surfaces retain contact occlusion.
 float specular_ao_cones_horizon(float nv,float3 bent_normal,float visibility,float roughness,float3 reflected) {
  let alpha=roughness*roughness;
- if (visibility>=1. || alpha<=.01) {
+ if (visibility>=1.) {
   return 1.;
  }
  let v=clamp(visibility,0.,1.);
  let lag=specular_ao_lagarde(nv,v,roughness);
+ if (alpha<=.01) {
+  return lag;
+ }
  let alpha_sq=alpha*alpha;
  let cos_av=sqrt(max(1.-v,0.));
  let cos_as=exp2(-3.321928*alpha_sq);
@@ -158,7 +162,7 @@ float specular_ao_cones_horizon(float nv,float3 bent_normal,float visibility,flo
  let r1_eff=max(r1,d_unbent+(2.*x_lag-1.)*r2_safe);
  let x=saturate((r1_eff+r2_safe-d_bent)/(2.*r2_safe));
  let ao=min(x*x*(3.-2.*x),ceil_ao);
- return lerp(1.,ao,smoothstep(.01,.09,alpha));
+ return lerp(lag,ao,smoothstep(.01,.09,alpha));
 }
 float3 specular_occlusion_bent(SpecularLobe lobe,bool coat,float non_directional,float4 ambient_occlusion,float3 f0) {
  let bent_len_sq=dot(ambient_occlusion.yzw,ambient_occlusion.yzw);
