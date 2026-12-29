@@ -3,44 +3,79 @@ namespace sgl.r3d
 
 struct CaptureMean {
     owned: Handles = Handles {}, means: [ViewTarget;2] = [ViewTarget {};2], resolved: ViewTarget = ViewTarget {},
-    samples: u32 = 0, count: u32 = 0
+    fallback: ViewTarget = ViewTarget {}
+}
+fn CaptureMean.prepare(mut m: CaptureMean, gpu: UploadContext, size: [u32;2], count: u32) needs { sgl.gpu.Driver } fails { SceneError } {
+    if m.resolved.texture == 0 {
+        frame_extent(gpu.device,size)?
+        m.resolved = m.owned.frame_target(gpu,size,.Rgba16Float,21)?
+    }
+    // Add only the missing inputs. A failed upgrade must leave the existing
+    // target and the submitted shot intact.
+    let h = Handles {}
+    errdefer h.release()
+    if count == 1 {
+        // Index zero never reads the previous mean, but the layout requires a view.
+        if m.fallback.texture != 0 { return }
+        m.fallback = h.frame_target(gpu,[1;2],.Rgba16Float,sgl.gpu.TEX_SAMPLED)?
+    } else {
+        if m.means[0].texture != 0 { return }
+        let first = h.frame_target(gpu,size,.Rgba32Float,20)?
+        let second = h.frame_target(gpu,size,.Rgba32Float,20)?
+        m.means = [first,second]
+    }
+    for entry in h.entries { m.owned.entries.push(entry) }
 }
 pub struct AccumulateStage {
     priv screen: Fullscreen = Fullscreen {}, priv active: CaptureMean = CaptureMean {},
-    priv previous: Option<CaptureMean> = .None, priv pending: bool = false
+    priv previous: Option<CaptureMean> = .None, priv pending: Option<CaptureSample> = .None,
+    priv completed: u32 = 0, priv count: u32 = 0, priv idle: u32 = 0
 }
 pub fn AccumulateStage.new() -> AccumulateStage { AccumulateStage {} }
-pub fn AccumulateStage.samples(s: AccumulateStage) -> u32 {
-    if s.previous is .Some(old) { old.samples } else { s.active.samples }
-}
+pub fn AccumulateStage.samples(s: AccumulateStage) -> u32 { s.completed }
 pub fn AccumulateStage.encode(mut s: AccumulateStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, sample: CaptureSample) -> Option<ViewTarget> needs { sgl.gpu.Driver } fails { SceneError } {
-    if s.pending || sample.index >= sample.count || sample.count > 65535 { fail .InvalidFrame }
+    if s.pending.is_some() || sample.index >= sample.count || sample.count > 65535 { fail .InvalidFrame }
     let size = frame.size
     if sample.index == 0 {
-        frame_extent(gpu.device,size)?
-        let next = CaptureMean {count:sample.count}
-        errdefer next.owned.release()
-        for i in 0..2 { next.means[i] = next.owned.frame_target(gpu,size,.Rgba32Float,20)? }
-        next.resolved = next.owned.frame_target(gpu,size,.Rgba16Float,21)?
-        s.previous = .Some(std.mem.replace(mut s.active,move next))
-    } else if s.active.resolved.size != size || sample.index != s.active.samples || sample.count != s.active.count { fail .InvalidFrame }
+        if s.active.resolved.size != size {
+            let next = CaptureMean {}
+            errdefer next.owned.release()
+            next.prepare(gpu,size,sample.count)?
+            s.screen.forget()
+            let old = std.mem.replace(mut s.active,move next)
+            if old.resolved.texture != 0 { s.previous = .Some(move old) }
+        } else { s.active.prepare(gpu,size,sample.count)? }
+    } else if s.active.resolved.size != size || sample.index != s.completed || sample.count != s.count { fail .InvalidFrame }
     errdefer s.settle(false)
     let write = (sample.index%2).to_u64()
     let last = sample.index+1 == sample.count
     let target = if last {s.active.resolved} else {s.active.means[write]}
+    let prior = if sample.count == 1 {s.active.fallback} else {s.active.means[1-write]}
     s.screen.draw(gpu.device,encoder,target,ScreenPass {root:.Accumulate,vs:"sample_vertex",fs:if last {"resolve"} else {"accumulate"},index:sample.index},
-        [input_binding(0,10,frame.view_id),input_binding(1,10,s.active.means[1-write].view_id)],[])?
-    s.pending = true
+        [input_binding(0,10,frame.view_id),input_binding(1,10,prior.view_id)],[])?
+    s.pending = .Some(sample)
     if last {.Some(target)} else {.None}
 }
 pub fn AccumulateStage.settle(mut s: AccumulateStage, submitted: bool) needs { sgl.gpu.Driver } {
-    if !submitted { s.screen.forget() }
+    let _ = s.settle_sample(if submitted {.Commit} else {.Discard})
+}
+fn AccumulateStage.settle_sample(mut s: AccumulateStage, outcome: FrameSettlement) -> u64 needs { sgl.gpu.Driver } {
+    let retired = 0u64
     if s.previous.take() is .Some(old) {
-        if submitted { old.owned.release() }
-        else { s.active.owned.release(); s.active = move old }
+        if outcome == .Discard { s.screen.forget(); std.mem.swap(mut s.active,mut old) }
+        retired = old.resolved.view_id
+        old.owned.release()
     }
-    if s.pending && submitted { s.active.samples += 1 }
-    s.pending = false
+    // Only submission can overwrite a mean, so a cancelled restart at the
+    // same size needs no backup textures, even partway through a shot.
+    if s.pending.take() is .Some(sample) {
+        if outcome != .Discard { s.completed = sample.index+1; s.count = sample.count; s.idle = 0 }
+    } else if outcome == .Commit && s.active.resolved.texture != 0 && camera_targets_expired(mut s.idle,false) {
+        retired = s.active.resolved.view_id
+        s.screen.forget(); s.active.owned.release(); s.active = CaptureMean {}
+        s.completed = 0; s.count = 0; s.idle = 0
+    }
+    retired
 }
 pub fn AccumulateStage.release(mut s: AccumulateStage) needs { sgl.gpu.Driver } {
     s.settle(false); s.screen.release(); s.active.owned.release(); s = AccumulateStage {}

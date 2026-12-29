@@ -29,6 +29,8 @@ pub linear struct View {
     priv dof: DepthOfFieldStage = DepthOfFieldStage {}, priv blur: MotionBlurStage = MotionBlurStage {},
     priv outline: OutlineStage = OutlineStage {}, priv post: PostStage = PostStage {},
     priv accumulation: AccumulateStage = AccumulateStage {},
+    // Non-owning identities of outputs retained at the last settlement.
+    priv aa_views: [u64;2] = [0;2], priv effect_view: u64 = 0,
     priv tested: Vec<PlanarReflectorId> = [], priv pictures_buf: Vec<PlanarPicture> = [], priv reflectors: Vec<PlanarReflectorId> = [],
     priv shown: Vec<ShownPlane> = [], priv mirrors: Vec<MirrorView> = [],
     priv retry_cut: bool = false, priv committed_wet: bool = false, priv pending_wet: bool = false,
@@ -91,7 +93,7 @@ fn View.select_scene(mut v: View, scene: u64) needs { sgl.gpu.Driver } {
         // pipelines still reference the previous scene's binding layouts.
         if v.scene_key == 0 && v.reflections.world.take() is .Some(w) { WorldReflections.release(move w) }
         v.effect.release()
-        v.outline.settle(false)
+        v.outline.bindings.release()
     }
     v.cache_scene = scene
     if v.scene_key != scene && v.scene_key != 0 {
@@ -124,6 +126,12 @@ fn View.can_keep_hdr_bindings(v: View) -> bool {
     if v.raster.resized is .Some(change) { return v.scene_key == 0 && change.0.depth.view_id == 0 }
     v.scene_key == 0 || v.scene_key == v.cache_scene
 }
+// Only committed camera frames age optional targets. Planning and intermediate
+// capture samples may warm bindings without consuming an idle frame.
+fn camera_targets_expired(mut idle: u32, active: bool) -> bool {
+    idle = if active { 0 } else { idle+1 }
+    idle >= 120
+}
 fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) needs { sgl.gpu.Driver } {
     let submitted = outcome != .Discard
     let commit = outcome == .Commit
@@ -140,7 +148,6 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
         v.committed_wet = v.pending_wet
         // These optional targets can be replaced during planning or a cancelled frame.
         v.post.targets.submitted = true
-        v.dof.submitted = true
         v.effect.submitted = v.effect.prepared
     }
     else { v.stats = v.previous_stats; v.requested = v.sizes }
@@ -164,7 +171,22 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
         } else { i += 1 }
     }
     v.history.settle(commit)
+    // These caches outlive a discarded encoder. Drop bindings to the raster
+    // images that will be freed, including the rotating depth pair.
+    if v.raster.resized is .Some(change) && change.0.sizes.render != v.raster.targets.sizes.render {
+        let retired = if submitted { change.0 } else { v.raster.targets }
+        for depth in [retired.depth.view_id,retired.previous_depth.view_id] {
+            if depth == 0 { continue }
+            v.outline.screen.forget_view(depth)
+            v.dof.programs.forget_view(depth)
+        }
+        if retired.composite.view_id != 0 {
+            v.accumulation.screen.forget_view(retired.composite.view_id)
+            v.dof.programs.forget_view(retired.composite.view_id)
+        }
+    }
     v.raster.settle_sample(outcome)
+    let attempted_aa = v.aa.active.output_views()
     v.aa.settle(commit)
     v.reflections.settle_sample(outcome,initial)
     if v.post_fx.take() is .Some(c) {
@@ -178,13 +200,48 @@ fn View.settle(mut v: View, outcome: FrameSettlement, compiled: bool = false) ne
         v.post_fx = .Some(move c)
     }
     v.exposure.settle_sample(outcome)
-    // These two stages own bindings, not temporal history.
     v.effect.settle(submitted || keep_hdr)
-    v.dof.settle(submitted)
+    let dof = v.dof.settle_targets(commit)
     v.blur.settle(submitted)
-    v.outline.settle(submitted)
+    v.outline.settle(commit)
     v.post.settle(submitted || keep_hdr)
-    v.accumulation.settle(submitted)
+    let mean = v.accumulation.settle_sample(outcome)
+    // Preparation, a failed upscaler or a scene switch can retire the previous
+    // outputs. Rollback can retire the attempted ones instead. Only the slots
+    // still owned after settlement can be reused, regardless of TAA parity.
+    let live = v.aa.active.output_views()
+    for id in [v.aa_views[0],v.aa_views[1],attempted_aa[0],attempted_aa[1]] {
+        if id != 0 && id != live[0] && id != live[1] { v.forget_aa_output(id) }
+    }
+    v.aa_views = live
+    if v.effect_view != 0 && v.effect_view != v.effect.output.view_id { v.forget_effect_output(v.effect_view) }
+    v.effect_view = v.effect.output.view_id
+    if mean != 0 {
+        v.exposure.programs.forget_view(mean)
+        v.forget_aa_output(mean)
+    }
+    if dof != 0 { v.forget_focus_output(dof) }
+}
+// Each optional stage can pass its input through to the next stage.
+fn View.forget_aa_output(mut v: View, id: u64) needs { sgl.gpu.Driver } {
+    v.effect.screen.forget_view(id)
+    v.forget_effect_output(id)
+}
+fn View.forget_effect_output(mut v: View, id: u64) needs { sgl.gpu.Driver } {
+    v.dof.programs.forget_view(id)
+    v.forget_focus_output(id)
+}
+fn View.forget_focus_output(mut v: View, id: u64) needs { sgl.gpu.Driver } {
+    v.blur.tiles.maximum.group.forget_view(id)
+    v.blur.programs.forget_view(id)
+    v.post.screen.forget_view(id)
+    v.post.compute.forget_view(id)
+}
+fn StagePrograms.forget_view(mut s: StagePrograms, id: u64) needs { sgl.gpu.Driver } {
+    for p in mut s.programs { p.kernel.group.forget_view(id) }
+}
+fn Fullscreen.forget_view(mut s: Fullscreen, id: u64) needs { sgl.gpu.Driver } {
+    for p in mut s.programs { p.a.forget_view(id); p.b.forget_view(id) }
 }
 pub fn View.release(move v: View) needs { sgl.gpu.Driver } {
     v.settle_stale()

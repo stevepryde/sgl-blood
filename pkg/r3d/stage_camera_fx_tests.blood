@@ -470,3 +470,138 @@ test "fixed exposure reaches transparency and tone mapping together and rolls ba
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "camera fx warmed capture targets survive restarted shots and discarded size changes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let h = Handles {}
+        let frame = h.frame_target(gpu,[83,49],.Rgba16Float,20)?
+        let other = h.frame_target(gpu,[32,32],.Rgba16Float,20)?
+        let a = AccumulateStage.new()
+        let single = CaptureSample {index:0,count:1,seconds:0.0,seed:0}
+        let .Some(first) = a.encode(gpu,3,frame,single)? else { fail SceneError.InvalidFrame }
+        a.settle(true)
+        assert sgl.gpu_mock.Record.textures(83,49,sgl.gpu.TextureFormat.Rgba32Float.code()) == 0
+        let shot = CaptureSample {index:0,count:4,seconds:0.0,seed:0}
+        for i in 0..3 {
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            for index in 0..4 {
+                shot.index = index.to_u32()
+                let result = a.encode(gpu,3,frame,shot)?
+                assert result.is_some() == (index == 3)
+                if result is .Some(t) { assert t.texture == first.texture }
+                a.settle(true)
+                if index == 1 {
+                    let _ = a.encode(gpu,3,frame,single)?
+                    a.settle(false)
+                    assert a.samples() == 2
+                }
+            }
+            assert a.samples() == 4
+            let _ = a.encode(gpu,3,frame,single)?
+            a.settle(true)
+            assert a.samples() == 1
+            if i != 0 {
+                assert std.perf.heap_allocs()-heap == 0
+                assert sgl.gpu_mock.Record.resources()-resources == 0
+            }
+        }
+        assert sgl.gpu_mock.Record.textures(83,49,sgl.gpu.TextureFormat.Rgba32Float.code()) == 2
+        shot.index = 0
+        let _ = a.encode(gpu,3,frame,shot)?
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(sgl.gpu_mock.Record.passes()-1,mut pass)
+        a.settle(true)
+        let _ = a.encode(gpu,3,other,single)?
+        a.settle(false)
+        shot.index = 1
+        let _ = a.encode(gpu,3,frame,shot)?
+        assert sgl.gpu_mock.Record.bound(sgl.gpu_mock.Record.render_group(sgl.gpu_mock.Record.passes()-1),1) == pass.view_id
+        a.settle(true)
+        let .Some(small) = a.encode(gpu,3,other,single)? else { fail SceneError.InvalidFrame }
+        assert small.size == other.size && small.texture != first.texture
+        a.settle(true)
+        a.release(); h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "camera fx warmed selection and focus survive discarded toggles and camera cuts" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-3.0)?
+        let outline = Outline.new(s.add_selection([id])?)
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let settings = Settings.default()
+        settings.antialiasing = .Taa
+        settings.depth_of_field = .Low
+        let history = ViewHistory {}
+        let t = ViewTargets {}
+        t.resize(gpu,stage_sizes([128;2]),TargetOptions {})?
+        let attempt = s.begin_frame()
+        s.prepare_view(input.camera,t.sizes.render)?
+        let views = FrameViews {}
+        let pipelines = GeometryPipelines.new()
+        let edges = OutlineStage.new()
+        let dof = DepthOfFieldStage.new()
+        let output = PostOutput.texture(t.color)
+        let config = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+        let ctx = FrameContext.prepare(mut history,input,move config,t.sizes.render,t.sizes.output,s.render_origin(),Jitter {},0.0,.None,VoxelGiUniform {})
+        for i in 0..8 {
+            let active = i%2 == 0
+            input.outline = if active { .Some(outline) } else { .None }
+            ctx.history.valid = active
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            views.prepare(s,input,ctx,.None)?
+            assert views.footprints.stands.is_empty() != active
+            let n = sgl.gpu_mock.Record.passes()
+            edges.encode(s,3,mut pipelines,views,ctx.view.uniform,input.outline,t.depth,output)?
+            assert (sgl.gpu_mock.Record.passes() > n) == active
+            let image = dof.encode(gpu,3,t.composite,t.depth,0.1,if active {ctx.effective.depth_of_field} else {.None})?
+            assert (image.texture != t.composite.texture) == active
+            let commit = i%4 < 2
+            edges.settle(commit); dof.settle(commit)
+            if i >= 2 {
+                assert std.perf.heap_allocs()-heap == 0
+                assert sgl.gpu_mock.Record.resources()-resources == 0
+            }
+        }
+        dof.release(); edges.release(); pipelines.release(); views.release(); t.release()
+        assert s.discard_frame(attempt)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "camera fx failed focus binding rolls back resized targets before a direct retry" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let gpu = UploadContext {device:1,queue:2}
+        let h = Handles {}
+        let color = h.frame_target(gpu,[64,48],.Rgba16Float,20)?
+        let depth = h.frame_target(gpu,[64,48],.Depth32Float,20)?
+        let large = h.frame_target(gpu,[128,96],.Rgba16Float,20)?
+        let lens = Option.Some(DepthOfFieldFrame {focus_distance:5.0,sensor_height:0.02,f_number:1.4,focal_length:0.01,rings:3})
+        let d = DepthOfFieldStage.new()
+        let first = d.encode(gpu,3,color,depth,0.1,lens)?
+        d.settle(true)
+        // A resize creates a uniform, sampler, seven texture/view pairs and
+        // a compute pass. Fail the second binding after one successful dispatch.
+        let before = sgl.gpu_mock.Record.dispatches()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+19)
+        assert (try d.encode(gpu,3,large,depth,0.1,lens)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.dispatches() == before+1
+        let retry = d.encode(gpu,3,color,depth,0.1,lens)?
+        assert retry.texture == first.texture
+        d.settle(true)
+        d.release(); h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

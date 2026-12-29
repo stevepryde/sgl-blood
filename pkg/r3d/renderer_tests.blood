@@ -1833,3 +1833,213 @@ test "direct rays skip Crystal camera uploads without recreating the context" {
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "renderer warmed camera effects reuse targets and read the submitted focus image after cancellation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = view_model(mut s,false)?
+        let id = view_place(mut s,model,-2.0)?
+        let behind = view_place(mut s,model,3.0)?
+        let visible = Outline.new(s.add_selection([id])?)
+        let hidden = Outline.new(s.add_selection([behind])?)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        let auto = AutoExposure.default()
+        auto.compensation = CompensationCurve.new([[-1.0f32,0.5],[1.0,-0.5]])?
+        views[0].input.exposure.automatic = .Some(move auto)
+        let observed = ViewTarget {}
+        let mask = 0u64
+        let resolved = 0u64
+        for i in 0..13 {
+            let active = i%4 == 0 || i%4 == 3
+            views[0].input.outline = if active { .Some(visible) } else if i%4 == 1 { .None } else { .Some(hidden) }
+            views[0].settings.depth_of_field = if active { .Low } else { .Off }
+            views[0].sample = if i%2 == 0 { .Some(CaptureSample {index:0,count:1,seconds:0.0,seed:0}) } else { .None }
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            r.render(mut s,1,mut views)?
+            let image = views[0].view.diagnostic_target(.DepthOfField)
+            assert image.is_some() == active
+            assert views[0].view.raster.views.selection.batches.is_empty() != active
+            if image is .Some(t) {
+                if i == 0 { observed = t; mask = views[0].view.outline.mask.texture }
+                assert t.texture == observed.texture && mask != 0 && views[0].view.outline.mask.texture == mask
+            }
+            if i == 0 { resolved = views[0].view.accumulation.active.resolved.texture }
+            assert resolved != 0 && views[0].view.accumulation.active.resolved.texture == resolved
+            assert r.finish_frame(mut s,mut views)
+            assert views[0].view.diagnostic_target(.DepthOfField).is_some() == active
+            if i >= 8 {
+                assert std.perf.heap_allocs()-heap == 0
+                assert sgl.gpu_mock.Record.resources()-resources == 0
+            }
+        }
+        views[0].sample = .None
+        views[0].input.outline = .None
+        views[0].settings.depth_of_field = .Off
+        let heap = std.perf.heap_allocs()
+        let resources = sgl.gpu_mock.Record.resources()
+        r.render(mut s,1,mut views)?
+        assert views[0].view.diagnostic_target(.DepthOfField).is_none()
+        assert r.discard_frame(mut s,mut views)
+        assert std.perf.heap_allocs()-heap == 0 && sgl.gpu_mock.Record.resources() == resources
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(old) && old.texture == observed.texture
+        let _ = r.compile(mut s,1,mut views)?
+        let .Some(saved) = views[0].view.diagnostic_target(.DepthOfField) else { fail SceneError.InvalidFrame }
+        let read = Readback.encode(gpu.device,1,saved)?
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(sgl.gpu_mock.Record.copies()-1,mut copy)
+        assert copy.src == observed.texture && copy.dst == read.buffer
+        Readback.release(move read)
+        // The attempted image can also have a different extent to the submitted one.
+        views[0].settings.depth_of_field = .Low
+        views[0].settings.scene_resolution = .Half
+        r.render(mut s,1,mut views)?
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(small) && small.size != observed.size
+        assert r.discard_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(restored) && restored.texture == observed.texture
+        views[0].settings.scene_resolution = settings.scene_resolution
+        views[0].settings.depth_of_field = .Off
+        for _ in 0..119 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        assert views[0].view.diagnostic_target(.DepthOfField).is_none()
+        r.render(mut s,1,mut views)?
+        assert r.discard_frame(mut s,mut views)
+        assert views[0].view.outline.mask.texture == mask
+        assert views[0].view.dof.targets.images[6].texture == observed.texture
+        assert views[0].view.accumulation.active.resolved.texture == resolved
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.outline.mask.texture == 0
+        assert views[0].view.dof.targets.images[6].texture == 0
+        assert views[0].view.accumulation.active.resolved.texture == 0
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer retires AA and HDR inputs from warmed focus bindings" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(27,1)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.preset = .Low
+        // Keep the same post targets and pipelines when FSR is enabled.
+        settings.sharpening = .Off
+        settings.fsr_quality = .NativeAa
+        settings.antialiasing = .Off
+        settings.depth_of_field = .Low
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        for _ in 0..4 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        let .Some(focus) = views[0].view.diagnostic_target(.DepthOfField) else { fail SceneError.InvalidFrame }
+        // Compare equivalent settled states, with both depth slots warmed.
+        for mode in [Antialiasing.Taa,Antialiasing.Fsr3,Antialiasing.MetalFx] {
+            for commit in [false,true] {
+                let baseline = 0u32
+                for i in 0..3 {
+                    views[0].settings.antialiasing = mode
+                    r.render(mut s,1,mut views)?
+                    assert views[0].view.stats().antialiasing == mode
+                    if commit {
+                        assert r.finish_frame(mut s,mut views)
+                        r.render(mut s,1,mut views)?
+                        assert r.finish_frame(mut s,mut views)
+                    } else { assert r.discard_frame(mut s,mut views) }
+                    views[0].settings.antialiasing = .Off
+                    for _ in 0..2 {
+                        r.render(mut s,1,mut views)?
+                        assert r.finish_frame(mut s,mut views)
+                    }
+                    let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+                    if i == 0 { baseline = live } else { assert live == baseline }
+                }
+            }
+        }
+        views[0].settings.antialiasing = .Fsr3
+        views[0].input.camera_cut = true
+        let cut_live = 0u32
+        let previous = 0u64
+        for i in 0..4 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            let .Some(aa) = views[0].view.diagnostic_target(.Antialiased) else { fail SceneError.InvalidFrame }
+            assert aa.view_id != previous
+            previous = aa.view_id
+            let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            if i == 0 { cut_live = live } else { assert live == cut_live }
+        }
+        views[0].settings.antialiasing = .Off
+        views[0].input.camera_cut = false
+        for _ in 0..2 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        let baseline = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        let id = s.add_hdr_effect(mock_shader(.Hdr),[])?
+        views[0].input.hdr_effect = .Some(HdrEffect.new(id,[0u8;16])?)
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.HdrEffect).is_some()
+        views[0].input.hdr_effect = .None
+        s.remove_hdr_effect(id)?
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(t) && t.texture == focus.texture
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == baseline
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer intermediate capture at a new size hides the old focus image" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let input = FrameInput.new(test_camera(math.Vec3.ZERO))
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.depth_of_field = .Low
+        let output = PostOutput.texture(ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm})
+        let c = CaptureSession.new(gpu,SceneOptions {},output,settings,input.clone())?
+        errdefer CaptureSession.release(move c)
+        let _ = c.capture(1,CaptureRequest {frame:0,samples:1,seconds:0.0},0,input.clone(),settings)?
+        assert c.finish_frame()
+        assert c.views[0].view.diagnostic_target(.DepthOfField).is_some()
+        let next = PostOutput.texture(ViewTarget {view_id:52,size:[32;2],format:.Rgba8Unorm})
+        c.resize(next)?
+        let request = CaptureRequest {frame:1,samples:2,seconds:0.0}
+        let _ = c.capture(1,request,0,input.clone(),settings)?
+        assert c.finish_frame()
+        assert c.views[0].view.diagnostic_target(.DepthOfField).is_none()
+        let _ = c.capture(1,request,1,move input,settings)?
+        assert c.finish_frame()
+        assert c.views[0].view.diagnostic_target(.DepthOfField) is .Some(t) && t.size == next.target.size
+        CaptureSession.release(move c)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

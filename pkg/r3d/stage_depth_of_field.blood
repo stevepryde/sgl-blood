@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
+struct DepthOfFieldTargets {
+    owned: Handles = Handles {}, uniform: u64 = 0, sampler: u64 = 0, images: [ViewTarget;7] = [ViewTarget {};7]
+}
 pub struct DepthOfFieldStage {
-    priv programs: StagePrograms = StagePrograms {}, priv owned: Handles = Handles {},
-    priv uniform: u64 = 0, priv sampler: u64 = 0, priv targets: [ViewTarget;7] = [ViewTarget {};7], priv submitted: bool = false
+    priv programs: StagePrograms = StagePrograms {}, priv targets: DepthOfFieldTargets = DepthOfFieldTargets {},
+    priv previous: Option<DepthOfFieldTargets> = .None, priv idle: u32 = 0,
+    priv pending: bool = false, priv submitted: bool = false
 }
 pub fn DepthOfFieldStage.new() -> DepthOfFieldStage { DepthOfFieldStage {} }
 fn DepthOfFieldStage.resize(mut s: DepthOfFieldStage, gpu: UploadContext, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
-    if s.targets[6].size == size { return }
+    if s.targets.images[6].size == size { return }
     frame_extent(gpu.device,size)?
     if sgl.gpu.Driver.limit(gpu.device,4) < 2 { fail .DeviceLimit }
     let h = Handles {}
@@ -21,30 +25,33 @@ fn DepthOfFieldStage.resize(mut s: DepthOfFieldStage, gpu: UploadContext, size: 
         targets[i] = h.frame_target(gpu,extent,if i == 2 {.Rgba8Unorm} else {.Rgba16Float},usage)?
     }
     s.programs.forget()
-    s.owned.release()
-    s.submitted = false
-    s.owned = move h; s.uniform = uniform; s.sampler = sampler; s.targets = targets
+    // A changed AA mode can resize the HDR output even on a disposable encoder.
+    let next = DepthOfFieldTargets {owned:move h,uniform,sampler,images:targets}
+    let old = std.mem.replace(mut s.targets,move next)
+    if s.previous.is_some() { old.owned.release() }
+    else if old.uniform != 0 { s.previous = .Some(move old) }
 }
 pub fn DepthOfFieldStage.encode(mut s: DepthOfFieldStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, depth: ViewTarget, near: f32, lens: Option<DepthOfFieldFrame>) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
-    let .Some(l) = lens else { s.release(); return frame }
+    s.pending = false
+    let .Some(l) = lens else { return frame }
     s.resize(gpu,frame.size)?
+    errdefer { s.programs.forget(); s.settle(false) }
     let f = l.focal_length
     let diameter = f*f/(l.sensor_height*l.f_number*(l.focus_distance-f))*frame.size[1].to_f32()
     let bytes = [0u8;24]
     store_floats(mut bytes,0,[near,std.num.min(diameter*0.25,std.f32.MAX),l.focus_distance])
     std.bytes.store_u32_le_slice(mut bytes,12,l.rings)
     store_floats(mut bytes,16,render_scale(depth.size,frame.size))
-    sgl.gpu.Driver.write(gpu.queue,s.uniform,bytes)
-    let t = s.targets
-    let u = input_binding(0,1,s.uniform)
+    sgl.gpu.Driver.write(gpu.queue,s.targets.uniform,bytes)
+    let t = s.targets.images
+    let u = input_binding(0,1,s.targets.uniform)
     let z = input_binding(1,11,depth.view_id)
     let color = input_binding(2,5,frame.view_id)
     let neighborhood = input_binding(3,10,t[1].view_id)
-    let sampler = input_binding(10,3,s.sampler)
+    let sampler = input_binding(10,3,s.targets.sampler)
     let g = ComputeGroups {encoder}
     let pass = g.group(0,0)?
     defer g.finish()
-    errdefer s.programs.forget()
     let entries = ["dof_tiles","dof_neighborhood","dof_prepass","dof_main","dof_postfilter","dof_upsample"]
     let dst = [0u64,1,3,4,5,6]
     for i in 0..6 {
@@ -63,9 +70,31 @@ pub fn DepthOfFieldStage.encode(mut s: DepthOfFieldStage, gpu: UploadContext, en
         let grid = if i == 0 { target.size } else { view_grid(target.size,8) }
         sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
     }
+    s.pending = true
     t[6]
 }
-pub fn DepthOfFieldStage.settle(mut s: DepthOfFieldStage, submitted: bool) needs { sgl.gpu.Driver } { if !submitted { s.programs.forget() } }
+pub fn DepthOfFieldStage.settle(mut s: DepthOfFieldStage, submitted: bool) needs { sgl.gpu.Driver } {
+    let _ = s.settle_targets(submitted)
+}
+fn DepthOfFieldStage.settle_targets(mut s: DepthOfFieldStage, submitted: bool) -> u64 needs { sgl.gpu.Driver } {
+    let retired = 0u64
+    if s.previous.take() is .Some(old) {
+        if !submitted { s.programs.forget(); std.mem.swap(mut s.targets,mut old) }
+        retired = old.images[6].view_id
+        old.owned.release()
+    }
+    if submitted {
+        s.submitted = s.pending
+        if s.targets.uniform != 0 && camera_targets_expired(mut s.idle,s.pending) {
+            retired = s.targets.images[6].view_id
+            s.programs.forget(); s.targets.owned.release()
+            s.targets = DepthOfFieldTargets {}; s.idle = 0
+        }
+    }
+    s.pending = false
+    retired
+}
 pub fn DepthOfFieldStage.release(mut s: DepthOfFieldStage) needs { sgl.gpu.Driver } {
-    s.programs.release(); s.owned.release(); s = DepthOfFieldStage {}
+    if s.previous.take() is .Some(old) { old.owned.release() }
+    s.programs.release(); s.targets.owned.release(); s = DepthOfFieldStage {}
 }
