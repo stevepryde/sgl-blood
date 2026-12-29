@@ -4,11 +4,6 @@
 #include "Fullscreen.slang"
 #include "FullscreenVs.slang"
 #include "SceneColor.slang"
-#include "Fog.slang"
-#include "DynamicGi.slang"
-#include "ViewDepth.slang"
-#include "PrimarySun.slang"
-#include "Uniforms.slang"
 
 // The transmission copy (stages/transparent/transmission.rs): the composed
 // frame copied into its first level, a texel a texel, then each further
@@ -47,21 +42,6 @@
 [shader("fragment")]
 float4 transmission_copy_fs(float4 position : SV_Position) : SV_Target0 {
  return finite_scene_color(source[int2(position.xy)]);
-}
-
-// A mirror needs both radiance and the fraction of the optical path
-// after reflection. Store reciprocal clip W, which is affine across
-// projected triangles. Cleared depth is sky at infinity, even with
-// an oblique near plane. The same box filters reduce all four channels.
-[[vk::binding(6, 0)]] DepthTexture2D mirror_depth;
-[[vk::binding(7, 0)]] ConstantBuffer<View> mirror_camera;
-[shader("fragment")]
-float4 planar_copy_fs(float4 position : SV_Position) : SV_Target0 {
- let p=int2(position.xy);
- let z=mirror_depth[p];
- let ndc=position.xy/float2(textureDimensions(mirror_depth))*float2(2.,-2.)+float2(-1.,1.);
- let inv_w=mul(float4(ndc,z,1.),mirror_camera.inverse_view_projection).w;
- return float4(finite_scene_color(source[p]).rgb,select(z>0.,clamp(inv_w,0.,65504.),0.));
 }
 
 // A workgroup's tile of a dispatch's first level, a side: TRANSMISSION_TILE.

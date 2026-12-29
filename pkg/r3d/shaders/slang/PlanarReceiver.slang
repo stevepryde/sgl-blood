@@ -55,10 +55,14 @@ float4 receiver_picture(float4 position) {
   // leaves an exactly coplanar blocker in front.
   if (planar.opaque==0u) {return float4(0.);}
   let m=gbuffer_material(planar_material[p]);
-  return planar_radiance(world,gbuffer_reflection_normal(planar_normal[p],m.coat),gbuffer_traced_roughness(m,true));
+  return planar_radiance(world,gbuffer_reflection_normal(planar_normal[p],m.coat));
  }
  let lobe=gbuffer_receiver_lobe(receivers[p]);
- let lookup=planar_lookup(world,lobe.normal,float2(0.),float2(0.));
+ // A packed tangent frame can turn a flat normal by up to 0.01 degrees
+ // (Vertex encoding). At the screen edge even that encoding error would
+ // fade a lookup that should stay at its own texel.
+ let flat=distance(lobe.normal,planar.plane.xyz)<=radians(.01);
+ let lookup=planar_lookup(world,select(flat, planar.plane.xyz, lobe.normal));
  if (lookup.z<=0.) {return float4(0.);}
  let center=shoreline(lookup.xy,world);
  if (center.weight<=0.) {return float4(0.);}

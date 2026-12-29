@@ -91,15 +91,23 @@ void voxel_triangle(SectionRef sref,uint3 tri,float4 origin_cell,uint3 base,out 
  a=(voxel_position(sref,tri.x)-origin_cell.xyz)/origin_cell.w-float3(base);
  b=(voxel_position(sref,tri.y)-origin_cell.xyz)/origin_cell.w-float3(base);
  c=(voxel_position(sref,tri.z)-origin_cell.xyz)/origin_cell.w-float3(base);
- // A sheet on a cell plane covers both neighbours. Transform roundoff
- // can otherwise leave one with just edge coverage. Correct only a
- // constant coordinate so thin triangles keep their area and normal.
- let plane=round_even(a);
- let flat=(a==b)&(a==c);
- let snap=flat&(abs(a-plane)<=VOXEL_EPS*float(asuint(grid.eye_n.w)));
- a=select(snap,plane,a);
- b=select(snap,plane,b);
- c=select(snap,plane,c);
+ // A sheet on a cell plane covers both neighbours. Transform and reciprocal
+ // roundoff can tilt a coplanar axis by a few ULPs and leave one neighbour
+ // empty. Flatten only axes constant within roundoff relative to lateral span.
+ let lo=min(a,min(b,c));
+ let hi=max(a,max(b,c));
+ let span=hi-lo;
+ let lateral=max(span.x,max(span.y,span.z));
+ if (lateral<=0.) { return; }
+ let scale=max(abs(a),max(abs(b),abs(c)))+float3(float(asuint(grid.eye_n.w)));
+ let tol=VOXEL_EPS*scale;
+ let flat=span<=min(float3(.25*lateral),tol);
+ let mid=.5*(lo+hi);
+ let plane=round_even(mid);
+ let sheet=select(abs(mid-plane)<=tol,plane,mid);
+ a=select(flat,sheet,a);
+ b=select(flat,sheet,b);
+ c=select(flat,sheet,c);
 }
 // For each edge test the three separating axes edge x coordinate axis.
 bool separated(float3 p,float3 q,float3 other) {

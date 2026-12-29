@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "RoundEven.slang"
 // Cone quadrature and footprint march adapted from Godot ed1daf0 (MIT),
 // servers/rendering/renderer_rd/shaders/environment/{gi,voxel_gi}.glsl.
 // Signed slices and L1 normalization after Wicked Engine 4323a33 (MIT),
@@ -9,14 +8,13 @@
 // Tracing. Premultiplied rgb, opacity in a. No frame phase or light history.
 
 static const uint VOXEL_LAST_MIP = 3u;
-float4 voxel_level(Texture3D<float4> atlas,SamplerState linearValue,uint c,float3 centre,float3 d,uint level,float3 axial,float3 dims) {
+float4 voxel_level(Texture3D<float4> atlas,SamplerState linearValue,uint c,float3 centre,float3 d,uint level,float3 axial,float3 dims,float taper) {
  // Clamp at this mip so neighbouring signs and cascades cannot bleed.
  let side=dims.z;
  let inv_dims=1./dims;
  let p=clamp(centre,float3(.5),float3(side-.5))+float3(0.,side*float(c),0.);
  let f=float3(0.,2.,4.)+select(d>float3(0.), float3(1.), float3(0.));
- // Mask tangent projections without branching around the filter reads.
- let w=select(abs(d)>float3(1e-5),abs(d),float3(0.));
+ let w=abs(d);
  let q=clamp(axial,float3(.5),float3(side-.5))+float3(0.,side*float(c),0.);
  let a=atlas.SampleLevel(linearValue, (float3(q.x,p.y,p.z)+float3(side*f.x,0.,0.))*inv_dims, float(level));
  let b=atlas.SampleLevel(linearValue, (float3(p.x,q.y,p.z)+float3(side*f.y,0.,0.))*inv_dims, float(level));
@@ -24,11 +22,9 @@ float4 voxel_level(Texture3D<float4> atlas,SamplerState linearValue,uint c,float
  // A sheet covers its projected footprint even when the other axes
  // are empty. Blend the premultiplied colours over occupied area only.
  let opacity=float3(a.a,b.a,z.a);
- // A dominant component is at least 1/sqrt(3). Give it full
- // coverage, tapering the other projections smoothly to zero at
- // tangency. A face almost parallel to the ray must not dominate
- // the radiance of a narrow emitter.
- let projected=opacity*smoothstep(float3(0.),float3(.57735027),w);
+ // Suppress faces tangent to the ray. Broad diffuse cones taper
+ // up to the weakest dominant axis, glossy rays only near tangency.
+ let projected=opacity*smoothstep(float3(0.),float3(taper),w);
  let alpha=max(projected.x,max(projected.y,projected.z));
  let area=dot(opacity,w);
  let rgb=(a.rgb*w.x+b.rgb*w.y+z.rgb*w.z)*(alpha/max(area,1e-20));
@@ -53,7 +49,7 @@ VoxelTap voxel_axial(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUni
  if (share==0.) { return VoxelTap(float4(0.),0.); }
  let mip_side=float(asuint(g.eye_n.w)>>level);
  let dims=float3(mip_side*float(VOXEL_FACES),mip_side*float(g.count),mip_side);
- let value=voxel_level(atlas,linearValue,c,(centre-grid.origin_cell.xyz)/pitch,d,level,(q-grid.origin_cell.xyz)/pitch,dims);
+ let value=voxel_level(atlas,linearValue,c,(centre-grid.origin_cell.xyz)/pitch,d,level,(q-grid.origin_cell.xyz)/pitch,dims,.57735027);
  return VoxelTap(share*value,share);
 }
 
@@ -153,243 +149,182 @@ float4 voxel_diffuse(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUni
  return light/20.;
 }
 
-// Walk the glossy cone in slices perpendicular to the dominant ray axis.
-// Each slice is a plane through texel centres. Intersect the *ray* with
-// that plane before filtering the two transverse coordinates. Snapping
-// the lookup without moving along the ray shifts the silhouette whenever
-// a neighbouring pixel starts its march at a different sub-cell phase.
-
-uint voxel_major_axis(float3 v) {
- return select(v.x>=max(v.y,v.z),0u,select(v.y>=v.z,1u,2u));
-}
-struct SkyCone {
- uint axis;
- uint normal_axis;
- float3 slope;
- float3 faces;
- float3 projection;
- float3 alignment;
- float3 span;
- float3 drift;
- float growth;
-};
-// A side texel stores coverage integrated through its thickness.
-// Reconstruct the footprint swept between slab centres, allowing
-// half a cell of support on either side. At a boundary the two
-// choices of centre give the same pair of full weights.
-float voxel_sky_side(Texture3D<float4> atlas,SamplerState linearValue,SkyCone cone,uint axis,uint level,float3 q,float3 entry,float3 uvw,float3 scale,float n,float outward,float first,float focus) {
- if (cone.axis==axis) { return 0.; }
- let centre=floor(q[axis])+.5;
- let offset=q[axis]-centre;
- let dir=select(offset>=0.,1.,-1.);
- let r=cone.slope[axis];
- // A resolved layer is sampled where the ray crosses its plane.
- // For a grazing or broad cone, move to the slab entrance while
- // growing the contribution of the two neighbouring layers.
- let k=cone.normal_axis;
- let base=uvw+float3(cone.faces[axis],0.,0.);
- let sharp=cone.alignment[axis]*focus;
- let step=cone.slope*(sign(r)/max(abs(r),.25));
- let projected=q-offset*step;
- let span=cone.span[axis];
- let d=2.*abs(offset);
- let adjacent=centre+dir;
- let valid=adjacent>0. && adjacent<n && (axis!=k || outward*adjacent>=first);
- let w=select(valid,min(1.,span+d),0.);
- // At the entrance both layers share their other coordinates, so
- // one linear read recovers both projected areas.
- let folded=select(sharp>0.,0.,w);
- let pair=1.+folded;
- var at=lerp(entry,projected,sharp);
- at[axis]=centre+dir*folded/pair;
- at[k]=outward*max(outward*at[k],first);
- var a=atlas.SampleLevel(linearValue,base+(clamp(at,float3(.5),float3(n-.5))-entry)*scale,float(level)).a*pair;
- if (valid && sharp>0. && sharp<1.) {
-  // The two planes have different intersections. At the cell
-  // centre both neighbours use the entrance. At the boundary the
-  // layers exchange roles with identical positions and weights.
-  let reach=smoothstep(sharp,1.,d);
-  at=lerp(entry,projected+dir*step,sharp*reach);
-  at[axis]=adjacent;
-  at[k]=outward*max(outward*at[k],first);
-  let b=atlas.SampleLevel(linearValue,base+(clamp(at,float3(.5),float3(n-.5))-entry)*scale,float(level)).a;
-  a=lerp(a+w*b,max(a,reach*b),sharp);
- }
- let other=centre-dir;
- if (span>d && sharp<1. && other>0. && other<n && (axis!=k || outward*other>=first)) {
-  var pos=base;
-  pos[axis]+=(other-entry[axis])*scale[axis];
-  a+=atlas.SampleLevel(linearValue,pos,float(level)).a*(span-d)*(1.-sharp);
- }
- // A tilted surface contributes to more than one projection.
- // At grazing incidence the projected areas overlap. Fade partial
- // side coverage until the ray drifts one cone diameter or the
- // cell is solid.
- return saturate(a)*cone.projection[axis]*smoothstep(0.,1.,a+cone.drift[axis]);
+// Wide cones straddle both signs near tangency. The directed contribution
+// fades smoothly to zero across the sign change, leaving the same mean.
+float4 glossy_face(Texture3D<float4> atlas,SamplerState linearValue,float3 uvw,float3 inv_dims,float side,float face,float opposite,float mask,float sym,uint level) {
+ let t=atlas.SampleLevel(linearValue,(uvw+float3(side*face,0.,0.))*inv_dims,float(level));
+ if (sym<=0.) { return t; }
+ let other=atlas.SampleLevel(linearValue,(uvw+float3(side*opposite,0.,0.))*inv_dims,float(level));
+ return (mask*t+sym*.5*(t+other))/(mask+sym);
 }
 
-float3 voxel_sky_cone_tap(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,uint c,float3 receiver,float3 p,float3 geometry,SkyCone cone,uint level) {
+float4 glossy_level(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,uint c,float3 receiver,float3 geometry,float3 p,float3 d,float dist,float step_pitch,float cone_alpha,float handoff,uint level) {
  let grid=g.cascades[c];
  let cell=grid.origin_cell.w;
  let pitch=cell*float(1u<<level);
- let side=cell*float(asuint(g.eye_n.w));
- let local=p-grid.origin_cell.xyz;
- if (any(local<float3(0.)) || any(local>=float3(side))) { return float3(0.); }
- var coord=local/pitch;
- let depth=coord[cone.axis];
- coord+=cone.slope*sign(cone.slope[cone.axis])*(floor(depth)+.5-depth);
- var share=1.;
- if (c+1u<g.count) {
-  // The grid snaps by whole bricks. Fade before either the nominal
-  // range or the actual edge, whichever the ray reaches first.
-  let limit=.5*float(asuint(g.eye_n.w));
-  let here=coord*pitch;
-  let edge=abs(here-.5*side);
-  let r=max(voxel_radius(g,grid.origin_cell.xyz+here),max(edge.x,max(edge.y,edge.z)))/cell;
-  share=1.-smoothstep(limit-2.,limit,r);
-  if (share==0.) { return float3(0.); }
- }
- // The receiver owns one cell along its strongest normal component.
- // Limit the filter there, without translating the ray. In its first
- // slab only the side faces are new, and they start at the receiver.
- let k=cone.normal_axis;
- let outward=sign(geometry[k]);
- let start=(receiver-grid.origin_cell.xyz)/pitch;
- let first=floor(outward*start[k])+1.5;
- let own_slab=k==cone.axis && outward*coord[k]<first-.5;
- if (own_slab) { coord=start; }
- coord[k]=outward*max(outward*coord[k],first);
-
- let n=float(asuint(g.eye_n.w)>>level);
- let q=clamp(coord,float3(.5),float3(n-.5));
- let scale=1./(n*float3(float(VOXEL_FACES),float(g.count),1.));
- let uvw=q*scale+float3(0.,float(c)/float(g.count),0.);
- var axial=0.;
- if (!own_slab) {
-  axial=atlas.SampleLevel(linearValue,uvw+float3(cone.faces[cone.axis],0.,0.),float(level)).a;
-  if (axial>=1.) { return float3(share,share,0.); }
- }
-
- // Sample the two side faces from the entrance of the slab.
- // Projecting both coordinates past a corner sees through the joint.
- // Along the march axis use the midpoint of the open interval.
- var entry=coord-.5*cone.slope;
- entry[k]=outward*max(outward*entry[k],first);
- entry[cone.axis]=q[cone.axis]-.5*cone.slope[cone.axis]*axial;
- entry=clamp(entry,float3(.5),float3(n-.5));
- let lateral=uvw+(entry-q)*scale;
- // A coarse texel or a joint can contain several surfaces. Only
- // project an isolated fine layer. Fade over the octave centred on
- // a one-cell radius, ending at the first mip change (sqrt(2)).
- // One quantum of axial coverage (R8) closes the joint.
- let radius=abs(p[cone.axis]-receiver[cone.axis])*cone.growth/pitch;
- let spread=max(2.*cone.growth,.70710678*radius);
- let focus=select(own_slab || level+c>0u,0.,(1.-saturate(255.*axial))*(1.-smoothstep(.5,1.,spread)));
- let sides=voxel_sky_side(atlas,linearValue,cone,0u,level,q,entry,lateral,scale,n,outward,first,focus)
-          +voxel_sky_side(atlas,linearValue,cone,1u,level,q,entry,lateral,scale,n,outward,first,focus)
-          +voxel_sky_side(atlas,linearValue,cone,2u,level,q,entry,lateral,scale,n,outward,first,focus);
- return float3(share*axial,share,share*sides);
+ let side=float(asuint(g.eye_n.w)>>level);
+ let inv_dims=1./(side*float3(float(VOXEL_FACES),float(g.count),1.));
+ let y_off=float3(0.,side*float(c),0.);
+ // Perpendicular faces only clear mip-0 half-texel support for narrow cones;
+ // the receiver's own normal axis and wide symmetric faces clear the full
+ // mip-level trilinear tent (1.5 * pitch) so slabs never self-occlude.
+ let f=float3(0.,2.,4.)+select(d>float3(0.), float3(1.), float3(0.));
+ let opposite=float3(1.,5.,9.)-f;
+ let w=abs(d);
+ let mask=smoothstep(float3(.003),float3(.02),w);
+ let spread=smoothstep(.20,.50,cone_alpha);
+ let sym=spread*(float3(1.)-mask);
+ let axial_n=max(abs(geometry.x),max(abs(geometry.y),abs(geometry.z)));
+ let inv_n=1./max(axial_n,1e-4);
+ let gn=abs(geometry)*inv_n;
+ let along_n=dot(p-receiver,geometry);
+ let clr=(float3(1.5*cell)+1.5*(pitch-cell)*max(gn,float3(spread)))*inv_n;
+ let lift=max(float3(0.),clr-float3(along_n));
+ let uvw_x=clamp(((p+geometry*lift.x)-grid.origin_cell.xyz)/pitch,float3(.5),float3(side-.5));
+ let uvw_y=clamp(((p+geometry*lift.y)-grid.origin_cell.xyz)/pitch,float3(.5),float3(side-.5));
+ let uvw_z=clamp(((p+geometry*lift.z)-grid.origin_cell.xyz)/pitch,float3(.5),float3(side-.5));
+ let eff_ratio=lerp(w,float3(1.),spread);
+ let w_eff=mask+sym;
+ var a=glossy_face(atlas,linearValue,uvw_x+y_off,inv_dims,side,f.x,opposite.x,mask.x,sym.x,level);
+ var b=glossy_face(atlas,linearValue,uvw_y+y_off,inv_dims,side,f.y,opposite.y,mask.y,sym.y,level);
+ var z=glossy_face(atlas,linearValue,uvw_z+y_off,inv_dims,side,f.z,opposite.z,mask.z,sym.z,level);
+ let raw_w=float3(a.a,b.a,z.a)*w_eff;
+ let raw_sum=raw_w.x+raw_w.y+raw_w.z;
+ if (raw_sum<=1e-20) { return float4(0.); }
+ // Restore axial planar coverage where tent peaks cannot align: near-wall starts,
+ // multi-face corner joints (> 1/255 RGBA8 quantum), and grazing slab skims.
+ let tent=float3(.5)+abs(frac(float3(uvw_x.x,uvw_y.y,uvw_z.z)-float3(.5))-float3(.5));
+ let near=max(saturate(1.5-dist/pitch),max(saturate(step_pitch/pitch-1.),handoff));
+ let grazing=.85*(float3(1.)-smoothstep(float3(.40),float3(.65),eff_ratio));
+ let joint=smoothstep(float3(0.),float3(.004),float3(raw_sum)-raw_w);
+ // The farther texel contributes at most 1-tent. Any excess must
+ // come from the nearer texel. Project that lower bound along the
+ // ray: the distance we can miss its centre by scales with axial speed.
+ let coverage=max(float3(0.),raw_w-(float3(1.)-tent))/tent;
+ let ck=max(max(float3(near),coverage*eff_ratio),max(grazing,joint));
+ let denom=float3(1.)-ck+ck*tent;
+ a*=min(1./denom.x,1./max(a.a,1e-20));
+ b*=min(1./denom.y,1./max(b.a,1e-20));
+ z*=min(1./denom.z,1./max(z.a,1e-20));
+ let weighted=float3(a.a,b.a,z.a)*w_eff;
+ let area=weighted.x+weighted.y+weighted.z;
+ let sum_a=saturate(area);
+ let peak=max(weighted.x,max(weighted.y,max(weighted.z,1e-20)));
+ let step_ratio=(dot(weighted,eff_ratio)/peak)*(step_pitch/pitch);
+ let open=max(1.-sum_a,0.);
+ let alpha=select(step_ratio>0., select(open>0., 1.-pow(max(open,1e-30),step_ratio), 1.), 0.);
+ let rgb=(a.rgb*w_eff.x+b.rgb*w_eff.y+z.rgb*w_eff.z)*(alpha/max(area,1e-20));
+ return float4(rgb,alpha);
 }
-float voxel_sky(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 receiver,float3 geometry,float4 sky) {
- let d=sky.xyz;
- let alpha=sky.w;
- let base=g.cascades[0].origin_cell.w;
- let limit=.5*float(asuint(g.eye_n.w));
- let axis=voxel_major_axis(abs(d));
- let stride=1./abs(d[axis]);
- let faces=(float3(0.,2.,4.)+select(d>float3(0.),float3(1.),float3(0.)))/float(VOXEL_FACES);
- // Suppress the spurious signed face of a tangent ray within the
- // precision of the half-float G-buffer normal.
- let projection=smoothstep(float3(.5/1024.),float3(2./1024.),abs(d));
- let slope=d*stride;
- let growth=alpha*stride;
- // Coverage weights use half-cell units. As the cone advances one
- // slice, its outer edge moves by the ray slope plus radial growth.
- let span=saturate(2.*(abs(slope)+growth));
- let drift=abs(d)/max(2.*alpha,1e-6);
- // On a transverse face, the smaller remaining slope measures
- // drift toward the other side of a corner. Limit the projection to
- // two cells of travel (half a layer at 1/4 cell per slice). Near
- // a corner, tighten to one. Smoothly reach full weight as the
- // maximum displacement falls to 3/4 of that bound.
- let rate=abs(slope);
- let limit_rate=clamp(2.*min(rate.yzx,rate.zxy),float3(.25),float3(.5));
- let alignment=smoothstep(limit_rate,(4./3.)*limit_rate,rate);
- let cone=SkyCone(axis,voxel_major_axis(abs(geometry)),slope,faces,projection,alignment,span,drift,growth);
- let outer=g.cascades[g.count-1u].origin_cell;
- let last=outer.xyz+select(d>float3(0.),float3(outer.w*float(asuint(g.eye_n.w))),float3(0.));
- let exit=abs(last-receiver)/max(abs(d),float3(1e-20));
- let max_dist=min(exit.x,min(exit.y,exit.z));
- // Measure slice boundaries in finest cells from the outer grid.
- // All cascades snap to multiples of eight cells, so mip boundaries
- // are nested. Only widen a footprint at an aligned boundary: each
- // previously integrated slice then stays behind the cursor.
- let start=abs(receiver[axis]-outer.xyz[axis])/base;
- let origin=select(d[axis]>0.,start,outer.w*float(asuint(g.eye_n.w))/base-start);
- var cursor=uint(floor(origin));
- var visibility=1.;
- var transverse=abs(d);
- transverse[axis]=0.;
- let side_rate=max(transverse.x,max(transverse.y,transverse.z));
- var through=1.;
- var front=0.;
- var side=0.;
- var hit_dist=0.;
- var hit_pitch=0.;
- var gap=false;
- var axial=0.;
- var last_width=0u;
- // A ray crosses at most n dominant-axis slices of each cascade.
- for(var i=0u;i<VOXEL_CASCADES*48u;i++){
-  let dist=max(0.,float(cursor)+.5-origin)*base*stride;
-  if (visibility<.005 || dist>=max_dist) { break; }
-  let p=receiver+d*dist;
-  let r=voxel_radius(g,p);
-  let c_r=uint(r>=limit*base)+uint(r>=2.*limit*base)+uint(r>=4.*limit*base);
-  let c=min(g.count-1u,c_r);
-  let cell=g.cascades[c].origin_cell.w;
-  // Linear filtering has support out to one texel. Select the nearest
-  // width in log space at the centre of the candidate slab. For width
-  // 2s the boundary is radius + s * growth > sqrt(2) * s.
-  let radius=(float(cursor)-origin)*base*cone.growth;
-  let threshold=(1.41421356-cone.growth)*cell;
-  // Keep the two-sided footprint within a brick. On the outermost
-  // grid there is no coarser estimate, so respect its snap margin.
-  let wanted=uint(radius>threshold)+uint(radius>2.*threshold && c+1u<g.count);
-  let aligned=uint(firstbitlow(cursor|(1u<<(VOXEL_CASCADES-1u+VOXEL_LAST_MIP))));
-  let allowed=select(axial>0.,min(aligned,last_width),aligned);
-  let level=min(wanted,max(c,allowed)-c);
-  let a=voxel_sky_cone_tap(atlas,linearValue,g,c,receiver,p,geometry,cone,level);
-  var tap=a.xz;
-  let blend=a.y<.995 && c+1u<g.count;
-  if (blend) {
-   let b=voxel_sky_cone_tap(atlas,linearValue,g,c+1u,receiver,p,geometry,cone,max(level,1u)-1u);
-   tap+=(1.-a.y)*b.xz;
+float4 glossy_sample(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,uint c,float3 receiver,float3 geometry,float3 p,float3 d,float dist,float step_pitch,float cone_alpha,float handoff,float lod) {
+ let l0=uint(floor(lod));
+ let fl=frac(lod);
+ let a=glossy_level(atlas,linearValue,g,c,receiver,geometry,p,d,dist,step_pitch,cone_alpha,handoff,l0);
+ if (fl==0.) { return a; }
+ let b=glossy_level(atlas,linearValue,g,c,receiver,geometry,p,d,dist,step_pitch,cone_alpha,handoff,min(l0+1u,VOXEL_LAST_MIP));
+ return lerp(a,b,fl);
+}
+
+// Mip 4 records one bit per eight-cell region. Verify every region the
+// trilinear support touches, then skip to half a texel before exit.
+bool glossy_region_empty(Texture3D<float4> atlas,int n,uint c,int3 region) {
+ if (any(region<int3(0)) || any(region>=int3(n>>3))) { return false; }
+ let block=((region<<int3(3))+int3(0,n*int(c),0))>>int3(2);
+ let bits=uint(atlas.Load(int4(block>>int3(2), int(VOXEL_LAST_MIP+1u))).a);
+ let low=uint3(block>>int3(1))&uint3(1u);
+ let bit=low.x+2u*low.y+4u*low.z;
+ return (bits&(1u<<bit))==0u;
+}
+float glossy_skip(Texture3D<float4> atlas,VoxelGiUniform g,uint c,float3 p,float3 d) {
+ let grid=g.cascades[c];
+ let n=int(asuint(g.eye_n.w));
+ let q=(p-grid.origin_cell.xyz)/grid.origin_cell.w;
+ if (any(q<float3(.5)) || any(q>float3(float(n)-.5))) { return 0.; }
+ let r0=int3(floor(q-.5))>>int3(3);
+ let r1=int3(floor(q+.5))>>int3(3);
+ for(var rz=r0.z;rz<=r1.z;rz++){
+  for(var ry=r0.y;ry<=r1.y;ry++){
+   for(var rx=r0.x;rx<=r1.x;rx++){
+    if (!glossy_region_empty(atlas,n,c,int3(rx,ry,rz))) { return 0.; }
+   }
   }
-  // Only equal-width, disjoint slices can add projected area.
-  // A width change can sample the same face again. Keep the
-  // strongest estimate until a real gap starts a new blocker.
-  if (last_width!=level+c || tap.x==0. || (level==0u && blend)) { axial=0.; }
-  axial+=tap.x;
-  last_width=level+c;
-  // A transverse face can re-enter the filter after an empty step
-  // at a mip transition. Its two-cell support must clear before the
-  // next side blocker can attenuate the transmitted light again.
-  let occupied=tap.x+tap.y>0.;
-  let support=cell*float(1u<<max(level,uint(blend)));
-  let separate=hit_pitch==support || (dist-hit_dist)*side_rate>=2.*max(support,hit_pitch);
-  if (gap && occupied && (side==0. || tap.y==0. || separate)) {
-   through=visibility;
-   front=0.;
-   side=0.;
-  }
-  gap=!occupied;
-  if (occupied) { hit_dist=dist; hit_pitch=support; }
-  front=max(front,axial);
-  side=max(side,tap.y);
-  visibility=through*(1.-saturate(front+side));
-  let width=1u<<(level+c);
-  cursor=(cursor|(width-1u))+1u;
  }
- return visibility;
+ let edge=select(d>float3(0.), float3(r1+int3(1))*8.-.5, float3(r0)*8.+.5);
+ let travel=select(d!=float3(0.), (edge-q)/d, float3(1e30));
+ return max(0.,min(travel.x,min(travel.y,travel.z)))*grid.origin_cell.w;
+}
+
+// Triangle-inequality bound |p - eye| + |eye - center| stays inside the grid
+// and is C0-continuous across 8-cell brick snaps while keeping full centered reach.
+float glossy_radius(VoxelGiUniform g,uint c,float3 p) {
+ let grid=g.cascades[c];
+ let half_span=.5*float(asuint(g.eye_n.w))*grid.origin_cell.w;
+ let center=grid.origin_cell.xyz+float3(half_span);
+ let v=abs(p-g.eye_n.xyz)+abs(g.eye_n.xyz-center);
+ return max(v.x,max(v.y,v.z));
+}
+float glossy_share(VoxelGiUniform g,uint c,float3 receiver,float3 geometry,float axial_n,float3 p,float diameter,float max_scale) {
+ let cell=g.cascades[c].origin_cell.w;
+ let half_n=.5*float(asuint(g.eye_n.w));
+ let pitch_b=clamp(2.*diameter,cell,cell*max_scale);
+ let lift=max(0.,1.5*pitch_b/max(axial_n,1e-4)-dot(p-receiver,geometry));
+ let reach=max(glossy_radius(g,c,p),glossy_radius(g,c,p+geometry*lift))+.5*pitch_b;
+ return 1.-smoothstep(half_n-2.,half_n,reach/cell);
+}
+
+float4 voxel_sky(Texture3D<float4> atlas,SamplerState linearValue,VoxelGiUniform g,float3 receiver,float3 geometry,float4 sky) {
+ let d=sky.xyz;
+ let n=float(asuint(g.eye_n.w));
+ let half_n=.5*n;
+ let snap=.5*float(asuint(g.eye_n.w)-VOXEL_BRICK);
+ let max_lod=min(float(VOXEL_LAST_MIP),floor(log2(max(.5*(snap-2.),1.))));
+ let max_scale=exp2(max_lod);
+ let base_cell=g.cascades[0].origin_cell.w;
+ let axial_n=max(abs(geometry.x),max(abs(geometry.y),abs(geometry.z)));
+ var dist=0.;
+ var acc=float4(0.);
+ // Global supremum across a 48^3 x 4 High clipmap along a zero-skip 3D space
+ // diagonal is 564 steps (sqrt(3) Euclidean-to-Linf factor). Normal rays exit
+ // early via glossy_skip, acc.a >= .995, or c >= g.count.
+ for(var i=0u;i<576u;i++){
+  let p=receiver+d*dist;
+  let raw_diam=min(2.*sky.w*dist,(2./3.)*max(dot(p-receiver,geometry)*axial_n,1.5*base_cell));
+  var c=0u;
+  var share=0.;
+  for(;c<g.count;c++){
+   share=glossy_share(g,c,receiver,geometry,axial_n,p,raw_diam,max_scale);
+   if (share>0.) { break; }
+  }
+  if (c>=g.count) { break; }
+  let cell=g.cascades[c].origin_cell.w;
+  let next_cell=g.cascades[min(c+1u,g.count-1u)].origin_cell.w;
+  let pitch=lerp(next_cell,cell,share);
+  let diameter=min(raw_diam,pitch*max_scale);
+  let step_pitch=max(diameter,pitch);
+  let lod=clamp(log2(max(diameter/cell,1.)),0.,max_lod);
+  if (lod==0. && share>=1. && dot(d,geometry)>=0. && dot(p-receiver,geometry)>=1.5*cell/max(axial_n,1e-4)) {
+   let skip=glossy_skip(atlas,g,c,p,d);
+   if (skip>0.) {
+    let r=glossy_radius(g,c,p);
+    let until_blend=min((half_n-2.5)*cell-r,.25*cell/max(sky.w,1e-6)-dist);
+    dist+=max(.35*step_pitch,min(skip,max(0.,until_blend)));
+    continue;
+   }
+  }
+  let inner_handoff=select(c+1u<g.count,1.-share,0.);
+  var tap=glossy_sample(atlas,linearValue,g,c,receiver,geometry,p,d,dist,step_pitch,sky.w,inner_handoff,lod);
+  if (share<1.) {
+   if (c+1u<g.count) {
+    let outer_lod=clamp(log2(max(diameter/(2.*cell),1.)),0.,max_lod);
+    let outer_tap=glossy_sample(atlas,linearValue,g,c+1u,receiver,geometry,p,d,dist,max(diameter,2.*cell),sky.w,share,outer_lod);
+    tap=lerp(outer_tap,tap,share);
+   } else {
+    tap*=share;
+   }
+  }
+  acc=voxel_over(acc,tap);
+  if (acc.a>=.995) { break; }
+  dist+=.35*step_pitch;
+ }
+ return float4(acc.rgb,1.-saturate(acc.a));
 }

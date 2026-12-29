@@ -24,6 +24,31 @@ experimental machinery and any complexity that the design cannot justify.
 Verify the result on isolated cases and the real workload, including cases
 outside the original failure.
 
+### First-principles architecture & review workflow
+
+For non-trivial rendering, shader, physics, netcode, or subsystem changes, pair
+the `coordinator` workflow with distinct architect/reviewer and implementer
+roles when multi-model delegation is available:
+
+1. **Coordinator (Neon)** owns requirements, scope, contract gates, end-to-end
+   verification, and integration. Apply small, already-specified drop-in fixes
+   directly rather than adding an extra delegation hop; delegate substantial or
+   multi-file implementation work.
+2. **Principal Architect & Adversarial Reviewer (Carbon, `thought_level: "high"`)**:
+   - *Design gate (before coding):* trace the reference implementation and
+     current path from first principles, state the mathematical model and
+     invariants, and produce a concrete contract.
+   - *Adversarial review (fresh context after coding, plus delta re-reviews):*
+     actively try to break the change — probe Slang↔WGSL parity, fast-math /
+     precision edge cases, boundary clamping, loop/step suprema, steady-state
+     allocations, and regression test falsifiability (confirm new tests would
+     actually fail without the fix) — until verdict is `APPROVE`.
+3. **Implementer (Astra, `reasoningEffort: "high"`)** implements against the
+   locked contract and runs the required shader-pack, Blood, and GPU suites. On
+   any unexpected failure, stop and report the exact measurement instead of
+   weakening assertions or improvising patches; return to the architect to
+   revisit the model.
+
 ---
 
 ## 1. Repository Layout

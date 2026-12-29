@@ -186,9 +186,9 @@ float3 specular_occlusion_bent(SpecularLobe lobe,bool coat,float non_directional
 // The sky term already measures transport in the reflected direction.
 // Running it through the hemispherical AO fit would make a partially
 // covered sky change brightness with N.V. The sky mask never applies to probes.
-float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0) {
+float3 occlusion_environment_bent(SpecularLobe lobe,bool coat,float3 probes,float3 sky,float material_visibility,float4 ambient_occlusion,float sky_visibility,float3 f0,float3 fill) {
  let occlusion=specular_occlusion_bent(lobe,coat,material_visibility,ambient_occlusion,f0);
- return (probes+sky*sky_visibility)*occlusion;
+ return (probes+sky*sky_visibility+fill)*occlusion;
 }
 
 // The share of the specular multiple scattering indirect light carries that

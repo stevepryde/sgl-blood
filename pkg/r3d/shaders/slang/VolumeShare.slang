@@ -20,6 +20,7 @@ float volume_share(float3 at,float3 extent) {
 // the frame or reach the receiver, where its sky visibility is 1.
 struct VolumeLight {
  float3 light;
+ float3 specular;
  float sky_visibility;
  float share;
 };

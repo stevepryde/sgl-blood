@@ -63,13 +63,19 @@ SpecularLobe[2] source_lobes_decoded(float3 base,float3 coat_normal,float3 view,
  let base_dfg=lookup_dfg(source_lookup_tables,environment_sampler,specular_nv(base,view),material.roughness);
  return specular_lobes(base,coat_normal,view,f0.rgb,material.f90,material.roughness,base_dfg,material.coat,material.coat_roughness,aniso,source_lookup_tables,environment_sampler);
 }
+struct ResolvedGi {
+ float4 light;
+ float3 specular;
+};
 // A lobe's environment and probe specular at `world` along `lobe`, occluded
 // (occlusion_environment_bent): the probes' by `material_occlusion` and the
 // frame's `ambient_occlusion` bent-normal cone, the sky's by those with the
-// cascades' directional `sky_visibility`.
-float3 source_occluded_environment(float3 world,SpecularLobe lobe,bool coat,float environment_scale,uint tile,float material_occlusion,float4 ambient_occlusion,float sky_visibility,float3 f0) {
+// cascades' directional `sky_visibility`, with lit voxel specular radiance
+// filling the occluded sky share where probes do not cover the receiver.
+float3 source_occluded_environment(float3 world,SpecularLobe lobe,bool coat,float environment_scale,uint tile,float material_occlusion,float4 ambient_occlusion,float sky_visibility,float3 f0,float3 voxel_specular) {
  let environment=source_environment(world,lobe.direction,lobe.roughness,environment_scale,tile);
- return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0);
+ let fill=voxel_specular*environment.sky_share;
+ return occlusion_environment_bent(lobe,coat,environment.probes,environment.sky,material_occlusion,ambient_occlusion,sky_visibility,f0,fill);
 }
 float3 source_world(float z,uint2 id,uint2 size) {
  let uv=(float2(id)+float2(0.5))/float2(size);
@@ -128,7 +134,7 @@ struct CompletedSource {
 // receiver's alpha is 1, as glTF's OPAQUE and MASK modes ignore its
 // material's, where lit colour's alpha held its multiple scattering's share;
 // the sky keeps `alpha`.
-CompletedSource complete_source(float3 scene,float alpha,GBufferAmbient ambient,float3 world,float3 base_normal,float3 coat_normal,float3 view,GBufferMaterial material,float4 f0,float4 aniso,float environment_scale,float z,uint2 id,uint2 size,float traced,float4 occlusion) {
+CompletedSource complete_source(float3 scene,float alpha,GBufferAmbient ambient,float3 world,float3 base_normal,float3 coat_normal,float3 view,GBufferMaterial material,float4 f0,float4 aniso,float environment_scale,float z,uint2 id,uint2 size,float traced,float4 occlusion,float3 voxel_specular) {
  var incoming=scene;
  var incident=scene;
  let sky_visibility=ambient.sky_visibility;
@@ -155,7 +161,7 @@ CompletedSource complete_source(float3 scene,float alpha,GBufferAmbient ambient,
     if (lobe==SPECULAR_COAT && material.coat<=0.) {
      continue;
     }
-    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb)*lobes[lobe].response;
+    let environment=source_occluded_environment(world,lobes[lobe],lobe==SPECULAR_COAT,environment_scale,tile,material_occlusion,occlusion,sky_visibility,f0.rgb,voxel_specular)*lobes[lobe].response;
     incident+=environment;
     if (lobe!=traced_lobe || !specular_traces(lobes[lobe].roughness,traced)) {
      incoming+=environment;
@@ -197,7 +203,7 @@ uint source_probes(uint2 p) {
 // Wicked's TiledLighting loads each bucket of the tile as it walks it.
 EnvironmentSpecular source_environment(float3 world,float3 direction,float rough,float sky_scale,uint tile) {
  if (!application_environment_enabled) {
-  return EnvironmentSpecular(float3(0.),float3(0.));
+  return EnvironmentSpecular(float3(0.),float3(0.),0.);
  }
  var sum=ProbeSum(float3(0.),0.);
  for(var bucket=0u;bucket<collection_buckets();bucket++) {
@@ -262,6 +268,7 @@ CompletionOutput main(float4 position : SV_Position) {
  var scene=max(float3(0.),c.rgb);
  // The deferred dynamic GI light, 0 where the pixel has none.
  var deferred=float4(0.);
+ var voxel_specular=float3(0.);
  if (z>0.) {
   world=source_world(z,id,size);
   f0=source_f0[p];
@@ -282,15 +289,18 @@ CompletionOutput main(float4 position : SV_Position) {
    // The cascades' light the camera's lighting left here, times the
    // response it recorded, joins the beauty whole, before completion
    // occludes it with the rest.
-   deferred=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale);
+   let resolved_gi=source_resolved_light(id,world,base_normal,coat_normal,view,material,aniso,environment_scale);
+   deferred=resolved_gi.light;
+   voxel_specular=resolved_gi.specular;
    ambient=gbuffer_deferred_ambient(stored,c.a,deferred);
    scene+=ambient.diffuse+ambient.multi;
   } else {
    ambient=gbuffer_ambient(stored,c.a);
+   voxel_specular=source_inline_specular(world,base_normal,coat_normal,view,material,aniso,ambient.sky_visibility);
   }
  }
  source_deferred_keep(p,deferred);
- let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,env.traced,occlusion);
+ let completed=complete_source(scene,c.a,ambient,world,base_normal,coat_normal,view,material,f0,aniso,environment_scale,z,id,size,env.traced,occlusion,voxel_specular);
  return CompletionOutput(completed.color,completed.incident,completed.traced_fallback);
 }
 
