@@ -471,6 +471,15 @@ bindings. No stage calls another stage.
   It injects direct light and filters the radiance atlas, with propagation
   above Low quality. Use `atlas()` as the cone tracing input.
 
+### Voxel clipmap & cone-tracing invariants
+
+When modifying `Voxelize.slang` (`stage_gi.blood`) or `VoxelCones.slang` (`lighting.blood`), preserve these geometric invariants:
+
+- **8-cell brick snapping (`VOXEL_BRICK = 8`):** Cascade origins snap to `8 * cell`, so `eye` can sit up to `4 * cell` off cascade center. Never treat `0.5 * n * cell` from `eye` as the cascade bound (which clamps border texels and pops across brick snaps), and avoid unconditionally subtracting `4 * cell` from `0.5 * n` (which evicts `.Low` `n = 32` rays early). Bound cascade reach with the triangle-inequality radius `|p - eye| + |eye - center|` plus lifted sample clearance and `0.5 * pitch` trilinear support: it stays strictly inside `[0.5, side - 0.5]`, is $C^0$-continuous across brick snaps, and preserves full centered reach.
+- **3D space-diagonal step suprema:** Euclidean stepping (`dist += s * step_pitch`) inside $L_\infty$ clipmap cubes takes up to $\sqrt{3}\times$ as many steps along 3D space diagonals as along axis-aligned chords when empty-brick skipping is blocked. Size cone loop caps from the 3D space-diagonal global supremum across the widest preset (e.g. `576` steps for `.High` `48³ × 4` at `s = 0.35`), not 1D or 2D chords.
+- **1-cell signed sheets, concave corners, and half-space clearance:** Single-sided geometry is a 1-texel impulse in its signed face channel. Hardware 3D trilinear smears a 1-cell wall into a 2-cell axial tent (critical step size $s^* = (4/75)^{1/3} \approx 0.376$ for $\le 1\%$ worst-case phase leak on solid walls) and dilutes 2-way/3-way concave corners to `0.50` / `0.375` peak opacity unless axial coverage is restored where tent peaks cannot align. Coarse-mip self-occlusion clearance (`1.5 * pitch`) also requires confining cone diameter to the receiver half-space so broad mips do not lift samples past nearby walls or ceilings.
+- **Falsifiable zero-skip tests:** Regression tests for voxel loop caps must place occupancy rails so every `8³` macro-brick along the ray is occupied in *every* traversed cascade (a rail whose transverse skew exceeds `8 * cell` leaves diagonal bricks empty, allowing `glossy_skip` to fire and false-pass an insufficient cap).
+
 Call `settle` on stages and view history with the submission outcome.
 `PrepareStage.settle(mut scene, finished)` finishes or discards the scene
 attempt. A failed attempt leaves the previous particle state, temporal
