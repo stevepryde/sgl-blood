@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim.biped
+
+@derive(Copy,Eq)
+pub enum GripMode { Relative, Absolute }
+@derive(Copy)
+pub struct Grip { mode: GripMode,weight: f32,pitch: f32,reach: f32,height: f32 }
+struct Details { bones: Vec<u64> = [],morphs: Vec<u64> = [] }
+priv fn Details.apply(d: Details,mut p: sgl.anim.Pose,v: [f32]) {
+    for i in 0..d.bones.len() { p.nodes[d.bones[i]].rotation = read4(v,i*4).normalize_or_identity() }
+    for i in 0..d.morphs.len() { p.morph_weights[d.morphs[i]] = std.f32.clamp(v[d.bones.len()*4+i],0.0,1.0) }
+}
+@derive(Copy)
+pub struct ActionSample { priv body: [f32],priv details: [f32],priv binding: view Details }
+pub fn ActionSample.rotations(s: ActionSample) -> [math.Quat;22] {
+    let result = [math.Quat.IDENTITY;22]
+    for i in 0..22 { result[i] = read4(s.body,3+4*i).normalize_or_identity() }
+    result
+}
+pub fn ActionSample.apply_details(s: ActionSample,mut p: sgl.anim.Pose) { s.binding.apply(mut p,s.details) }
+pub struct Actions {
+    priv slots: Vec<Slot>,priv weights: Vec<Vec<f32>> = [],priv binding: Vec<Details> = [],
+    priv output: Vec<f32> = [],priv grips: Vec<Grip> = [],priv details: Vec<f32> = [],priv planned: Option<u64> = .None
+}
+priv fn Slot.width(s: Slot) -> u64 {
+    let n = 0u64
+    if s.bones is .Some(v) { n += 4*v.len() }
+    if s.morphs is .Some(v) { n += v.len() }
+    n
+}
+priv fn Slot.validate(s: Slot,p: Profile,mut names: std.Set<str>) fails { sgl.anim.MotionError } {
+    if std.text.trim(s.name).len == 0 || s.frames < 2 || s.frames > 65535 { fail .InvalidTake }
+    if !names.insert_str_view(s.name) { fail .InvalidTake }
+    if s.warp is .Some(v) { if v.len() != 2 || v[0] >= v[1] || v[1] >= s.frames { fail .InvalidTake } }
+    if (s.travel_end ?? 0) >= s.frames || (s.exit ?? 0) >= s.frames { fail .InvalidTake }
+    if s.flight is .Some(rows) { for v in rows { if v.len() != 2 || v[0] >= v[1] || v[1] > s.frames { fail .InvalidTake } } }
+    if s.root is .Some(rows) {
+        if rows.len() != s.frames { fail .InvalidTake }
+        for row in rows {
+            if row.len() != 4 { fail .InvalidTake }
+            for x in row { if !x.is_finite() { fail .InvalidTake } }
+        }
+    }
+    if s.grip is .Some(g) { if g != "relative" && g != "absolute" { fail .InvalidRig } }
+    if s.bones is .Some(v) { for name in v { for n in p.names { if n == name { fail .InvalidTake } } } }
+    if s.morphs is .Some(v) { for pair in v { if pair.len() != 2 { fail .InvalidRig } } }
+}
+priv fn Actions.width(a: Actions,bank: u64) -> u64 {
+    let n = 98u64
+    for j in bank*3..std.num.min(a.slots.len(),bank*3+3) { n += a.slots[j].width() }
+    n
+}
+priv fn Actions.start(a: Actions,i: u64) -> u64 {
+    let n = 98u64
+    for j in i/3*3..i { n += a.slots[j].width() }
+    n
+}
+fn Actions.load(b: [u8],p: Profile) -> Actions fails { sgl.anim.MotionError } {
+    if p.slots.is_empty() { fail .InvalidTake }
+    let r = std.bytes.Reader.new(b)
+    let names = std.Set.new<str>()
+    for i in 0..p.slots.len() { p.slots[i].validate(p,mut names)? }
+    let a = Actions { slots: p.slots.clone() }
+    let width = 0u64
+    for bank in 0..(p.slots.len()+2)/3 {
+        let n = a.width(bank)
+        if n > 4194 { fail .InvalidTake }
+        a.weights.push(sgl.anim.read_network(section(mut r)?,b"KZA1",2*n,17,n)?)
+        width = std.num.max(width,n)
+    }
+    if r.remaining() != 0 { fail .InvalidTake }
+    a.output = Vec.filled(width,0.0)
+    move a
+}
+fn Actions.bind(mut a: Actions,r: sgl.anim.Rig) fails { sgl.anim.MotionError } {
+    for s in a.slots {
+        let d = Details {}
+        if s.bones is .Some(v) {
+            for name in v {
+                let .Some(id) = r.node_index(name) else { fail .InvalidRig }
+                d.bones.push(id)
+            }
+        }
+        if s.morphs is .Some(v) {
+            for pair in v {
+                let .Some(node) = r.node_index(pair[0]) else { fail .InvalidRig }
+                let .Some(id) = r.morph_index(node,pair[1]) else { fail .InvalidRig }
+                d.morphs.push(id)
+            }
+        }
+        a.binding.push(move d)
+    }
+}
+pub fn Actions.names(a: Actions) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in a.slots { names.push(s.name.clone()) }
+    move names
+}
+fn Actions.index(a: Actions,name: str) -> u64 fails { sgl.anim.MotionError } {
+    for i in 0..a.slots.len() { if a.slots[i].name == name { return i } }
+    fail .InvalidInput
+}
+pub fn Actions.exit(a: Actions,name: str) -> Option<u64> {
+    let .Ok(i) = try a.index(name) else { return .None }
+    a.slots[i].exit
+}
+pub fn Actions.grip(a: Actions,frame: u64) -> Option<Grip> { a.grips.get_cloned(frame) }
+pub fn Actions.apply_details(a: Actions,mut p: sgl.anim.Pose,frame: u64) {
+    let .Some(i) = a.planned else { return }
+    let n = a.slots[i].width()
+    if frame < a.slots[i].frames && n > 0 { a.binding[i].apply(mut p,a.details[frame*n..(frame+1)*n]) }
+}
+priv fn Actions.evaluate(mut a: Actions,i: u64,phase: f32,context: [f32;3]) fails { sgl.anim.MotionError } {
+    if !phase.is_finite() { fail .InvalidInput }
+    let t = std.f32.clamp(phase,0.0,1.0)
+    let x = [0.0f32;17]
+    x[i%3] = 2.0; x[3] = t*2.0-1.0
+    for j in 0..5 {
+        let angle = (j+1).to_f32()*std.f32.PI*t
+        x[4+2*j] = std.f32.sin(angle); x[5+2*j] = std.f32.cos(angle)
+    }
+    for j in 0..3 { if !context[j].is_finite() { fail .InvalidInput }; x[14+j] = context[j] }
+    let n = a.width(i/3)
+    let w = a.weights[i/3]
+    sgl.anim.network_predict(w[2*n..],x,mut a.output[..n])
+    for j in 0..n {
+        a.output[j] = a.output[j]*w[n+j]+w[j]
+        if !a.output[j].is_finite() { fail .InvalidTake }
+    }
+    let start = a.start(i)
+    for j in 0..22+a.binding[i].bones.len() {
+        let at = if j < 22 { 3+4*j } else { start+4*(j-22) }
+        if read4(a.output,at).length_sq() < 0.00000001 { fail .InvalidTake }
+    }
+}
+pub fn Actions.sample(mut a: Actions,name: str,phase: f32,context: [f32;3]) -> ActionSample fails { sgl.anim.MotionError } {
+    let i = a.index(name)?
+    a.evaluate(i,phase,context)?
+    let start = a.start(i)
+    ActionSample { body: a.output[..98],details: a.output[start..start+a.slots[i].width()],binding: a.binding[i] }
+}
+pub fn Actions.plan(mut a: Actions,name: str,context: [f32;3]) -> sgl.anim.MotionTake fails { sgl.anim.MotionError } {
+    let i = a.index(name)?
+    a.plan_index(i,context)?
+}
+fn Actions.plan_index(mut a: Actions,index: u64,context: [f32;3]) -> sgl.anim.MotionTake fails { sgl.anim.MotionError } {
+    let count = a.slots[index].frames
+    let start = a.start(index)
+    let frames: Vec<sgl.anim.MotionFrame> = []
+    let rotations: Vec<math.Quat> = []
+    a.planned = .None; a.grips.clear(); a.details.clear()
+    let root = sgl.anim.MotionRoot {}
+    for i in 0..count {
+        a.evaluate(index,i.to_f32()/(count-1).to_f32(),context)?
+        let s = a.slots[index]
+        let y = a.output
+        for j in 0..22 { rotations.push(read4(y,3+4*j).normalize_or_identity()) }
+        for j in start..start+s.width() { a.details.push(y[j]) }
+        let end = s.travel_end ?? i
+        if s.root is .Some(path) {
+            let v = path[std.num.min(i,end)]
+            root = sgl.anim.MotionRoot { pos: read3(v,0),yaw: v[3] }
+        } else if i > 0 && i <= end { root.pos.z += std.f32.max(y[93],0.0)*sgl.anim.MOTION_DT }
+        let contacts = Option.Some([std.f32.clamp(y[91],0.0,1.0),std.f32.clamp(y[92],0.0,1.0)])
+        if s.flight is .Some(v) { for span in v { if span[0] <= i && i < span[1] { contacts = .None } } }
+        frames.push(sgl.anim.MotionFrame { root,hip: read3(y,0),contacts })
+        if s.grip is .Some(mode) {
+            a.grips.push(Grip { mode: if mode == "relative" { .Relative } else { .Absolute },weight: std.f32.clamp(y[94],0.0,1.0),pitch: y[95],reach: y[96],height: y[97] })
+        }
+    }
+    let take = sgl.anim.MotionTake.new(frames,rotations)?
+    if a.slots[index].warp is .Some(v) { take = take.with_warp_window(sgl.anim.MotionWarpWindow { start: v[0],end: v[1] })? }
+    a.planned = .Some(index)
+    move take
+}

@@ -5,6 +5,7 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | Specification | Package | Scope |
 | --- | --- | --- |
 | [core.md](core.md) | [`sgl.core`](../pkg/core/README.md) | Fixed-step clock, canonical BLAKE3 hashing, RNG, grids, animation, prediction and SGLR v1 replay |
+| [anim.md](anim.md) | [`sgl.anim`](../pkg/anim/README.md) | Rigs, poses, IK, spring simulation, motion matching, bipeds and SGMT v1 actions |
 | [netcode.md](netcode.md) | [`sgl.net`](../pkg/net/README.md) | Delivery lanes, wire formats, backpressure, session lifecycle and transports |
 | [physics.md](physics.md) | [`sgl.physics`](../pkg/physics/README.md) | 2D/3D collision queries, character movers, surfaces, planar vehicles and determinism |
 | [input.md](input.md) | [`sgl.input`](../pkg/input/README.md) | Gamepad mapping, connection lifetime, focus behavior and haptics |

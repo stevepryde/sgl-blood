@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim.biped
+
+pub fn Footwork.plan<T: Terrain>(f: Footwork,r: Request<T>) -> (sgl.anim.MotionTake,Vec<Gesture>) fails { sgl.anim.MotionError } {
+    if r.sequence is .Series(_) { fail .InvalidInput }
+    f.plan_series(r) { _i,_foot,mut _noise => Step {} }?
+}
+pub fn Footwork.plan_series<T: Terrain>(f: Footwork,r: Request<T>,select: (u64,u64,mut Noise) -> Step from { select }) -> (sgl.anim.MotionTake,Vec<Gesture>) fails { sgl.anim.MotionError } {
+    if !r.velocity.is_finite() || !r.incoming.is_finite() || !r.root.finite() || r.sequence == .Steps(0) || r.sequence == .Series(0) { fail .InvalidInput }
+    let noise = Noise.new(r.seed)
+    let _ = noise.uniform()
+    let right = if std.f32.abs(r.velocity.x) > 0.25 { r.velocity.x < 0.0 } else if std.f32.abs(r.support) > 0.42 { r.support > 0.0 } else { noise.uniform() < 0.5 }
+    let lead = if right { 1u64 } else { 0u64 }
+    if !(r.sequence is .Series(_)) { let _ = noise.uniform() }
+    if r.sequence == .Jump { let _ = noise.uniform() }
+    let entry = Stance { home: r.body.home,balls: r.body.home }
+    let arriving: Option<u64> = .None
+    let incoming = sgl.anim.limit_length(r.incoming,3.5)
+    if r.entry is .Some(balls) {
+        let offsets = [sgl.anim.planar(balls[0].sub(r.body.home[0])),sgl.anim.planar(balls[1].sub(r.body.home[1]))]
+        if offsets[0].length() > 0.07 || offsets[1].length() > 0.07 || incoming.length() > 0.35 {
+            let second = if std.f32.abs(r.support) > 0.25 { r.support > 0.0 } else { offsets[1].length() > offsets[0].length() }
+            let free = if second { 1u64 } else { 0u64 }
+            arriving = .Some(free)
+            entry.balls[1-free] = entry.balls[1-free].add(sgl.anim.limit_length(offsets[1-free],0.18))
+            let braking = entry
+            braking.balls[free] = braking.balls[free].add(sgl.anim.limit_length(incoming.scale(0.18),0.30))
+            let sign = if free == 0 { 1.0f32 } else { -1.0 }
+            let pin = entry.balls[1-free].x
+            braking.balls[free].x = pin+sign*std.f32.clamp((braking.balls[free].x-pin)*sign,0.17*r.body.scale,0.44*r.body.scale)
+            entry = r.landing(entry,braking)
+        }
+    }
+    let events = f.events(r,lead,entry,mut noise,select)
+    if r.sequence == .Pivot && std.f32.abs(events[1].to.yaw) < std.f32.PI {
+        let _ = noise.uniform()
+        let other = f.events(r,1-lead,entry,mut noise,select)
+        if std.f32.abs(other[1].to.yaw) > std.f32.abs(events[1].to.yaw) { events = move other }
+    }
+    r.render_plan(events,entry,arriving,incoming)?
+}
+priv fn orient(v: math.Vec3,bind: math.Vec3,rest: math.Quat,across: math.Vec3) -> math.Quat {
+    let y = v.normalize_or_zero().neg()
+    let frame = sgl.anim.axes_rotation(across.neg(),y,across.neg().cross(y))
+    if rest.mul_vec3(math.Vec3.X).distance_sq(math.Vec3.X) < 0.0000000001 && rest.mul_vec3(math.Vec3.Y).y > 0.0 {
+        return frame.mul(math.Quat.from_rotation_arc(bind.normalize_or_zero(),math.Vec3.NEG_Y))
+    }
+    frame.mul(math.Quat.from_rotation_arc(rest.mul_vec3(bind).normalize_or_zero(),math.Vec3.NEG_Y)).mul(rest)
+}
+priv fn bend(target: math.Vec3,upper: math.Vec3,lower: math.Vec3,pole: math.Vec3,thigh: math.Quat,shin: math.Quat) -> [math.Quat;2] {
+    let axis = target.normalize_or_zero()
+    let d = target.length()
+    let a = upper.length()
+    let along = (a*a-lower.length_sq()+d*d)/(2.0*d)
+    let across = axis.cross(pole).try_normalize() ?? math.Vec3.NEG_X
+    let knee = axis.scale(along).add(across.cross(axis).scale(std.f32.sqrt(std.f32.max(a*a-along*along,0.0))))
+    [orient(knee,upper,thigh,across),orient(target.sub(knee),lower,shin,across)]
+}
+priv fn ramp(x: f32) -> f32 { let d = std.f32.max(x+10.0,0.0); d*d/20.0 }
+priv fn Event.rate(e: Event,t: f32,single: bool) -> f32 {
+    if single {
+        let x = t-e.start.to_f32()
+        let span = e.duration()+10.0
+        if x < 0.0 { return ramp(x)/span }
+        if x > e.duration() { return 1.0-ramp(e.duration()-x)/span }
+        return (x+5.0)/span
+    }
+    let pad = if e.foot.is_none() { 12.0f32 } else { 10.0 }
+    sgl.anim.ease(e.start.to_f32()-pad,e.end.to_f32()+pad,t)
+}
+priv fn Request.render_plan<T: Terrain>(r: Request<T>,events: [Event],entry: Stance,arriving: Option<u64>,incoming: math.Vec3) -> (sgl.anim.MotionTake,Vec<Gesture>) fails { sgl.anim.MotionError } {
+    if events.len == 0 { fail .InvalidInput }
+    let single = r.sequence == .Jump
+    let prep = events[0].start
+    let last = events[events.len-1].end
+    let end = last+(if single { JUMP_RECOVERY } else { 34u64 })
+    let frames: Vec<sgl.anim.MotionFrame> = []
+    let rotations: Vec<math.Quat> = []
+    let gestures: Vec<Gesture> = []
+    let rest = r.rest.0
+    let base = r.rest.1
+    let scale = r.body.scale
+    let k = 0u64
+    for frame in 0..end+1 {
+        let t = frame.to_f32()
+        while k < events.len && events[k].mid() < t { k += 1 }
+        let ia = std.num.max(k,1)-1
+        let ib = std.num.min(k,events.len-1)
+        let a = events[ia]
+        let b = events[ib]
+        let mix = if ia == ib { 0.0f32 } else { sgl.anim.ease(a.mid(),b.mid(),t) }
+        let v = [math.Vec3.ZERO;14]
+        for j in 0..14 { v[j] = sgl.anim.lerp_exact(a.sample(t,j*3),b.sample(t,j*3),mix) }
+        let cut = if a.foot.is_none() { b.start.to_f32()-1.0 } else if b.foot.is_none() { a.end.to_f32()+1.0 } else { (a.end+b.start).to_f32()*0.5 }
+        let e = events[if t < cut { ia } else { ib }]
+        let u = e.progress(t)
+        let s = u*u*u*(10.0+u*(6.0*u-15.0))
+        let arc = u*(1.0-u)
+        let swing = 16.0*(arc*arc)
+        let jump = e.foot.is_none()
+        let flight = jump && u > 0.0 && u < 1.0
+        let delta = e.to.yaw-e.origin.yaw
+        let yaw = e.origin.yaw+delta*sgl.anim.ease(0.0,1.0,u)
+        let rot = math.Quat.from_rotation_y(yaw)
+        let inv = rot.conjugate()
+        let root = a.origin.center().sub(entry.center().scale(1.0-sgl.anim.ease(0.0,prep.to_f32(),t)))
+        let phase = std.f32.min(t/prep.to_f32(),1.0)
+        root = root.add(incoming.scale(t/60.0).scale((1.0-phase)*(1.0-phase)))
+        let turn = 0.0f32
+        for j in ia..ib+1 {
+            let ev = events[j]
+            let angle = ev.to.yaw-ev.origin.yaw
+            turn += angle*(sgl.anim.ease(-0.28,0.78,(t-ev.start.to_f32())/ev.duration())-sgl.anim.ease(0.0,1.0,ev.progress(t)))
+            root = root.add(ev.to.center().sub(ev.origin.center()).scale(ev.rate(t,single)))
+        }
+        let weight = sgl.anim.ease(0.0,25.0,t)*sgl.anim.ease(end.to_f32(),last.to_f32(),t)
+        let arm = if single { sgl.anim.ease(1.0,19.0,t)*sgl.anim.ease(5.0,-9.0,t-last.to_f32()) } else { sgl.anim.ease(1.0,27.0,t)*sgl.anim.ease(end.to_f32()-1.0,last.to_f32()+3.0,t) }
+        let ahead = sgl.anim.lerp_exact(a.sample(t+6.0,0),b.sample(t+6.0,0),mix)
+        gestures.push(Gesture { weight: arm,hand: v[0],ahead,elbow: v[1],chest: v[2].add(math.Vec3.new(0.10,0.57*turn,0.0)),wrist: v[3],right_hand: v[4] })
+        let pose = base
+        let pelvis = v[6].add(math.Vec3.Y.scale(turn).scale(0.36)).clamp(math.Vec3.new(-0.25,-0.4,-0.15),math.Vec3.new(0.32,0.4,0.15))
+        pose[0] = sgl.anim.slerp(base[0],sgl.anim.axis_quat(pelvis),weight)
+        let head = sgl.anim.limit_length(v[7].sub(math.Vec3.new(0.49,0.0,0.0)),0.36)
+        pose[4] = sgl.anim.axis_quat(head.scale(0.48*weight)).mul(base[4])
+        let boots = [math.Vec3.ZERO;2]
+        let shoes = [math.Quat.IDENTITY;2]
+        let contacts = [1.0f32;2]
+        let hip = rest
+        let raw = v[5]
+        let load = sgl.anim.ease(0.0,20.0,t)*sgl.anim.ease(end.to_f32(),last.to_f32(),t)
+        let anchor = if single { math.Vec3.ZERO } else { inv.mul_vec3(sgl.anim.lerp_exact(a.support(),b.support(),mix).sub(root)) }
+        let dx = std.f32.clamp(raw.x,-0.08,0.08)*0.46-anchor.x
+        hip.x += (anchor.x+0.052*std.f32.tanh(dx/0.052)-rest.x)*load
+        hip.z += std.f32.clamp((raw.z-0.06)*0.56,-0.067,0.067)*weight
+        hip.y += std.f32.clamp((raw.y-(r.body.hip_height-0.016))*1.17,-0.19*scale,0.018*scale)*weight
+        let rise = 0.0f32
+        let floor = [0.0f32;2]
+        let dt = std.f32.max(t-e.start.to_f32(),e.end.to_f32()-t)-e.duration()
+        if jump {
+            let ready = sgl.anim.ease(22.0,7.0,dt)
+            let speed = 4.905*e.duration()/60.0
+            let ground = Terrain.path_height<T>(r.ground,r.world(root))
+            for i in 0..2 {
+                let start = e.floors[0][i]
+                floor[i] = (std.f32.clamp(start+(e.floors[1][i]-start)*u-ground,-0.11,0.11)+r.body.feet[i].margin)*ready
+            }
+            let seconds = e.duration()/60.0
+            rise = 0.5*9.81*(seconds*seconds)*u*(1.0-u)
+            let compression = 0.5*speed*0.165
+            let damp = 1.0-std.f32.clamp(dt/9.9,0.0,1.0)
+            hip.y += (r.body.hip_height-0.043*scale+rise-compression*(1.0-damp*damp)-hip.y)*ready+std.f32.min(floor[0],floor[1])
+            hip.z += ready*(0.04-0.08*u)
+        }
+        for i in 0..2 {
+            let j = 24+9*i
+            let foot = e.sample(t,j)
+            let angle = e.sample(t,j+3)
+            let ball = e.origin.balls[i]
+            let pitch = 0.0f32
+            let twist = 0.0f32
+            let lift = 0.0f32
+            if jump {
+                pitch = sgl.anim.ease(8.0,0.0,dt)*(0.22+0.22*std.f32.tanh(angle.x*2.0))
+                contacts[i] = sgl.anim.ease(0.0,5.0,dt)
+                twist = 0.18*std.f32.tanh(angle.y)*swing
+                lift = floor[i]+(rise+std.f32.clamp(foot.y*0.94,0.0,0.16)*swing)
+                ball = sgl.anim.lerp_exact(ball,e.to.balls[i],if single { u } else { s })
+                ball = ball.add(rot.mul_vec3(math.Vec3.Z).scale(std.f32.clamp(foot.z*0.9,-0.11,0.11)).scale(swing))
+            } else if e.foot == .Some(i) {
+                let pin = e.origin.balls[1-i]
+                let from = math.Quat.from_rotation_y(-e.origin.yaw).mul_vec3(ball.sub(pin))
+                let to = math.Quat.from_rotation_y(-e.to.yaw).mul_vec3(e.to.balls[i].sub(pin))
+                let first = e.sample(e.start.to_f32(),j)
+                let path = e.sample(e.end.to_f32(),j).sub(first)
+                let deviation = sgl.anim.limit_length(sgl.anim.planar(foot.sub(first).sub(path.scale(s))),0.05)
+                ball = pin.add(rot.mul_vec3(sgl.anim.lerp_exact(from,to,s).add(deviation.scale(swing))))
+                pitch = 0.55*std.f32.tanh(angle.x*1.6)*swing
+                twist = 0.32*std.f32.tanh(angle.y*2.0)*swing
+                lift = std.f32.max(0.037*scale+0.115*scale*std.f32.tanh(foot.y*9.0),0.035)*swing
+                contacts[i] = 1.0-sgl.anim.ease(0.0,0.16,u)*sgl.anim.ease(1.0,0.84,u)
+            } else if delta != 0.0 { pitch = 0.21*std.f32.abs(delta)*swing }
+            if arriving == .Some(i) && frame < prep {
+                if r.entry is .Some(balls) { ball = sgl.anim.lerp_exact(sgl.anim.planar(balls[i]),ball,sgl.anim.ease(0.12,0.89,phase)) }
+                let release = if std.f32.abs(r.support) > 0.42 { 1.0f32 } else { sgl.anim.ease(0.22,0.36,phase) }
+                contacts[i] = 1.0-release*sgl.anim.ease(0.95,0.73,phase)
+                lift += 0.09*scale*std.f32.pow(4.0*phase*(1.0-phase),1.35)
+            }
+            let shoe = math.Quat.from_rotation_y(twist).mul(math.Quat.from_rotation_x(pitch))
+            let low = std.f32.INFINITY
+            for p in r.body.feet[i].sole { low = std.f32.min(low,shoe.mul_vec3(p).y) }
+            boots[i] = inv.mul_vec3(ball.sub(root)).sub(shoe.mul_vec3(r.body.feet[i].sole[1]))
+            boots[i].y = lift-low
+            shoes[i] = shoe.mul(r.body.feet[i].ankle_from_shoe.conjugate())
+        }
+        for i in 0..2 {
+            let j = 14+4*i
+            let offset = pose[0].mul_vec3(r.body.offsets[j])
+            let flat = sgl.anim.planar(boots[i].sub(hip).sub(offset)).length_sq()
+            let reach = (r.body.offsets[j+1].length()+r.body.offsets[j+2].length())*0.986
+            let ceiling = boots[i].y-offset.y+std.f32.sqrt(std.f32.max(reach*reach-flat,0.0))
+            let margin = std.f32.max(0.042-std.f32.abs(hip.y-ceiling),0.0)
+            hip.y = std.f32.min(hip.y,ceiling)-margin*margin/(4.0*0.042)
+        }
+        for i in 0..2 {
+            let j = 14+4*i
+            let origin = hip.add(pose[0].mul_vec3(r.body.offsets[j]))
+            let pole = math.Vec3.Z.scale(0.16).add(sgl.anim.limit_length(v[10+3*i],0.13).scale(weight))
+            let pair = bend(boots[i].sub(origin),r.body.offsets[j+1],r.body.offsets[j+2],pole,r.body.bind[j],r.body.bind[j+1])
+            pose[j] = pose[0].conjugate().mul(pair[0])
+            pose[j+1] = pair[0].conjugate().mul(pair[1])
+            pose[j+2] = pair[1].conjugate().mul(shoes[i])
+            pose[j+3] = r.body.toe[i]
+        }
+        let legs = sgl.anim.ease(0.0,if single { 9.0 } else { 16.0 },t)*sgl.anim.ease(end.to_f32(),last.to_f32()+3.0,t)
+        hip = sgl.anim.lerp_exact(rest,hip,legs)
+        for j in 14..22 { pose[j] = sgl.anim.slerp(base[j],pose[j],legs) }
+        for q in pose { rotations.push(q) }
+        frames.push(sgl.anim.MotionFrame { root: sgl.anim.MotionRoot { pos: root,yaw },hip,contacts: if flight { .None } else { .Some(contacts) } })
+    }
+    (sgl.anim.MotionTake.new(frames,rotations)?,move gestures)
+}

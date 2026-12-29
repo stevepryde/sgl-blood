@@ -23,6 +23,7 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
      │ Pure-Blood Assets │  │
      │ gltf  ktx2  bcdec │  │
      │ font  mikktspace  │  │
+     │ sgl.anim          │  │
      └───────────────────┘  │
                             ▼
          ┌─────────────────────────────────────────────┐
@@ -38,12 +39,16 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
 
 ### Dependency Summary
 
-- **Zero-FFI pure Blood libraries:** `sgl.core`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`.
+- **Zero-FFI pure Blood libraries:** `sgl.core`, `sgl.anim`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`.
 - **Capability-based pure Blood:** `sgl.net` (`.Net`, `.Random`, `.Clock`, `.Scheduler`), `sgl.capture` (`.Fs`, `.Process`).
 - **Platform-backed subsystems** include [`sgl.host`](../pkg/host/README.md) for native devices and windows, `sgl.input` for gamepads and `sgl.audio` for sound output.
 - **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `fidelity`.
   - `sgl.r2d` builds on `sgl.gpu`, `sgl.core`, and `font`.
-  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `fidelity`, `gltf`, `ktx2`, `bcdec`, and `mikktspace`.
+  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.anim`, `sgl.post_fx`, `fidelity`, `gltf`, `ktx2`, `bcdec`, and `mikktspace`.
+
+[`sgl.anim`](../pkg/anim/README.md) depends only on `math`. It can run on
+a headless server or consume the rig imported by `sgl.r3d`. The game passes
+joint matrices and morph weights to `Scene.set_instance_deformation`.
 
 ---
 
@@ -101,7 +106,7 @@ or [WebGPU examples](examples.md#browser-webgpu).
 
 | Subsystem | macOS | Linux / Windows | Browser (Wasm + WebGPU) |
 | --- | --- | --- | --- |
-| Pure Blood (`sgl.core`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`) | Supported | Supported | Supported |
+| Pure Blood (`sgl.core`, `sgl.anim`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`) | Supported | Supported | Supported |
 | Default GPU backend | Metal 3 | Vulkan 1.3 on Linux, Direct3D 12 on Windows | WebGPU (`pkg/gpu/web.mjs`) |
 | Native window | AppKit | X11 on Linux, Win32 on Windows | Browser owns the canvas |
 | Networking (`sgl.net`) | Supported | Supported | Browser WebSocket bridge (`pkg/net/web.mjs`) |

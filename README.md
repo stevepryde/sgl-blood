@@ -29,7 +29,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 
 | Package | Directory | Overview | Spec |
 | --- | --- | --- | --- |
-| `sgl.r3d` | [`pkg/r3d`](pkg/r3d/README.md) | Retained 3D PBR renderer: glTF scenes, animation, IK, spring bones, motion matching, bipeds, multi-view rendering, shadows, GI, reflections, water, fog, capture & readback | [`specs/r3d.md`](specs/r3d.md) |
+| `sgl.r3d` | [`pkg/r3d`](pkg/r3d/README.md) | Retained 3D PBR renderer: glTF scenes, skinning, morph targets, multi-view rendering, shadows, GI, reflections, water, fog, capture & readback | [`specs/r3d.md`](specs/r3d.md) |
 | `sgl.r2d` | [`pkg/r2d`](pkg/r2d/README.md) | 2D canvas renderer: sprites, Aseprite sheets, text, 2D lights & shadows, immediate-mode UI | [`specs/r2d.md`](specs/r2d.md) |
 | `sgl.velox` | [`pkg/velox`](pkg/velox/README.md) | Stylized forward renderer with customizable Slang styles, ocean water, weather and sky | [`specs/velox.md`](specs/velox.md) |
 | `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared post-processing context, blue noise, screen-space reflections (SSR) and temporal antialiasing (TAA) | [`specs/post_fx.md`](specs/post_fx.md) |
@@ -40,6 +40,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | Package | Directory | Overview | Spec |
 | --- | --- | --- | --- |
 | `sgl.core` | [`pkg/core`](pkg/core/README.md) | Fixed-step clock, canonical BLAKE3 hashing, seeded RNG, 2D grids, frame/sequence animation, client prediction and SGLR replay | [`specs/core.md`](specs/core.md) |
+| `sgl.anim` | [`pkg/anim`](pkg/anim/README.md) | CPU skeletal animation, IK, spring bones, motion matching and bipeds | [`specs/anim.md`](specs/anim.md) |
 | `sgl.physics` | [`pkg/physics`](pkg/physics/README.md) | Deterministic 2D & 3D collision queries, character movers, 3D triangle/heightfield surfaces and planar vehicle impacts | [`specs/physics.md`](specs/physics.md) |
 | `sgl.net` | [`pkg/net`](pkg/net/README.md) | In-memory, simulated, UDP and binary WebSocket transports with server multiplexing | [`specs/netcode.md`](specs/netcode.md) |
 | `sgl.input` | [`pkg/input`](pkg/input/README.md) | Gamepad discovery, input events, held state and rumble on desktop and in the browser | [`specs/input.md`](specs/input.md) |

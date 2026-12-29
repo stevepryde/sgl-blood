@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim
+
+// Fixed simulation clock. See LICENSE-sgl-tech.txt.
+const MOTION_DT: f32 = 1.0/60.0
+const HORIZONS: [u64;3] = [12,24,36]
+@derive(Copy,Eq)
+pub enum MotionError { InvalidDatabase, InvalidTake, InvalidRig, InvalidInput }
+@derive(Copy)
+pub struct MotionRoot { pos: math.Vec3 = math.Vec3.ZERO, yaw: f32 = 0.0 }
+pub fn MotionRoot.rotation(r: MotionRoot) -> math.Quat { math.Quat.from_rotation_y(r.yaw) }
+fn MotionRoot.finite(r: MotionRoot) -> bool { r.pos.is_finite() && r.yaw.is_finite() }
+fn rotate_vec3(q: math.Quat, v: math.Vec3) -> math.Vec3 {
+    let b = math.Vec3.new(q.x,q.y,q.z)
+    let w = q.w
+    v.scale(w*w-b.dot(b)).add(b.scale(2.0*v.dot(b))).add(b.cross(v).scale(2.0*w))
+}
+fn MotionRoot.relative(r: MotionRoot, other: MotionRoot) -> MotionRoot {
+    MotionRoot { pos: rotate_vec3(r.rotation().conjugate(),other.pos.sub(r.pos)), yaw: other.yaw-r.yaw }
+}
+fn signed_angle(a: f32) -> f32 { std.f32.rem_euclid(a+std.f32.PI,std.f32.TAU)-std.f32.PI }
+fn planar(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x,0.0,v.z) }
+fn limit_length(v: math.Vec3, max_length: f32) -> math.Vec3 {
+    let sq = v.length_sq()
+    if sq > max_length*max_length { v.div(math.Vec3.splat(std.f32.sqrt(sq))).scale(max_length) } else { v }
+}
+fn axes_rotation_raw(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Quat {
+    if c.z <= 0.0 {
+        let diff = b.y-a.x
+        if diff <= 0.0 {
+            let t = (1.0-c.z)-diff
+            let s = 0.5/std.f32.sqrt(t)
+            math.Quat.from_xyzw(t*s,(a.y+b.x)*s,(a.z+c.x)*s,(b.z-c.y)*s)
+        } else {
+            let t = (1.0-c.z)+diff
+            let s = 0.5/std.f32.sqrt(t)
+            math.Quat.from_xyzw((a.y+b.x)*s,t*s,(b.z+c.y)*s,(c.x-a.z)*s)
+        }
+    } else {
+        let sum = b.y+a.x
+        if sum <= 0.0 {
+            let t = (1.0+c.z)-sum
+            let s = 0.5/std.f32.sqrt(t)
+            math.Quat.from_xyzw((a.z+c.x)*s,(b.z+c.y)*s,t*s,(a.y-b.x)*s)
+        } else {
+            let t = (1.0+c.z)+sum
+            let s = 0.5/std.f32.sqrt(t)
+            math.Quat.from_xyzw((b.z-c.y)*s,(c.x-a.z)*s,(a.y-b.x)*s,t*s)
+        }
+    }
+}
+fn motion_srt(m: math.Mat4) -> (math.Vec3,math.Quat,math.Vec3) fails { MotionError } {
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let sign = if math.Mat3.from_mat4(m).determinant() < 0.0 { -1.0f32 } else { 1.0f32 }
+    let scale = math.Vec3.new(a.length()*sign,b.length(),c.length())
+    if !scale.is_finite() || scale.x == 0.0 || scale.y == 0.0 || scale.z == 0.0 { fail .InvalidRig }
+    let q = axes_rotation_raw(a.scale(1.0/scale.x),b.scale(1.0/scale.y),c.scale(1.0/scale.z))
+    if !unit_rotation(q) { fail .InvalidRig }
+    (scale,q.normalize_or_identity(),m.w_axis.truncate())
+}
+fn motion_axis(q: math.Quat) -> math.Vec3 {
+    let v = math.Vec3.new(q.x,q.y,q.z)
+    if q.w < 0.0 { v = v.neg() }
+    let n = v.length()
+    if n < 0.00000001 { return math.Vec3.ZERO }
+    v.div(math.Vec3.splat(n)).scale(2.0*std.f32.atan2(n,std.f32.abs(q.w)))
+}
+fn axis_quat(v: math.Vec3) -> math.Quat {
+    let a = v.length()
+    if a == 0.0 { return math.Quat.IDENTITY }
+    let axis = v.div(math.Vec3.splat(a)).scale(std.f32.sin(0.5*a))
+    math.Quat.from_xyzw(axis.x,axis.y,axis.z,std.f32.cos(0.5*a))
+}
+fn global_rotation(m: math.Mat4) -> math.Quat {
+    axes_rotation(m.x_axis.truncate().normalize_or_zero(),m.y_axis.truncate().normalize_or_zero(),m.z_axis.truncate().normalize_or_zero())
+}
+@derive(Copy)
+pub struct MotionTrajectory { next: MotionRoot, future: [MotionRoot;3] }
+priv fn predict(r: MotionRoot,v: math.Vec3,turn: f32,ticks: u64) -> MotionRoot {
+    let t = ticks.to_f32()*MOTION_DT
+    let limit = std.f32.TAU*t
+    MotionRoot { pos: r.pos.add(planar(v).scale(t)), yaw: r.yaw+std.f32.clamp(turn,-limit,limit) }
+}
+pub fn MotionTrajectory.from_velocity(root: MotionRoot, velocity: math.Vec3, facing: f32) -> MotionTrajectory {
+    let turn = signed_angle(facing-root.yaw)
+    MotionTrajectory { next: predict(root,velocity,turn,1), future: [predict(root,velocity,turn,12),predict(root,velocity,turn,24),predict(root,velocity,turn,36)] }
+}
+@derive(Copy,Eq)
+pub enum MotionSource { Locomotion(u64), Generated, Action { frame: u64, last: bool } }
+pub struct MotionStep {
+    root: MotionRoot, hip: math.Vec3, source: MotionSource, changed: bool,
+    contacts: Option<[f32;2]>, anticipated: [f32;2]
+}
+@derive(Copy)
+pub struct MotionWarpTarget { root: MotionRoot }
+@derive(Copy)
+pub struct MotionWarpWindow { start: u64, end: u64 }
+@derive(Copy)
+pub struct HandTarget { arm: TwoBoneIk, position: math.Vec3, pole: math.Vec3, weight: f32 }
+pub trait CharacterHooks {
+    fn path_height(mut h: Self,point: math.Vec3) -> f32
+    fn warp_target(mut h: Self,previous: MotionRoot,frame: u64) -> Option<MotionWarpTarget>
+    fn resolve(mut h: Self,previous: MotionRoot,proposal: MotionStep) -> MotionRoot
+    fn layers(mut h: Self,r: Rig,mut p: Pose,step: MotionStep)
+    fn floor_height(mut h: Self,foot: u64,point: math.Vec3) -> Option<f32>
+    fn hands(mut h: Self,step: MotionStep) -> [Option<HandTarget>;2]
+    fn secondary(mut h: Self,r: Rig,mut p: Pose,previous: MotionRoot,step: MotionStep)
+}
+@derive(Copy)
+pub struct FlatFloor {}
+impl CharacterHooks for FlatFloor {
+    fn path_height(mut h: FlatFloor,point: math.Vec3) -> f32 { point.y }
+    fn warp_target(mut h: FlatFloor,previous: MotionRoot,frame: u64) -> Option<MotionWarpTarget> { .None }
+    fn resolve(mut h: FlatFloor,previous: MotionRoot,proposal: MotionStep) -> MotionRoot { proposal.root }
+    fn layers(mut h: FlatFloor,r: Rig,mut p: Pose,step: MotionStep) {}
+    fn floor_height(mut h: FlatFloor,foot: u64,point: math.Vec3) -> Option<f32> { .Some(0.0) }
+    fn hands(mut h: FlatFloor,step: MotionStep) -> [Option<HandTarget>;2] { [.None,.None] }
+    fn secondary(mut h: FlatFloor,r: Rig,mut p: Pose,previous: MotionRoot,step: MotionStep) {}
+}
+@derive(Copy)
+pub struct MotionFrame { root: MotionRoot, hip: math.Vec3, contacts: Option<[f32;2]> }
+pub struct MotionTake { priv frames: Vec<MotionFrame>, priv rotations: Vec<math.Quat>, priv window: Option<MotionWarpWindow> = .None }
+fn unit_rotation(q: math.Quat) -> bool { std.f32.abs(q.length_sq()-1.0) <= 0.0002 }
+fn validate_take(frames: [MotionFrame],rotations: [math.Quat]) fails { MotionError } {
+    if frames.len < 2 || rotations.len == 0 || rotations.len%frames.len != 0 { fail .InvalidTake }
+    for q in rotations { if !unit_rotation(q) { fail .InvalidTake } }
+    for f in frames {
+        if !f.root.finite() || !f.hip.is_finite() { fail .InvalidTake }
+        if f.contacts is .Some(c) && (!unit_interval(c[0]) || !unit_interval(c[1])) { fail .InvalidTake }
+    }
+}
+pub fn MotionTake.new(frames: [MotionFrame],rotations: [math.Quat]) -> MotionTake fails { MotionError } {
+    validate_take(frames,rotations)?
+    MotionTake { frames: frames.to_vec(), rotations: rotations.to_vec() }
+}
+pub fn MotionTake.with_warp_window(move t: MotionTake, window: MotionWarpWindow) -> MotionTake fails { MotionError } {
+    if window.start >= window.end || window.end >= t.frames.len() { fail .InvalidTake }
+    t.window = .Some(window)
+    move t
+}
+fn MotionTake.joints(t: MotionTake) -> u64 { t.rotations.len()/t.frames.len() }
+fn MotionTake.row(t: MotionTake,i: u64) -> [math.Quat] {
+    let n = t.joints()
+    t.rotations[i*n..(i+1)*n]
+}
+priv fn tail(w: MotionWarpWindow,i: u64) -> f64 {
+    let v = (w.end-i).to_f64()/(w.end-w.start).to_f64()
+    v*v*(3.0-2.0*v)
+}
+fn MotionTake.warp<H: CharacterHooks>(t: MotionTake,prev: MotionRoot,i: u64,authored: MotionRoot,mut hooks: H) -> MotionRoot {
+    let .Some(w) = t.window else { return authored }
+    if i <= w.start || i > w.end { return authored }
+    let .Some(goal) = hooks.warp_target(prev,i) else { return authored }
+    let target = goal.root
+    if !target.finite() { return authored }
+    if i == w.end { return MotionRoot { pos: target.pos, yaw: authored.yaw+signed_angle(target.yaw-authored.yaw) } }
+    let remaining = t.frames[i-1].root.relative(t.frames[w.end].root)
+    let endpoint = prev.pos.add(prev.rotation().mul_vec3(remaining.pos))
+    let k = (1.0-tail(w,i)/tail(w,i-1)).to_f32()
+    let dy = k*signed_angle(target.yaw-(prev.yaw+remaining.yaw))
+    let suffix = endpoint.sub(authored.pos)
+    MotionRoot { pos: authored.pos.add(target.pos.sub(endpoint).scale(k)).add(suffix.sub(math.Quat.from_rotation_y(dy).mul_vec3(suffix))), yaw: authored.yaw+dy }
+}

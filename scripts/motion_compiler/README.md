@@ -1,7 +1,7 @@
 # Offline motion compiler
 
 Build 60 Hz locomotion databases, actions and optional neural weights for
-[`sgl.r3d`](../../pkg/r3d/README.md#motion-matching-and-actions). Compilation
+[`sgl.anim`](../../pkg/anim/README.md#motion-matching-and-actions). Compilation
 only reads local files. Games need no Python packages.
 
 ## Compile the included example
@@ -33,9 +33,9 @@ out/motion_playback
 
 | Output | Load in Blood |
 | --- | --- |
-| `locomotion.sgmm` | `sgl.r3d.MotionDatabase.from_bytes(bytes,22)?` |
-| `cast.sgmt` | `sgl.r3d.MotionTake.from_bytes(bytes,22)?` then `actor.play(take)?` |
-| Optional [`transition.sgtn`](#train-in-betweens) | `sgl.r3d.MotionTransitionModel.from_bytes(bytes)?` then `actor.with_transition_model(model)?` |
+| `locomotion.sgmm` | `sgl.anim.MotionDatabase.from_bytes(bytes,22)?` |
+| `cast.sgmt` | `sgl.anim.MotionTake.from_bytes(bytes,22)?` then `actor.play(take)?` |
+| Optional [`transition.sgtn`](#train-in-betweens) | `sgl.anim.MotionTransitionModel.from_bytes(bytes)?` then `actor.with_transition_model(model)?` |
 
 `qa_report.json` measures decoded locomotion. Duration sums frame
 intervals per take. Slip measures horizontal movement of one sole point
@@ -201,7 +201,7 @@ inputs, then a dense layer with 16 outputs. Each channel combines these
 16 pose features with nine local measurements in a shared 25→32→32→4
 network. Each layer stores output-major weights then biases. All layers
 except the final one use tanh. See
-[the runtime](../../pkg/r3d/motion_transition.blood).
+[the runtime](../../pkg/anim/motion_transition.blood).
 
 ## Generated biped packages
 
@@ -308,7 +308,7 @@ Omitted optional sections have length zero. Retain the trainer reports
 listed at packaging, `ATTRIBUTION.txt` and `provenance.json`. Each
 trainer records its source transformations and evaluation. The Blood
 runtime needs the resulting package and compatible rig. Load the package
-with [`sgl.r3d.biped.Model.from_bytes`](../../pkg/r3d/README.md#generated-bipeds).
+with [`sgl.anim.biped.Model.from_bytes`](../../pkg/anim/README.md#generated-bipeds).
 
 ## Named actions
 
@@ -382,4 +382,4 @@ under the [SGL licence](../../LICENSE). Steve Pryde’s original
 `sgl-tech/art/motion_compiler` revision
 `398b2a00585a457e2c47b07e5da9623aa07b120be878dd7be4ab8e8c18a75e2c`,
 biped trainers at `2373218` and action details at `b3267c7` are covered
-by the [sgl-tech MIT notice](../../pkg/r3d/LICENSE-sgl-tech.txt).
+by the [sgl-tech MIT notice](../../pkg/anim/LICENSE-sgl-tech.txt).

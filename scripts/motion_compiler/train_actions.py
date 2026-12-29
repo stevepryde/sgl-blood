@@ -1,6 +1,6 @@
 """Train named action banks from credited SGMT takes and optional grip and face tracks."""
 
-# Adapted from sgl-tech 2373218, Steve Pryde (MIT). See ../../pkg/r3d/LICENSE-sgl-tech.txt.
+# Adapted from sgl-tech 2373218, Steve Pryde (MIT). See ../../pkg/anim/LICENSE-sgl-tech.txt.
 import argparse
 import hashlib
 import json

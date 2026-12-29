@@ -26,8 +26,9 @@ For conceptual documentation and background on SGL's design, also see **[sgl.ins
 ## Other Entry Points
 
 - **[Project Overview](../README.md)** — Human-facing introduction and package catalog
-- **[Specifications Index](../specs/README.md)** — All 11 subsystem contracts
+- **[Specifications Index](../specs/README.md)** — All 12 subsystem contracts
 - **[Examples Overview](../examples/README.md)** — Summary of the example apps in `examples/`
+- **[Character animation](../pkg/anim/README.md)** — Rigs, poses, IK, spring bones, motion matching and bipeds in `sgl.anim`
 - **[Motion Compiler](../scripts/motion_compiler/README.md)** — Compile local GLB and BVH clips for playback in Blood
 - **[R3D game shaders](r3d-examples.md#author-a-game-shader)** and **[custom trace stages](r3d-trace.md)** — compile Slang for desktop and WebGPU
 - **[Licensing](../LICENSE)** & **[Third-Party Notices](../THIRD_PARTY_NOTICES.txt)** — Dual MIT/Apache-2.0 license and upstream attributions

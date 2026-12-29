@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim
+
+// Reuse four decoded rows for matching, authored actions and generated plans.
+struct MotionSample {
+    row: Vec<math.Quat>,alignment: Vec<math.Quat>,before: Vec<math.Quat>,end: Vec<math.Quat>,
+    hip: math.Vec3 = math.Vec3.ZERO,prev_hip: math.Vec3 = math.Vec3.ZERO,before_hip: math.Vec3 = math.Vec3.ZERO,end_hip: math.Vec3 = math.Vec3.ZERO,
+    after: [f32;2] = [0.0;2],ticks: u64 = 0,changed: bool = false,
+    delta: MotionRoot = MotionRoot {},source: MotionSource = .Generated,contacts: Option<[f32;2]> = .None,anticipated: [f32;2] = [0.0;2]
+}
+fn MotionSample.new(n: u64) -> MotionSample {
+    MotionSample { row: Vec.filled(n,math.Quat.IDENTITY),alignment: Vec.filled(n,math.Quat.IDENTITY),before: Vec.filled(n,math.Quat.IDENTITY),end: Vec.filled(n,math.Quat.IDENTITY) }
+}
+@derive(Copy,Eq)
+priv enum Fit { Inertial, Match, Action }
+@derive(Copy)
+priv struct Offset { a: math.Vec3 = math.Vec3.ZERO,b: math.Vec3 = math.Vec3.ZERO,mix: f32 = 0.0 }
+priv fn fit_offset(a: math.Vec3,next: math.Vec3,mode: Fit,radius: f32) -> Offset {
+    if mode == .Inertial { return Offset { a,b: next.scale(std.f32.exp(0.32)).sub(a) } }
+    if mode == .Match { return Offset {} }
+    let distance = a.length_sq()+next.sub(a).length_sq()*9.0
+    Offset { a,b: next,mix: 1.0/(1.0+distance/(radius*radius)) }
+}
+priv fn Offset.authored(o: Offset,t: f32,n: f32) -> math.Vec3 {
+    let common = (t-n+1.0)*(t-n)/(n-1.0)
+    o.b.scale(t/(n-2.0)).sub(o.a.scale((t-1.0)/n)).scale(common)
+}
+priv fn Offset.at(o: Offset,t: f32) -> math.Vec3 { o.a.add(o.b.scale(t)).scale(std.f32.exp(-0.32*t)) }
+struct MotionBlend {
+    older: math.Vec3 = math.Vec3.ZERO,hip: math.Vec3 = math.Vec3.ZERO,prev: Vec<math.Quat>,rot: Vec<math.Quat>,offset: Offset = Offset {},offsets: Vec<Offset>,
+    age: f32 = 0.0,curve: Option<MotionCurve> = .None,mode: Fit = .Inertial,contacts: [f32;2] = [0.0;2]
+}
+fn MotionBlend.new(n: u64) -> MotionBlend {
+    MotionBlend { prev: Vec.filled(n,math.Quat.IDENTITY),rot: Vec.filled(n,math.Quat.IDENTITY),offsets: Vec.filled(n,Offset {}) }
+}
+priv fn MotionBlend.clear(mut b: MotionBlend) {
+    b.mode = .Inertial
+    b.offset = Offset {}
+    for o in mut b.offsets { o = Offset {} }
+}
+// Fit the two unsolved outgoing samples. Solved ankle velocities are search inputs only.
+fn MotionBlend.advance(mut b: MotionBlend,s: MotionSample,first: bool,arc: [math.Quat]) {
+    if first { b.clear(); b.age = 0.0 }
+    if s.changed {
+        b.age = 0.0
+        b.mode = .Inertial
+        if s.ticks >= 5 {
+            if std.mem.replace(mut b.curve,.None) is .Some(c) {
+                c.fit(s,b.contacts,b.older,b.hip,b.prev,b.rot)
+                b.curve = .Some(move c)
+                b.mode = if s.source is .Locomotion(_) { .Match } else { .Action }
+            }
+        }
+        b.offset = fit_offset(b.hip.sub(s.prev_hip),b.hip.add(b.hip.sub(b.older)).sub(s.hip),b.mode,0.06)
+        for j in 0..b.rot.len() {
+            let q = b.rot[j]
+            let v = q.mul(b.prev[j].conjugate())
+            let a = motion_axis(q.mul(s.alignment[j].conjugate()))
+            let next = motion_axis(v.mul(q).mul(s.row[j].conjugate()))
+            let o = fit_offset(a,near_axis(next,a),b.mode,0.55)
+            if b.mode == .Action && b.curve is .Some(c) {
+                for k in 2..s.ticks-1 {
+                    let t = k.to_f32()
+                    let target = axis_quat(o.authored(t,c.ticks)).mul(arc[k*b.rot.len()+j])
+                    if std.f32.abs(target.dot(c.rotation(j,t))) < 0.70710678 {
+                        o.mix = if a.length_sq() < std.f32.HALF_PI*std.f32.HALF_PI { 1.0 } else { 0.0 }
+                        break
+                    }
+                }
+            }
+            b.offsets[j] = o
+        }
+    }
+    b.contacts = s.contacts ?? [0.0f32;2]
+    b.age += 1.0
+    let t = b.age
+    if b.curve is .Some(c) && b.mode != .Inertial && t >= c.ticks-1.0 { b.clear() }
+    let hip = s.hip.add(b.offset.at(t))
+    if b.mode != .Inertial && b.curve is .Some(c) {
+        hip = c.hip.add(c.channels[0].at(t,c.ticks))
+        if b.mode == .Action { hip = lerp_exact(hip,s.hip.add(b.offset.authored(t,c.ticks)),b.offset.mix) }
+    }
+    b.older = if first { hip } else { b.hip }
+    b.hip = hip
+    for j in 0..b.rot.len() {
+        let o = b.offsets[j]
+        let q = s.row[j]
+        if b.mode != .Inertial && b.curve is .Some(c) {
+            q = c.rotation(j,t)
+            if b.mode == .Action { q = slerp(q,axis_quat(o.authored(t,c.ticks)).mul(s.row[j]),o.mix) }
+        } else { q = axis_quat(o.at(t)).mul(q) }
+        q = q.normalize_or_identity()
+        b.prev[j] = if first { q } else { b.rot[j] }
+        b.rot[j] = q
+    }
+}

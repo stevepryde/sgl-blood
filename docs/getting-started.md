@@ -169,13 +169,14 @@ from the SGL root select those automatically. Games use the library packs.
 
 ### Pure Blood Packages (No FFI or Host Capabilities)
 
-Packages such as `sgl.core`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` need no FFI permission or capabilities:
+Packages such as `sgl.core`, `sgl.anim`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` need no FFI permission or capabilities:
 
 ```blood
 Package {
     name: "my_game"
     deps: [
         Dep { name: "sgl.core" }
+        Dep { name: "sgl.anim" }
         Dep { name: "sgl.physics" }
     ]
 }

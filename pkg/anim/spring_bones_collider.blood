@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.anim
+
+// Adapted from Godot's spring colliders and Geometry3D. See LICENSE-godot.txt.
+priv const CMP_EPSILON: f32 = 0.00001
+priv fn uniform_scale(m: math.Mat4) -> f32 { std.f32.cbrt(std.f32.abs(math.Mat3.from_mat4(m).determinant())) }
+priv fn spring_nonnegative(x: f32) -> bool { x.is_finite() && x >= 0.0 }
+fn ColliderShape.valid(s: ColliderShape) -> bool {
+    match s {
+        .Plane { offset, normal } => offset.is_finite() && normal.is_finite() && normal != math.Vec3.ZERO,
+        .Sphere { center, radius } => center.is_finite() && spring_nonnegative(radius),
+        .Capsule { head, tail, radius } => head.is_finite() && tail.is_finite() && spring_nonnegative(radius)
+    }
+}
+fn ColliderShape.placed(s: ColliderShape, m: math.Mat4) -> ColliderShape {
+    match s {
+        .Plane { offset, normal } => {
+            // Inverse transpose in double precision for scaled or reflected planes.
+            let x = wide(m.x_axis.truncate())
+            let y = wide(m.y_axis.truncate())
+            let z = wide(m.z_axis.truncate())
+            let det = x.dot(y.cross(z))
+            let n = y.cross(z).scale(normal.x.to_f64()).add(z.cross(x).scale(normal.y.to_f64()))
+                .add(x.cross(y).scale(normal.z.to_f64()))
+            let axis = math.Vec3.ZERO
+            if det != 0.0 && wide_unit(n.scale(1.0/det)) is .Some(unit) { axis = unit.to_f32() }
+            .Plane { offset: m.transform_point3(offset), normal: axis }
+        },
+        .Sphere { center, radius } => .Sphere { center: m.transform_point3(center), radius: radius*uniform_scale(m) },
+        .Capsule { head, tail, radius } => .Capsule { head: m.transform_point3(head),
+            tail: m.transform_point3(tail), radius: radius*uniform_scale(m) }
+    }
+}
+
+// Choose the smaller cancellation error when a segment spans the origin.
+priv fn nearest_point(a: math.DVec3, b: math.DVec3, p: math.DVec3) -> math.DVec3 {
+    let axis = b.sub(a)
+    let len = axis.dot(axis)
+    let pa = p.sub(a)
+    let pb = p.sub(b)
+    if len == 0.0 || pa.dot(axis) <= 0.0 { return a }
+    if pb.dot(axis) >= 0.0 { return b }
+    let moment = if p.dot(p) < std.num.min(pa.dot(pa),pb.dot(pb)) { a.cross(b).add(axis.cross(p)) }
+        else { pa.cross(pb) }
+    p.sub(moment.cross(axis).scale(1.0/len))
+}
+priv fn sphere_contact(center: math.DVec3, radius: f32, bone: f32, p: math.Vec3) -> math.Vec3 {
+    let offset = wide(p).sub(center)
+    let d = wide_length(offset)
+    let reach = radius.to_f64()+bone.to_f64()
+    if d > reach { return p }
+    if d == 0.0 { return center.to_f32() }
+    center.add(offset.scale(reach/d)).to_f32()
+}
+fn ColliderShape.collide(s: ColliderShape, bone: f32, p: math.Vec3) -> math.Vec3 {
+    match s {
+        .Plane { offset, normal } => {
+            let n = wide(normal)
+            let depth = bone.to_f64()-wide(p).sub(wide(offset)).dot(n)
+            wide(p).add(n.scale(std.num.max(depth,0.0))).to_f32()
+        },
+        .Sphere { center, radius } => sphere_contact(wide(center),radius,bone,p),
+        .Capsule { head, tail, radius } => sphere_contact(nearest_point(wide(head),wide(tail),wide(p)),radius,bone,p)
+    }
+}
+priv fn reach_circle(head: math.Vec3, length: f32, tail: math.Vec3, previous: math.Vec3,
+    axis: math.Vec3, along: f64) -> math.Vec3 {
+    let d = length.to_f64()
+    if std.f64.abs(along) > d { return tail }
+    let across = std.f64.sqrt(std.num.max(d*d-along*along,0.0)).to_f32()
+    let side = axis.cross(tail.sub(head)).cross(axis).normalize_or_zero()
+    if side == math.Vec3.ZERO { side = axis.cross(previous.sub(head)).cross(axis).normalize_or_zero() }
+    if side == math.Vec3.ZERO { side = perpendicular(axis) }
+    head.add(axis.scale(along.to_f32())).add(side.scale(across))
+}
+fn ColliderShape.onto_reach(s: ColliderShape, bone: f32, origin: math.Vec3, length: f32,
+    point: math.Vec3, previous: math.Vec3) -> math.Vec3 {
+    let (c,r) = match s {
+        .Plane { offset, normal } => {
+            let n = wide(normal)
+            let along = wide(offset).sub(wide(origin)).dot(n)+bone.to_f64()
+            if point != origin && wide(point).sub(wide(origin)).dot(n) >= along { return point }
+            return reach_circle(origin,length,point,previous,normal,along)
+        },
+        .Sphere { center, radius } => (center,radius),
+        .Capsule { head, tail, radius } => (nearest_point(wide(head),wide(tail),wide(point)).to_f32(),radius)
+    }
+    let reach = r.to_f64()+bone.to_f64()
+    if wide_length(wide(point).sub(wide(c))) >= reach { return point }
+    let axis = wide(c).sub(wide(origin))
+    let d = wide_length(axis)
+    if d == 0.0 || d < reach-CMP_EPSILON.to_f64() { return point }
+    let l = length.to_f64()
+    let along = (d*d+l*l-reach*reach)/(2.0*d)
+    reach_circle(origin,length,point,previous,axis.scale(1.0/d).to_f32(),along)
+}
+
+priv fn fraction(n: f64, d: f64) -> f64 {
+    if n <= 0.0 { 0.0 } else if n >= d { 1.0 } else { n/d }
+}
+priv fn closest_segments(p0: math.DVec3, p1: math.DVec3, q0: math.DVec3, q1: math.DVec3) -> (f64,f64) {
+    let p = p1.sub(p0)
+    let q = q1.sub(q0)
+    let r = p0.sub(q0)
+    let a = p.dot(p)
+    let b = p.dot(q)
+    let c = q.dot(q)
+    let d = p.dot(r)
+    let e = q.dot(r)
+    let det = a*c-b*b
+    let s = b*e-c*d
+    if det <= CMP_EPSILON.to_f64()*a*c || s <= 0.0 {
+        if e <= 0.0 { return (fraction(-d,a),0.0) }
+        if e >= c { return (fraction(b-d,a),1.0) }
+        return (0.0,e/c)
+    }
+    if s >= det {
+        if b+e <= 0.0 { return (fraction(-d,a),0.0) }
+        if b+e >= c { return (fraction(b-d,a),1.0) }
+        return (1.0,(b+e)/c)
+    }
+    let t = a*e-b*d
+    if t <= 0.0 { return (fraction(-d,a),0.0) }
+    if t >= det { return (fraction(b-d,a),1.0) }
+    (s/det,t/det)
+}
+fn ColliderShape.push_segment(s: ColliderShape, clearance: f32, start: math.Vec3, end: math.Vec3) -> Option<(f32,math.Vec3)> {
+    let a = wide(start)
+    let b = wide(end)
+    let (along,c,r) = match s {
+        .Plane { offset, normal } => {
+            let n = wide(normal)
+            let x = a.sub(wide(offset)).dot(n)
+            let y = b.sub(wide(offset)).dot(n)
+            let depth = clearance.to_f64()-std.num.min(x,y)
+            if depth <= 0.0 { return .None }
+            return .Some((if x <= y { 0.0f32 } else { 1.0f32 },n.scale(depth).to_f32()))
+        },
+        .Sphere { center, radius } => {
+            let axis = b.sub(a)
+            let len = axis.dot(axis)
+            let t = if len == 0.0 { 0.0f64 } else { fraction(axis.dot(wide(center).sub(a)),len) }
+            (t,wide(center),radius)
+        },
+        .Capsule { head, tail, radius } => {
+            let q0 = nearest_point(wide(head),wide(tail),a)
+            let q1 = nearest_point(wide(head),wide(tail),b)
+            let (u,t) = closest_segments(a,b,q0,q1)
+            (u,q0.add(q1.sub(q0).scale(t)),radius)
+        }
+    }
+    let offset = a.add(b.sub(a).scale(along)).sub(c)
+    let d = wide_length(offset)
+    let reach = r.to_f64()+clearance.to_f64()
+    if d == 0.0 || d >= reach { return .None }
+    .Some((along.to_f32(),offset.scale((reach-d)/d).to_f32()))
+}

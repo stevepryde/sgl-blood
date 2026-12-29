@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim
+
+const TEST_JOINTS: [u64;7] = [0,1,2,3,4,5,6]
+fn motion_rig() -> Rig {
+    let r = Rig.default()
+    r.nodes.push(pose_node(.None,math.Vec3.ZERO))
+    for x in [-0.1f32,0.1] {
+        let j = r.nodes.len()
+        r.nodes.push(pose_node(.Some(0),math.Vec3.X.scale(x)))
+        r.nodes.push(pose_node(.Some(j),math.Vec3.new(0.0,-0.4,0.2)))
+        r.nodes.push(pose_node(.Some(j+1),math.Vec3.new(0.0,-0.4,-0.2)))
+    }
+    move r
+}
+fn test_foot(i: u64) -> MotionFoot {
+    MotionFoot { leg: TwoBoneIk.new(i,i+1,i+2),knee_axis: math.Vec3.X,ankle_from_shoe: math.Quat.IDENTITY,
+        sole: [math.Vec3.new(0.0,-0.1,-0.05),math.Vec3.new(0.0,-0.1,0.1),math.Vec3.new(0.0,-0.08,0.14)],half_width: 0.04,margin: 0.0 }
+}
+fn test_feet() -> [MotionFoot;2] { [test_foot(1),test_foot(4)] }
+fn motion_take(n: u64,velocity: math.Vec3) -> MotionTake fails { MotionError } {
+    let frames: Vec<MotionFrame> = []
+    for i in 0..n {
+        frames.push(MotionFrame { root: MotionRoot { pos: velocity.scale(i.to_f32()/60.0) },hip: math.Vec3.Y.scale(0.9),contacts: .Some([1.0,1.0]) })
+    }
+    MotionTake.new(frames,Vec.filled(n*7,math.Quat.IDENTITY))?
+}
+test "motion bake searches the last partial block and rejects damaged playback" {
+    let r = motion_rig()
+    let .Ok(a) = try motion_take(260,math.Vec3.ZERO) else { assert false; return }
+    let .Ok(b) = try motion_take(48,math.Vec3.Z) else { assert false; return }
+    let .Ok(data) = try MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[a,b]) else { assert false; return }
+    let .Ok(db) = try MotionDatabase.from_bytes(data,7) else { assert false; return }
+    let path = MotionTrajectory.from_velocity(MotionRoot {},math.Vec3.Z,0.0)
+    let .Ok(i) = try db.search(.None,MotionRoot {},path,[0.0;18],[.None,.None]) else { assert false; return }
+    assert i >= 260 && i <= 271
+    assert std.f32.abs(db.row(i).root().pos.z-(i-260).to_f32()/60.0) < 0.00001
+    assert db.row(i).hip().distance(math.Vec3.Y.scale(0.9)) < 0.00001
+    let bad = db.to_bytes()
+    bad[16] = 1
+    assert (try MotionDatabase.from_bytes(bad,7)) is .Err(.InvalidDatabase)
+    assert (try MotionDatabase.from_bytes(data[..data.len()-1],7)) is .Err(.InvalidDatabase)
+}
+test "motion locks a planted ankle and preserves the outgoing velocity on an action cut" {
+    let r = motion_rig()
+    let feet = test_feet()
+    let data = MotionDatabase.bake(r,TEST_JOINTS,feet,[motion_take(90,math.Vec3.ZERO)?])?
+    let db = MotionDatabase.from_bytes(data,7)?
+    let actor = CharacterAnimator.new(db,r,TEST_JOINTS,feet)?
+    let floor = FlatFloor {}
+    let root = MotionRoot {}
+    let work = IkWorkspace.default()
+    for i in 0..17 {
+        let path = MotionTrajectory.from_velocity(root,math.Vec3.Z,0.0)
+        let before = std.perf.heap_allocs()
+        let s = actor.tick(r,root,path,mut floor)?
+        if i > 0 { assert std.perf.heap_allocs() == before }
+        root = s.root
+        let world = root.pos.add(posed_position(actor.pose(),r,3,mut work))
+        assert std.f32.abs(world.z) < 0.0005
+        assert s.source == .Locomotion(i)
+    }
+    assert root.pos.z > 0.05
+    let t = motion_take(8,math.Vec3.X)?
+    t.frames[1].hip.x = 0.5
+    actor.play(t)?
+    let s = actor.tick(r,root,MotionTrajectory.from_velocity(root,math.Vec3.ZERO,0.0),mut floor)?
+    assert s.changed && s.source is .Action { frame: 1,last: false }
+    assert std.f32.abs(s.hip.x) < 0.00001 && std.f32.abs(s.root.pos.x-1.0/60.0) < 0.00001
+}
+priv fn stationary() -> MotionTrajectory { MotionTrajectory.from_velocity(MotionRoot {},math.Vec3.ZERO,0.0) }
+priv fn test_database(r: Rig) -> MotionDatabase fails { MotionError } {
+    MotionDatabase.from_bytes(MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[motion_take(96,math.Vec3.ZERO)?])?,7)?
+}
+priv struct TestWorld {
+    warp: Option<MotionRoot> = .None,calls: u64 = 0,queries: u64 = 0,presented: u64 = 0,
+    surface: math.Vec3 = math.Vec3.ZERO,ledge: bool = false,missing: Option<u64> = .None,broken: bool = false,
+    adjust: bool = false,arms: [Option<HandTarget>;2] = [.None,.None]
+}
+impl CharacterHooks for TestWorld {
+    fn path_height(mut h: TestWorld,p: math.Vec3) -> f32 { p.y }
+    fn warp_target(mut h: TestWorld,prev: MotionRoot,i: u64) -> Option<MotionWarpTarget> {
+        h.calls += 1
+        if h.warp is .Some(root) { return .Some(MotionWarpTarget { root }) }
+        .None
+    }
+    fn resolve(mut h: TestWorld,prev: MotionRoot,s: MotionStep) -> MotionRoot { s.root }
+    fn layers(mut h: TestWorld,r: Rig,mut p: Pose,s: MotionStep) {
+        if h.broken { p.nodes.clear() }
+        if h.arms[0].is_some() { p.nodes[7].rotation = math.Quat.from_rotation_y(std.f32.HALF_PI) }
+    }
+    fn floor_height(mut h: TestWorld,i: u64,p: math.Vec3) -> Option<f32> {
+        h.queries += 1
+        if h.missing == .Some(i) { return .None }
+        if h.ledge && p.z > 0.05 { return .Some(0.12) }
+        .Some(h.surface.dot(p))
+    }
+    fn hands(mut h: TestWorld,s: MotionStep) -> [Option<HandTarget>;2] { h.arms }
+    fn secondary(mut h: TestWorld,r: Rig,mut p: Pose,prev: MotionRoot,s: MotionStep) {
+        if h.adjust { p.nodes[1].translation.x = 0.25 }
+        h.presented += 1
+    }
+}
+test "motion matching samples solved ankles in heading space at the eighth interval" {
+    let r = motion_rig()
+    let bytes = MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[motion_take(48,math.Vec3.ZERO)?,motion_take(48,math.Vec3.ZERO)?])?
+    // Supply a single discriminating feature in two otherwise identical clips.
+    bytes.put_u32_le(20+12*4,10.0f32.to_bits())
+    for i in 0..96 {
+        let value = if i < 48 { -0.1f32 } else { 0.25 }
+        bytes.put_u32_le(148+120*i+12*4,value.to_bits())
+    }
+    let db = MotionDatabase.from_bytes(bytes,7)?
+    let a = CharacterAnimator.new(db,r,TEST_JOINTS,test_feet())?
+    let h = TestWorld { adjust: true }
+    let root = MotionRoot { pos: math.Vec3.new(8.0,0.0,2.0),yaw: std.f32.HALF_PI }
+    let path = MotionTrajectory { next: root,future: [root;3] }
+    for i in 0..8 {
+        let s = a.tick(r,root,path,mut h)?
+        assert !s.changed && s.source == .Locomotion(i)
+    }
+    let cut = a.tick(r,root,path,mut h)?
+    assert cut.changed && cut.source == .Locomotion(49)
+}
+test "motion support cost favors a compatible ramp and rejects an impending running flight" {
+    let r = motion_rig()
+    let flight = motion_take(48,math.Vec3.ZERO)?
+    for i in 6..48 { flight.frames[i].contacts = .Some([0.0,0.0]) }
+    let b = MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[flight,motion_take(48,math.Vec3.ZERO)?])?
+    let d = MotionDatabase.from_bytes(b,7)?
+    let support = [Option.Some([1.0f32;2]);2]
+    assert d.search(.None,MotionRoot {},stationary(),[0.0;18],support)? == 48
+    assert d.search(.None,MotionRoot {},MotionTrajectory.from_velocity(MotionRoot {},math.Vec3.Z.scale(2.0),0.0),[0.0;18],support)? == 0
+}
+test "motion warp rotates the unplayed suffix, tracks a changed target and stops querying" {
+    let r = motion_rig()
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?
+    let frames = [MotionFrame { root: MotionRoot {},hip: math.Vec3.Y,contacts: .None };4]
+    for i in 1..4 { frames[i].root = MotionRoot { pos: math.Vec3.new((i-1).to_f32(),0.0,1.0),yaw: std.f32.HALF_PI } }
+    let t = MotionTake.new(frames,[math.Quat.IDENTITY;28])?.with_warp_window(MotionWarpWindow { start: 0,end: 2 })?
+    a.play(t)?
+    let root = MotionRoot { yaw: std.f32.TAU }
+    let h = TestWorld { warp: .Some(MotionRoot { pos: math.Vec3.new(3.0,2.0,1.0),yaw: -std.f32.PI }) }
+    for _ in 0..2 { root = a.tick(r,root,stationary(),mut h)?.root }
+    assert root.pos.add(root.rotation().mul_vec3(math.Vec3.Z)).distance(math.Vec3.new(2.0,1.0,1.0)) < 0.00001
+    assert std.f32.abs(root.yaw-std.f32.TAU-0.75*std.f32.PI) < 0.00001
+    let target = MotionRoot { pos: math.Vec3.new(4.0,3.0,2.0),yaw: -std.f32.PI+0.2 }
+    h.warp = .Some(target)
+    root = a.tick(r,root,stationary(),mut h)?.root
+    assert root.pos == target.pos && std.f32.abs(root.yaw-std.f32.TAU-std.f32.PI-0.2) < 0.00001
+    let end = a.tick(r,root,stationary(),mut h)?
+    assert end.root.pos.distance(target.pos.add(target.rotation().mul_vec3(math.Vec3.Z))) < 0.00001
+    assert h.calls == 2 && h.queries == 0 && h.presented == 4
+    assert a.tick(r,end.root,stationary(),mut h)?.changed
+}
+test "motion play_from skips past travel and retains the original warp frame" {
+    let r = motion_rig()
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?
+    let frames = [MotionFrame { root: MotionRoot {},hip: math.Vec3.Y,contacts: .None };5]
+    for i in 0..5 { frames[i].root.pos = math.Vec3.Z.scale((i*i).to_f32()) }
+    let t = MotionTake.new(frames,[math.Quat.IDENTITY;35])?.with_warp_window(MotionWarpWindow { start: 0,end: 3 })?
+    let root = MotionRoot { pos: math.Vec3.X }
+    let target = MotionRoot { pos: math.Vec3.Z.scale(4.0) }
+    let h = TestWorld { warp: .Some(target) }
+    a.play_from(t,2)?
+    assert a.tick(r,root,stationary(),mut h)?.root.pos == root.pos && h.calls == 0
+    assert (try a.play_from(t,4)) is .Err(.InvalidTake)
+    assert a.tick(r,root,stationary(),mut h)?.root.pos == target.pos && h.calls == 1
+    a.play_from(t,3)?
+    let end = a.tick(r,target,stationary(),mut h)?
+    assert end.root.pos == math.Vec3.Z.scale(11.0) && end.source == .Action { frame: 4,last: true }
+}
+test "motion grips skip invalid targets independently after animation layers" {
+    let r = motion_rig()
+    for x in [-0.2f32,0.2] {
+        let i = r.nodes.len()
+        r.nodes.push(pose_node(.Some(0),math.Vec3.new(x,0.3,0.0)))
+        r.nodes.push(pose_node(.Some(i),math.Vec3.Z.scale(0.3)))
+        r.nodes.push(pose_node(.Some(i+1),math.Vec3.Z.scale(0.3)))
+    }
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?
+    a.play(MotionTake.new([MotionFrame { root: MotionRoot {},hip: math.Vec3.Y.scale(0.7),contacts: .None };6],[math.Quat.IDENTITY;42])?)?
+    let w = IkWorkspace.default()
+    let h = TestWorld {}
+    let grip = HandTarget { arm: TwoBoneIk.new(10,11,12),position: math.Vec3.new(0.2,1.3,0.3),pole: math.Vec3.X,weight: 1.5 }
+    for i in 0..6 {
+        let miss = grip
+        miss.arm = TwoBoneIk.new(7,8,9)
+        if i == 0 { miss.position = math.Vec3.new(-0.2,1.0,0.0) }
+        if i == 1 { miss.pole.x = std.f32.NAN }
+        if i == 2 { miss.weight = -1.0 }
+        if i == 3 { miss.weight = std.f32.NAN }
+        if i == 4 { miss.arm.tip = r.nodes.len() }
+        if i == 5 { miss.weight = std.f32.INFINITY }
+        h.arms[i%2] = .Some(miss); h.arms[1-i%2] = .Some(grip)
+        let s = a.tick(r,MotionRoot {},stationary(),mut h)?
+        assert s.source == .Action { frame: i,last: i == 5 }
+        assert posed_position(a.pose(),r,9,mut w).distance(math.Vec3.new(0.4,1.0,0.0)) < 0.00001
+        assert posed_position(a.pose(),r,12,mut w).distance(grip.position) < 0.00001
+    }
+    assert h.presented == 6
+}
+test "motion slope follows a continuous plane and rejects a ledge under a rotated parent" {
+    let r = motion_rig()
+    r.nodes[0].parent = .Some(7)
+    r.nodes.push(pose_node(.None,math.Vec3.X.scale(0.2)))
+    r.nodes[7].rest.rotation = math.Quat.from_rotation_z(0.8)
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?
+    a.set_adaptation(MotionAdaptation { terrain: 1.0,stride: 1.0,orientation: 1.0,slope: 1.0 })
+    let w = IkWorkspace.default()
+    for ledge in [false,true] {
+        a.reset()
+        let h = TestWorld { ledge,surface: if ledge { math.Vec3.ZERO } else { math.Vec3.new(0.16,0.0,0.23) } }
+        let up = math.Vec3.Y
+        for i in 0..60 {
+            let _ = a.tick(r,MotionRoot {},stationary(),mut h)?
+            let ankle = motion_global(a.pose(),r,3,mut w)?
+            let normal = ankle.transform_vector3(math.Vec3.Y)
+            assert normal.distance(up) < 0.07
+            up = normal
+            if ledge { assert up.distance(math.Vec3.Y) < 0.00001; continue }
+            for x in [-0.04f32,0.04] {
+                for z in [-0.05f32,0.1] {
+                    let point = ankle.transform_point3(math.Vec3.new(x,-0.1,z))
+                    let gap = point.y-h.surface.dot(point)
+                    assert gap >= -0.00001
+                    if i == 59 { assert gap < 0.0001 }
+                }
+            }
+        }
+    }
+}
+test "motion hook failures discard history but invalid trajectories do not sample" {
+    let r = motion_rig()
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?
+    let h = TestWorld {}
+    let _ = a.tick(r,MotionRoot {},stationary(),mut h)?
+    let path = stationary()
+    path.future[1].yaw = std.f32.NAN
+    assert (try a.tick(r,MotionRoot {},path,mut h)) is .Err(.InvalidInput)
+    assert a.tick(r,MotionRoot {},stationary(),mut h)?.source == .Locomotion(1)
+    h.broken = true
+    assert (try a.tick(r,MotionRoot {},stationary(),mut h)) is .Err(.InvalidRig)
+    assert a.pose().nodes.len() == r.nodes.len() && a.pose().nodes[0] == r.nodes[0].rest
+    h.broken = false; h.surface.x = std.f32.NAN
+    assert (try a.tick(r,MotionRoot {},stationary(),mut h)) is .Err(.InvalidInput)
+    assert h.presented == 2
+    h.surface = math.Vec3.ZERO
+    assert a.tick(r,MotionRoot {},stationary(),mut h)?.source == .Locomotion(0)
+}
+test "motion rejects invalid joint bindings, takes, support scores and warp windows" {
+    let r = motion_rig()
+    let db = test_database(r)?
+    let feet = test_feet()
+    feet[0].leg.tip = 6
+    assert (try CharacterAnimator.new(db,r,TEST_JOINTS,feet)) is .Err(.InvalidRig)
+    assert (try CharacterAnimator.new(db,r,[0,1,2,3,4,5,5],test_feet())) is .Err(.InvalidRig)
+    r.nodes[2].rest.scale.x = 2.0
+    assert (try CharacterAnimator.new(db,r,TEST_JOINTS,test_feet())) is .Err(.InvalidRig)
+    let f = MotionFrame { root: MotionRoot {},hip: math.Vec3.Y,contacts: .Some([0.0,std.f32.NAN]) }
+    assert (try MotionTake.new([f,f],[math.Quat.IDENTITY,math.Quat.IDENTITY])) is .Err(.InvalidTake)
+    f.contacts = .None
+    assert (try MotionTake.new([f,f],[math.Quat.IDENTITY,math.Quat.ZERO])) is .Err(.InvalidTake)
+    assert (try MotionTake.new([f,f],[math.Quat.IDENTITY,math.Quat.IDENTITY,math.Quat.IDENTITY])) is .Err(.InvalidTake)
+    let take = motion_take(48,math.Vec3.ZERO)?
+    assert (try take.with_warp_window(MotionWarpWindow { start: 0,end: 48 })) is .Err(.InvalidTake)
+    let windowed = motion_take(48,math.Vec3.ZERO)?.with_warp_window(MotionWarpWindow { start: 0,end: 47 })?
+    assert (try MotionDatabase.bake(motion_rig(),TEST_JOINTS,test_feet(),[windowed])) is .Err(.InvalidTake)
+    assert (try MotionDatabase.bake(motion_rig(),TEST_JOINTS,test_feet(),[motion_take(36,math.Vec3.ZERO)?])) is .Err(.InvalidDatabase)
+}
+test "motion SGMM preserves strict thresholds and rejects noncanonical ranges and padding" {
+    let r = motion_rig()
+    let frames = [MotionFrame { root: MotionRoot {},hip: math.Vec3.Y,contacts: .Some([0.32,0.65]) };37]
+    frames[1].contacts = .Some([std.f32.from_bits(0.32f32.to_bits()+1),std.f32.from_bits(0.65f32.to_bits()+1)])
+    let bytes = MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[MotionTake.new(frames,[math.Quat.IDENTITY;259])?])?
+    let d = MotionDatabase.from_bytes(bytes,7)?
+    let c = d.row(0).contacts()
+    let next = d.row(1).contacts()
+    assert c[0] <= 0.32 && c[1] <= 0.65 && next[0] > 0.32 && next[1] > 0.65
+    let ranges = 4584u64
+    let row = 4832u64
+    for at in [20u64,144,ranges,row] {
+        let bad = bytes.clone()
+        bad.put_u32_le(at,std.f32.NAN.to_bits())
+        assert (try MotionDatabase.from_bytes(bad,7)) is .Err(.InvalidDatabase)
+    }
+    let tail = bytes.clone()
+    tail[row+23] |= 64
+    assert (try MotionDatabase.from_bytes(tail,7)) is .Err(.InvalidDatabase)
+    let invalid = bytes.clone()
+    for j in 0..6 { invalid.put_u32_le(ranges+24+4*j,0.57745f32.to_bits()) }
+    assert (try MotionDatabase.from_bytes(invalid,7)) is .Err(.InvalidDatabase)
+    let boundary = bytes.clone()
+    boundary.put_u32_le(140,36)
+    assert (try MotionDatabase.from_bytes(boundary,7)) is .Err(.InvalidDatabase)
+}
+priv fn transition_weights() -> Vec<u8> {
+    let b: Vec<u8> = b"SGTN"
+    for n in [2u16,7,1,2,3,4,5,6] { b.push_u16_le(n) }
+    for i in 0..4232 { b.push_u32_le(if i >= 122 && i < 244 { 1065353216 } else { 0 }) }
+    // Route the first normalized local dot product through both tanh layers
+    // to the first residual coefficient.
+    for j in [2212u64,3044,4100] { b.put_u32_le(20+4*j,1.0f32.to_bits()) }
+    move b
+}
+test "motion transition weights bend the middle of a cut but leave the outgoing and incoming knots intact" {
+    let r = motion_rig()
+    let bytes = transition_weights()
+    let model = MotionTransitionModel.from_bytes(bytes)?
+    let a = CharacterAnimator.new(test_database(r)?,r,TEST_JOINTS,test_feet())?.with_transition_model(model)?
+    let h = FlatFloor {}
+    let _ = a.tick(r,MotionRoot {},stationary(),mut h)?
+    let frames = [MotionFrame { root: MotionRoot {},hip: math.Vec3.new(0.2,0.9,0.0),contacts: .Some([1.0,1.0]) };48]
+    let take = MotionTake.new(frames,[math.Quat.IDENTITY;336])?
+    let db = MotionDatabase.from_bytes(MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[take])?,7)?
+    a.set_locomotion(db)?
+    for t in 1..13 {
+        let before = std.perf.heap_allocs()
+        let s = a.tick(r,MotionRoot {},stationary(),mut h)?
+        assert std.perf.heap_allocs() == before
+        if t == 1 { assert s.changed && std.f32.abs(s.hip.x) < 0.00001 }
+        if t == 6 { assert std.f32.abs(s.hip.x-0.09136384) < 0.00001 }
+        if t >= 11 { assert std.f32.abs(s.hip.x-0.2) < 0.00001 }
+    }
+    bytes.put_u32_le(508,0)
+    assert (try MotionTransitionModel.from_bytes(bytes)) is .Err(.InvalidDatabase)
+    let bad = transition_weights()
+    bad.put_u16_le(10,1)
+    assert (try MotionTransitionModel.from_bytes(bad)) is .Err(.InvalidDatabase)
+}
+test "motion separation leaves the supporting boot fixed and guides a crossing knee outward" {
+    let r = motion_rig()
+    let w = IkWorkspace.default()
+    for side in 0..2 {
+        let sign = if side == 0 { 1.0f32 } else { -1.0 }
+        let swing = if side == 0 { 4u64 } else { 1u64 }
+        let stance = 5-swing
+        let rotations = [math.Quat.IDENTITY;336]
+        for i in 0..48 {
+            rotations[i*7+swing] = math.Quat.from_rotation_z(-sign*0.45)
+            rotations[i*7+swing+2] = rotations[i*7+swing].conjugate()
+        }
+        let t = MotionTake.new(motion_take(48,math.Vec3.ZERO)?.frames,rotations)?
+        let db = MotionDatabase.from_bytes(MotionDatabase.bake(r,TEST_JOINTS,test_feet(),[t])?,7)?
+        let a = CharacterAnimator.new(db,r,TEST_JOINTS,test_feet())?
+        a.set_adaptation(MotionAdaptation { terrain: 1.0,stride: 1.0,orientation: 1.0,slope: 1.0 })
+        let h = TestWorld { missing: .Some(1-side) }
+        let _ = a.tick(r,MotionRoot {},stationary(),mut h)?
+        assert std.f32.abs(posed_position(a.pose(),r,stance+2,mut w).x+sign*0.1) < 0.001
+        for j in 1..3 {
+            let gap = posed_position(a.pose(),r,swing+j,mut w).x-posed_position(a.pose(),r,stance+j,mut w).x
+            assert sign*gap > 0.08
+        }
+    }
+}
+test "motion intent brakes into a pivot, strafes independently and recovers from invalid input" {
+    let root = MotionRoot {}
+    let pivot = MotionIntent.new(std.f32.NAN)
+    let strafe = MotionIntent.new(0.0)
+    let ahead = MotionIntent.new(0.0)
+    for _ in 0..30 { let _ = pivot.update(root,math.Vec3.Z,2.0,.None) }
+    for _ in 0..30 {
+        let before = pivot.velocity().z
+        let path = pivot.update(root,math.Vec3.NEG_Z,2.0,.None)
+        assert pivot.velocity().z >= 0.0 && pivot.velocity().z < before && std.f32.abs(path.next.yaw) > 0.0
+        let back = strafe.update(root,math.Vec3.NEG_Z,2.0,.Some(0.0))
+        let forward = ahead.update(root,math.Vec3.Z,2.0,.None)
+        assert back.next.yaw == 0.0 && back.next.pos == forward.next.pos.neg()
+    }
+    assert pivot.velocity().z < 0.1
+    let _ = pivot.update(MotionRoot { yaw: std.f32.PI },math.Vec3.NEG_Z,2.0,.None)
+    assert pivot.velocity().z < 0.0
+    pivot.reset(std.f32.NAN)
+    let stopped = pivot.update(root,math.Vec3.splat(std.f32.NAN),std.f32.INFINITY,.Some(std.f32.NAN))
+    assert stopped.next.pos == math.Vec3.ZERO && stopped.next.yaw == 0.0
+    assert pivot.update(root,math.Vec3.Z,1.0,.None).next.pos.z > 0.0
+}
+test "motion lean pitches in heading space and settles at constant speed" {
+    let lean = MotionLean.new()
+    let prev = MotionRoot { yaw: std.f32.HALF_PI }
+    let next = prev
+    next.pos.x += 0.01
+    assert lean.advance(prev,next) == math.Quat.IDENTITY
+    for i in 1..61 {
+        prev = next; next.pos.x += 0.01*(i+1).to_f32()
+        let q = lean.advance(prev,next)
+        let up = q.mul_vec3(math.Vec3.Y)
+        assert up.z > 0.0 && std.f32.abs(up.x) < 0.00001 && motion_axis(q).length() <= 0.12
+    }
+    assert lean.rotation().mul_vec3(math.Vec3.Y).z > 0.09
+    for _ in 0..90 { prev = next; next.pos.x += 0.61; let _ = lean.advance(prev,next) }
+    assert motion_axis(lean.rotation()).length() < 0.0001
+    assert lean.advance(next,next).mul_vec3(math.Vec3.Y).z < 0.0
+}
+test "motion root relative avoids overflow at large finite coordinates" {
+    let origin = MotionRoot { pos: math.Vec3.ZERO, yaw: std.f32.HALF_PI }
+    let target = MotionRoot { pos: math.Vec3.new(0.0,0.0,3e38), yaw: 0.0 }
+    let rel = origin.relative(target)
+    assert rel.pos.is_finite()
+    assert std.f32.abs(rel.pos.x+3e38) < 1e33 && std.f32.abs(rel.pos.z) < 1e33
+}

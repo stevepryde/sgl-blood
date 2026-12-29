@@ -75,7 +75,8 @@ acquiring the first drawable. It discards the warmup encoder without submitting 
 
 Use the [offline motion compiler](../scripts/motion_compiler/README.md) to prepare
 the included Kaze clips, then run the [Blood player](../examples/motion_playback/main.blood)
-without a GPU. The player checks locomotion, flight on ticks 5–14 and the
+with [`sgl.anim`](../pkg/anim/README.md). It needs no GPU, FFI or `BLOOD_CC` wrapper.
+The player checks locomotion, flight on ticks 5–14 and the
 Cast action's destination at tick 20.
 
 ```sh

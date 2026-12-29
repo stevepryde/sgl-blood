@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.anim
+
+priv fn swinging(rate: u64) -> math.Vec3 fails { SpringBonesError } {
+    let r = limb()
+    r.nodes[1].rest.translation = math.Vec3.NEG_Y.scale(0.15)
+    r.nodes[2].rest.translation = math.Vec3.NEG_Y.scale(0.15)
+    let c = Chain.from_root(r,0)
+    c.drag = 0.1
+    let sim = SpringBones.new(r,[move c],[],[])?
+    let p = Pose.rest(r)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+    let dt = 1.0f32/rate.to_f32()
+    for i in 1..rate+1 {
+        p.set_rest(r)
+        let world = math.Mat4.from_translation(math.Vec3.X.scale(std.num.min(i.to_f32()*dt,0.5)))
+        sim.step(r,mut p,world,math.Vec3.ZERO,dt)
+    }
+    let w = IkWorkspace.default()
+    posed_position(p,r,2,mut w)
+}
+test "spring fixed ticks preserve inertial lag across 30, 60 and 144 Hz" {
+    let at60 = swinging(60)?
+    assert std.f32.abs(at60.x) > 0.001
+    assert at60.distance(swinging(144)?) < 0.0001
+    assert at60.distance(swinging(30)?) < 0.0001
+}
+test "springs settle under gravity, respect a cone, and reset on bad force" {
+    let r = limb()
+    let p = Pose.rest(r)
+    for limited in [false,true] {
+        let c = Chain { nodes: [0,1], gravity: 1.0 }
+        if limited { c.max_angle = .Some(0.2) }
+        let sim = SpringBones.new(r,[move c],[],[])?
+        for _ in 0..300 {
+            p.set_rest(r)
+            sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,1.0/60.0)
+        }
+        let dir = p.nodes[0].rotation.mul_vec3(math.Vec3.X)
+        let expected = if limited { -0.1986693f32 } else { -0.7071068f32 }
+        assert std.f32.abs(dir.y-expected) < 0.001
+        p.set_rest(r)
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.splat(std.f32.NAN),1.0)
+        assert p.nodes[0].rotation == math.Quat.IDENTITY
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+        assert p.nodes[0].rotation == math.Quat.IDENTITY
+    }
+}
+test "spring callbacks use authored order, cap hitches and interpolate roots" {
+    let r = limb()
+    r.nodes.push(pose_node(.Some(2),math.Vec3.X))
+    r.nodes.push(pose_node(.None,math.Vec3.Y))
+    let p = Pose.rest(r)
+    let sim = SpringBones.new(r,[Chain { nodes: [2,3] },Chain { nodes: [0,1] },Chain { nodes: [4] }],[],[])?
+    let calls: Vec<(u64,f32)> = []
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+    sim.step_with(r,mut p,math.Mat4.from_translation(math.Vec3.X.scale(8.0)),{ i,root =>
+        calls.push((i,root.x))
+        if i == 0 { math.Vec3.Y } else { math.Vec3.NEG_Y }
+    },10.0)
+    assert calls.len() == 16
+    for i in 0..8 {
+        assert calls[2*i].0 == 0 && calls[2*i+1].0 == 1
+        assert calls[2*i].1 == i.to_f32()+3.0 && calls[2*i+1].1 == i.to_f32()+1.0
+    }
+    sim.reset()
+    p.set_rest(r)
+    sim.step_with(r,mut p,math.Mat4.IDENTITY,{ i,_ => if i == 0 { math.Vec3.Y } else { math.Vec3.NEG_Y } },2.0/60.0)
+    assert p.nodes[0].rotation.z < 0.0 && p.nodes[2].rotation.z > 0.0
+}
+test "spring per-bone forces see previous velocity and skip inert joints" {
+    let r = limb()
+    r.nodes.push(pose_node(.Some(2),math.Vec3.ZERO))
+    let p = Pose.rest(r)
+    let sim = SpringBones.new(r,[Chain.from_root(r,0)],[],[])?
+    let calls: Vec<SpringBoneSample> = []
+    sim.step_with_bones(r,mut p,math.Mat4.IDENTITY,2.0/60.0,{ sample =>
+        calls.push(sample)
+        math.Vec3.Y
+    })
+    assert calls.len() == 4
+    assert calls[0].fraction == 0.0 && calls[1].fraction == 1.0 && calls[1].bone == 1
+    assert calls[0].velocity_world == math.Vec3.ZERO && calls[2].velocity_world.y > 0.9
+    assert calls[2].tail_world.y > 0.0 && p.nodes[0].rotation.z > 0.0
+    p.set_rest(r)
+    sim.step_with_bones(r,mut p,math.Mat4.IDENTITY,1.0/60.0,{ sample =>
+        if sample.bone == 1 { math.Vec3.splat(std.f32.INFINITY) } else { math.Vec3.X }
+    })
+    assert p.nodes[0].rotation == math.Quat.IDENTITY && p.nodes[1].rotation == math.Quat.IDENTITY
+}
+test "authored spring center cancels rigid motion even between ticks" {
+    let r = limb()
+    r.springs.springs.push(Spring { center: .Some(0), joints: [SpringJoint { node: 1 },SpringJoint { node: 2 }] })
+    let sim = SpringBones.from_rig(r,[])?
+    let p = Pose.rest(r)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+    for i in 1..50 {
+        let world = math.Mat4.from_rotation_translation(math.Quat.from_rotation_z(i.to_f32()*0.06),
+            math.Vec3.Y.scale(i.to_f32()*0.1))
+        p.set_rest(r)
+        p.nodes[0].translation = math.Vec3.Z.scale(i.to_f32()*0.05)
+        sim.step(r,mut p,world,math.Vec3.ZERO,1.0/144.0)
+        assert p.nodes[1].rotation.mul_vec3(math.Vec3.X).distance(math.Vec3.X) < 0.0001
+    }
+    sim.reset()
+    p.set_rest(r)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.Y.scale(20.0),3.0/60.0)
+    assert p.nodes[1].rotation.z > 0.1
+    let bent = p.nodes[1].rotation
+    p.set_rest(r)
+    p.nodes[0].rotation = math.Quat.from_rotation_z(1.0)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+    assert p.nodes[1].rotation.dot(bent) > 0.99999
+}
+test "spring sphere and capsule enforce clearance on the reach circle" {
+    let r = limb()
+    let center = math.Vec3.new(1.0,-0.1,0.0)
+    let sphere = ColliderShape.Sphere { center, radius: 0.25 }
+    let capsule = ColliderShape.Capsule { head: center.sub(math.Vec3.Z), tail: center.add(math.Vec3.Z), radius: 0.25 }
+    for shape in [sphere,capsule] {
+        let sim = SpringBones.new(r,[Chain { nodes: [0,1], radius: 0.05 }],[],[Collider { node: 0, shape }])?
+        let p = Pose.rest(r)
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+        let tail = p.nodes[0].rotation.mul_vec3(math.Vec3.X)
+        assert tail.y > 0.19 && std.f32.abs(tail.distance(center)-0.3) < 0.00001
+    }
+    let huge = ColliderShape.Capsule { head: math.Vec3.Y.scale(1.0e25), tail: math.Vec3.NEG_Y.scale(1.0e25), radius: 2.0 }
+    assert huge.collide(0.5,math.Vec3.X).distance(math.Vec3.X.scale(2.5)) < 0.00001
+}
+test "spring plane transforms normals and selects the previous side of a reach circle" {
+    let plane = ColliderShape.Plane { offset: math.Vec3.Y, normal: math.Vec3.Y.scale(3.0) }.placed(math.Mat4.IDENTITY)
+    let contact = plane.onto_reach(2.0,math.Vec3.ZERO,5.0,math.Vec3.NEG_Y.scale(5.0),math.Vec3.Z)
+    assert contact == math.Vec3.new(0.0,3.0,4.0)
+    let .Some(hit) = plane.push_segment(0.5,math.Vec3.Y,math.Vec3.NEG_Y) else { assert false; return }
+    assert hit.0 == 1.0 && hit.1 == math.Vec3.Y.scale(2.5)
+    let oblique = ColliderShape.Plane { offset: math.Vec3.X, normal: math.Vec3.X.add(math.Vec3.Y) }
+        .placed(math.Mat4.from_scale(math.Vec3.new(2.0,1.0,1.0)))
+    assert oblique.collide(0.0,math.Vec3.ZERO).distance(math.Vec3.new(0.4,0.8,0.0)) < 0.00001
+}
+
+priv fn curtain() -> Rig {
+    let r = Rig.default()
+    r.nodes.push(pose_node(.None,math.Vec3.ZERO))
+    for x in [-0.5f32,0.5] {
+        let root = r.nodes.len()
+        r.nodes.push(pose_node(.Some(0),math.Vec3.new(x,1.0,0.0)))
+        r.nodes.push(pose_node(.Some(root),math.Vec3.NEG_Y))
+        r.nodes.push(pose_node(.Some(root+1),math.Vec3.NEG_Y))
+    }
+    move r
+}
+test "spring sheet keeps moving links off a crossing capsule without warmed allocations" {
+    let r = curtain()
+    let capsule = ColliderShape.Capsule { head: math.Vec3.new(0.0,-2.0,0.1),
+        tail: math.Vec3.new(0.0,0.5,0.1), radius: 0.3 }
+    let sim = SpringBones.new(r,[Chain.from_root(r,1),Chain.from_root(r,4)],
+        [Sheet { chains: [0,1], shear: true }],[Collider { node: 0, shape: capsule }])?
+    let p = Pose.rest(r)
+    let w = IkWorkspace.default()
+    for i in 0..60 {
+        let before = std.perf.heap_allocs()
+        p.set_rest(r)
+        sim.step_with_bones(r,mut p,math.Mat4.IDENTITY,1.0/60.0,{ sample =>
+            if sample.chain == 0 { math.Vec3.NEG_X } else { math.Vec3.X }
+        })
+        if i > 0 { assert std.perf.heap_allocs() == before }
+    }
+    let a = posed_position(p,r,2,mut w)
+    let b = posed_position(p,r,5,mut w)
+    assert a.z < -0.21 && b.z < -0.21
+    assert std.f32.abs(a.distance(b)-1.0) < 0.01
+    assert std.f32.abs(a.distance(posed_position(p,r,3,mut w))-1.0) < 0.00001
+}
+test "spring sheet diagonals resist shear without stretching horizontal edges" {
+    let r = curtain()
+    for shear in [false,true] {
+        let sim = SpringBones.new(r,[Chain.from_root(r,1),Chain.from_root(r,4)],
+            [Sheet { chains: [0,1], shear }],[])?
+        let p = Pose.rest(r)
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,1.0/60.0)
+        sim.bones[0].tail = math.Vec3.ZERO
+        sim.bones[1].tail = math.Vec3.NEG_Y
+        sim.bones[2].tail = math.Vec3.new(0.8,-0.6,0.0)
+        sim.bones[3].tail = math.Vec3.new(0.8,-1.6,0.0)
+        let long = sim.bones[3].tail.length()
+        assert sim.pull().is_some()
+        let after = sim.bones[0].tail.distance(sim.bones[3].tail)
+        if shear { assert after < long-0.1 } else { assert std.f32.abs(after-long) < 0.00001 }
+    }
+}
+test "spring compilation rejects skipped node conflicts, bad centers, sheet and collider references" {
+    let r = limb()
+    assert (try SpringBones.new(r,[Chain { nodes: [0,2] },Chain { nodes: [1] }],[],[]))
+        is .Err(.SharedNode { first: 0, second: 1, node: 1 })
+    assert (try SpringBones.new(r,[Chain { nodes: [2,0] }],[],[])) is .Err(.NotDescendant { chain: 0, node: 0 })
+    assert (try SpringBones.new(r,[Chain { nodes: [4] }],[],[])) is .Err(.ChainNode { chain: 0, node: 4 })
+    assert (try SpringBones.new(r,[Chain { drag: std.f32.NAN }],[],[])) is .Err(.ChainValue { field: .Drag, .. })
+    assert (try SpringBones.new(r,[Chain { max_angle: .Some(4.0) }],[],[])) is .Err(.ChainValue { field: .MaxAngle, .. })
+    assert (try SpringBones.new(r,[Chain.default()],[Sheet { chains: [0,0] }],[])) is .Err(.SharedChain { .. })
+    assert (try SpringBones.new(r,[],[Sheet { chains: [0] }],[])) is .Err(.SheetChain { .. })
+    assert (try SpringBones.new(r,[],[Sheet { stiffness: -1.0 }],[])) is .Err(.SheetStiffness { .. })
+    let invalid = Collider { node: 0, shape: .Plane { offset: math.Vec3.ZERO, normal: math.Vec3.ZERO } }
+    assert (try SpringBones.new(r,[],[],[invalid])) is .Err(.ColliderShape { .. })
+    r.springs.springs = [Spring { joints: [SpringJoint { node: 0 }] },
+        Spring { center: .Some(1), joints: [SpringJoint { node: 2 }] }]
+    assert (try SpringBones.from_rig(r,[])) is .Err(.InvalidCenter { chain: 1, node: 1 })
+    r.springs.springs[1].center = .Some(9)
+    assert (try SpringBones.from_rig(r,[])) is .Err(.CenterNode { .. })
+    r.springs.springs[1].collider_groups = [1]
+    assert (try SpringBones.from_rig(r,[])) is .Err(.ColliderGroup { group: 1, .. })
+    r.springs.collider_groups.push(ColliderGroup { colliders: [2] })
+    assert (try SpringBones.from_rig(r,[])) is .Err(.GroupCollider { collider: 2, .. })
+}
+test "spring authored contacts filter groups and ignore unused singular collider nodes" {
+    let r = curtain()
+    r.nodes.push(pose_node(.None,math.Vec3.ZERO))
+    r.nodes[7].rest.scale = math.Vec3.ZERO
+    let plane = ColliderShape.Plane { offset: math.Vec3.Y.scale(0.4), normal: math.Vec3.Y }
+    r.springs.colliders = [Collider { node: 0, shape: plane },Collider { node: 7, shape: plane }]
+    r.springs.collider_groups = [ColliderGroup { colliders: [0,0] }]
+    r.springs.springs = [
+        Spring { joints: [SpringJoint { node: 1 },SpringJoint { node: 2 }], collider_groups: [0,0] },
+        Spring { joints: [SpringJoint { node: 4 },SpringJoint { node: 5 }] }
+    ]
+    let sim = SpringBones.from_rig(r,[])?
+    let p = Pose.rest(r)
+    sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+    let w = IkWorkspace.default()
+    assert std.f32.abs(posed_position(p,r,2,mut w).y-0.4) < 0.00001
+    assert posed_position(p,r,5,mut w).y == 0.0
+}
+
+test "spring singular later bones discard earlier turns and restart without stale velocity" {
+    let r = limb()
+    let p = Pose.rest(r)
+    let sim = SpringBones.new(r,[Chain.from_root(r,0)],[],[])?
+    for dt in [0.0f32,1.0/60.0] {
+        p.set_rest(r)
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.Y.scale(60.0),2.0/60.0)
+        assert p.nodes[0].rotation.z > 0.2
+        p.set_rest(r)
+        p.nodes[1].scale.x = 0.0
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,dt)
+        assert p.nodes[0].rotation == math.Quat.IDENTITY && p.nodes[1].scale.x == 0.0
+        p.set_rest(r)
+        sim.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.ZERO,0.0)
+        assert p.nodes[0].rotation == math.Quat.IDENTITY
+    }
+}
+test "spring manual leaf tip turns a terminal joint while a one-joint VRM spring is inert" {
+    let r = limb()
+    r.springs.springs.push(Spring { joints: [SpringJoint { node: 2 }] })
+    let authored = SpringBones.from_rig(r,[])?
+    let manual = SpringBones.new(r,[Chain { nodes: [2], tip: 0.5 }],[],[])?
+    let p = Pose.rest(r)
+    authored.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.Y.scale(30.0),2.0/60.0)
+    assert p.nodes[2].rotation == math.Quat.IDENTITY
+    manual.step(r,mut p,math.Mat4.IDENTITY,math.Vec3.Y.scale(30.0),2.0/60.0)
+    assert p.nodes[2].rotation.z > 0.3 && p.nodes[1] == r.nodes[1].rest
+}

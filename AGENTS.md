@@ -63,7 +63,7 @@ roles when multi-model delegation is available:
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 20 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 21 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
@@ -105,10 +105,10 @@ native_tests() {
     xargs -0 -r blood test --all-reaching "$mode"
 }
 
-native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r3d fidelity sgl.core sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
-native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d fidelity
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r3d fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
+native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.anim fidelity
 native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input
-native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.net gltf ktx2 bcdec font wgsl
+native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.anim sgl.net gltf ktx2 bcdec font wgsl
 ```
 
 Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
@@ -178,6 +178,7 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | Package Name | Path | Docs | Spec | Caps / FFI Needed by Consumer | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `sgl.core` | `pkg/core` | [README](pkg/core/README.md) | [core.md](specs/core.md) | None | Pure Blood; deterministic across native & wasm32 |
+| `sgl.anim` | `pkg/anim` | [README](pkg/anim/README.md) | [anim.md](specs/anim.md) | None | Pure Blood skeletal animation, IK, spring bones, SGMM motion matching, SGMT actions and `sgl.anim.biped` |
 | `sgl.net` | `pkg/net` | [README](pkg/net/README.md) | [netcode.md](specs/netcode.md) | `caps: [.Net, .Random, .Clock, .Scheduler]` (varies by transport) | No FFI; memory, simulated, UDP, WebSocket |
 | `sgl.physics` | `pkg/physics` | [README](pkg/physics/README.md) | [physics.md](specs/physics.md) | None | Pure Blood; depends on `sgl.core` & `math` |
 | `sgl.input` | `pkg/input` | [README](pkg/input/README.md) | [input.md](specs/input.md) | `allow_ffi: true` (native) | macOS GameController/CoreHaptics, Linux `evdev`+`FF_RUMBLE`, Windows XInput + browser JS bridge |

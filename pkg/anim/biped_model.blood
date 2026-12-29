@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim.biped
+
+@derive(std.Json)
+struct Slot {
+    name: str, bones: Option<Vec<str>>, morphs: Option<Vec<Vec<str>>>,grip: Option<str>,
+    root: Option<Vec<Vec<f32>>>,frames: u64,warp: Option<Vec<u64>>,flight: Option<Vec<Vec<u64>>>,
+    exit: Option<u64>,travel_end: Option<u64>
+}
+@derive(std.Json)
+struct Profile {
+    names: Vec<str>,positions: Vec<Vec<f32>>,rotations: Vec<Vec<f32>>,axes: Vec<Vec<f32>>,
+    shoes: Vec<Vec<f32>>,sole: Vec<Vec<Vec<f32>>>,width: Vec<f32>,home: Vec<Vec<f32>>,slots: Vec<Slot>
+}
+fn section(mut r: std.bytes.Reader) -> [u8] fails { sgl.anim.MotionError } {
+    let .Some(n) = r.u32_le() else { fail .InvalidTake }
+    let .Some(data) = r.take(n.to_u64()) else { fail .InvalidTake }
+    data
+}
+fn profile(b: [u8]) -> Profile fails { sgl.anim.MotionError } {
+    let .Ok(raw) = try std.json.Value.parse_bytes(b) else { fail .InvalidRig }
+    if raw.get_view("slots") is .Some(arr) && arr is .List { items } {
+        for item in items.slice(0,items.len()) {
+            for key in ["bones","morphs","flight"] {
+                if item.get_view(key) is .Some(v) && v is .Null { fail .InvalidRig }
+            }
+        }
+    }
+    let .Ok(p) = try std.json.decode_bytes<Profile>(b) else { fail .InvalidRig }
+    move p
+}
+pub struct Body {
+    priv joints: [u64;22],priv feet: [sgl.anim.MotionFoot;2],priv home: [math.Vec3;2],priv bind: [math.Quat;22],priv offsets: [math.Vec3;22],
+    priv hip_height: f32,priv toe: [math.Quat;2],priv scale: f32,priv arm_scale: f32
+}
+pub fn Body.joints(b: Body) -> view [u64;22] { b.joints }
+pub fn Body.feet(b: Body) -> view [sgl.anim.MotionFoot;2] { b.feet }
+pub fn Body.anchors(b: Body,r: sgl.anim.Rig,p: sgl.anim.Pose,mut w: sgl.anim.IkWorkspace) -> [math.Vec3;2] fails { sgl.anim.MotionError } {
+    let result = [math.Vec3.ZERO;2]
+    for i in 0..2 {
+        let f = b.feet[i]
+        let m = sgl.anim.motion_global(p,r,f.leg.tip,mut w)?
+        result[i] = m.w_axis.truncate().add(sgl.anim.global_rotation(m).mul_vec3(f.ankle_from_shoe.mul_vec3(f.sole[1])))
+    }
+    result
+}
+fn read4(x: [f32],i: u64) -> math.Quat { math.Quat.from_xyzw(x[i],x[i+1],x[i+2],x[i+3]) }
+priv fn dimensions(rows: [Vec<f32>],n: u64,width: u64) fails { sgl.anim.MotionError } {
+    if rows.len != n { fail .InvalidRig }
+    for v in rows { if v.len() != width { fail .InvalidRig } }
+}
+fn Profile.validate(p: Profile) fails { sgl.anim.MotionError } {
+    if p.names.len() != 22 || p.width.len() != 2 || p.sole.len() != 2 { fail .InvalidRig }
+    dimensions(p.positions,22,3)?
+    dimensions(p.rotations,22,4)?
+    dimensions(p.axes,2,3)?
+    dimensions(p.shoes,2,4)?
+    dimensions(p.home,2,3)?
+    for sole in p.sole { dimensions(sole,3,3)? }
+}
+priv fn Profile.foot(p: Profile,joints: [u64;22],i: u64) -> sgl.anim.MotionFoot {
+    let j = 14+4*i
+    let sole = [math.Vec3.ZERO;3]
+    for k in 0..3 { sole[k] = read3(p.sole[i][k],0) }
+    sgl.anim.MotionFoot { leg: sgl.anim.TwoBoneIk.new(joints[j],joints[j+1],joints[j+2]),knee_axis: read3(p.axes[i],0),
+        ankle_from_shoe: read4(p.shoes[i],0),sole,half_width: p.width[i],margin: 0.003 }
+}
+fn Profile.body(p: Profile,r: sgl.anim.Rig) -> Body fails { sgl.anim.MotionError } {
+    let joints = [0u64;22]
+    let work = sgl.anim.IkWorkspace.default()
+    let rest = sgl.anim.Pose.rest(r)
+    let bind = [math.Quat.IDENTITY;22]
+    let offsets = [math.Vec3.ZERO;22]
+    let scales = [math.Vec3.ONE;22]
+    for i in 0..22 {
+        let .Some(id) = r.node_index(p.names[i]) else { fail .InvalidRig }
+        let m = sgl.anim.motion_global(rest,r,id,mut work)?
+        let (scale,q,v) = sgl.anim.motion_srt(m)?
+        let pos = read3(p.positions[i],0)
+        bind[i] = read4(p.rotations[i],0)
+        for k in 0..i { if joints[k] == id { fail .InvalidRig } }
+        if !sgl.anim.unit_rotation(bind[i]) || !v.is_finite() || !pos.is_finite() ||
+            v.distance(pos) > 0.0001 || std.f32.abs(q.dot(bind[i])) < 0.999999 { fail .InvalidRig }
+        if i > 0 {
+            let parent = if i == 6 || i == 10 { 3u64 } else if i == 14 || i == 18 { 0 } else { i-1 }
+            if r.nodes[id].parent != .Some(joints[parent]) { fail .InvalidRig }
+            offsets[i] = scales[parent].mul(r.nodes[id].rest.translation)
+            if offsets[i].length() < 0.00001 { fail .InvalidRig }
+        }
+        scales[i] = scale
+        joints[i] = id
+    }
+    let feet = [p.foot(joints,0),p.foot(joints,1)]
+    let home = [read3(p.home[0],0),read3(p.home[1],0)]
+    for i in 0..2 {
+        let f = feet[i]
+        f.validate(r,joints)?
+        if !home[i].is_finite() || f.half_width <= 0.0 || f.sole[0].z >= f.sole[1].z || f.sole[1].z >= f.sole[2].z { fail .InvalidRig }
+    }
+    Body { joints,feet,home,bind,offsets,hip_height: std.f32.round(p.positions[0][1]*1000.0)/1000.0,
+        toe: [r.nodes[joints[17]].rest.rotation,r.nodes[joints[21]].rest.rotation],
+        scale: std.f32.round((offsets[15].length()+offsets[16].length())*1000.0)/743.0,
+        arm_scale: std.f32.round((offsets[8].length()+offsets[9].length())*1000.0)/418.0 }
+}
+pub struct Model {
+    priv profile: Profile,priv gait: sgl.anim.GaitNetwork,priv transition: sgl.anim.MotionTransitionModel,
+    priv refine: Option<sgl.anim.GaitNetwork> = .None,priv gestures: Option<Planner> = .None,priv steps: Option<Footwork> = .None,
+    priv actions: Option<Actions> = .None
+}
+pub fn Model.from_bytes(b: [u8]) -> Model fails { sgl.anim.MotionError } {
+    if b.len < 5 || std.bytes.cmp(b[..4],b"SGBP") != .Equal || b[4] != 2 { fail .InvalidTake }
+    let r = std.bytes.Reader.new(b[5..])
+    let p = profile(section(mut r)?)?
+    p.validate()?
+    let gait = sgl.anim.GaitNetwork.load(section(mut r)?,81,71)?
+    let transition = sgl.anim.MotionTransitionModel.from_bytes(section(mut r)?)?
+    let model = Model { profile: p,gait,transition }
+    let refine = section(mut r)?
+    if refine.len != 0 { model.refine = .Some(sgl.anim.GaitNetwork.load(refine,142,39)?) }
+    let gestures = section(mut r)?
+    if gestures.len != 0 { model.gestures = .Some(Planner.load(gestures)?) }
+    let steps = section(mut r)?
+    if steps.len != 0 { model.steps = .Some(Footwork.load(steps)?) }
+    let actions = section(mut r)?
+    if actions.len != 0 { model.actions = .Some(Actions.load(actions,model.profile)?) }
+    else if !model.profile.slots.is_empty() { fail .InvalidTake }
+    if r.remaining() != 0 { fail .InvalidTake }
+    move model
+}
+pub fn Model.body(m: Model,r: sgl.anim.Rig) -> Body fails { sgl.anim.MotionError } { m.profile.body(r)? }
+pub fn Model.bind(m: Model,r: sgl.anim.Rig) -> (sgl.anim.CharacterAnimator,Body) fails { sgl.anim.MotionError } {
+    let b = m.body(r)?
+    let actor = sgl.anim.CharacterAnimator.bind(r,b.joints,b.feet,.Some(sgl.anim.Generator.new(m.gait)?))?
+    (actor.with_transition_model(m.transition)?,move b)
+}
+pub fn Model.transition(m: Model) -> view sgl.anim.MotionTransitionModel { m.transition }
+pub fn Model.gestures(m: Model) -> Option<Planner> { m.gestures.clone() }
+pub fn Model.footwork(m: Model) -> Option<Footwork> { m.steps.clone() }
+pub fn Model.actions(m: Model,r: sgl.anim.Rig) -> Option<Actions> fails { sgl.anim.MotionError } {
+    let .Some(a) = m.actions.clone() else { return .None }
+    a.bind(r)?
+    .Some(move a)
+}
+pub struct Refiner {
+    priv net: sgl.anim.GaitNetwork,priv history: [f32;71] = [0.0;71],priv previous: [math.Quat;13] = [math.Quat.IDENTITY;13],priv started: bool = false
+}
+pub fn Model.refiner(m: Model) -> Option<Refiner> {
+    if m.refine is .Some(net) { return .Some(Refiner { net: net.clone() }) }
+    .None
+}
+pub fn Refiner.reset(mut r: Refiner) { r.started = false }
+pub fn Refiner.apply(mut r: Refiner,mut p: sgl.anim.Pose,s: sgl.anim.MotionStep,joints: [u64;22]) {
+    let x = [0.0f32;71]
+    sgl.anim.put_vector(mut x,0,s.hip)
+    for i in 0..22 {
+        let q = p.nodes[joints[i]].rotation.mul(r.net.neutral[i].conjugate())
+        sgl.anim.put_vector(mut x,3+3*i,sgl.anim.motion_axis(q))
+    }
+    if s.contacts is .Some(c) { x[69] = c[0]; x[70] = c[1] }
+    let input = [0.0f32;142]
+    for i in 0..71 {
+        x[i] = std.f32.clamp((x[i]-r.net.data[88+i])/r.net.data[159+i],-4.0,4.0)
+        if !r.started { r.history[i] = x[i] }
+        input[i] = x[i]; input[71+i] = r.history[i]
+        r.history[i] += (x[i]-r.history[i])*0.12
+    }
+    sgl.anim.network_predict(r.net.data[230..],input,mut x[6..45])
+    for i in 0..13 {
+        let j = joints[i+1]
+        if !r.started { r.previous[i] = p.nodes[j].rotation }
+        r.previous[i] = sgl.anim.slerp(r.previous[i],r.net.rotation(x,i+1),if i < 5 { 0.45 } else { 0.17 }).normalize_or_identity()
+        p.nodes[j].rotation = r.previous[i]
+    }
+    r.started = true
+}

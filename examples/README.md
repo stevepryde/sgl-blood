@@ -11,6 +11,6 @@ See [Building & Running Examples](../docs/examples.md) for prerequisites, comman
 | [`examples/feature_lab`](feature_lab/) | Interactive Wasm32 WebGPU courtyard with 10 camera presets and live GI, AO, reflection, water, fog, bloom, shadow and toon toggles |
 | [`examples/feature_lab_native`](feature_lab_native/) | Native desktop window and headless `--still` runner for the SGL3D Feature Lab |
 | [`examples/r3d_web`](r3d_web/) | WebGPU pipeline planning, scene updates and colour and depth readback across three frames |
-| [`examples/motion_playback`](motion_playback/) | CPU playback of locomotion and actions from the [offline motion compiler](../scripts/motion_compiler/README.md) |
+| [`examples/motion_playback`](motion_playback/) | [`sgl.anim`](../pkg/anim/README.md) plays locomotion and actions from the [offline motion compiler](../scripts/motion_compiler/README.md) on the CPU |
 | [`examples/velox`](velox/) | Blood `sgl.velox` consumer with native C offscreen readback (`native.c`), interactive macOS Metal window & Thalassa Sanctum tour (`window.m`, `tour.blood`, `island.blood`), offscreen GPU timestamp benchmark (`benchmark.m`), and browser WebGPU test harness (`index.html`, `web.mjs`) |
 | [`examples/thalassa`](thalassa/) | Small Blood launcher (`blood run thalassa`) that builds and opens `out/Thalassa.app` on macOS |

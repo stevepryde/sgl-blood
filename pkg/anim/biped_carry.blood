@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT
+namespace sgl.anim.biped
+
+@derive(Copy,Eq)
+pub enum Hand { Left, Right }
+fn Hand.sign(h: Hand) -> f32 { if h == .Left { 1.0 } else { -1.0 } }
+fn Hand.arm(h: Hand) -> u64 { if h == .Left { 7 } else { 11 } }
+pub fn Hand.other(h: Hand) -> Hand { if h == .Left { .Right } else { .Left } }
+@derive(Copy)
+pub struct Equipment {
+    hand: Hand,wrist_from_item: math.Quat,below: f32,clearance: f32,leg_clearance: f32,inset: f32 = 0.0,pitch: f32 = 0.15,support: Option<math.Vec3> = .None
+}
+pub fn Equipment.new(hand: Hand,wrist_from_item: math.Quat,below: f32,radius: f32) -> Equipment {
+    Equipment { hand,wrist_from_item,below,clearance: 0.20+radius,leg_clearance: 0.10+radius }
+}
+pub struct CarryInput { item: Equipment,run: f32,follow: f32,momentum: f32,grip: Option<Grip>,gesture: Option<Gesture>,stepping: bool }
+@derive(Copy)
+pub struct Carry { priv run: f32 = 0.0,priv lag: Option<math.Vec3> = .None,priv response: f32 = 0.0 }
+pub fn Carry.default() -> Carry { Carry {} }
+pub fn Carry.response(c: Carry) -> f32 { c.response }
+priv fn Body.bounds(b: Body,i: u64,limit: f32) -> [f32;2] {
+    let upper = b.offsets[i+1].length()
+    let lower = b.offsets[i+2].length()
+    [std.f32.abs(upper-lower)+0.0001,(upper+lower)*limit]
+}
+priv fn reject(v: math.Vec3,axis: math.Vec3) -> math.Vec3 { v.sub(axis.scale(v.dot(axis))) }
+priv fn shared_grip(wrist: math.Vec3,shoulder: math.Vec3,center: math.Vec3,forward: math.Vec3,a: [f32;2],b: [f32;2]) -> Option<math.Vec3> {
+    if !center.is_finite() || b[0] > b[1] || a[0] > a[1] { return .None }
+    let point = shoulder.add(sgl.anim.limit_length(wrist.sub(shoulder),a[1]))
+    let delta = point.sub(center)
+    let radius = std.f32.clamp(delta.length(),b[0],b[1])
+    let grip = center.add((delta.try_normalize() ?? forward).scale(radius))
+    let reach = grip.distance(shoulder)
+    if reach >= a[0] && reach <= a[1] { return .Some(grip) }
+    let primary = std.f32.clamp(reach,a[0],a[1])
+    let axis = center.sub(shoulder)
+    let d = axis.length()
+    if d <= std.f32.EPSILON || d > primary+radius || d < std.f32.abs(primary-radius) { return .None }
+    axis = axis.div(math.Vec3.splat(d))
+    let x = (primary*primary-radius*radius+d*d)/(2.0*d)
+    let r = std.f32.sqrt(std.f32.max(primary*primary-x*x,0.0))
+    let front = reject(forward,axis).try_normalize() ?? sgl.anim.perpendicular(axis)
+    let side = reject(point.sub(shoulder),axis).try_normalize() ?? front
+    .Some(shoulder.add(axis.scale(x)).add(side.scale(r)))
+}
+priv fn leg_gap(a: math.Vec3,b: math.Vec3,down: math.Vec3,below: f32) -> f32 {
+    let leg = b.sub(a)
+    let across = reject(leg,down)
+    let t = std.f32.clamp(-a.dot(across)/std.f32.max(across.length_sq(),0.000000000001),0.0,1.0)
+    let depth = std.f32.clamp(a.add(leg.scale(t)).dot(down),0.0,below)
+    let v = down.scale(depth).sub(a)
+    let along = std.f32.clamp(v.dot(leg)/std.f32.max(leg.length_sq(),0.000000000001),0.0,1.0)
+    v.distance(leg.scale(along))
+}
+pub fn Carry.solve(mut c: Carry,b: Body,mut w: sgl.anim.IkWorkspace,r: sgl.anim.Rig,mut p: sgl.anim.Pose,reference: sgl.anim.Pose,input: CarryInput) -> bool {
+    let item = input.item
+    let hand = item.hand
+    let side = hand.sign()
+    let a = hand.arm()
+    let leg = if hand == .Left { 14u64 } else { 18u64 }
+    if !sgl.anim.unit_rotation(item.wrist_from_item) || !item.below.is_finite() || item.below < 0.0 ||
+        item.leg_clearance < 0.0 || item.clearance < 0.0 { return false }
+    let .Some(hips) = p.node_global(r,b.joints[0],mut w) else { return false }
+    let .Some(chest) = p.node_global(r,b.joints[3],mut w) else { return false }
+    let .Some(upper) = p.node_global(r,b.joints[a],mut w) else { return false }
+    let .Some(wrist_pose) = p.node_global(r,b.joints[a+2],mut w) else { return false }
+    let shoulder = upper.w_axis.truncate()
+    let wrist = wrist_pose.w_axis.truncate()
+    let hip = hips.w_axis.truncate()
+    let points = [math.Vec3.ZERO;3]
+    for j in 0..3 {
+        let .Some(m) = p.node_global(r,b.joints[leg+1+j],mut w) else { return false }
+        points[j] = m.w_axis.truncate()
+    }
+    let lateral = chest.transform_vector3(b.bind[3].conjugate().mul_vec3(math.Vec3.X)).add(hips.transform_vector3(b.bind[0].conjugate().mul_vec3(math.Vec3.X)))
+    let out = sgl.anim.planar(lateral.scale(side)).try_normalize() ?? math.Vec3.X.scale(side)
+    let forward = math.Vec3.Y.cross(out).scale(-side)
+    let swing = wrist.sub(shoulder).dot(forward)
+    let scale = b.arm_scale
+    c.run += (std.f32.clamp(input.run,0.0,1.0)-c.run)*0.15
+    let run = sgl.anim.ease(0.0,1.0,c.run)
+    let follow = std.f32.clamp(input.follow,0.0,1.0)
+    let floor = item.below+0.112*b.scale-shoulder.y
+    let reach = 0.155*scale+0.5*swing
+    let height = std.f32.max(-0.245*scale+0.05*run*scale+0.08*swing,floor+0.01)
+    let pitch = item.pitch+0.42*run+0.62*swing/scale
+    let clearance = std.f32.max(item.clearance,points[0].sub(hip).dot(out)+item.leg_clearance)
+    let pole = out.scale(0.85).sub(forward).sub(math.Vec3.Y.scale(0.5))
+    if follow > 0.0 {
+        let axis = wrist_pose.transform_vector3(item.wrist_from_item.mul_vec3(math.Vec3.Y))
+        reach += (swing-reach)*follow
+        height += (std.f32.max(wrist.y-shoulder.y,floor)-height)*follow
+        pitch += (std.f32.atan2(axis.dot(forward),axis.y)-pitch)*follow
+        clearance += 0.055*scale*follow
+    }
+    let raised = std.f32.clamp(wrist.y-shoulder.y+0.25*scale,-0.23*scale,0.13*scale)
+    let goal = math.Vec3.new(swing,raised,run)
+    let lag = sgl.anim.lerp_exact(c.lag ?? goal,goal,0.18)
+    c.lag = .Some(lag)
+    c.response += (std.f32.clamp(input.momentum,0.0,1.0)*(1.0-follow)-c.response)*0.23
+    reach += c.response*(0.21*swing+0.33*(swing-lag.x)-0.075*run*scale)
+    height = std.f32.max(height+c.response*(0.52*raised-0.026*run*scale+0.24*(raised-lag.y)),floor)
+    pitch += c.response*(1.15*(lag.x-swing)/scale+0.13*(lag.z-run))
+    if input.grip is .Some(g) {
+        let weight = std.f32.clamp(g.weight,0.0,1.0)
+        reach += (g.reach-reach)*weight
+        if g.mode == .Absolute {
+            pitch = pitch*(1.0-weight)+g.pitch
+            height += (g.height-height)*weight
+            let axis = math.Vec3.Y.scale(std.f32.cos(pitch)).add(forward.scale(std.f32.sin(pitch)))
+            let palm = forward.scale(std.f32.cos(pitch)).sub(math.Vec3.Y.scale(std.f32.sin(pitch)))
+            pole = sgl.anim.lerp_exact(pole,out.scale(0.7).sub(axis).sub(palm),weight)
+            clearance = std.f32.max(clearance,item.clearance+0.095*weight*scale)
+        } else {
+            pitch += (g.pitch-pitch)*weight
+            height += g.height*weight
+            pole = pole.add(math.Vec3.Y.scale(0.9).scale(weight))
+        }
+    }
+    if input.gesture is .Some(g) {
+        reach += g.weight*std.f32.clamp(g.right_hand.z-reach,-0.10*scale,0.12*scale)
+        height += g.weight*std.f32.clamp(g.right_hand.y-height,0.0,0.19*scale)
+        if input.stepping { height += std.f32.max(floor+0.08*scale-height,0.0)*g.weight }
+        pitch += g.weight*std.f32.clamp(g.right_hand.z*0.5/scale,-0.13,0.20)
+    }
+    if item.support.is_some() { reach = std.f32.max(reach,0.21*scale) }
+    let target = shoulder.add(forward.scale(reach)).add(math.Vec3.Y.scale(height)).add(out.scale(clearance+item.inset-shoulder.sub(hip).dot(out)))
+    let arm = sgl.anim.TwoBoneIk.new(b.joints[a],b.joints[a+1],b.joints[a+2])
+    let original = [p.nodes[arm.root].rotation,p.nodes[arm.mid].rotation]
+    for j in [arm.root,arm.mid] { p.nodes[j].rotation = reference.nodes[j].rotation }
+    if !p.solve_two_bone_ik(r,arm,target,shoulder.add(pole),1.0,mut w) {
+        p.nodes[arm.root].rotation = original[0]; p.nodes[arm.mid].rotation = original[1]
+        return false
+    }
+    let .Some(m) = p.node_global(r,arm.mid,mut w) else { return false }
+    let lower = sgl.anim.global_rotation(m)
+    let .Some(tip) = p.node_global(r,arm.tip,mut w) else { return false }
+    wrist = tip.w_axis.truncate()
+    let aim = math.Quat.from_rotation_y(std.f32.atan2(forward.x,forward.z)).mul(math.Quat.from_rotation_x(pitch))
+    let tilt = 0.065+0.07*follow
+    for j in 1..3 {
+        let delta = points[j].sub(wrist)
+        let depth = delta.dot(aim.mul_vec3(math.Vec3.NEG_Y))
+        if depth > item.below+item.leg_clearance { continue }
+        let slope = (delta.dot(out)+item.leg_clearance+0.005)/std.f32.max(depth,0.25)
+        tilt = std.f32.max(tilt,slope*sgl.anim.ease(0.0,0.35,depth))
+    }
+    aim = aim.mul(math.Quat.from_rotation_z(side*std.f32.min(tilt,0.34)))
+    let forearm = aim.conjugate().mul_vec3(lower.mul_vec3(b.offsets[a+2].normalize_or_zero()))
+    aim = aim.mul(math.Quat.from_rotation_y(std.f32.clamp(std.f32.atan2(forearm.x,forearm.z),-0.6,0.6)))
+    p.nodes[arm.tip].rotation = lower.conjugate().mul(aim).mul(item.wrist_from_item.conjugate())
+    let .Some(offset) = item.support else { return true }
+    let i = hand.other().arm()
+    let free = sgl.anim.TwoBoneIk.new(b.joints[i],b.joints[i+1],b.joints[i+2])
+    let span = aim.mul_vec3(offset)
+    let .Some(other) = p.node_global(r,free.root,mut w) else { return false }
+    let center = other.w_axis.truncate().sub(span)
+    let primary = b.bounds(a,arm.max_reach)
+    let secondary = b.bounds(i,0.97)
+    let legs = [math.Vec3.ZERO;8]
+    for j in 0..8 {
+        let .Some(v) = p.node_global(r,b.joints[14+j],mut w) else { return false }
+        legs[j] = v.w_axis.truncate()
+    }
+    let down = aim.mul_vec3(math.Vec3.NEG_Y)
+    target = wrist
+    let grip = wrist
+    for attempt in 0..6 {
+        let .Some(v) = shared_grip(target,shoulder,center,forward,primary,secondary) else { return false }
+        grip = v
+        let gap = std.f32.INFINITY
+        for j in 0..7 {
+            if j != 3 { gap = std.f32.min(gap,leg_gap(legs[j].sub(grip),legs[j+1].sub(grip),down,item.below)) }
+        }
+        if gap >= item.leg_clearance { break }
+        if attempt == 5 { return false }
+        target = grip.add(math.Vec3.Y.scale(2.0).add(forward).scale(item.leg_clearance-gap+0.001))
+    }
+    let saved = [p.nodes[arm.root].rotation,p.nodes[arm.mid].rotation]
+    if !p.solve_two_bone_ik(r,arm,grip,shoulder.add(pole),1.0,mut w) { return false }
+    if !p.solve_two_bone_ik(r,free,grip.add(span),hip.sub(out).sub(forward),1.0,mut w) {
+        p.nodes[arm.root].rotation = saved[0]; p.nodes[arm.mid].rotation = saved[1]
+        return false
+    }
+    let .Some(updated) = p.node_global(r,arm.mid,mut w) else { return false }
+    p.nodes[arm.tip].rotation = sgl.anim.global_rotation(updated).conjugate().mul(aim).mul(item.wrist_from_item.conjugate())
+    true
+}
