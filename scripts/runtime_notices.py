@@ -35,12 +35,15 @@ def toolchain() -> Path:
         raise ValueError(f"Blood {version}: review the runtime notices for this release "
                          f"(currently mapped for {BLOOD_VERSION})")
     # The Blood launcher can select a workspace pin different from its default.
-    default = Path(os.environ["LOCALAPPDATA"]) / "Blood" if os.name == "nt" else Path.home() / ".blood"
-    home = Path(os.getenv("BLOOD_HOME", default))
+    binary = Path(shutil.which("blood")).resolve()
+    if os.name == "nt":
+        # The Windows release places bin/blood.exe below its notice files.
+        return binary.parent.parent
+    home = Path(os.getenv("BLOOD_HOME", Path.home() / ".blood"))
     pinned = home / "toolchains" / ("v" + version)
     if pinned.is_dir():
         return pinned
-    return Path(shutil.which("blood")).resolve().parent
+    return binary.parent
 
 
 def blood_sections(directory: Path, image: bool, wasm: bool):

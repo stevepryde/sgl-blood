@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Exercise release selection with the real Blood package graph and upstream notices."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SMAA = (ROOT / "pkg/r3d/LICENSE-smaa.txt").read_text(encoding="utf-8").strip()
 
 
+@unittest.skipUnless(shutil.which("blood"), "distribution tests require the Blood package resolver")
 class DistributionNotices(unittest.TestCase):
     def setUp(self):
         (ROOT / "out").mkdir(exist_ok=True)
