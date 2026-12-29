@@ -48,11 +48,12 @@ float3 getVolumeTransmissionRay(float3 n,float3 v,float thickness,float ior,floa
 float applyIorToRoughness(float roughness,float ior) {
  return roughness*select(ior==0., 1., clamp(ior*2.-2.,0.,1.));
 }
-// The frame behind the surface at `fragCoord` (UV), blurred by the level
+// The frame behind the surface at the refracted `uv`, blurred by the level
 // its roughness takes.
-float4 getTransmissionSample(float2 fragCoord,float roughness,float ior) {
+float4 getTransmissionSample(float3 refractedRayExit,float roughness,float ior,float viewDepth,float2 fragCoord) {
+ let uv=transmission_coordinates(refractedRayExit,fragCoord,viewDepth);
  let lod=log2(transmission_frame_size().x)*applyIorToRoughness(roughness,ior);
- return transmission_frame_sample(fragCoord,lod);
+ return transmission_frame_sample(uv,lod,viewDepth,fragCoord);
 }
 // How much nearer than the fragment, as a share of its view depth, the
 // opaque surface the copy holds at the exit point's UV must lie to be in
@@ -141,7 +142,7 @@ TransmittedLight getIBLVolumeRefraction(float3 n,float3 v,float roughness,float3
    let refractedRayExit=position+transmissionRay;
    if (held) {
     // Sample framebuffer to get pixel the refracted ray hits.
-    let transmissionSample=getTransmissionSample(transmission_coordinates(refractedRayExit,fragCoord,viewDepth),roughness,iors[i]);
+    let transmissionSample=getTransmissionSample(refractedRayExit,roughness,iors[i],viewDepth,fragCoord);
     transmittedLight[i]=transmissionSample[i];
    }
    transmittance[i]=diffuseColor[i]*volumeAttenuation(length(transmissionRay),attenuation)[i];
@@ -151,7 +152,7 @@ TransmittedLight getIBLVolumeRefraction(float3 n,float3 v,float roughness,float3
   let refractedRayExit=position+transmissionRay;
   if (held) {
    // Sample framebuffer to get pixel the refracted ray hits.
-   transmittedLight=getTransmissionSample(transmission_coordinates(refractedRayExit,fragCoord,viewDepth),roughness,ior).rgb;
+   transmittedLight=getTransmissionSample(refractedRayExit,roughness,ior,viewDepth,fragCoord).rgb;
   }
   transmittance=diffuseColor*volumeAttenuation(length(transmissionRay),attenuation);
  }

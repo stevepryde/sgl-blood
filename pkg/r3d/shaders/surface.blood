@@ -1758,7 +1758,40 @@ override clearcoat_enabled:bool=true;
 "#
 
 // surface_raster.wgsl
-priv const WGSL_SURFACE_RASTER: str = r#"// A rasterized fragment's Surface: its evaluated material, decals and
+priv const WGSL_SURFACE_RASTER: str = r#"// Preserve authored opaque normals. On transmitting receivers, move an
+// invalid normal toward the visible face without reversing its tangent.
+fn surface_valid_normal(n:vec3<f32>,dx:vec3<f32>,dy:vec3<f32>,v:vec3<f32>)->vec3<f32> {
+ if ((material.flags&MATERIAL_TRANSMISSIVE)==0u) { return n; }
+ let nv=dot(n,v);
+ // Test the angle between derivatives independently of world texel size.
+ if (dot(dx,dx)>1e-30 && dot(dy,dy)>1e-30) {
+  let face_raw=cross(normalize(dx),normalize(-dy));
+  if (dot(face_raw,face_raw)>1e-12) {
+   let face=normalize(face_raw);
+   let ng=select(-face,face,dot(face,v)>=0.);
+   let a=dot(ng,v);
+   if (a>1e-4) {
+    let r=reflect(-v,n);
+    if (nv>0. && dot(ng,r)>=0.) { return n; }
+    // For m=n+k*ng, require dot(ng,reflect(-v,normalize(m)))=t.
+    // This gives A*k*k+2*B*k+C=0. Take the root facing the eye.
+    let t=min(1e-4,0.9*a);
+    let b=dot(n,ng);
+    let A=a-t;
+    let B=nv-t*b;
+    let C=2.*b*nv-(a+t)*dot(n,n);
+    let k=(sqrt(max(B*B-A*C,0.))-B)/A;
+    let m=n+ng*k;
+    if (dot(m,m)>1e-8) { return normalize(m); }
+    return ng;
+   }
+  }
+ }
+ // No reliable horizon on an edge-on or degenerate triangle.
+ if (nv<1e-4) { return normalize(n+v*(1e-4-nv)); }
+ return n;
+}
+// A rasterized fragment's Surface: its evaluated material, decals and
 // per-lobe filtered roughness, shared by every camera and capture pass.
 // Each lobe filters its perceptual roughness in uniform control flow from
 // its own normal's screen derivatives (pbr_kernel_roughness) plus its own
@@ -1781,8 +1814,9 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
  if !unlit {
   decaled=decal_surface(decaled,clusters,i.world,geometry_normal,position_dx,position_dy);
  }
- let n=decaled.normal;
- let base_kernel=pbr_kernel_roughness(n);
+ let base_kernel=pbr_kernel_roughness(decaled.normal);
+ let v=material_view(i.world);
+ let n=surface_valid_normal(decaled.normal,position_dx,position_dy,v);
  var anisotropy=vec4(0.);
  if anisotropy_enabled && material.anisotropy_strength>0. {
   anisotropy=surface_anisotropy(i,front,n);
@@ -1796,7 +1830,7 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
   let h=view.inverse_view_projection*vec4(uv*vec2(2.,-2.)+vec2(-1.,1.),i.clip.z,1.);
   s.gi_position=h.xyz/h.w;
  }
- s.view=material_view(i.world);
+ s.view=v;
  s.normal=n;
  s.geometry_normal=geometry_normal;
  s.base=vec4(decaled.base,m.base_color.a);
@@ -1832,6 +1866,8 @@ fn raster_surface(i:Fragment,front:bool,m:MaterialSurface,clusters:ClusterRange)
   // G-buffer records it (stable_material).
   if material.coat<=0. && s.coat<=0. {
    s.coat_normal=n;
+  } else {
+   s.coat_normal=surface_valid_normal(s.coat_normal,position_dx,position_dy,v);
   }
   s.coat_roughness=pbr_filtered_roughness(m.coat_roughness,coat_kernel+coat_toksvig);
  }
@@ -2669,11 +2705,12 @@ fn getVolumeTransmissionRay(n:vec3<f32>,v:vec3<f32>,thickness:f32,ior:f32,modelM
 fn applyIorToRoughness(roughness:f32,ior:f32)->f32 {
  return roughness*select(clamp(ior*2.-2.,0.,1.),1.,ior==0.);
 }
-// The frame behind the surface at `fragCoord` (UV), blurred by the level
+// The frame behind the surface at the refracted `uv`, blurred by the level
 // its roughness takes.
-fn getTransmissionSample(fragCoord:vec2<f32>,roughness:f32,ior:f32)->vec4<f32> {
+fn getTransmissionSample(refractedRayExit:vec3<f32>,roughness:f32,ior:f32,viewDepth:f32,fragCoord:vec2<f32>)->vec4<f32> {
+ let uv=transmission_coordinates(refractedRayExit,fragCoord,viewDepth);
  let lod=log2(transmission_frame_size().x)*applyIorToRoughness(roughness,ior);
- return transmission_frame_sample(fragCoord,lod);
+ return transmission_frame_sample(uv,lod,viewDepth,fragCoord);
 }
 // How much nearer than the fragment, as a share of its view depth, the
 // opaque surface the copy holds at the exit point's UV must lie to be in
@@ -2762,7 +2799,7 @@ fn getIBLVolumeRefraction(n:vec3<f32>,v:vec3<f32>,roughness:f32,diffuseColor:vec
    let refractedRayExit=position+transmissionRay;
    if held {
     // Sample framebuffer to get pixel the refracted ray hits.
-    let transmissionSample=getTransmissionSample(transmission_coordinates(refractedRayExit,fragCoord,viewDepth),roughness,iors[i]);
+    let transmissionSample=getTransmissionSample(refractedRayExit,roughness,iors[i],viewDepth,fragCoord);
     transmittedLight[i]=transmissionSample[i];
    }
    transmittance[i]=diffuseColor[i]*volumeAttenuation(length(transmissionRay),attenuation)[i];
@@ -2772,7 +2809,7 @@ fn getIBLVolumeRefraction(n:vec3<f32>,v:vec3<f32>,roughness:f32,diffuseColor:vec
   let refractedRayExit=position+transmissionRay;
   if held {
    // Sample framebuffer to get pixel the refracted ray hits.
-   transmittedLight=getTransmissionSample(transmission_coordinates(refractedRayExit,fragCoord,viewDepth),roughness,ior).rgb;
+   transmittedLight=getTransmissionSample(refractedRayExit,roughness,ior,viewDepth,fragCoord).rgb;
   }
   transmittance=diffuseColor*volumeAttenuation(length(transmissionRay),attenuation);
  }
@@ -2796,7 +2833,7 @@ fn transmission_frame_held()->bool {
 fn transmission_frame_size()->vec2<f32> {
  return vec2(1.);
 }
-fn transmission_frame_sample(uv:vec2<f32>,lod:f32)->vec4<f32> {
+fn transmission_frame_sample(uv:vec2<f32>,lod:f32,viewDepth:f32,fragCoord:vec2<f32>)->vec4<f32> {
  return vec4(0.);
 }
 // No frame is held, so no surface of one lies in front of a fragment.
@@ -2887,15 +2924,60 @@ fn bicubic(uv:vec2<f32>,texelSize:vec4<f32>,lod:f32)->vec4<f32> {
  let b=bicubic_g1(fuv.y)*(g0x*textureSampleLevel(blended_transmission,decal_sampler,p2,lod)+g1x*textureSampleLevel(blended_transmission,decal_sampler,p3,lod));
  return a+b;
 }
+// Probe corners and edge midpoints of the bicubic support. Colour mips
+// include foreground light even when the exit texel itself is clear.
+fn transmission_perimeter_clear(uv:vec2<f32>,radius:vec2<f32>,cutoff:f32)->bool {
+ let lo=saturate(uv-radius);
+ let hi=saturate(uv+radius);
+ return transmission_frame_depth(lo)>=cutoff &&
+        transmission_frame_depth(vec2(hi.x,lo.y))>=cutoff &&
+        transmission_frame_depth(vec2(lo.x,hi.y))>=cutoff &&
+        transmission_frame_depth(hi)>=cutoff &&
+        transmission_frame_depth(vec2(lo.x,uv.y))>=cutoff &&
+        transmission_frame_depth(vec2(hi.x,uv.y))>=cutoff &&
+        transmission_frame_depth(vec2(uv.x,lo.y))>=cutoff &&
+        transmission_frame_depth(vec2(uv.x,hi.y))>=cutoff;
+}
+// At a silhouette, reconstruct from only the visible bilinear neighbours.
+// The fragment itself already passed the opaque depth test.
+fn transmission_masked(uv:vec2<f32>,size:vec2<f32>,cutoff:f32,fragCoord:vec2<f32>)->vec4<f32> {
+ let p=uv*size-.5;
+ let base=vec2<i32>(floor(p));
+ let f=fract(p);
+ let last=vec2<i32>(size)-vec2<i32>(1);
+ var color=vec4(0.);
+ var weight=0.;
+ for (var i=0;i<4;i++) {
+  let offset=vec2<i32>(i%2,i/2);
+  let t=clamp(base+offset,vec2<i32>(0),last);
+  if (transmission_frame_depth((vec2<f32>(t)+.5)/size)>=cutoff) {
+   let w=select(f.x,1.-f.x,offset.x==0)*select(f.y,1.-f.y,offset.y==0);
+   color+=w*textureLoad(blended_transmission,t,0);
+   weight+=w;
+  }
+ }
+ if (weight>0.) { return color/weight; }
+ let fragTexel=clamp(vec2<i32>(fragCoord*size),vec2<i32>(0),last);
+ return textureLoad(blended_transmission,fragTexel,0);
+}
 // The copy at `uv`, filtered bicubically at level `lod` (three.js's
 // textureBicubicLevel): the two levels about it, each bicubic, mixed; one
 // level alone where `lod` is whole (0 at an IOR of 1, which blurs nothing
 // whatever the roughness) or at or past the copy's last (full roughness),
 // where the two are one and their mix is either.
-fn transmission_frame_sample(uv:vec2<f32>,lod:f32)->vec4<f32> {
+fn transmission_frame_sample(uv:vec2<f32>,lod:f32,viewDepth:f32,fragCoord:vec2<f32>)->vec4<f32> {
  let last=f32(textureNumLevels(blended_transmission)-1u);
  let fine=min(floor(lod),last);
  let coarse=min(ceil(lod),last);
+ let cutoff=viewDepth*(1.-TRANSMISSION_FOREGROUND);
+ let size=vec2<f32>(textureDimensions(blended_scene_depth));
+ let inv_size=1./size;
+ if (!transmission_perimeter_clear(uv,(2.*exp2(coarse))*inv_size,cutoff)) {
+  if (coarse>0. && transmission_perimeter_clear(uv,2.*inv_size,cutoff)) {
+   return bicubic(uv,vec4(inv_size,size),0.);
+  }
+  return transmission_masked(uv,size,cutoff,fragCoord);
+ }
  let fLodSize=vec2<f32>(textureDimensions(blended_transmission,u32(fine)));
  let fSample=bicubic(uv,vec4(1./fLodSize,fLodSize),fine);
  if fine==coarse {

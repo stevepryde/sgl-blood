@@ -11,7 +11,7 @@ bool transmission_frame_held() {
 float2 transmission_frame_size() {
  return float2(1.);
 }
-float4 transmission_frame_sample(float2 uv,float lod) {
+float4 transmission_frame_sample(float2 uv,float lod,float viewDepth,float2 fragCoord) {
  return float4(0.);
 }
 // No frame is held, so no surface of one lies in front of a fragment.

@@ -1,5 +1,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+// Preserve authored opaque normals. On transmitting receivers, move an
+// invalid normal toward the visible face without reversing its tangent.
+float3 surface_valid_normal(float3 n,float3 dx,float3 dy,float3 v) {
+ if ((material.flags&MATERIAL_TRANSMISSIVE)==0u) { return n; }
+ let nv=dot(n,v);
+ // Test the angle between derivatives independently of world texel size.
+ if (dot(dx,dx)>1e-30 && dot(dy,dy)>1e-30) {
+  let face_raw=cross(normalize(dx),normalize(-dy));
+  if (dot(face_raw,face_raw)>1e-12) {
+   let face=normalize(face_raw);
+   let ng=select(dot(face,v)>=0.,face,-face);
+   let a=dot(ng,v);
+   if (a>1e-4) {
+    let r=reflect(-v,n);
+    if (nv>0. && dot(ng,r)>=0.) { return n; }
+    // For m=n+k*ng, require dot(ng,reflect(-v,normalize(m)))=t.
+    // This gives A*k*k+2*B*k+C=0. Take the root facing the eye.
+    let t=min(1e-4,0.9*a);
+    let b=dot(n,ng);
+    let A=a-t;
+    let B=nv-t*b;
+    let C=2.*b*nv-(a+t)*dot(n,n);
+    let k=(sqrt(max(B*B-A*C,0.))-B)/A;
+    let m=n+ng*k;
+    if (dot(m,m)>1e-8) { return normalize(m); }
+    return ng;
+   }
+  }
+ }
+ // No reliable horizon on an edge-on or degenerate triangle.
+ if (nv<1e-4) { return normalize(n+v*(1e-4-nv)); }
+ return n;
+}
 // A rasterized fragment's Surface: its evaluated material, decals and
 // per-lobe filtered roughness, shared by every camera and capture pass.
 // Each lobe filters its perceptual roughness in uniform control flow from
@@ -23,8 +56,9 @@ Surface raster_surface(Fragment i,bool front,MaterialSurface m,ClusterRange clus
  if (!unlit) {
   decaled=decal_surface(decaled,clusters,i.world,geometry_normal,position_dx,position_dy);
  }
- let n=decaled.normal;
- let base_kernel=pbr_kernel_roughness(n);
+ let base_kernel=pbr_kernel_roughness(decaled.normal);
+ let v=material_view(i.world);
+ let n=surface_valid_normal(decaled.normal,position_dx,position_dy,v);
  var anisotropy=float4(0.);
  if (anisotropy_enabled && material.anisotropy_strength>0.) {
   anisotropy=surface_anisotropy(i,front,n);
@@ -38,7 +72,7 @@ Surface raster_surface(Fragment i,bool front,MaterialSurface m,ClusterRange clus
   let h=mul(float4(uv*float2(2.,-2.)+float2(-1.,1.),i.clip.z,1.),view.inverse_view_projection);
   s.gi_position=h.xyz/h.w;
  }
- s.view=material_view(i.world);
+ s.view=v;
  s.normal=n;
  s.geometry_normal=geometry_normal;
  s.base=float4(decaled.base,m.base_color.a);
@@ -74,6 +108,8 @@ Surface raster_surface(Fragment i,bool front,MaterialSurface m,ClusterRange clus
   // G-buffer records it (stable_material).
   if (material.coat<=0. && s.coat<=0.) {
    s.coat_normal=n;
+  } else {
+   s.coat_normal=surface_valid_normal(s.coat_normal,position_dx,position_dy,v);
   }
   s.coat_roughness=pbr_filtered_roughness(m.coat_roughness,coat_kernel+coat_toksvig);
  }
