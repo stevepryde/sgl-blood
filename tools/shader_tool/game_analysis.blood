@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct GameMember { owner: str, name: str }
+
+// Slang's field keys are unique even when two records share a member name.
+priv fn game_members(ir: str) -> Map<str,GameMember> fails { Error } {
+    let names = Map.new<str,str>()
+    let keys = rx(r#"\[nameHint\("(\w+)"\)\]\nlet\s+(%\w+)\s+: _\s+= key"#)?
+    for m in keys.captures_all(ir) { names.insert(group(m, ir, 2), group(m, ir, 1)) }
+    let fields = Map.new<str,GameMember>()
+    let records = rx(r#"(?ms)\[nameHint\("(\w+)"\)\]\nstruct %\w+[^\n]*\n\{\n(.*?)^}"#)?
+    let field = rx(r"\bfield\((%\w+),")?
+    for record in records.captures_all(ir) {
+        let owner = group(record, ir, 1)
+        let body = group(record, ir, 2)
+        for member in field.captures_all(body) {
+            let key = group(member, body, 1)
+            if names.lookup(key) is .Some(name) {
+                fields.insert(key, GameMember { owner: owner.clone(), name })
+            }
+        }
+    }
+    move fields
+}
+
+@derive(Default)
+priv struct GameStage {
+    calls: Set<str>
+    reads: Set<str>
+    changed: bool
+    animated: bool
+}
+
+// Slang emits get_field on immutable values. For a mutable copy, only a load
+// or passing a pointer as a non-out argument observes the old value.
+priv fn game_reads(mut stage: GameStage, body: str, functions: Vec<IrFunction>,
+    symbols: Map<str,u64>, mut pending: Vec<str>) fails { Error } {
+    for m in rx(r"\bget_field\(%\w+, (%\w+)\)")?.captures_all(body) {
+        let _ = stage.reads.insert(group(m, body, 1))
+    }
+    let loaded = Set.new<str>()
+    for m in rx(r"\bload\((%\w+)\)")?.captures_all(body) {
+        let _ = loaded.insert(group(m, body, 1))
+    }
+    let params = rx(r"\bparam %\w+\s+: (%?\w+)")?
+    for m in rx(r"\bcall (%\w+)\((.*)\)")?.captures_all(body) {
+        let symbol = group(m, body, 1)
+        let .Some(index) = symbols.lookup(symbol) else { continue }
+        pending.push(move symbol)
+        let args = group(m, body, 2).split(", ")
+        let callee = functions[index].body
+        let types = params.captures_all(callee)
+        for i in 0..std.num.min(args.len(), types.len()) {
+            if group(types[i], callee, 1) != "OutParam" { let _ = loaded.insert(args[i].clone()) }
+        }
+    }
+    // Propagate loads from components back to the containing field.
+    let elements = rx(r"\blet\s+(%\w+).*?= getElementPtr\((%\w+),")?.captures_all(body)
+    let i = elements.len()
+    while i > 0 {
+        i -= 1
+        if loaded.contains(group(elements[i], body, 1)) { let _ = loaded.insert(group(elements[i], body, 2)) }
+    }
+    for m in rx(r"\blet\s+(%\w+).*?= get_field_addr\(%\w+, (%\w+)\)")?.captures_all(body) {
+        if loaded.contains(group(m, body, 1)) { let _ = stage.reads.insert(group(m, body, 2)) }
+    }
+}
+
+// A direct return or edits to a single copy can prove a field unchanged.
+// Reconstructed values and pointers escaping to helpers may change any field.
+priv fn game_changes(body: str, fields: Map<str,GameMember>, vertex: bool) -> bool fails { Error } {
+    let .Some(first) = rx(r"\bparam (%\w+)")?.captures(body) else { return true }
+    let arg = group(first, body, 1)
+    let loads = Map.new<str,str>()
+    for m in rx(r"\blet\s+(%\w+).*?= load\((%\w+)\)")?.captures_all(body) {
+        loads.insert(group(m, body, 1), group(m, body, 2))
+    }
+    let copies = Map.new<str,str>()
+    for m in rx(r"\bstore\((%\w+), ([^)]+)\)")?.captures_all(body) {
+        let ptr = group(m, body, 1)
+        let value = if copies.contains(ptr) { "" } else { group(m, body, 2) }
+        copies.insert(ptr, value)
+    }
+    let modified = Set.new<str>()
+    for m in rx(r"\b(?:store|swizzledStore|getElementPtr)\((%\w+),")?.captures_all(body) {
+        let _ = modified.insert(group(m, body, 1))
+    }
+    let escaped = Set.new<str>()
+    let symbols = rx(r"%\w+")?
+    for m in rx(r"\bcall .*?\((.*)\)")?.captures_all(body) {
+        let args = group(m, body, 1)
+        for sym in symbols.captures_all(args) {
+            let _ = escaped.insert(group(sym, args, 0))
+        }
+    }
+    let changed = Set.new<str>()
+    for m in rx(r"\blet\s+(%\w+).*?= get_field_addr\((%\w+), (%\w+)\)")?.captures_all(body) {
+        let ptr = group(m, body, 1)
+        if !modified.contains(ptr) && !escaped.contains(ptr) { continue }
+        let .Some(field) = fields.lookup(group(m, body, 3)) else { return true }
+        if (vertex && field.name != "position") || (!vertex && field.name == "clearcoat") {
+            let _ = changed.insert(group(m, body, 2))
+        }
+    }
+    for m in rx(r"\breturn_val\(([^)]+)\)")?.captures_all(body) {
+        let result = group(m, body, 1)
+        if result == arg { continue }
+        let .Some(ptr) = loads.lookup(result) else { return true }
+        if (copies.get(ptr) ?? "") != arg || escaped.contains(ptr) || changed.contains(ptr) { return true }
+    }
+    false
+}
+
+priv fn game_ir_type(ty: str) -> str {
+    if ty.starts_with("float") { "Vec(Float, ${ty[ty.len()-1..]} : Int)" } else { "%$ty" }
+}
+
+priv fn game_entry(kind: str, cb: Callback, functions: Vec<IrFunction>, mut wrappers: str)
+    -> u64 fails { Error } {
+    let entry = cb.name.clone()
+    if !functions.any({ f => f.name == entry }) {
+        entry = match kind {
+            "glow" => "glow_surface"
+            "emission" => "emission_surface"
+            "displacement" => "displace_vertex"
+            _ => cb.name.clone()
+        }
+        if entry != cb.name { wrappers.push(game_wrapper(cb, entry)) }
+    }
+    let candidates: Vec<u64> = []
+    for i in 0..functions.len() {
+        if functions[i].name == entry { candidates.push(i) }
+    }
+    let signature = "${game_ir_type(cb.result)}, ${game_ir_type(cb.arg)}, ${game_ir_type(cb.context)}, ${game_ir_type(cb.params)}"
+    if candidates.len() != 1 || functions[candidates[0]].signature != signature {
+        fail Error { message: "expected ${cb.result} ${cb.name}(${cb.arg}, ${cb.context}, ${cb.params})" }
+    }
+    candidates[0]
+}
+
+priv fn game_inputs(material: bool, kinds: Vec<str>, vertex: GameStage, surface: GameStage,
+    shades: bool) -> Vec<GameInput> fails { Error } {
+    let inputs: Vec<GameInput> = []
+    let binding: u64 = if material { 4 } else { 0 }
+    for slot in 0..kinds.len() {
+        let current = "shader_input_$slot"
+        let previous = "shader_vertex_$slot"
+        if vertex.calls.contains(current) || surface.calls.contains(previous) {
+            fail Error { message: "input $slot: use $previous in vertices and $current in surfaces" }
+        }
+        let stages: u64 = if vertex.calls.contains(previous) { 1 } else { 0 }
+        if surface.calls.contains(current) { stages += 2 }
+        if stages == 0 { fail Error { message: "input $slot: no callback reads this resource" } }
+        inputs.push(GameInput { kind: kinds[slot].clone(), binding, stages, shades: (stages & 2) != 0 || shades })
+        binding += 1 + (stages & 1)
+    }
+    if binding > 64 { fail Error { message: "input bindings require $binding slots, limit 64" } }
+    move inputs
+}
+
+priv fn game_analyze(kind: str, entries: Vec<Callback>, kinds: Vec<str>, ir: str, derives: Set<str>)
+    -> (Vec<GameInput>, Map<str,bool>, str) fails { Error } {
+    // Slang drops column-major storage in WGSL libraries. Check the resolved
+    // MatrixLayoutMode so that an explicit fourth matrix argument is covered.
+    if regex.is_match(rx(r"\bMat\(\w+, \d+ : Int, \d+ : Int, 2 : Enum\(Int\)\)")?, ir) {
+        fail Error { message: "column_major matrices are unsupported in R3D game shaders, use row_major" }
+    }
+    if kind == "sky" && derives.len() != 0 { fail Error { message: "sky layers cannot take derivatives" } }
+    let functions = ir_functions(ir)?
+    let symbols = Map.new<str,u64>()
+    for i in 0..functions.len() { symbols.insert(functions[i].symbol.clone(), i) }
+    let fields = game_members(ir)?
+    let wrappers = ""
+    let vertex = GameStage.default()
+    let surface = GameStage.default()
+    let sun = false
+    let position = false
+    let material = kind == "material"
+    for cb in entries {
+        let index = game_entry(kind, cb, functions, mut wrappers)?
+        let is_vertex = cb.name == "material_vertex"
+        let stage = GameStage.default()
+        let seen = Set.new<str>()
+        let pending: Vec<str> = [functions[index].symbol.clone()]
+        while !pending.is_empty() {
+            let symbol = pending.pop() ?? break
+            let .Some(id) = symbols.lookup(symbol) else { continue }
+            if !seen.insert(symbol.clone()) { continue }
+            let f = functions[id]
+            let _ = stage.calls.insert(f.name.clone())
+            if (is_vertex || kind == "emission") && derives.contains(symbol) {
+                fail Error { message: "${functions[index].name} cannot take derivatives" }
+            }
+            game_reads(mut stage, f.body, functions, symbols, mut pending)?
+        }
+        if is_vertex {
+            for name in ["scene_depth_available", "scene_depth", "scene_depth_behind", "scene_volume_path"] {
+                if stage.calls.contains(name) {
+                    fail Error { message: "scene depth functions are unavailable in material_vertex" }
+                }
+            }
+        }
+        for key in stage.reads.items_view() {
+            let .Some(field) = fields.lookup(key) else { continue }
+            if field.name == "time" || field.name == "phase" {
+                for entry in entries {
+                    if field.owner == entry.context { stage.animated = true }
+                }
+            }
+            if !is_vertex && field.owner == "SurfaceContext" {
+                match field.name {
+                    "sun_dir" | "sun_color" => sun = true
+                    "position" | "view_depth" | "position_dx" | "position_dy" | "world_pixel_size" => position = true
+                    _ => ()
+                }
+            }
+        }
+        if material { stage.changed = game_changes(functions[index].body, fields, is_vertex)? }
+        if is_vertex { vertex = move stage } else { surface = move stage }
+    }
+    let flags = Map.new<str,bool>()
+    flags.insert("may_coat", surface.changed)
+    flags.insert("reads_volume_path", surface.calls.contains("scene_volume_path"))
+    flags.insert("reads_time", vertex.animated || surface.animated)
+    flags.insert("vertex_reads_time", vertex.animated)
+    flags.insert("reads_sun", sun)
+    let inputs = game_inputs(material, kinds, vertex, surface, material && (vertex.changed || position))?
+    (move inputs, move flags, move wrappers)
+}

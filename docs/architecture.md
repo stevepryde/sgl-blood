@@ -85,14 +85,14 @@ usage. The scene validates the asset against the selected device and inputs.
 | Vulkan | The shared compiler reuses serialized Slang modules, links the selected constants and generates SPIR-V for the requested entry. |
 | Direct3D 12 | SPIRV-Cross converts the specialized SPIR-V to HLSL. DXC produces shader model 6.6 DXIL. |
 
-[Shader packs](getting-started.md#shader-packs-for-pinned-games) keep
+[Shader packs](getting-started.md#building-a-game) keep
 the generated code out of the Blood compiler and source control. Layout
 changes still have separate entries. Behavior switches share a module.
 Native drivers read the linked binary through `sgl_shader_asset`. The browser
 supplies the same byte-copy operation from the [WebGPU bridge](../pkg/gpu/web.mjs).
 The mock supplies a stand-in without loading a pack.
 
-The [generator](../scripts/shaders.py) caches Slang IR per source tree,
+The game build runs the [Blood generator](../tools/shader_tool/), which caches Slang IR per source tree,
 structural defines and compiler version. The Vulkan and Direct3D 12 runtime
 shares a bounded in-process cache for self-contained Slang programs.
 Raw game sources keep their existing preprocessor behavior. Renderers

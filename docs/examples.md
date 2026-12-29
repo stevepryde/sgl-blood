@@ -137,7 +137,7 @@ The [Blood tour](../examples/velox/tour.blood) runs for 48 seconds and loops. Bl
 
 ### First-Time Asset Setup
 
-1. Install the native tools above plus Python 3 with NumPy and Pillow.
+1. Install the native tools above. The Blood converter uses the pinned image package.
 2. Place the 17 GLB models and `score.wav` from the [matching `sgl-tech` revision](../pkg/velox/PROVENANCE.md) in `.local/thalassa/`. Assets stay local to your checkout (`.local/` is git-ignored).
 
 ### Build & Launch
@@ -191,19 +191,17 @@ build `out/r3d_web.wasm`, `out/velox.wasm` and their `out/*.shaders.gz` files to
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld scripts/build web
 ```
 
-Run both pages in Google Chrome using one of these commands. [The runner](../scripts/test-web.py) serves the
-repository over loopback and waits for each page's GPU readback checks.
+The [Blood test runner](../tools/web_test/) serves the examples over loopback,
+launches installed Google Chrome and waits for each GPU readback.
 
 ```sh
-uv run scripts/test-web.py                 # Chrome's default adapter
-uv run scripts/test-web.py --swiftshader   # Software rendering
+(cd tools/web_test && blood build web_test.main -o ../../out/web_test)
+out/web_test                 # Chrome's default adapter
+out/web_test --swiftshader   # Software rendering
 ```
 
-To inspect the canvases yourself, serve the repository root in a separate terminal.
-
-```sh
-python3 -m http.server 8080 --bind 127.0.0.1
-```
+To inspect the canvases yourself, serve the repository root on localhost
+port 8080 using a static file server.
 
 - [Retained 3D](http://127.0.0.1:8080/examples/r3d_web/) checks colour and reversed depth as a red diamond moves between sides of the image, then compares the restored view with the first frame.
 - [Velox](http://127.0.0.1:8080/examples/velox/) checks the red panel, sky, ocean reflections, cached output, resize and restoration, direct and indirect light, and shadow invalidation.

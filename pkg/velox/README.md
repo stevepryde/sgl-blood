@@ -61,11 +61,11 @@ and the [weather helpers](shaders/slang/weather.slang). Velox owns entry
 points and bindings. All callbacks can read `cam`. Material callbacks can
 read `mat`. Only water fragment callbacks can sample `coast`.
 
-Run the [style compiler](../../scripts/embed-velox.py) with Slang 2026.24.2
+Run the [Blood shader tool](../../docs/getting-started.md#shader-cache-and-authoring) with Slang 2026.24.2
 under `.local/slang`, or pass `--slangc` with the path to that compiler.
 
 ```sh
-python3 scripts/embed-velox.py game/style.slang --namespace game --name MY_STYLE -o game/style.blood
+out/sgl-shaders velox game/style.slang --namespace game --name MY_STYLE -o game/style.blood
 ```
 
 Set `style: .Some(MY_STYLE)` in the scene. The generated `Style` contains
@@ -77,7 +77,7 @@ specializes the selected module for the scene.
 
 Regenerate custom styles whenever the renderer shaders or game callbacks
 change. To rebuild the built-in styles and Thalassa, run
-`python3 scripts/shaders.py metal --examples` with `metal`, `web` or `spirv`
+`out/sgl-shaders pack metal --examples` with `metal`, `web` or `spirv`
 for the target platform.
 
 See the [contract](../../specs/velox.md) and [source history](PROVENANCE.md).

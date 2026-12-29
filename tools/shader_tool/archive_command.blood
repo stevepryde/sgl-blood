@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv fn archive_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.list(path) ?? fail Error { message: "Cannot list $path" }
+}
+
+priv fn archive_tree(base: str, folder: str, mut files: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for entry in archive_entries("$base/$folder")? {
+        let path = "$folder/${entry.name}"
+        if entry.kind == .Dir {
+            archive_tree(base, path, mut files)?
+        } else if path.ends_with(".slang") || path.ends_with(".slangh") {
+            files.push(move path)
+        }
+    }
+}
+
+priv fn generator_input(name: str, target: str, examples: bool) -> bool {
+    if name == "package.lock" { return true }
+    if !name.ends_with(".blood") || name.ends_with("_tests.blood") ||
+        name == "main.blood" || name.starts_with("author") || name.starts_with("trace") { return false }
+    if name.starts_with("raster") { return target == "metal" }
+    if name.starts_with("scenario") { return examples && target != "web" }
+    // Native demo generation also compiles the game's callback library.
+    if name.starts_with("game") || name == "web_shader.blood" { return target == "web" || examples }
+    if name.starts_with("web") { return target == "web" }
+    true
+}
+
+// A source export without Git or an SDK must compute the same name as CI.
+// read() normalizes line endings, and names always use checkout-relative '/'.
+priv fn archive_name(target: str, examples: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let base = root()?
+    let files: Vec<str> = []
+    for entry in archive_entries("$base/pkg")? {
+        let path = "pkg/${entry.name}/shaders/slang"
+        if entry.kind == .Dir && (std.sys.Fs.exists("$base/$path") ?? false) {
+            archive_tree(base, path, mut files)?
+        }
+    }
+    for entry in archive_entries("$base/tools/shader_tool")? {
+        if generator_input(entry.name, target, examples) {
+            files.push("tools/shader_tool/${entry.name}")
+        }
+    }
+    if examples {
+        files.push("examples/velox/thalassa.slang")
+        if target != "web" {
+            archive_tree(base, "examples/gpu_scenarios", mut files)?
+            files.push("scripts/r3d_ocean.slang")
+        }
+    }
+    files.sort()
+    let inputs: Vec<str> = []
+    for path in files {
+        inputs.push(path.clone())
+        inputs.push(read("$base/$path")?)
+    }
+    let suffix = if examples { "-examples" } else { "" }
+    "sgl-shaders-$target$suffix-${digest(inputs)}.zip"
+}
+
+priv struct PackOptions {
+    target: str = ""
+    examples: bool = false
+    output: str = ""
+    archive: str = ""
+    msvc: bool = false
+    name: bool = false
+}
+
+priv fn pack_options(args: [str]) -> PackOptions needs { std.sys.Env } fails { Error } {
+    let opts = PackOptions {
+        examples: (std.sys.Env.var("SGL_SHADER_EXAMPLES") ?? "") == "1",
+        archive: build_path("SGL_SHADER_PACK", "")
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--examples" { opts.examples = true }
+        else if arg == "--msvc" { opts.msvc = true }
+        else if arg == "--name" { opts.name = true }
+        else if arg == "--output" || arg == "--archive" {
+            if i == args.len() || args[i].starts_with("--") {
+                fail Error { message: "$arg needs a path" }
+            }
+            if arg == "--output" { opts.output = args[i].clone() }
+            else { opts.archive = args[i].clone() }
+            i += 1
+        } else if arg.starts_with("--output=") { opts.output = arg["--output=".len()..arg.len()].clone() }
+        else if arg.starts_with("--archive=") { opts.archive = arg["--archive=".len()..arg.len()].clone() }
+        else if opts.target.is_empty() && (arg == "metal" || arg == "web" || arg == "spirv") {
+            opts.target = arg.clone()
+        } else { fail Error { message: "unexpected pack argument $arg" } }
+    }
+    if opts.target.is_empty() { fail Error { message: "expected shader target web, metal or spirv" } }
+    move opts
+}
+
+priv fn build_pack(opts: PackOptions, cache: str, name: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error } {
+    let slangc = slang_path() ?? ""
+    if slangc.is_empty() || !(std.sys.Fs.exists(slangc) ?? false) {
+        fail Error { message: "no matching cached $name. Supply SGL_SHADER_PACK or install Slang under SGL_SLANG_ROOT" }
+    }
+    let pack = Pack {
+        target: opts.target.clone(), examples: opts.examples,
+        jobs: std.num.min(std.tasks.Tasks.width(), 10), slangc: move slangc, cache: "$cache/cache"
+    }
+    check_compiler(pack)?
+    build_r3d(mut pack)?
+    build_effects(mut pack)?
+    build_velox(mut pack)?
+    if opts.examples && opts.target != "web" { native_scenarios(mut pack)? }
+    pack_zip(move pack, name)?
+}
+
+priv fn read_archive(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, zip.DEFAULT_MAX_ARCHIVE_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cannot read $path: $kind" }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn pack_output(pack: LoadedPack, opts: PackOptions) needs { std.sys.Fs } fails { Error } {
+    if opts.output.is_empty() { return }
+    directory(opts.output)?
+    if opts.target == "web" { web_files(pack.index, opts.output)? }
+    else { native_files(pack, opts.output, opts.msvc)? }
+}
+
+priv fn pack_print(text: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out("$text\n") catch { _ => fail Error { message: "cannot write stdout" } }
+}
+
+priv fn pack_command(args: [str])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error } {
+    let opts = pack_options(args)?
+    let name = archive_name(opts.target, opts.examples)?
+    if opts.name { return pack_print(name)? }
+    let project = std.sys.Env.var("SGL_BUILD_ROOT") ?? root()?
+    let cache = build_path("SGL_SHADER_CACHE", "$project/out/shaders")
+    let cached = "$cache/$name"
+    if opts.archive.is_empty() && (std.sys.Fs.exists(cached) ?? false) {
+        let warm = try { load_pack(read_archive(cached)?, name, opts.target)? }
+        match warm {
+            .Ok(pack) => {
+                pack_output(pack, opts)?
+                pack_print(cached)?
+                return
+            }
+            .Err(err) => std.sys.Stdio.eprintln("Ignoring damaged $cached: ${err.message}")
+        }
+    }
+    directory(cache)?
+    let bytes = if opts.archive.is_empty() { build_pack(opts, absolute(cache)?, name)? }
+        else { read_archive(opts.archive)? }
+    let pack = load_pack(bytes, name, opts.target)?
+    pack_output(pack, opts)?
+    archive_write(cached, bytes)?
+    pack_print(cached)?
+}

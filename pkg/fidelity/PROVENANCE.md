@@ -18,7 +18,7 @@ AMD does not maintain this port.
 The canonical sources in `shaders/slang/` retain the upstream Core format
 widening, explicit bounds handling, buffer atomics and split SPD reduction.
 `depth.slang` ports the Blood backend's depth clear and transfer helpers.
-[The host packer](../../scripts/effect_shaders.py) packages these sources
+[The host packer](../../tools/shader_tool/effects.blood) packages these sources
 for Vulkan and Direct3D 12 and produces WGSL or compiled Metal libraries
 for the other targets. Only PrepareInputs and the two accumulation
 passes vary with context flags. Low-resolution motion has already passed

@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Native callbacks retain the source around the Game.slang slot for on-demand
+// specialization, including on Metal where built-ins use precompiled libraries.
+priv fn r3d_callbacks(mut pack: Pack, dir: str) needs { std.sys.Fs } fails { Error } {
+    let includes = Map.new<str, str>()
+    let slot = "@game\n"
+    includes.insert("Game.slang", slot.clone())
+    for module in ["Raster", "Glow", "Backdrop", "SkyEnvironment", "HdrEffectPass",
+        "BakeEmission", "DisplaceVertex", "TraceStage"] {
+        let parts = native_parts("$dir/$module.slang", [], false, includes)?
+        let key = "r3d_$module"
+        if module == "TraceStage" {
+            add(mut pack, key, parts.slice(1, parts.len()))?
+            continue
+        }
+        let header = parts[0].clone()
+        if pack.target == "metal" {
+            let grid = if module == "SkyEnvironment" || module == "DisplaceVertex" { " grid" } else { "" }
+            header = "//sgl:slang metal$grid\n"
+            if module == "Raster" {
+                let refs = r3d_refs()
+                for name in refs.keys_view() {
+                    header.push("//sgl:sizes $name ${refs.get(name) ?? ""}\n")
+                }
+            }
+            header.push("#define SGL_NATIVE_METAL 1\n")
+        }
+        let index: u64 = 1
+        while index < parts.len() && parts[index] != slot { index += 1 }
+        if index == parts.len() { fail Error { message: "missing callback slot in $module" } }
+        add(mut pack, "${key}_header", [header])?
+        add(mut pack, "${key}_before", parts.slice(1, index))?
+        add(mut pack, "${key}_after", parts.slice(index + 1, parts.len()))?
+    }
+}
+
+priv struct R3dJob {
+    key: str
+    pass_index: u64
+    pair: str
+    layout: str
+}
+
+priv fn lower_r3d(pack: Pack, dir: str, spec: R3dPass, job: R3dJob, lengths: Map<str, str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let path = "$dir/${spec.module}.slang"
+    let pair = job.pair
+    let entries = pair.split(" ")
+    let last = entries[entries.len() - 1]
+    let args: Vec<str> = ["-matrix-layout-row-major", "-no-mangle", "-line-directive-mode", "none"]
+    for flag in spec.flags {
+        if flag != "DEPTH_R16" { args.push("-D$flag") }
+    }
+    for entry in entries {
+        args.push("-entry")
+        args.push(entry.clone())
+    }
+    // Metal also uses the WGSL resource map and threadgroup dimensions.
+    // Native ray queries need a separate WGSL-compatible front end.
+    let ray = ray_query(spec.flags)
+    let web_args = args.clone()
+    if ray { web_args.push("-DSGL_WGSL") }
+    let wgsl = compile(pack, path, "wgsl", web_args)?
+    let msl = ""
+    if pack.target == "metal" {
+        args.push("-capability")
+        args.push("metallib_3_1")
+        msl = compile(pack, path, "metal", args)?
+    }
+    if !spec.wave5e { wgsl = r3d_uniforms(wgsl)? }
+    wgsl = r3d_barriers(wgsl, pair)?
+    if spec.module == "ContactShadows" {
+        wgsl = sub_count(wgsl, r"@builtin\(global_invocation_id\) (num_workgroups_\d+)",
+            r"@builtin(num_workgroups) $1", 1)?
+        if !msl.is_empty() {
+            msl = sub_count(msl, r"(uint3 num_workgroups_\d+) \[\[thread_position_in_grid\]\]",
+                r"$1 [[threadgroups_per_grid]]", 1)?
+        }
+    }
+    if spec.module == "SpriteDraw" {
+        wgsl = sub_count(wgsl, r"@builtin\(position\) clip_\d+ : vec4<f32>,", r"@invariant $0", 1)?
+        if !msl.is_empty() {
+            msl = sub_count(msl, r"(float4 clip_\d+) \[\[position\]\];", r"$1 [[position, invariant]];", 1)?
+        }
+    }
+    if spec.flags.contains("DEPTH_R16") {
+        // Slang widens r16f on WGSL. Both Metal formats use the same type.
+        wgsl = sub_count(wgsl, "texture_storage_2d<r32float, write>", "texture_storage_2d<r16float, write>",
+            if pair == "prefilter_depths" { 4 } else { 1 })?
+    }
+    let refs = lengths.get(last) ?? ""
+    if spec.wave5e {
+        let (web, native) = ray_targets(wgsl, msl, spec.flags, pair)?
+        wgsl = move web
+        msl = move native
+        if spec.flags.contains("GI_TRACE") { refs = "0:11 1:2" }
+    }
+    let wet = spec.name == "HeatWet" || job.layout.contains("t32f")
+    if wet { wgsl = sub_count(wgsl, "rg32float, read_write", "rg32float, read", 1)? }
+    if pack.target == "web" { return web_overrides(wgsl, spec.module)? }
+
+    let (compact, size_slot) = r3d_compact(msl, wgsl, job, !refs.is_empty(), ray, spec.wave5a)?
+    msl = move compact
+    if !spec.wave5a {
+        let expected: Option<Map<str, (u64, u64)>> = if spec.wave5e { .Some(ray_records(spec.module, spec.flags, pair)) } else { .None }
+        msl = metal_layout(msl, expected)?
+        if spec.name == "DepthPyramid" && pair.contains("first") {
+            msl = sub_count(msl, r", metal::component\(\(int\(0\)\)\)", "", 1)?
+        }
+    }
+    if wet {
+        msl = sub_count(msl, "texture2d<float, access::read_write> water_span",
+            "texture2d<float, access::read> water_span", if spec.name == "HeatWet" { 3 } else { 2 })?
+    }
+    let header = "//sgl:msl\n"
+    if entries.len() == 1 && pair != "clear_vs" {
+        let .Some(size) = rx(r"@workgroup_size\((\d+), (\d+), (\d+)\)")?.captures(wgsl)
+            else { fail Error { message: "missing workgroup size" } }
+        header.push("//sgl:workgroup $pair ${group(size, wgsl, 1)} ${group(size, wgsl, 2)} ${group(size, wgsl, 3)}\n")
+    }
+    if !refs.is_empty() { header.push("//sgl:sizes $last $size_slot $refs\n") }
+    if last == "main" {
+        // Metal reserves main. Export the name expected by the caller.
+        let stage = if entries.len() == 1 { "kernel" } else { "fragment" }
+        msl = sub_count(msl, "\\[\\[$stage\\]\\] (\\w+) main_0\\(", "[[$stage, host_name(\"main\")]] $$1 main_0(", 1)?
+    }
+    header.push(msl)
+    move header
+}
+
+priv fn r3d_jobs(pack: Pack, dir: str, passes: Vec<R3dPass>, jobs: Vec<R3dJob>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let lengths = r3d_lengths()
+    let results = std.tasks.all_n(jobs.len(), pack.jobs) { i =>
+        let job = jobs[i]
+        match try lower_r3d(pack, dir, passes[job.pass_index], job, lengths) {
+            .Ok(text) => .Ok(move text)
+            .Err(error) => .Err(Error { message: "${job.key}: ${error.message}" })
+        }
+    }
+    results?
+}
+
+priv fn build_r3d(mut pack: Pack) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let dir = "${root()?}/pkg/r3d/shaders/slang"
+    if pack.target == "web" { build_web(mut pack)? } else { r3d_callbacks(mut pack, dir)? }
+    let passes = r3d_passes()
+    let jobs = Vec.new<R3dJob>()
+    let includes = Map.new<str, str>()
+    includes.insert("Game.slang", "\n")
+    for i in 0..passes.len() {
+        let spec = passes[i]
+        if pack.target == "web" && spec.wave5e && (ray_query(spec.flags) || spec.flags.contains("RAY_MAPS")) {
+            continue
+        }
+        let parts = if pack.target == "spirv" {
+            native_parts("$dir/${spec.module}.slang", spec.flags, false, includes)?
+        } else { [] }
+        for pair in spec.entries.keys_view() {
+            let key = "r3d_${spec.name}_${pair.replace(" ", "_")}"
+            if pack.target == "spirv" {
+                add(mut pack, key, parts)?
+            } else {
+                let layout = spec.entries.get(pair) ?? fail Error { message: "missing layout for $key" }
+                jobs.push(R3dJob { key, pass_index: i, pair: pair.clone(), layout })
+            }
+        }
+    }
+    if pack.target == "spirv" { return }
+    let texts = r3d_jobs(pack, dir, passes, jobs)?
+    for i in 0..jobs.len() {
+        if pack.target == "metal" {
+            metal(mut pack, jobs[i].key, texts[i], true)?
+        } else {
+            add(mut pack, jobs[i].key, [texts[i].clone()])?
+        }
+    }
+    if pack.target == "metal" { build_raster(mut pack)? }
+}

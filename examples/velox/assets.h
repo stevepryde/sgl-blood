@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Native host for the little-endian files produced by prepare-thalassa.py.
+// Native host for the little-endian files produced by the Blood Thalassa asset converter.
 // Map the files only for scene construction. Blood owns placement and shading.
 #import <Foundation/Foundation.h>
 #include "host.h"

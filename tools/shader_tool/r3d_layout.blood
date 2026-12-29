@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Counts of host fields requiring packed Metal storage: vec3 and packed vec2/vec4.
+// Slang emits other native vectors for temporary expressions. Repacking those
+// would break overload resolution, including matrix constructors.
+priv fn ray_records(module: str, flags: Vec<str>, entry: str) -> Map<str, (u64, u64)> {
+    let records = Map.new<str, (u64, u64)>()
+    let voxel = module == "VoxelSections" || module == "Voxelize"
+    let trace = module == "WorldTrace" || module == "TracedShadowsTrace"
+    if voxel || entry == "reset_jobs" || entry == "resolve" {
+        records.insert("DirtyBrick_natural", (1, 0))
+    }
+    if entry == "compact_relight" { records.insert("RelightBrick_natural", (1, 0)) }
+    if entry == "sky_environment_capture" { records.insert("SkyLight", (2, 0)) }
+    if voxel || trace || flags.contains("GI_TRACE") { records.insert("Object_natural", (1, 1)) }
+    if trace || module == "VoxelDirect" || module == "VoxelPropagate" {
+        records.insert("PrimarySun", (2, 0))
+        if module != "VoxelPropagate" { records.insert("Light_natural", (5, 1)) }
+        if module != "TracedShadowsTrace" { records.insert("Decal_natural", (3, 4)) }
+    }
+    records
+}
+
+priv fn metal_layout(msl: str, expected: Option<Map<str, (u64, u64)>>) -> str fails { Error } {
+    // Trace constant/device pointers into nested structures and array wrappers.
+    let structs = rx(r"struct (\w+)\s*\{([^}]*)\};")?.captures_all(msl)
+    let fields = Map.new<str, str>()
+    for item in structs { fields.insert(group(item, msl, 1), group(item, msl, 2)) }
+    let pending = Vec.new<str>()
+    for item in rx(r"\b(\w+) (?:constant|device)\*")?.captures_all(msl) {
+        pending.push(group(item, msl, 1))
+    }
+    let records = Set.new<str>()
+    let word = rx(r"\b\w+\b")?
+    while !pending.is_empty() {
+        let name = pending.pop() ?? ""
+        if fields.get_view(name) is .Some(body) {
+            if records.insert(name.clone()) {
+                for token in word.captures_all(body) { pending.push(group(token, body, 0)) }
+            }
+        }
+    }
+
+    let vector = rx(r"(?m)^    ((?:packed_)?(?:float|uint|int)3|packed_(?:float|uint|int)[24]) (\w+);")?
+    let changes = Map.new<str, (u64, u64)>()
+    let result = ""
+    let cursor: u64 = 0
+    for item in structs {
+        let name = group(item, msl, 1)
+        if !records.contains(name) { continue }
+        let body = group(item, msl, 2)
+        let vectors = vector.captures_all(body)
+        if vectors.is_empty() { continue }
+        let .Some(span) = item.get(2) else { fail Error { message: "missing body for $name" } }
+        let triples: u64 = 0
+        for field in vectors {
+            let kind = group(field, body, 1).replace("packed_", "")
+            let align: u64 = if kind.ends_with("2") { 8 } else { 16 }
+            if kind.ends_with("3") { triples += 1 }
+            let .Some(ty) = field.get(1) else { fail Error { message: "missing type in $name" } }
+            result.push(msl[cursor..span.lo + ty.lo])
+            result.push("alignas($align) packed_$kind")
+            cursor = span.lo + ty.hi
+        }
+        let base = name[0..(std.text.rfind(name, "_") ?? name.len())].clone()
+        if expected.is_some() && changes.contains(base) {
+            fail Error { message: "duplicate Metal buffer record $base" }
+        }
+        changes.insert(base, (triples, vectors.len() - triples))
+    }
+    if expected is .Some(wanted) {
+        for name in wanted.keys_view() {
+            if changes.lookup(name) != wanted.lookup(name) {
+                fail Error { message: "Metal buffer field mismatch for $name" }
+            }
+        }
+        if changes.len() != wanted.len() {
+            fail Error { message: "unexpected Metal buffer fields in ${std.text.join(changes.keys(), ", ")}" }
+        }
+    }
+    result.push(msl[cursor..msl.len()])
+    result
+}
+
+// The host counts every slot, including unused bindings. Vertex and fragment
+// layouts omit bindings invisible to that stage, independently for b/t/s.
+priv struct MetalSlot {
+    kind: str
+    only: str
+    index: u64
+    vertex: u64
+    fragment: u64
+}
+
+priv fn r3d_slots(layout: str, screen: bool) -> (Map<str, MetalSlot>, u64) {
+    let indices = Map.new<str, MetalSlot>()
+    let counts = Map.new<str, u64>()
+    let groups = layout.split("/")
+    for g in 0..groups.len() {
+        for slot in groups[g].split(" ") {
+            if slot.is_empty() { continue }
+            let kind = slot[0..1].clone()
+            let end = slot.len()
+            let only = ""
+            if slot.ends_with("v") || slot.ends_with("f") {
+                end -= 1
+                only = slot[end..].clone()
+            } else if screen && kind != "b" {
+                only = "f"
+            }
+            let index = counts.get(kind) ?? 0
+            let vertex = counts.get("v$kind") ?? 0
+            let fragment = counts.get("f$kind") ?? 0
+            counts.insert(kind.clone(), index + 1)
+            if only != "f" { counts.insert("v$kind", vertex + 1) }
+            if only != "v" { counts.insert("f$kind", fragment + 1) }
+            indices.insert("$g:${slot[1..end]}", MetalSlot { kind, only, index, vertex, fragment })
+        }
+    }
+    (move indices, counts.get("b") ?? 0)
+}
+
+// Slang keeps unused bindings out of WGSL but assigns Metal indices across
+// the whole source. Each emitted stage must match the active WGSL globals
+// before stripping the resources that Slang copied into a shared context.
+priv fn r3d_stage(source: str, signature: str, stage: str, resources: Map<str, MetalSlot>, screen: bool) -> str fails { Error } {
+    let arguments = rx(r"(\w+) \[\[(texture|buffer|sampler)\(\d+\)\]\]")?.captures_all(signature)
+    let found = Set.new<str>()
+    let hidden = Vec.new<str>()
+    let cursor: u64 = 0
+    let result = ""
+    for arg in arguments {
+        let name = group(arg, signature, 1)
+        let kind = group(arg, signature, 2)
+        let slot = resources.get(name) ?? fail Error { message: "unexpected Metal resource $name in $stage" }
+        if !kind.starts_with(slot.kind) { fail Error { message: "$name requires $kind" } }
+        if !found.insert(name.clone()) { fail Error { message: "duplicate Metal resource $name in $stage" } }
+        if !slot.only.is_empty() && !stage.starts_with(slot.only) { hidden.push(name.clone()) }
+        let index = match stage {
+            "vertex" => slot.vertex
+            "fragment" => slot.fragment
+            _ => slot.index
+        }
+        let .Some(span) = arg.get(0) else { fail Error { message: "invalid Metal resource $name" } }
+        result.push(source[cursor..span.lo])
+        result.push("$name [[$kind($index)]]")
+        cursor = span.hi
+    }
+    if found.len() != resources.len() {
+        fail Error { message: "$stage matched ${found.len()} of ${resources.len()} Metal resources" }
+    }
+    if screen && stage == "vertex" && hidden.is_empty() {
+        fail Error { message: "expected Slang's shared resource arguments" }
+    }
+    result.push(source[cursor..])
+    for name in hidden {
+        let pattern = r", (?:const )?\w+(?:<[^>]+>| (?:device|constant)\*)? "
+        pattern.push(name)
+        pattern.push(r" \[\[\w+\(\d+\)\]\]")
+        result = sub_count(result, pattern, "", 1)?
+        if result.contains("thread KernelContext_") {
+            result = sub_count(result, "    \\(&kernelContext_\\d+\\)->$name = $name;\n", "", 1)?
+        }
+    }
+    move result
+}
+
+priv fn r3d_compact(msl: str, wgsl: str, job: R3dJob, sizes: bool, ray: bool, screen: bool) -> (str, u64) fails { Error } {
+    let pair = job.pair
+    let (indices, count) = r3d_slots(job.layout, screen && pair.contains(" "))
+    let resources = Map.new<str, MetalSlot>()
+    let globals = rx(r"@binding\((\d+)\) @group\((\d+)\) var(?:<[^>]+>)? (\w+) :")?
+    for item in globals.captures_all(wgsl) {
+        let key = "${group(item, wgsl, 2)}:${group(item, wgsl, 1)}"
+        let name = group(item, wgsl, 3)
+        let slot = indices.get(key) ?? fail Error { message: "missing layout for $name ($key)" }
+        resources.insert(name, slot)
+    }
+    if ray {
+        let slot = indices.get("3:16") ?? fail Error { message: "missing acceleration structure" }
+        resources.insert("scene_tlas", slot)
+    }
+    if sizes {
+        resources.insert("sgl_sizes", MetalSlot { kind: "b", only: if pair.contains(" ") { "f" } else { "" },
+            index: count, vertex: count, fragment: count })
+    }
+    if resources.is_empty() && pair != "departed_vs departed_fs" && pair != "clear_vs" {
+        fail Error { message: "no WGSL resources found" }
+    }
+    let stages: Vec<str> = if pair == "clear_vs" { ["vertex"] }
+        else if pair.contains(" ") { ["fragment", "vertex"] } else { ["kernel"] }
+    let entries = rx(r"(?s)(\[\[(kernel|vertex|fragment)\]\][^{]+)\{.*?\n\}")?.captures_all(msl)
+    let attrs = rx(r"\[\[(?:texture|buffer|sampler)\(\d+\)\]\]")?
+    if entries.len() != stages.len() || regex.find_all(attrs, msl).len() != entries.len() * resources.len() {
+        fail Error { message: "unexpected Metal stage or resource count" }
+    }
+    let result = ""
+    let cursor: u64 = 0
+    let found = Set.new<str>()
+    for item in entries {
+        let stage = group(item, msl, 2)
+        if !stages.contains(stage) || !found.insert(stage.clone()) {
+            fail Error { message: "unexpected Metal stage $stage" }
+        }
+        let .Some(span) = item.get(0) else { fail Error { message: "missing Metal entry" } }
+        result.push(msl[cursor..span.lo])
+        result.push(r3d_stage(msl[span.lo..span.hi], group(item, msl, 1), stage, resources, screen)?)
+        cursor = span.hi
+    }
+    result.push(msl[cursor..])
+    (move result, count)
+}

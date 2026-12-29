@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct AuthoredFunction { location: str, body: str }
+
+priv struct ShaderModule {
+    functions: Map<str,AuthoredFunction>
+    derivatives: Set<str>
+    clips: Set<str>
+    block: regex.Matcher
+    call: regex.Matcher
+    bound: regex.Matcher
+}
+
+@derive(Copy)
+priv struct ShaderWork {
+    cost: u64 = 0
+    derivative: bool = false
+    returned: bool = false
+}
+
+priv struct ShaderAnalysis {
+    active: Set<str>
+    results: Map<str,ShaderWork>
+}
+
+priv fn check_ir(ir: str, decls: Map<str,Vec<str>>) -> Set<str> fails { Error } {
+    // Overloads share a name hint. Keep Slang's IR identity for calls.
+    let functions: Map<str,AuthoredFunction> = Map.new()
+    let seen: Map<str,u64> = Map.new()
+    for f in ir_functions(ir)? {
+        let .Some(locations) = decls.get_view(f.name) else { continue }
+        let i = seen.get(f.name) ?? 0
+        if i == locations.len() {
+            fail Error { message: "${f.name}: cannot overload a renderer function" }
+        }
+        seen.insert(f.name.clone(), i + 1)
+        functions.insert(f.symbol.clone(), AuthoredFunction { location: locations[i].clone(), body: f.body.clone() })
+    }
+    for name in decls.keys_view() {
+        let .Some(locations) = decls.get_view(name) else { continue }
+        let i = seen.get(name) ?? 0
+        if i < locations.len() {
+            fail Error { message: "${locations[i]}: expected a complete ordinary function definition" }
+        }
+    }
+
+    // Intrinsics are specializations of generic functions.
+    let generic = rx(r"(?ms)^generic (%\w+)[^\n]*\n\{\n(.*?)^}")?
+    let derivative = rx(r#"\[nameHint\("(?:dd[xy](?:_fine|_coarse)?|fwidth|_Texture\.(?:Sample|SampleBias|SampleCmp|CalculateLevelOfDetail))"\)\]"#)?
+    let derivatives: Set<str> = Set.new()
+    let clips: Set<str> = Set.new()
+    for m in generic.captures_all(ir) {
+        let body = group(m, ir, 2)
+        if body.contains(r#"[nameHint("clip")]"#) { let _ = clips.insert(group(m, ir, 1)) }
+        if regex.is_match(derivative, body) { let _ = derivatives.insert(group(m, ir, 1)) }
+    }
+    let module = ShaderModule {
+        functions, derivatives, clips,
+        block: rx(r"(?m)^block %\w+")?,
+        call: rx(r"\bcall (?:specialize\()?(%\w+)")?,
+        bound: rx(r"(?m)^\s*\[loopMaxIters\((\d+) : Int\)\]$")?
+    }
+    let state = ShaderAnalysis { active: Set.new(), results: Map.new() }
+    let derives: Set<str> = Set.new()
+    // Validate every authored helper, including ones unreachable from an entry.
+    for symbol in module.functions.keys_view() {
+        if shader_work(module, mut state, symbol)?.derivative {
+            let _ = derives.insert(symbol.clone())
+        }
+    }
+    derives
+}
+
+priv fn shader_work(module: ShaderModule, mut state: ShaderAnalysis, symbol: str) -> ShaderWork fails { Error } {
+    if state.results.lookup(symbol) is .Some(result) { return result }
+    let .Some(f) = module.functions.get_view(symbol) else {
+        return ShaderWork { derivative: module.derivatives.contains(symbol) }
+    }
+    if !state.active.insert(symbol.clone()) {
+        fail Error { message: "${f.location}: recursive shader calls have no static work bound" }
+    }
+    let blocks: Map<str,str> = Map.new()
+    let labels = regex.find_all(module.block, f.body)
+    for i in 0..labels.len() {
+        let span = labels[i]
+        let label = f.body[span.lo + "block ".len()..span.hi]
+        let end = if i + 1 == labels.len() { f.body.len() } else { labels[i + 1].lo }
+        blocks.insert(label.clone(), f.body[span.hi..end].trim_end())
+    }
+    if blocks.is_empty() {
+        fail Error { message: "${f.location}: expected a complete ordinary function definition" }
+    }
+    let result = shader_region(module, mut state, blocks, f.location, blocks.keys_view()[0], Set.new(), false)?
+    if result.cost > 256 {
+        fail Error { message: "${f.location}: ${result.cost} loop iterations exceed the limit of 256" }
+    }
+    let _ = state.active.remove(symbol)
+    state.results.insert(symbol.clone(), result)
+    result
+}
+
+// Slang gives explicit merge and loop labels. End a region at those edges:
+// account for a shared tail once, and permit derivatives after reconvergence.
+// Saturate work above u64.MAX so nested products can never wrap under budget.
+priv fn shader_region(module: ShaderModule, mut state: ShaderAnalysis, blocks: Map<str,str>,
+                      location: str, start: str, stops: Set<str>, nested: bool) -> ShaderWork fails { Error } {
+    let result = ShaderWork {}
+    let label = start.clone()
+    loop {
+        let .Some(block) = blocks.get_view(label) else {
+            fail Error { message: "$location: missing Slang block $label" }
+        }
+        for m in module.call.captures_all(block) {
+            let callee = group(m, block, 1)
+            if module.clips.contains(callee) {
+                fail Error { message: "$location: clip can discard fragments" }
+            }
+            let call = shader_work(module, mut state, callee)?
+            result.cost = result.cost.saturating_add(call.cost)
+            if call.derivative && (nested || result.returned) {
+                fail Error { message: "$location: derivative requires uniform control flow" }
+            }
+            if call.derivative { result.derivative = true }
+        }
+        let last = block.rsplit_once("\n") ?? fail Error { message: "$location: missing Slang terminator" }
+        let term = last.after.trim()
+        let op = term.splitn("(", 2)
+        let operands = op.get(1) ?? ""
+        let args = operands.trim_matches(")").split(", ")
+        if op[0] == "return_val" || op[0] == "unreachable" {
+            if op[0] == "return_val" { result.returned = true }
+            return result
+        } else if op[0] == "unconditionalBranch" {
+            label = args[0].clone()
+        } else if op[0] == "loop" && args.len() >= 2 {
+            let .Some(m) = module.bound.captures(block) else {
+                fail Error { message: "$location: loop needs a statically proven bound" }
+            }
+            let bound = std.num.parse_u64(group(m, block, 1)) ?? std.u64.MAX
+            label = args[1].clone()
+            let edges = stops.clone()
+            let _ = edges.insert(args[0].clone())
+            let _ = edges.insert(label.clone())
+            let inner = shader_region(module, mut state, blocks, location, args[0], edges, true)?
+            result.cost = result.cost.saturating_add(bound.saturating_mul(std.num.max(1, inner.cost)))
+            if inner.returned { result.returned = true }
+        } else if (op[0] == "ifElse" && args.len() >= 4) || (op[0] == "switch" && args.len() >= 3) {
+            let branch = op[0] == "ifElse"
+            let arms: Set<str> = Set.new()
+            if branch {
+                label = args[3].clone()
+                let _ = arms.insert(args[1].clone())
+                let _ = arms.insert(args[2].clone())
+            } else {
+                label = args[1].clone()
+                for i in 2..args.len() {
+                    if i % 2 == 0 { let _ = arms.insert(args[i].clone()) }
+                }
+            }
+            let edges = stops.clone()
+            let _ = edges.insert(label.clone())
+            for arm in arms.items_view() { let _ = edges.insert(arm.clone()) }
+            let cost: u64 = 0
+            for arm in arms.items_view() {
+                if arm == label || stops.contains(arm) { continue }
+                let work = shader_region(module, mut state, blocks, location, arm, edges, true)?
+                cost = if branch { std.num.max(cost, work.cost) } else { cost.saturating_add(work.cost) }
+                if work.returned { result.returned = true }
+            }
+            result.cost = result.cost.saturating_add(cost)
+        } else {
+            fail Error { message: "$location: unsupported Slang control flow ${op[0]}" }
+        }
+        if stops.contains(label) { return result }
+    }
+}

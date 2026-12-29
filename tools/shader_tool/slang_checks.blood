@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Directives can change either the isolated contract or the final program.
+// In particular, an authored MaxIters would look like a compiler-proved bound.
+priv fn check_tokens(source: str) fails { Error } {
+    if regex.find(rx(r"\\[\r\n]")?, source) is .Some(span) {
+        let line = source[0..span.lo].count("\n") + 1
+        fail Error { message: "authored.slang:$line: line continuations are unsupported" }
+    }
+    let trivia = rx(r#"//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\r\n])*""#)?
+    let text = ""
+    let pos: u64 = 0
+    let spans = regex.find_all(trivia, source)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        text.push(source[pos..span.lo])
+        text.push(" ")
+        for _ in 0..source[span.lo..span.hi].count("\n") { text.push("\n") }
+        pos = span.hi
+    }
+    text.push(source[pos..source.len()])
+    let forbidden = rx(r"[{}#$@\\]|\b(?:import|include|implementing|module|extern|export|override|discard|(?:RW|RasterizerOrdered)?(?:Texture(?:1D|2D|3D|Cube)(?:MS)?(?:Array)?|(?:Structured|ByteAddress)?Buffer)|(?:Append|Consume)StructuredBuffer|ConstantBuffer|ParameterBlock|Sampler(?:Comparison)?State|RaytracingAccelerationStructure|__\w+|MaxIters|ForceUnroll|static)\b")?
+    let constant = rx(r"^\s+const\b")?
+    let depth: i64 = 0
+    let tokens = regex.find_all(forbidden, text)
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        let word = text[token.lo..token.hi]
+        if word == "{" {
+            depth += 1
+        } else if word == "}" {
+            depth -= 1
+        } else if word != "static" || (depth != 0 && !regex.is_match(constant, text[token.hi..text.len()])) {
+            let line = text[0..token.lo].count("\n") + 1
+            fail Error { message: "authored.slang:$line: '$word' is unsupported in game shaders" }
+        }
+    }
+}
+
+// Only declarations that Slang attributes to the authored file count.
+// Preserve declaration order within each name to diagnose overloads.
+priv fn shader_declarations(ast: str) -> Map<str,Vec<str>> fails { Error } {
+    let nodes = rx(r"(?ms)^(\w+Decl):\d+ \{\n    loc : SourceLoc\(\d+\) authored\.slang:(\d+)\n(.*?)^}")?
+    let names = rx(r#"nameAndLoc : NameLoc\{"(\w+)""#)?
+    let functions: Map<str,Vec<str>> = Map.new()
+    for m in nodes.captures_all(ast) {
+        let kind = group(m, ast, 1)
+        let line = group(m, ast, 2)
+        let node = group(m, ast, 3)
+        let location = "authored.slang:$line"
+        if node.contains("UncheckedAttribute:") || node.contains("HLSLSimpleSemantic:") {
+            fail Error { message: "$location: attributes and stage semantics belong to the renderer" }
+        }
+        if kind == "FuncDecl" && node.contains("parentDecl : ModuleDecl") {
+            let .Some(hint) = names.captures(node) else {
+                fail Error { message: "$location: expected a named function" }
+            }
+            let name = group(hint, node, 1)
+            let decls = functions.remove(name) ?? []
+            decls.push("$location: $name")
+            functions.insert(name, move decls)
+        } else if kind == "VarDecl" {
+            let shared = node.contains("HLSLStaticModifier:")
+            if node.contains("parentDecl : StructDecl") && !shared { continue }
+            if !shared || !node.contains("ConstModifier:") {
+                fail Error { message: "$location: globals must be static const, without bindings" }
+            }
+        } else if kind != "ModuleDecl" && kind != "StructDecl" && kind != "TypeDefDecl"
+                && kind != "TypeAliasDecl" && kind != "ParamDecl" && kind != "EmptyDecl" {
+            fail Error { message: "$location: unsupported game shader declaration $kind" }
+        }
+    }
+    functions
+}
+
+priv struct IrFunction { name: str, symbol: str, signature: str, body: str }
+
+priv fn ir_functions(ir: str) -> Vec<IrFunction> fails { Error } {
+    let pattern = rx(r#"(?ms)^\[export\("[^\n]*\n\[nameHint\("(\w+)"\)\]\nfunc (%\w+)\s+: Func\(([^\n]*)\)\n\{\n(.*?)^}"#)?
+    let functions: Vec<IrFunction> = []
+    for m in pattern.captures_all(ir) {
+        functions.push(IrFunction {
+            name: group(m, ir, 1), symbol: group(m, ir, 2),
+            signature: group(m, ir, 3), body: group(m, ir, 4)
+        })
+    }
+    functions
+}
+
+priv fn check_shader(source: str, prelude: str, slangc: str, scratch: std.r#test.TempDir) -> (str, Set<str>) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    check_tokens(source)?
+    let directory = scratch.path()
+    write("$directory/contract.slang", "$prelude\n#line 1 \"authored.slang\"\n$source\n")?
+    // Keep early IR. Slang otherwise removes even empty infinite loops.
+    let compiler = absolute(slangc)?
+    let _ = command(compiler, ["contract.slang", "-minimum-slang-optimization", "-dump-ast", "-o", "contract.slang-module"], directory)?
+    let decls = shader_declarations(read("$directory/contract.slang-ast")?)?
+    let ir = command_error_output(compiler, ["-dump-module", "contract.slang-module"], directory)?
+    let derivatives = check_ir(ir, decls)?
+    (move ir, move derivatives)
+}

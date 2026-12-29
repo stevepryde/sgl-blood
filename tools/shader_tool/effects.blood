@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv const SSR_DEPTH: str = "SSR_OPTION_INVERTED_DEPTH"
+priv const SSR_HALF: str = "SSR_OPTION_HALF_RESOLUTION"
+priv const SSR_COMPACT: str = "SSR_OPTION_COMPACT_FORMATS"
+priv const SSR_MASK: str = "SSR_ComputeStencilMaskAndExtractRoughness"
+
+// Only structural options (bindings, formats, entry points) need new Slang
+// modules. Behavioral constants select presets of that module.
+priv struct EffectPass {
+    name: str
+    axes: Vec<str> = []
+    constants: Vec<str> = []
+}
+
+priv fn post_passes() -> Vec<EffectPass> {
+    [
+        EffectPass { name: "ComputeBlueNoiseTexture", axes: ["BLUE_NOISE_COMPUTE"] },
+        EffectPass { name: "FullScreenTriangleVS" },
+        EffectPass { name: "PostFXContext_ScreenTriangleVS" },
+        EffectPass { name: "PostFXContext_CopyTexturePS" },
+        EffectPass { name: "TemporalAA", axes: ["MASKS"] },
+        EffectPass { name: "SSR_ComputeHierarchicalDepthBuffer", axes: ["SSR_HIERARCHY_FIRST"], constants: [SSR_DEPTH] },
+        EffectPass { name: SSR_MASK, axes: [SSR_HALF, SSR_COMPACT], constants: [SSR_DEPTH] },
+        EffectPass { name: "SSR_ComputeIntersection", axes: [SSR_COMPACT], constants: [SSR_DEPTH, SSR_HALF, "SSR_OPTION_PREVIOUS_FRAME"] },
+        EffectPass { name: "SSR_ComputeDenoiserTiles", constants: [SSR_HALF] },
+        EffectPass { name: "SSR_ComputeSpatialReconstruction", axes: [SSR_DEPTH], constants: [SSR_HALF] },
+        EffectPass { name: "SSR_ComputeTemporalAccumulation", axes: [SSR_COMPACT], constants: [SSR_DEPTH] },
+        EffectPass { name: "SSR_ComputeBilateralCleanup", constants: [SSR_DEPTH] },
+    ]
+}
+
+priv fn effect_variants(axes: Vec<str>) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = [[]]
+    for axis in axes {
+        let count: u64 = if axis == "MASKS" { 3 } else { 2 }
+        let expanded: Vec<Vec<u64>> = []
+        for row in rows {
+            for i in 0..count {
+                let next = row.clone()
+                next.push(i)
+                expanded.push(move next)
+            }
+        }
+        rows = move expanded
+    }
+    move rows
+}
+
+priv fn effect_web(wgsl: str, key: str, optional: bool, constants: Vec<str>) -> str fails { Error } {
+    let text = sub(wgsl, r"(?m)^@id\(\d+\) override ", "override ")?
+    if key == "fidelity_LumaTail" {
+        // The split reduction only reads mip 5. Slang emits read_write.
+        let old = "rw_spd_mip5 : texture_storage_2d<rgba32float, read_write>"
+        if !text.contains(old) { fail Error { message: "$key: missing WGSL rw_spd_mip5" } }
+        text = text.replace(old, "rw_spd_mip5 : texture_storage_2d<rgba16float, read>")
+    } else if key == "post_fx_PostFXContext_ScreenTriangleVS" {
+        text = text.replace("fn screen(", "fn main(")
+    } else if key == "post_fx_PostFXContext_CopyTexturePS" {
+        text = text.replace("fn copyColor(", "fn main(")
+    }
+    // Slang 2026.24.2 substitutes rgba32float for optional storage formats.
+    if optional {
+        for (name, format) in [("g_OutputMask", "rg8unorm"), ("g_OutputSourceMotionDisagreement", "r8unorm"),
+            ("g_OutputVariance", "r16float"), ("g_NoiseXY", "rg8unorm"), ("g_NoiseZW", "rg8unorm")] {
+            let prefix = "var $name : texture_storage_2d<"
+            text = sub(text, "$prefix\\w+,", "$prefix$format,")?
+        }
+    }
+    // Keep overrides separate so each preset references the same WGSL body.
+    for name in constants {
+        text = sub_count(text, "(?m)^override $name : bool = false;\n", "", 1)?
+    }
+    move text
+}
+
+priv fn effect_metal(msl: str, path: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
+    let text = msl.clone()
+    if key == "fidelity_LumaTail" {
+        text = sub(text, r"access::read_write>( (?:\w+ = \w+->)?rw_spd_mip5\b)", "access::read>$1")?
+        if text == msl { fail Error { message: "$key: missing MSL rw_spd_mip5" } }
+    } else if key.starts_with("post_fx_") {
+        text = pass_metal(text, Map.new())?
+        // MSL 3.1 depth gathers take only sampler, UV and offset.
+        text = sub(text, r"(->\w*depth\)\.gather\(.*?), metal::component\(\(int\(0\)\)\)", "$1")?
+    }
+    let header = "//sgl:msl\n"
+    for kernel in rx(r"\[\[kernel\]\] void (\w+)\(")?.captures_all(text) {
+        let entry = group(kernel, text, 1)
+        let body = read(path)?
+        let .Some(size) = rx(r"\[numthreads\(([^)]+)\)\]")?.captures(body) else {
+            fail Error { message: "$path: missing numthreads for $entry" }
+        }
+        let dims = group(size, body, 1).replace("SSR_TILE_SIZE", "8").replace(",", " ")
+        let threads = std.text.join(dims.split_whitespace(), " ")
+        header.push("//sgl:workgroup $entry $threads\n")
+    }
+    header.push(text)
+    move header
+}
+
+priv fn effect_module(mut pack: Pack, key: str, path: str, defines: Vec<str>, constants: Vec<str>, column_major: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let matrix = if column_major { "-matrix-layout-column-major" } else { "-matrix-layout-row-major" }
+    let args: Vec<str> = [matrix, "-no-mangle", "-line-directive-mode", "none"]
+    for flag in defines { args.push("-D$flag") }
+    let wgsl = ""
+    if pack.target == "metal" {
+        args.push("-capability")
+        args.push("metallib_3_1")
+        let msl = compile(pack, path, "metal", args)?
+        metal(mut pack, key, effect_metal(msl, path, key)?, true)?
+    } else if pack.target == "web" {
+        let optional = defines.contains("${SSR_COMPACT}=1") || defines.contains("BLUE_NOISE_COMPUTE=1")
+        if optional { args.push("-Wno-31105") }
+        wgsl = effect_web(compile(pack, path, "wgsl", args)?, key, optional, constants)?
+    }
+    for flags in effect_variants(constants) {
+        let preset = key.clone()
+        let options = defines.clone()
+        let overrides = ""
+        for i in 0..constants.len() {
+            let name = constants[i]
+            let enabled = flags[i] != 0
+            if enabled { preset.push("_$name") }
+            if pack.target == "spirv" {
+                options.push("$name=$enabled")
+            } else if pack.target == "web" {
+                overrides.push("override $name : bool = $enabled;\n")
+            } else if enabled {
+                overrides.push("//sgl:constant $name=1\n")
+            }
+        }
+        if pack.target == "spirv" {
+            add(mut pack, preset, native_parts(path, options, column_major, Map.new())?)?
+        } else if pack.target == "metal" {
+            if preset != key { add(mut pack, preset, ["//sgl:library $key\n$overrides"])? }
+        } else {
+            let pieces: Vec<str> = [overrides, wgsl.clone()]
+            add(mut pack, preset, pieces)?
+            if key.starts_with("post_fx_") { add(mut pack, "wgsl_$preset", pieces)? }
+        }
+    }
+}
+
+// Some upstream .fxh snippets rely on their including pass for declarations.
+priv fn effect_snippets(mut pack: Pack, source: str, passes: Vec<EffectPass>) needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(source) ?? fail Error { message: "Cannot list $source" }
+    let snippets: Vec<str> = []
+    for file in files {
+        if !file.name.ends_with(".slang") { continue }
+        let name = stem(file.name)
+        if !passes.any({ item => item.name == name }) { snippets.push(move name) }
+    }
+    snippets.sort()
+    for name in snippets {
+        let deps: Vec<str> = match name {
+            "PostFX_Common" | "ShaderUtilities" | "SSR_Common" => ["HLSLDefinitions"]
+            "SSR_Reprojection" => ["ScreenSpaceReflectionStructures", "SSR_Common"]
+            _ => []
+        }
+        deps.push(name.clone())
+        let pieces: Vec<str> = []
+        for dep in deps {
+            let body = native_parts("$source/$dep.slang", [], false, Map.new())?
+            // Skip the native driver tag and target macros.
+            for i in 1..body.len() { pieces.push(body[i].clone()) }
+        }
+        add(mut pack, "post_fx_snippet_$name", pieces)?
+    }
+}
+
+priv fn build_effects(mut pack: Pack) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let pkg = "${root()?}/pkg"
+    for name in ["blit", "composite", "light", "sprite"] {
+        effect_module(mut pack, "r2d_$name", "$pkg/r2d/shaders/slang/$name.slang", [], [], true)?
+    }
+    for (name, file) in [
+        ("PrepareInputs", "prepare_inputs_pass"), ("LumaPyramid", "luma_pyramid_pass"), ("LumaTail", "luma_pyramid_pass"),
+        ("ShadingChangePyramid", "shading_change_pyramid_pass"), ("ShadingChange", "shading_change_pass"),
+        ("PrepareReactivity", "prepare_reactivity_pass"), ("LumaInstability", "luma_instability_pass"),
+        ("Accumulate", "accumulate_pass"), ("AccumulateSharpen", "accumulate_pass"), ("Rcas", "rcas_pass"),
+        ("DebugView", "debug_view_pass"), ("GenerateReactive", "autogen_reactive_pass"),
+        ("Transfer", "depth"), ("ClearDepth", "depth"),
+    ] {
+        let sharpen: u64 = if name == "AccumulateSharpen" { 1 } else { 0 }
+        let phase: u64 = if name == "LumaTail" { 2 } else { 1 }
+        let clear: u64 = if name == "ClearDepth" { 1 } else { 0 }
+        effect_module(mut pack, "fidelity_$name", "$pkg/fidelity/shaders/slang/$file.slang",
+            ["APPLY_SHARPENING=$sharpen", "SPD_PHASE=$phase", "CLEAR_DEPTH=$clear"], [], false)?
+    }
+    let source = "$pkg/post_fx/shaders/slang"
+    let passes = post_passes()
+    effect_snippets(mut pack, source, passes)?
+    for item in passes {
+        let path = "$source/${item.name}.slang"
+        let key = "post_fx_${item.name}"
+        let shared: Vec<str> = ["SUPPORTED_SHADER_SRV=1", "SSR_TILE_SIZE=8"]
+        if item.name == SSR_MASK {
+            // Tile listing reads only the mask, independent of depth and format.
+            let listing = shared.clone()
+            listing.push("SSR_LISTS_HALF_RESOLUTION=1")
+            listing.push("${SSR_HALF}=1")
+            effect_module(mut pack, "${key}_list", path, listing, [], false)?
+            shared.push("SSR_LISTS_HALF_RESOLUTION=0")
+        }
+        for layout in effect_variants(item.axes) {
+            let defines = shared.clone()
+            let suffix = ""
+            for i in 0..layout.len() {
+                suffix.push("_${layout[i]}")
+                defines.push("${item.axes[i]}=${layout[i]}")
+            }
+            effect_module(mut pack, "$key$suffix", path, defines, item.constants, false)?
+        }
+    }
+}

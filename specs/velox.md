@@ -14,7 +14,7 @@ handles are borrowed, device-specific and valid for their declared lifetimes.
    placements, up to 64 point lights and 1,024 emitters, a sun, optional
    spot and water, and an optional generated `Style`. Compile the default
    and game [Slang callbacks](../pkg/velox/shaders/slang/style.slang) with
-   the [shared style compiler](../scripts/velox_shaders.py). Check each function,
+   the [shared style compiler](../tools/shader_tool/velox.blood). Check each function,
    including unused helpers, against a 256-iteration budget with nested
    calls. Reject extra bindings, entry points and resource reads outside
    the calling pass. Report style errors during generation.

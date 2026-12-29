@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Mirror web_callbacks' imports. The game owns the uniform layout, so the
+// renderer only needs a typed placeholder to pass through to the callbacks.
+priv fn web_game_slot(kind: str) -> str needs { std.sys.Fs } fails { Error } {
+    let stages = callbacks(kind)?
+    let params = stages[0].params.clone()
+    let slot = "__target_intrinsic(wgsl, \"$params\") struct $params { float4 sgl_placeholder; };"
+    for cb in stages {
+        slot.push("\n__target_intrinsic(wgsl, \"${cb.name}\") ${cb.result} ${cb.name}(${cb.arg} v, ${cb.context} c, $params p);")
+    }
+
+    // Keep the contract reachable even when only the game uses its helpers.
+    // Displacement can receive the same two-callback library as a raster material.
+    let contract = sub(prelude(kind)?, r"//[^\n]*", "")?
+    for record in rx(r"struct (\w+)\s*\{")?.captures_all(contract) {
+        let ty = group(record, contract, 1)
+        slot.push("\nexport $ty sgl_keep_$ty($ty v) { return v; }")
+    }
+    for helper in rx(r"(?m)^(\w+) (\w+)\(([^)]*)\)\s*\{")?.captures_all(contract) {
+        let result = group(helper, contract, 1)
+        let name = group(helper, contract, 2)
+        let args = group(helper, contract, 3)
+        let values: Vec<str> = []
+        for arg in args.split(",") {
+            let words = std.text.split_whitespace(arg)
+            if !words.is_empty() { values.push(words[words.len() - 1].clone()) }
+        }
+        let call = std.text.join(values, ", ")
+        slot.push("\nexport $result sgl_export_$name($args) { return $name($call); }")
+    }
+    slot
+}
+
+// The renderer and game are linked in one WGSL namespace. Give private renderer
+// declarations (including synthesized constructors) a suffix Slang won't emit.
+// Entry points and specialization constants must retain their host names.
+priv fn web_symbols(wgsl: str) -> str fails { Error } {
+    let names = Map.new<str, str>()
+    let private_names = rx(r"(?m)^(?:@\w+\([^)]*\) )*(?:fn|struct|const|alias|var(?:<[^>]+>)?) (\w+_\d+)\b")?
+    for decl in private_names.captures_all(wgsl) {
+        let name = group(decl, wgsl, 1)
+        names.insert(name.clone(), "${name}_r3d")
+    }
+    let entries = rx(r"@(?:vertex|fragment|compute)\s+(?:@workgroup_size\([^)]+\)\s+)?fn (\w+)")?
+    for entry in entries.captures_all(wgsl) {
+        let _ = names.remove(group(entry, wgsl, 1))
+    }
+
+    // Restore shared record, field and helper names recorded by web_game_slot.
+    let fields = rx(r"((\w+)_\d+) :")?
+    for keep in rx(r"fn sgl_keep_(\w+)_\d+\(")?.captures_all(wgsl) {
+        let ty = group(keep, wgsl, 1)
+        let pattern = rx("struct (${ty}_\\d+)\\s*\\{([^}]+)\\};")?
+        let .Some(record) = pattern.captures(wgsl) else {
+            fail Error { message: "missing WebGPU callback type $ty" }
+        }
+        names.insert(group(record, wgsl, 1), ty.clone())
+        let body = group(record, wgsl, 2)
+        for field in fields.captures_all(body) {
+            names.insert(group(field, body, 1), group(field, body, 2))
+        }
+    }
+    let text = sub(wgsl, r"fn sgl_keep_\w+\([^}]+\}\n", "")?
+    for helper in rx(r"fn (sgl_export_(\w+)_\d+)\(")?.captures_all(text) {
+        names.insert(group(helper, text, 1), group(helper, text, 2))
+    }
+    let tokens = regex.find_all(rx(r"\b\w+_\d+\b")?, text)
+    let output = ""
+    let start: u64 = 0
+    for i in 0..tokens.len() {
+        let span = tokens[i]
+        if names.get_view(text[span.lo..span.hi]) is .Some(name) {
+            output.push(text[start..span.lo])
+            output.push(name)
+            start = span.hi
+        }
+    }
+    output.push(text[start..])
+    output
+}
+
+priv fn web_callback_abi(source: str, kind: str) -> str fails { Error } {
+    // Undo Slang's std140 unpack. The game's natural layout has already been checked.
+    let params = callbacks(kind)?[0].params
+    let wgsl = sub_count(source, "struct ${params}_std140_\\d+\\s*\\{[^}]+\\};", "", 1)?
+    wgsl = sub(wgsl, "\\b${params}_std140_\\d+\\b", params)?
+    wgsl = sub_count(wgsl, "$params\\( (\\w+)\\.sgl_placeholder_\\d+ \\)", "$$1", if kind == "material" { 2 } else { 0 })?
+    if kind == "emission" {
+        // The two-float clock goes directly to the game function.
+        wgsl = sub_count(wgsl, r"struct RayEmissionContext_std140_\d+\s*\{[^}]+\};", "", 1)?
+        wgsl = sub_count(wgsl, r"sgl_bake_context : RayEmissionContext_std140_\d+", "sgl_bake_context : RayEmissionContext", 1)?
+    }
+    web_symbols(wgsl)?
+}
+
+priv fn web_raster_io(source: str) -> str fails { Error } {
+    // Only output positions are invariant. Slang flattens fragment positions
+    // into parameters, even when the stages share a record.
+    let wgsl = strip_non_io_attributes(source)?
+    wgsl = sub(wgsl, r"(?m)^    @builtin\(position\)", "    @invariant @builtin(position)")?
+    wgsl = wgsl.replace("-> @builtin(position)", "-> @invariant @builtin(position)")
+    let records = regex.find_all(rx(r"struct vertexInput_\d+\s*\{[^}]+\}")?, wgsl)
+    let output = ""
+    let start: u64 = 0
+    for i in 0..records.len() {
+        let span = records[i]
+        output.push(wgsl[start..span.lo])
+        let record = wgsl[span.lo..span.hi].clone()
+        output.push(record.replace("@interpolate(flat) ", ""))
+        start = span.hi
+    }
+    output.push(wgsl[start..])
+    output
+}
+
+priv fn web_module(pack: Pack, module: str, kind: str, flags: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let args: Vec<str> = ["-matrix-layout-row-major", "-no-mangle", "-line-directive-mode", "none", "-DSGL_WGSL"]
+    for flag in flags { args.push("-DSGL_$flag") }
+    let path = "${root()?}/pkg/r3d/shaders/slang/$module.slang"
+    let wgsl = if kind.is_empty() {
+        compile(pack, path, "wgsl", args)?
+    } else {
+        let dir = temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write("${dir.path()}/Game.slang", web_game_slot(kind)?)?
+        args.append_cloned(["-DSGL_GAME", "-I", dir.path()])
+        compile(pack, path, "wgsl", args)?
+    }
+    if module == "SkyEnvironment" {
+        let (capture, _) = ray_targets(wgsl, "", [], "sky_environment_capture")?
+        wgsl = move capture
+    }
+    if module == "DisplaceVertex" {
+        wgsl = sub_count(wgsl, r"@builtin\(local_invocation_id\) (grid_\d+)", "@builtin(num_workgroups) $$1", 1)?
+    }
+    if module == "Raster" { wgsl = web_raster_io(wgsl)? }
+    wgsl = wgsl.replace("rg32float, read_write", "rg32float, read")
+    if wgsl.contains("blended_bounce") {
+        wgsl = sub_count(wgsl, "blended_bounce : texture_storage_2d<rgba32float, read_write>",
+            "blended_bounce : texture_storage_2d<rgba16float, read>", 1)?
+    }
+    wgsl = web_overrides(wgsl, module)?
+    if kind.is_empty() { wgsl } else { web_callback_abi(wgsl, kind)? }
+}
+
+priv fn web_add(mut pack: Pack, key: str, move pieces: Vec<str>, game: bool) fails { Error } {
+    if !game {
+        add(mut pack, key, pieces)?
+        return
+    }
+    // Insert the callback library before the first function, after all directives.
+    let split = pieces[0].find("\nfn ") catch {
+        _ => fail Error { message: "missing WebGPU callback insertion point in $key" }
+    }
+    add(mut pack, "${key}_before", [pieces[0][..split].clone()])?
+    pieces[0] = pieces[0][split..].clone()
+    add(mut pack, "${key}_after", pieces)?
+}
+
+priv struct WebProvider {
+    guard: str
+    on: str
+    off: str
+}
+
+priv fn web_raster(mut pack: Pack, scatter: bool, extended: bool, game: bool, pull: bool, depth: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let flags: Vec<str> = []
+    if scatter { flags.push("SCATTER") }
+    if extended { flags.push("EXTENDED") }
+    if pull { flags.push("PULL") }
+    if depth { flags.push("SCENE_DEPTH") }
+    let base = "r3d_Raster"
+    for flag in flags { base.push("_${std.text.lower(flag)}") }
+    let kind = if game { "material" } else { "" }
+    let wgsl = web_module(pack, "Raster", kind, flags)?
+
+    // An override cannot hide a statically used binding from WebGPU. Replace
+    // each disabled provider's function body with its leading fallback branch.
+    let guards: Vec<str> = ["SGL_DETAIL", "MATERIAL_WET", "SGL_SHADOW_MASK", "SGL_CONTACT", "SGL_CAUSTICS", "SGL_WATER_FOG"]
+    let alternatives = std.text.join(guards, "|")
+    let pattern = rx("(?ms)^    if\\(!($alternatives)\\)\\n    \\{\\n(.*?)^    \\}\\n.*?^\\}")?
+    let providers: Vec<WebProvider> = []
+    let seen = Set.new<str>()
+    let chunks: Vec<str> = []
+    let start: u64 = 0
+    for hit in pattern.captures_all(wgsl) {
+        let .Some(span) = hit.get(0) else { continue }
+        let guard = group(hit, wgsl, 1)
+        let _ = seen.insert(guard.clone())
+        chunks.push(wgsl[start..span.lo].clone())
+        start = span.hi - 1 // The function's closing brace is common to both branches.
+        providers.push(WebProvider { guard: move guard, on: wgsl[span.lo..start].clone(), off: group(hit, wgsl, 2) })
+    }
+    chunks.push(wgsl[start..].clone())
+    if !pull && seen.len() != guards.len() { fail Error { message: "missing optional provider in $base" } }
+
+    let modes: Vec<(str, Vec<str>)> = [("", [])]
+    if !pull && !depth {
+        modes.push(("_mask", ["SGL_SHADOW_MASK"]))
+        modes.push(("_contact", ["SGL_CONTACT"]))
+        for i in 0..modes.len() {
+            let (key, active) = modes[i].clone()
+            active.push("SGL_CAUSTICS")
+            modes.push(("${key}_caustics", move active))
+        }
+    }
+    if !pull && (depth || !(extended && game)) {
+        modes.push(("_fog", ["SGL_WATER_FOG"]))
+    }
+    let modifiers: Vec<(str, Vec<str>)> = [("", []), ("_wet", ["MATERIAL_WET"]), ("_detail", ["SGL_DETAIL", "MATERIAL_WET"])]
+    for (suffix, active) in modes {
+        for (modifier, extra) in modifiers {
+            let pieces: Vec<str> = []
+            for i in 0..providers.len() {
+                let provider = providers[i]
+                pieces.push(chunks[i].clone())
+                let enabled = active.contains(provider.guard) || extra.contains(provider.guard)
+                pieces.push(if enabled { provider.on.clone() } else { provider.off.clone() })
+            }
+            pieces.push(chunks[providers.len()].clone())
+            web_add(mut pack, "$base$suffix$modifier", move pieces, game)?
+        }
+    }
+}
+
+priv fn build_web(mut pack: Pack) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let both: Vec<bool> = [false, true]
+    for scatter in both {
+        for extended in both {
+            for game in both {
+                web_raster(mut pack, scatter, extended, game, false, false)?
+                if extended && game {
+                    web_raster(mut pack, scatter, extended, game, false, true)?
+                }
+                if !extended || game {
+                    web_raster(mut pack, scatter, extended, game, true, false)?
+                }
+            }
+        }
+    }
+    let modules: Vec<(str, str)> = [("Glow", "glow"), ("Backdrop", "sky"), ("SkyEnvironment", "sky"),
+        ("HdrEffectPass", "hdr"), ("BakeEmission", "emission"), ("DisplaceVertex", "displacement")]
+    for (module, kind) in modules {
+        let pieces: Vec<str> = [web_module(pack, module, kind, [])?]
+        web_add(mut pack, "r3d_$module", move pieces, true)?
+    }
+    let wet: Vec<str> = [web_module(pack, "Glow", "glow", ["WET"])?]
+    web_add(mut pack, "r3d_GlowWet", move wet, true)?
+}

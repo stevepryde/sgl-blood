@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct GameInput {
+    kind: str
+    binding: u64
+    stages: u64
+    shades: bool
+}
+
+priv struct GameResource {
+    resource: str
+    args: str
+    result: str = "float4"
+}
+
+priv fn game_resource(kind: str) -> GameResource fails { Error } {
+    match kind {
+        "texture2d" => GameResource { resource: "Texture2D", args: "uint2 p" }
+        "texture2d-array" => GameResource { resource: "Texture2DArray", args: "uint3 p" }
+        "texture3d" => GameResource { resource: "Texture3D", args: "uint3 p" }
+        "buffer" => GameResource { resource: "Buffer", args: "uint p" }
+        "ocean" => GameResource { resource: "Ocean", args: "float3 p, float spacing", result: "OceanSample" }
+        _ => fail Error { message: "unknown shader input '$kind'" }
+    }
+}
+
+priv fn game_signature(slot: u64, ty: GameResource, vertex: bool) -> str {
+    if vertex {
+        "${ty.result} shader_vertex_${slot}(VertexContext ctx, ${ty.args})"
+    } else {
+        "${ty.result} shader_input_${slot}(${ty.args})"
+    }
+}
+
+priv fn game_common(kinds: Vec<str>) -> str needs { std.sys.Fs } fails { Error } {
+    let text = ""
+    if kinds.contains("ocean") {
+        text.push("struct OceanSample { float3 displacement; float3 normal; float2 slope; float folding; float foam; };\n")
+    }
+    if kinds.contains("buffer") {
+        // Use the same shoreline transition as the waterline pass.
+        let basin = game_include("BasinGrid")?
+        let start = basin.find("float4 sgl_water_wave(") catch {
+            _ => fail Error { message: "missing sgl_water_wave in BasinGrid" }
+        }
+        let end = basin.find_from("\n}", start) catch {
+            _ => fail Error { message: "unterminated sgl_water_wave in BasinGrid" }
+        }
+        text.push(basin[start..end+2])
+        text.push("\n")
+    }
+    move text
+}
+
+priv fn game_stubs(kind: str, kinds: Vec<str>, common: str) -> str fails { Error } {
+    let text = common.clone()
+    for slot in 0..kinds.len() {
+        let ty = game_resource(kinds[slot])?
+        let stub = " { return (${ty.result})0; }\n"
+        text.push("${game_signature(slot, ty, false)}$stub")
+        if kind == "material" { text.push("${game_signature(slot, ty, true)}$stub") }
+    }
+    move text
+}
+
+priv fn game_reader(kind: str, ty: GameResource, index: u64, group: u64) -> str {
+    let field = "sgl_field_$index"
+    let storage = kind == "buffer" || kind == "ocean"
+    let resource = if storage { "StructuredBuffer" } else { ty.resource.clone() }
+    let decl = "[[vk::binding($index, $group)]] $resource<float4> $field;\n"
+    if kind == "ocean" { return decl }
+    if kind == "buffer" {
+        decl.push("""
+        float4 ${field}_read(uint p) {
+            uint count;
+            __target_switch {
+                case metal: count = sgl_input_sizes[$index] / 16u;
+                default:
+                    uint stride;
+                    $field.GetDimensions(count, stride);
+            }
+            return $field[min(p, count - 1u)];
+        }
+
+        """)
+    } else {
+        let dims = if kind == "texture2d" { "w, h" } else { "w, h, d" }
+        let coord = ty.args.split(" ")[0]
+        decl.push("""
+        float4 ${field}_read(${ty.args}) {
+            uint $dims;
+            $field.GetDimensions($dims);
+            return $field[min(p, $coord($dims) - 1u)];
+        }
+
+        """)
+    }
+    move decl
+}
+
+priv fn game_sample(kind: str, binding: u64) -> str {
+    if kind == "ocean" { "sgl_ocean_sample(sgl_field_$binding, p, spacing)" }
+    else { "sgl_field_${binding}_read(p)" }
+}
+
+// Only the vertex callback can sample a previous snapshot.
+priv fn game_resources(kind: str, kinds: Vec<str>, inputs: Vec<GameInput>, common: str) -> str
+    needs { std.sys.Fs } fails { Error } {
+    let group: u64 = if kind == "glow" { 3 } else { 1 }
+    let text = common.clone()
+    if kinds.contains("ocean") { text.push(read("${root()?}/scripts/r3d_ocean.slang")?) }
+    if kinds.contains("buffer") {
+        // Metal supplies byte lengths indexed by binding through virtual group 7.
+        text.push("[[vk::binding(${1 + group}, 7)]] StructuredBuffer<uint> sgl_input_sizes;\n")
+    }
+    for slot in 0..inputs.len() {
+        let input = inputs[slot]
+        let ty = game_resource(input.kind)?
+        let index = input.binding
+        text.push(game_reader(input.kind, ty, index, group))
+        let current = game_sample(input.kind, index)
+        if (input.stages & 1) != 0 {
+            text.push(game_reader(input.kind, ty, index + 1, group))
+            let previous = game_sample(input.kind, index + 1)
+            text.push("${game_signature(slot, ty, true)} {\n    if (ctx.previous) return $previous;\n    return $current;\n}\n")
+        }
+        if (input.stages & 2) != 0 {
+            text.push("${game_signature(slot, ty, false)} { return $current; }\n")
+        }
+    }
+    move text
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv fn archive_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cannot write $path: $kind" }
+    }
+}
+
+// Browser hosts can fetch each renderer independently. Renumber the shared
+// fragments within each group, in order of first use.
+priv fn web_files(index: ArchiveIndex, output: str) needs { std.sys.Fs } fails { Error } {
+    for group in ["r3d", "fidelity", "post_fx", "r2d", "velox"] {
+        let local = Map.new<u64, ()>()
+        let assets = Map.new<str, Vec<u64>>()
+        index.assets.for_each { key, ids =>
+            if key.starts_with("${group}_") || (group == "post_fx" && key.starts_with("wgsl_post_fx_")) {
+                let indices: Vec<u64> = []
+                for id in ids { indices.push(local.ensure(id, ())) }
+                assets.insert(key.clone(), move indices)
+            }
+        }
+        let content = std.bytes.Bytes.new()
+        content.push_str("[[")
+        for i in 0..local.len() {
+            if i != 0 { content.push_byte(',') }
+            std.json.push_str(mut content, index.parts[local.keys_view()[i]])
+        }
+        content.push_str("],")
+        content.push_str(std.json.encode(assets))
+        content.push_byte(']')
+        archive_write("$output/$group.shaders.gz", std.compress.gzip.compress(content))?
+    }
+}
+
+@derive(Copy)
+priv struct AssetRange {
+    offset: u64 = 0
+    length: u64 = 0
+}
+
+// MSVC supports neither #embed nor .incbin.
+priv fn msvc_bytes(bytes: [u8]) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.with_capacity(bytes.len() * 4)
+    for i in 0..bytes.len() {
+        text.push_u64(bytes[i].to_u64())
+        text.push_byte(',')
+        if i % 64 == 63 { text.push_byte('\n') }
+    }
+    if bytes.len() % 64 != 0 { text.push_byte('\n') }
+    move text
+}
+
+// tools/shaders looks up sorted ASCII keys by binary search. The header
+// contains only validated keys and ranges computed from the emitted bytes.
+priv fn native_files(pack: LoadedPack, output: str, msvc: bool) needs { std.sys.Fs } fails { Error } {
+    let data = std.bytes.Bytes.new()
+    let fragments: Vec<AssetRange> = []
+    for part in pack.index.parts {
+        fragments.push(AssetRange { offset: data.len(), length: part.len() })
+        data.push_str(part)
+    }
+    let keys = pack.index.assets.keys()
+    for key in pack.index.libraries.keys_view() {
+        if !pack.index.assets.contains(key) { keys.push(key.clone()) }
+    }
+    keys.sort()
+
+    let shared = Map.new<Vec<u64>, u64>()
+    let libraries = Map.new<str, AssetRange>()
+    let ranges = "static const Range ranges[] = {\n"
+    let table = "};\nstatic const Asset assets[] = {\n"
+    let count: u64 = 0
+    for key in keys {
+        let ids = pack.index.assets.lookup(key) ?? []
+        let first = count
+        if shared.lookup(ids) is .Some(start) {
+            first = start
+        } else {
+            for id in ids {
+                let fragment = fragments[id]
+                ranges.push("    {${fragment.offset}, ${fragment.length}},\n")
+                count += 1
+            }
+            shared.insert(ids.clone(), first)
+        }
+        let library = AssetRange {}
+        let metadata: u64 = 0
+        if pack.index.libraries.get_view(key) is .Some(pair) {
+            if libraries.lookup(pair[0]) is .Some(found) {
+                library = found
+            } else {
+                let .Some(bytes) = pack.libraries.get_view(pair[0]) else {
+                    fail Error { message: "missing library for $key" }
+                }
+                while data.len() % 16 != 0 { data.push_byte(0) }
+                library = AssetRange { offset: data.len(), length: bytes.len() }
+                data.push_bytes(bytes.view_of())
+                libraries.insert(pair[0].clone(), library)
+            }
+            metadata = data.len()
+            data.push_str(pair[1])
+            data.push_byte(0)
+        }
+        table.push("    {\"$key\", $first, ${ids.len()}, ${library.offset}, ${library.length}, $metadata},\n")
+    }
+    ranges.push(table)
+    ranges.push("};\n")
+    archive_write("$output/shader_index.h", ranges)?
+    if msvc {
+        archive_write("$output/shader_bytes.inc", msvc_bytes(data))?
+    } else {
+        archive_write("$output/shaders.bin", data)?
+    }
+}

@@ -58,7 +58,7 @@ See the [frame contract](../../specs/post_fx.md) and
 Paths and test names in the copied notes refer to that checkout.
 
 After editing the [Slang modules](shaders/slang/), rebuild the host or run
-`python3 scripts/shaders.py metal`, `web` or `spirv` for the selected target.
+[the Blood shader tool](../../docs/getting-started.md#shader-cache-and-authoring) with `metal`, `web` or `spirv` for the selected target.
 Vulkan and Direct3D 12 compile Slang at pipeline creation. Metal loads
 precompiled libraries and WebGPU loads WGSL. SSR shares shader modules
 across options with the same bindings and storage formats. Declare resources

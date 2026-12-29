@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Actual pipeline layouts, including unused slots. A slash starts the next
+// group. Buffers, textures and samplers advance independently. The v/f
+// suffixes restrict visibility to one graphics stage.
+priv struct R3dPass {
+    name: str
+    module: str
+    flags: Vec<str>
+    entries: Map<str,str>
+    wave5a: bool = false
+    wave5e: bool = false
+}
+
+priv fn pass_entries(rows: Vec<(str,str)>) -> Map<str,str> {
+    let entries: Map<str,str> = Map.new()
+    for (pair, layout) in rows { entries.insert(pair.clone(), layout.clone()) }
+    entries
+}
+
+priv fn variant(name: str, module: str, flags: Vec<str>, rows: Vec<(str,str)>) -> R3dPass {
+    R3dPass { name: name.clone(), module: module.clone(), flags: flags.clone(), entries: pass_entries(rows) }
+}
+
+priv fn pass(name: str, rows: Vec<(str,str)>) -> R3dPass {
+    variant(name, name, [], rows)
+}
+
+priv const LIT: str = "b0 b1 s2 t5 s7 b10 b11 t12 b13 t15 b16 t17 s20 t22 t23 s24 b25 t29 t30"
+priv const DRY_FRAME: str = "b0 b1 t3f t5f s7f t27f s28f"
+
+priv fn r3d_passes() -> Vec<R3dPass> {
+    let post = "b3 t0 t1 s2"
+    let backdrop = "b0 b1 t3 t5 s7 t27 s28"
+    let exposure: Vec<(str,str)> = [("compute_histogram", "b0 b3 b4 t1 t2 t5"), ("compute_average", "b0 b3 b4 t1 t2 t5")]
+    let dof: Vec<(str,str)> = [
+        ("dof_tiles", "b0 t1 t2 t4"), ("dof_neighborhood", "t3 t4"),
+        ("dof_prepass", "b0 t1 t2 t3 t4 t5 s10"), ("dof_main", "b0 t3 t4 t6 t7 s10"),
+        ("dof_postfilter", "t3 t4 t8"), ("dof_upsample", "b0 t1 t2 t3 t4 t9 s10"),
+    ]
+    let tone: Vec<(str,str)> = []
+    for (names, extra) in [
+        ("present present_direct present_encoded", "/t0 b1 t3 t4 b5"),
+        ("copy_pixel resample resample_direct upscale upscale_direct", ""),
+        ("sharpen sharpen_direct sharpen_encoded sharpen_encoded_direct sharpen_resampled_linear sharpen_resampled_direct", "/b2"),
+    ] {
+        for fs in names.split(" ") { tone.push(("vs $fs", "$post$extra")) }
+    }
+    let passes: Vec<R3dPass> = [
+        pass("Bloom", [("vs downsample_first", "$post/t0"), ("vs downsample", post.clone()), ("vs upsample", post.clone())]),
+        pass("Fsr1", [("vs fsr1_easu", post)]),
+        pass("LocalExposurePasses", [
+            ("local_exposure_build", "t0 t1 t2 t3 s8 t9 b10"), ("local_exposure_blur_grid", "t4 t5"),
+            ("local_exposure_gaussian", "t6 t7"), ("local_exposure_upsample", "t6 t7 s8"),
+        ]),
+        pass("ToneMap", tone),
+        pass("Smaa", [
+            ("detect_vertex detect", "t0 s1 b7"), ("calculate_vertex calculate", "s1 t2 t3 t4 s5 b7"),
+            ("blend_vertex blend", "t0 s1 t6 b7"), ("blend_vertex blend_direct", "t0 s1 t6 b7"),
+        ]),
+        pass("Exposure", exposure),
+        pass("ExposureSubgroups", exposure),
+        pass("DepthOfField", dof),
+        pass("DepthOfFieldSubgroups", dof),
+        pass("MotionTiles", [("motionblur_tileMaxVelocity", "b0 t1 t3 t5"), ("motionblur_neighborhoodMaxVelocity", "t4 t5")]),
+        pass("MotionBlur", [("motionblur", "b0 t1 t2 t3 t4 t5 b6 s7")]),
+        pass("Accumulate", [("sample_vertex accumulate", "t0 t1"), ("sample_vertex resolve", "t0 t1")]),
+        pass("ScreenOutline", [("fullscreen_vs outline_rows", "b0 t1 t2"), ("fullscreen_vs outline_composite", "b0 t3")]),
+        pass("FrameProbe", [("main", "t0 t1 b2 b3")]),
+        pass("FrameProbeCoverage", [("main", "t0 t1 b2")]),
+        pass("SkyTransmittance", [("transmittance_lut_main", "b0 t4")]),
+        pass("SkyMultiscattering", [("multiscattering_lut_main", "b0 t1 s3 t4")]),
+        pass("SkyView", [("sky_view_lut_main", "b0 t1 t2 s3 t4")]),
+        pass("SkyAerialView", [("aerial_view_lut_main", "b0 t1 t2 s3 b9 t10")]),
+        pass("Backdrop", [
+            ("backdrop_vs backdrop_fs", backdrop.clone()),
+            ("backdrop_vs backdrop_lighting_fs", backdrop.clone()),
+            ("backdrop_vs backdrop_fused_fs", backdrop.clone()),
+        ]),
+        pass("WaterSimulation", [("advance", "b0 b1 b2 b3"), ("publish", "b0 b1 b2 b3")]),
+        pass("WaterShore", [("shore_rows", "b0 b1 t2 b3"), ("shore_columns", "b0 b1 t2 b3")]),
+        pass("OceanSynthesis", [("horizontal", "b0 b1 b2"), ("vertical", "b0 b1 b2")]),
+    ]
+    for p in mut passes { p.wave5a = true }
+    scene_passes(mut passes)
+    transparent_passes(mut passes)
+    reflection_passes(mut passes)
+    let start = passes.len()
+    ray_passes(mut passes)
+    for i in start..passes.len() { passes[i].wave5e = true }
+    passes
+}
+
+priv fn scene_passes(mut p: Vec<R3dPass>) {
+    p.push(pass("DepthPyramid", [
+        ("downsample_depth_first", "t0 t1 t2 t3 t4 t5 t6 s7 b8"), ("downsample_depth_second", "b8 t9 t10 t11 t12 t13 t14 t15"),
+        ("downsample_depth_first_four", "t0 t1 t2 t3 t4 s7 b8"), ("downsample_depth_next_four", "b8 t9 t10 t11 t12 t13"),
+    ]))
+    let cull: Vec<(str,str)> = []
+    for suffix in ["", "_late"] {
+        cull.push(("cull_instances$suffix", "b0 b1 b2 b3 b4 b5 b6 t10 b11"))
+        cull.push(("cull_finalize$suffix", "b0 b5 b9"))
+        cull.push(("cull_sections$suffix", "b0 b1 b3 b4 b5 b6 b7 b8 t10 b11"))
+    }
+    p.push(pass("Cull", cull))
+    p.push(pass("ScatterCull", [("scatter_cull", "b0 b1 b2 b3 b5 b7 t10 b11")]))
+    p.push(pass("Deform", [("deform", "b0 b1")]))
+    p.push(pass("LightCulling", [("cull", "b0 t1 b2 b3 b4 b5")]))
+    p.push(pass("ParticleSimulation", [
+        ("emit", "b0 b1 b2 b3 b4"), ("emit_field", "b0 b1 b2 b3 b4 t5"),
+        ("simulate", "b0 b1 b2 b3 b4"), ("simulate_field", "b0 b1 b2 b3 b4 t5"),
+    ]))
+    p.push(pass("ParticleCull", [("particle_cull", "b0/b0 b1 b2 b3")]))
+    p.push(pass("MipChain", [("fullscreen_vs mip_chain_fs", "t0f t1f t2f t3f"), ("fullscreen_vs mip_chain_batch_fs", "t0f t1f t2f t3f")]))
+    p.push(pass("RayEmission", [("refresh", "t0 b1 b2")]))
+    p.push(pass("ProbePrefilter", [("prefilter", "t0 s1 t2 b5"), ("mip_reduce", "t3 t4")]))
+    p.push(pass("ProbeCulling", [("main", "t0 b1 b2 b3")]))
+    p.push(pass("SkyMap", [("map_axes", "t0 s1 b2 b3")]))
+    let prefilter: Vec<(str,str)> = [("prefilter_depths", "b0 t1 t3 t7 t8 t9"), ("prefilter_depth4", "b0 t2 t10")]
+    let ao = prefilter.clone()
+    ao.push(("main_pass", "b0 t2 t4 t5 t11 s12 t13"))
+    ao.push(("denoise", "b0 t5 t6"))
+    p.push(pass("AmbientOcclusion", ao))
+    let temporal = "b0 t1 t2 t3 t4 t5 t6 t7 t8 s9 t10"
+    let resolve: Vec<(str,str)> = [("resolve", temporal.clone()), ("resolve_from_half", temporal.clone()), ("resolve_from_working", temporal)]
+    p.push(pass("AoTemporal", resolve))
+    p.push(pass("WaterCaustics", [("authored_field", "b0 b1 t4"), ("simulate", "b0 b1 b3"), ("resolve", "b0 b1 t2")]))
+    let inject = "$LIT/b0 t1 s2 t3 b6 b9 t12 t13"
+    p.push(pass("VolumetricFog", [
+        ("bound_columns", "/b0 t14 t15"), ("spread_bounds", "/b0 t16 t17"), ("inject", inject.clone()),
+        ("filter_froxels", "/b0 t7 t8 t12"), ("integrate", "/b0 t4 t5 t10 s11 t12"),
+    ]))
+    p.push(pass("FogFields", [("inject_fields", "$inject/b0 t1 t2 t3 t4 t5")]))
+    p.push(pass("TransmissionCopy", [("fullscreen_vs transmission_copy_fs", "t0f"), ("transmission_downsample_cs", "t0 s1 t2 t3 t4 t5")]))
+    let water = "b0f b1f b2f b3f t4f t5f t6f t7f t8f t9f s10f t11f"
+    p.push(pass("Waterline", [("fullscreen_vs water_fs", "$water b14f t15f b16f"), ("fullscreen_vs water_temporal_fs", "$water t12f t13f b14f t15f b16f")]))
+    let footprint = "$DRY_FRAME/b0 b1 b2f b3v"
+    p.push(pass("Footprints", [("footprint_vs footprint_fs", footprint.clone()), ("departed_vs departed_fs", footprint)]))
+    p.push(pass("Heat", [("vs fs", "b0 t1 t2"), ("vs fs_masked", "b0 t1 t2")]))
+    p.push(pass("HeatWet", [("vs fs", "b0 t1 t2 t3"), ("vs fs_masked", "b0 t1 t2 t3")]))
+    p.push(variant("AmbientOcclusionR16", "AmbientOcclusion", ["DEPTH_R16"], prefilter))
+    p.push(variant("AoTemporalHalf", "AoTemporal", ["HALF_PRECISION"], resolve))
+}
+
+// Masked sprites use the dry frame before TransparentStage installs water.
+// Reflected depth omits soft effects for glow and particles, retaining the
+// empty group. Mist uses that group for noise even in the depth pass.
+priv fn transparent_passes(mut p: Vec<R3dPass>) {
+    for wet in [false, true] {
+        let frame = if wet { "$DRY_FRAME b31 t32f" } else { DRY_FRAME }
+        let soft = "t1f t2f"
+        let mist: Vec<(str,str)> = [("mist_vs mist_fs", "$frame/t0f s1f"), ("mist_vs mist_masked_fs", "$frame/t0f s1f")]
+        let glow: Vec<(str,str)> = [("glow_vs glow_soft_fs", "$frame/$soft"), ("glow_vs glow_soft_masked_fs", "$frame/$soft")]
+        if !wet {
+            mist.push(("mist_vs mist_depth_fs", "$DRY_FRAME/t0f s1f"))
+            glow.push(("glow_vs glow_depth_fs", "$DRY_FRAME/"))
+        }
+        let particles: Vec<(str,str)> = []
+        for (appearance, kind) in [("", "image"), ("", "orb"), ("image_", "image"), ("orb_", "orb")] {
+            let batch = "b0 b1 b2"
+            if kind == "image" { batch.push(" t3 s4") }
+            if appearance != "" { batch.push(" b5") }
+            let pair = "particle_${appearance}vs $kind"
+            for suffix in ["", "_masked"] {
+                particles.push(("$pair${suffix}_fs", "$frame/$soft/$batch"))
+            }
+            if !wet { particles.push(("${pair}_depth_fs", "$DRY_FRAME//$batch")) }
+        }
+        let sprites: Vec<(str,str)> = []
+        for velocity in ["", "velocity_"] {
+            let batch = if velocity == "" { "/b0 b1 t2 s3" } else { "/b0 b1 t2 s3 b4" }
+            let kinds: Vec<str> = ["masked", "masked_masked"]
+            if !wet { kinds.append_move(["depth", "present", "footprint"]) }
+            for kind in kinds {
+                let slots = if kind == "footprint" { batch.replace(" t2 s3", "") } else { batch }
+                sprites.push(("sprite_${velocity}vs sprite_${kind}_fs", "$DRY_FRAME$slots"))
+            }
+            for (prefix, extra) in [("", ""), ("soft_", "/t0f")] {
+                for blend in ["blended", "additive"] {
+                    for mask in ["", "_masked"] {
+                        let pair = "sprite_ordered_${velocity}vs sprite_$prefix$blend${mask}_fs"
+                        sprites.push((pair, "$frame$batch/b0v$extra"))
+                    }
+                }
+            }
+        }
+        let suffix = if wet { "Wet" } else { "" }
+        let flags: Vec<str> = if wet { ["SGL_WET"] } else { [] }
+        p.push(variant("Mist$suffix", "Mist", flags, mist))
+        p.push(variant("Glow$suffix", "Glow", flags, glow))
+        p.push(variant("ParticleDraw$suffix", "ParticleDraw", flags, particles))
+        p.push(variant("SpriteDraw$suffix", "SpriteDraw", flags, sprites))
+    }
+}
+
+// Every resource of a reflection render pass is fragment-only.
+priv fn fragment_slots(layout: str) -> str {
+    let groups: Vec<str> = []
+    for row in layout.split("/") {
+        let slots: Vec<str> = []
+        for slot in row.split_whitespace() { slots.push("${slot}f") }
+        groups.push(std.text.join(slots, " "))
+    }
+    std.text.join(groups, "/")
+}
+
+priv fn reflection_passes(mut p: Vec<R3dPass>) {
+    p.push(pass("LocalShadowCopy", [("fullscreen_vs copy_fs", "t0f")]))
+    p.push(pass("ShadowClear", [("clear_vs", "")]))
+    p.push(pass("TracedInputs", [("pack_traced_inputs", "t0 t1 t2 t3 t4 t5 t6 t7")]))
+    p.push(pass("TracedShadowsUpsample", [("traced_shadow_upsample", "b0 t1 t2 b3 t4 b5 t6")]))
+    let planar = "b0 t1 t2 t3 t4 t5 t6 s7"
+    let receiver = fragment_slots("$planar t8 t9")
+    p.push(pass("PlanarReflections", [("fullscreen_vs planar_fs", fragment_slots(planar))]))
+    p.push(pass("PlanarReceiver", [
+        ("fullscreen_vs receiver_mask_clear_fs", "t2f t8f"),
+        ("fullscreen_vs receiver_planar_fs", receiver.clone()), ("fullscreen_vs receiver_screen_fs", receiver.clone()),
+        ("fullscreen_vs receiver_fade_fs", "b0f t1f t2f t8f t9f"), ("fullscreen_vs receiver_over_fs", "t10f"),
+    ]))
+    p.push(pass("VelvetInputs", [("inputs_half", "t0 t1 t2 t3 b4 t5 t7 t8 t9"), ("inputs_full", "t0 t1 t2 t3 b4 t5 t6 t7 t8 t9")]))
+    p.push(pass("VelvetDownsample", [("main", "t0 t1 t2 t3 t4 t5 t6")]))
+    p.push(pass("VelvetHiz", [("main", "t0 t1 t2 t3 t4"), ("single", "t0 t1")]))
+    p.push(pass("VelvetTrace", [("main", "t0 t1 t2 t3 t4 b5 b6 s7 t8 t9")]))
+    p.push(pass("VelvetTemporal", [("main", "t0 t1 t2 t3 t4 t5 t6 s7 b8 t9 t10")]))
+    p.push(pass("VelvetFilter", [("main", "t0 t1 b2 s3")]))
+    let resolve: Vec<(str,str)> = [("resolve_half", "t0 t1 t2 t3 t4 t5 t6 s7"), ("resolve_full", "t4 t5 t6 s7")]
+    p.push(pass("VelvetResolve", resolve))
+    p.push(pass("WorldClassify", [
+        ("world_classify", "t10 t11 t12 t13 b14 b17///t0 t2 t3 b4 t5 t7"),
+        ("world_prepare_tiles", "b14 b16 b17///b4"), ("world_prepare_rays", "b14 b17///b4"),
+    ]))
+    let world = "///t0 t1 t2 t3 b4"
+    p.push(pass("WorldDenoise", [
+        ("world_resolve", "t10 t11 t12 t20 t21 t22 b60$world"),
+        ("world_temporal", "s8 t30 t31 t32 t33 t34 t35 t36 t40 t41 t42 b60$world t7"),
+        ("world_upsample", "s8 t50 t51 t52 b60$world t7"),
+    ]))
+    let completion = "t0 t3 t4 t5 b6 t7 t8 s10 b12 t13 t17 t18 b19 b21 t22 t24 t25 s26"
+    p.push(variant("Completion", "DeferredGiNone", [], [
+        ("fullscreen_vs main", fragment_slots(completion)),
+        ("fullscreen_vs compose_screen_space", fragment_slots("t3 t4 t5 b6 t7 s10 b12 t13 t20 t23 t27 t28")),
+    ]))
+    p.push(variant("CompletionDeferredGi", "DeferredGi", ["DEFERRED_GI"], [
+        ("fullscreen_vs resolve_gi", fragment_slots("t0 t3 t4 t5 b6 t13 t17/b0 t1 s2")),
+        ("fullscreen_vs receiver_gi", fragment_slots("t5 b6 t13 t27/b0 t1 s2")),
+        ("fullscreen_vs main", fragment_slots("$completion/b0 t1 s2 t3 t4 t5 t6")),
+    ]))
+    p.push(variant("VelvetResolveHalf", "VelvetResolve", ["HALF_PRECISION"], resolve))
+    for reach in ["Short", "Medium", "Long"] {
+        p.push(variant("ContactShadows$reach", "ContactShadows", ["CONTACT_${reach.upper()}"], [("contact_shadows", "t0 t1 b2")]))
+    }
+    for lanes in ["One", "Four"] {
+        let flags: Vec<str> = if lanes == "One" { ["SINGLE_LANE"] } else { [] }
+        p.push(variant("TracedDenoiseTileclassification$lanes", "TracedDenoiseTileclassification", flags,
+            [("traced_denoise_tile_classification", "t0 t1 t2 t3 t4 t5 t6 b7 b8 t9 t10 t11 t12 b13 s14 t15 b16 b17 b18")]))
+        p.push(variant("TracedDenoiseFilter$lanes", "TracedDenoiseFilter", flags, [("traced_denoise_filter", "t1 t2 t3 b4 t5 b6 t7 b8 b9")]))
+    }
+}
+
+// Wave 5e. Group 2 argument buffers and group 3 TLAS use Metal buffer slots.
+priv fn ray_passes(mut p: Vec<R3dPass>) {
+    let voxel = "b1 s7 b10 b11 s20 t22 t23 s24 b25 t30"
+    let direct = "b1 b2 t3 b4 b5"
+    let scene = "b0 b1 b2"
+    p.push(pass("SkyEnvironment", [("sky_environment_capture", "b0 s3 b5 t6 t8 b9"), ("sky_environment_filter", "s3 b5 t7 t8")]))
+    p.push(pass("VoxelSections", [("cull_sections", "b0 b1 b4 b6/$scene")]))
+    p.push(pass("VoxelResolve", [
+        ("reset_section_jobs", "b6 b7 b9"), ("prepare_tri_dispatch", "b6 b9"), ("prepare_large_dispatch", "b7 b9"),
+        ("reset_jobs", "b0 b1 b3 b6 b7 b9"), ("resolve", "b0 b1 b2 b3 b5 b8"),
+    ]))
+    p.push(pass("VoxelFilter", [
+        ("compact", "b0 b4 b5 b6"), ("compact_relight", "b0 b4 b5 b6 b8"), ("reduce", "t2 t3"),
+        ("macro_mask", "t2 t3"), ("publish", "b0 b1 t2"), ("publish_direct", "b0 b1 t2 b7"),
+    ]))
+    p.push(pass("VoxelPropagate", [("propagate", "b1 b11 s20 t23 s24 b25/b1 t2 t3 b4")]))
+    p.push(pass("VoxelDirect", [("direct", "$voxel/$direct")]))
+    p.push(pass("ScreenRayReduce", [("reduce_rays", "t0 b1")]))
+    p.push(pass("Leaves", [("sgl_leaves", "b0 b1 b2")]))
+    for maps in [false, true] {
+        let suffix = if maps { "Maps" } else { "" }
+        let table = if maps { "b0 b1" } else { "" }
+        let defines: Vec<str> = if maps { ["RAY_MAPS"] } else { [] }
+        p.push(variant("Voxelize$suffix", "Voxelize", defines, [
+            ("voxelize", "b0 b1 b2 b4 b6 b7/$scene/$table"), ("voxelize_large", "b0 b1 b2 b4 b7/$scene/$table"),
+        ]))
+        for form in ["Portable", "Baseline", "Candidates"] {
+            for (module, entry, group0, group3) in [
+                ("TracedShadowsTrace", "traced_shadow_rays", LIT, "t0 t1 t2 b3 b4 t5 t6 t7"),
+                ("WorldTrace", "world_trace", LIT, "t0 t1 t2 b4 t6 t8 t9 t10 t11 t12"),
+                ("VoxelDirect", "direct", voxel.clone(), direct.clone()),
+            ] {
+                let layout = "$group0/$scene/$table/$group3"
+                let flags = defines.clone()
+                if form != "Portable" {
+                    layout.push(" b16")
+                    flags.push(form.upper())
+                }
+                let rows: Vec<(str,str)> = [(entry.clone(), layout.clone())]
+                if entry == "direct" {
+                    flags.push("GI_TRACE")
+                } else {
+                    rows.push(("${entry}_observed", "$layout t17"))
+                }
+                p.push(variant("$module$form$suffix", module, flags, rows))
+            }
+        }
+    }
+}
+
+// The order within each row follows the Slang count helper's target switches.
+priv fn r3d_lengths() -> Map<str,str> {
+    pass_entries([
+        ("world_trace", "0:11 0:16 0:13 1:2"), ("world_trace_observed", "0:11 0:16 0:13 1:2"),
+        ("traced_shadow_rays", "1:2 0:10"), ("traced_shadow_rays_observed", "1:2 0:10"),
+        ("propagate", "0:11"), ("direct", "0:11"), ("world_prepare_rays", "0:17"),
+        ("deform", "0:1 0:0"), ("cull", "0:4 0:2 0:3"), ("emit", "0:1"), ("emit_field", "0:1"),
+        ("inject", "0:11 0:16 1:9"), ("inject_fields", "0:11 0:16"),
+        ("water_fs", "0:14"), ("water_temporal_fs", "0:14"),
+    ])
+}
+
+priv fn raster_shade() -> Vec<str> {
+    ["fs", "source_fs", "fused_opaque_fs", "blended_fs", "blended_masked_fs"]
+}
+
+priv fn raster_clustered() -> Vec<str> {
+    ["stable_fs", "stable_legacy_fs", "anisotropy_fs", "receiver_fs"]
+}
+
+// Preserve table order and include entries unused by the selected shader.
+priv fn r3d_refs() -> Map<str,str> {
+    let refs: Map<str,str> = Map.new()
+    for entry in raster_shade() { refs.insert(entry.clone(), "0:11 0:16 0:13") }
+    for entry in raster_clustered() { refs.insert(entry.clone(), "0:11") }
+    refs.insert("ink_vs", "3:20")
+    refs
+}

@@ -87,7 +87,7 @@ true when the next complete edge cannot fit.
 ## Shader development
 
 After editing the [Slang sources](shaders/slang/), rebuild the host or run
-`python3 scripts/shaders.py metal`, `web` or `spirv` for the selected target.
+[the Blood shader tool](../../docs/getting-started.md#shader-cache-and-authoring) with `metal`, `web` or `spirv` for the selected target.
 All four modules use column-major camera matrices. Vulkan and Direct3D 12
 compile Slang at pipeline creation. Metal loads precompiled libraries and
 WebGPU loads WGSL. Sprite color space is a pipeline constant.

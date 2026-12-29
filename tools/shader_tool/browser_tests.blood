@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv fn raster_asset(pack: Pack, key: str) -> str fails { NotFound } {
+    let module_text = ""
+    for i in pack.assets.get(key)? { module_text.push(pack.parts.keys_view()[i]) }
+    move module_text
+}
+
+test "linked material and raster shader share a single WGSL namespace" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pack = Pack { target: "web", examples: false, slangc: slang_path()?, cache: dir.path().clone() }
+        web_raster(mut pack, false, true, true, false, true)?
+        let game = author_case("material", """
+            struct ShaderParams { float gain; };
+            struct Fragment { float3 color; };
+            struct Surface { Fragment pixel; };
+            float luminance(float3 c) { return dot(c, float3(.2, .7, .1)); }
+            MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) {
+                return MaterialVertex(v.position, v.normal, v.tangent, v.uv, v.color, v.shader_data, v.custom);
+            }
+            MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+                Surface surface = Surface(Fragment(s.base_color.xyz));
+                s.clearcoat = luminance(surface.pixel.color) * p.gain + scene_volume_path(ctx).length;
+                return s;
+            }
+            """, [])?
+        let before = raster_asset(pack, "r3d_Raster_extended_scene_depth_before")?
+        let after = raster_asset(pack, "r3d_Raster_extended_scene_depth_after")?
+        // Both halves compile independently. Detect collisions after linking,
+        // including synthesized constructors, without counting local variables.
+        let declarations = sub("$before${game.web}\n$after", r"(?ms)^\{.*?^\}", "")?
+        let symbols = Set.new<str>()
+        let names = rx(r"\b(?:fn|struct|alias|const|override|var(?:<[^>]+>)?)\s+(\w+)")?
+        for item in names.captures_all(declarations) {
+            let name = group(item, declarations, 1)
+            if !symbols.insert(name.clone()) { fail Error { message: "duplicate WGSL declaration: $name" } }
+        }
+    }
+}
+
+test "stage attributes follow entry point signatures and leave alignment intact" {
+    let stages = """
+        struct Vertex { @location(1) xyz : vec3f, };
+        struct Caster { @invariant @builtin(position) clip : vec4f, @location(0) @interpolate(flat) id : u32, };
+        struct Pixel { @location(0) @interpolate(flat) id : u32, };
+        struct Color { @location(0) rgb : vec4f, };
+        @vertex
+        fn vs(v : Vertex, @builtin(vertex_index) i : u32) -> Caster { return Caster(vec4f(v.xyz, 1), i); }
+        @fragment fn fs(p : Pixel) -> Color { return Color(vec4f(f32(p.id))); }
+        fn local(p : Fragment) -> u32 { return p.id; }
+
+        """
+    let input = """
+        struct Fragment {
+            @invariant @builtin(position) clip : vec4f,
+            @location(0) @interpolate(flat) id : u32,
+            @align(16) @location(0) uv : vec2f,
+        };
+        """
+    let expected = """
+        struct Fragment {
+            clip : vec4f,
+            id : u32,
+            @align(16) uv : vec2f,
+        };
+        """
+    assert strip_non_io_attributes("$stages$input")? == "$stages$expected"
+}
+
+test "unsupported WGSL types are rejected after lowering" {
+    provide { std.sys.Host } {
+        for (fields, expression, ty) in [
+            ("float gain;", "float(uint64_t(p.gain) >> 8)", "u64"),
+            ("float gain;", "float(int64_t(p.gain) >> 8)", "i64"),
+            ("matrix<float,5,4> x;", "p.x[4].xyz", "mat5x4")
+        ] {
+            reject_game("emission", """
+                struct RayEmissionParams { $fields };
+                float3 ray_emission(float2 uv, RayEmissionContext ctx, RayEmissionParams p) {
+                    return float3($expression);
+                }
+                """, [], ty)?
+        }
+    }
+}
+
+test "ordinary member names are not WGSL types" {
+    provide { std.sys.Host } {
+        let _ = author_case("emission", """
+            struct RayEmissionParams { float u64; float i64; float mat5x4; };
+            float3 ray_emission(float2 uv, RayEmissionContext ctx, RayEmissionParams p) {
+                return float3(p.u64, p.i64, p.mat5x4);
+            }
+            """, [])?
+    }
+}
+
+test "game callbacks cannot enable optional WebGPU features" {
+    provide { std.sys.Host } {
+        for expression in ["float3(half3(uv, ctx.time))", "WaveActiveSum(float3(uv, ctx.time))"] {
+            reject_game("emission", """
+                struct RayEmissionParams { float4 tint; };
+                float3 ray_emission(float2 uv, RayEmissionContext ctx, RayEmissionParams p) {
+                    return p.tint.xyz * $expression;
+                }
+                """, [], "cannot enable")?
+        }
+    }
+}

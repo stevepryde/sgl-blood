@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Split Metal libraries are keyed per stage. A pipeline can reuse either
+// stage without generating another copy for each vertex/fragment pair.
+priv struct RasterJob {
+    entry: str
+    scatter: bool
+    extended: bool
+}
+
+priv fn raster_jobs() -> Vec<RasterJob> {
+    let geometry = raster_shade()
+    geometry.append_move(raster_clustered())
+    geometry.append_move(["depth_masked_fs", "blended_depth_fs", "temporal_composition_fs",
+        "planar_coverage_fs", "volume_entry_fs", "volume_exit_fs", "volume_second_exit_fs"])
+    let entries = geometry.clone()
+    entries.append_move(["source_vs", "depth_vs", "ink_vs", "ink_color_fs", "ink_fused_fs",
+        "ink_stable_fs", "ink_legacy_fs", "ink_anisotropy_fs"])
+    for mask in ["", "_masked"] {
+        entries.push("scatter_local${mask}_vs")
+        for clip in ["", "_unclipped"] {
+            let suffix = "$mask$clip"
+            entries.push("shadow${suffix}_vs")
+            entries.push("shadow_pulled${suffix}_vs")
+            // Paired casters are exclusively opaque. Unmasked, clipped
+            // shadow draws need only a vertex stage.
+            if mask == "" { entries.push("shadow_paired${suffix}_vs") }
+            if suffix != "" { entries.push("shadow${suffix}_fs") }
+        }
+    }
+    entries.sort()
+    let jobs = Vec.new<RasterJob>()
+    for entry in entries {
+        for scatter in [false, true] {
+            if !scatter && entry.starts_with("scatter_local") { continue }
+            for extended in [false, true] {
+                if extended && !geometry.contains(entry) { continue }
+                jobs.push(RasterJob { entry: entry.clone(), scatter, extended })
+            }
+        }
+    }
+    jobs
+}
+
+priv fn raster_blend(entry: str) -> bool {
+    entry == "blended_fs" || entry == "blended_masked_fs"
+}
+
+priv fn raster_caster(entry: str) -> bool {
+    entry.starts_with("shadow_") || entry.starts_with("scatter_local")
+}
+
+// A false function constant removes both the argument and its place in
+// Metal's per-stage, per-resource-kind slot numbering.
+priv fn raster_guard(key: str) -> str {
+    match key {
+        "0:31" | "0:32" => "SGL_WATER_FOG"
+        "2:25" => "sgl_modifiers"
+        "2:26" | "2:27" => "SGL_DETAIL"
+        "3:8" | "3:9" => "SGL_SHADOW_MASK"
+        "3:12" => "SGL_CONTACT"
+        "3:13" | "3:14" => "SGL_CAUSTICS"
+        _ => ""
+    }
+}
+
+priv struct RasterSlot {
+    kind: str
+    index: str
+    guard: str
+}
+
+priv fn raster_layout(entry: str, extended: bool) -> (Map<str,RasterSlot>, u64) {
+    let vertex = entry.ends_with("_vs")
+    let frame = if vertex || raster_caster(entry) { "b0 b1" } else { "$LIT t27 s28" }
+    if entry == "source_vs" { frame.push(" b31") }
+    if raster_blend(entry) { frame.push(" b31 t32") }
+    let scene = if vertex { "b0 b1 b3" } else { "b0 b1 b2" }
+    let material = if vertex { "b20 b21" } else { "b0 t1 t2 s3 t4 t5 b7 b20 b21 b25 t26 s27" }
+    if !vertex && extended { material.push(" t8 t9 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19 t22 t23 t24") }
+    let extra = ""
+    if entry == "depth_vs" || entry.starts_with("shadow_pulled") || entry.starts_with("shadow_paired") {
+        extra = "b0"
+    }
+    if entry.starts_with("ink_") { extra = if vertex { "b20 b21" } else { "b21" } }
+    if raster_blend(entry) || entry == "volume_second_exit_fs" {
+        extra = "t0 t1 b2"
+        if extended { extra.push(" t3 t4 t5 t6 t7 t10") }
+    }
+    if raster_shade().contains(entry) { extra.push(" t8 b9 t12 b13 t14") }
+
+    let slots = Map.new<str,RasterSlot>()
+    let base = Map.new<str,u64>()
+    let offsets = Map.new<str,str>()
+    let rows = [frame, scene, material, extra]
+    let buffers: u64 = 0
+    for g in 0..rows.len() {
+        let row = rows[g].split_whitespace()
+        row.sort_by_key { s => std.num.parse_u64(s[1..]) ?? 0 }
+        for slot in row {
+            let key = "$g:${slot[1..]}"
+            let kind = slot[0..1].clone()
+            let guard = raster_guard(key)
+            let n = base.get(kind) ?? 0
+            let offset = offsets.get(kind) ?? ""
+            if guard.is_empty() {
+                base.insert(kind.clone(), n + 1)
+            } else {
+                offsets.insert(kind.clone(), "$offset + uint($guard)")
+            }
+            if kind == "b" { buffers += 1 }
+            slots.insert(key, RasterSlot { kind, index: "$n$offset", guard })
+        }
+    }
+    // Driver metadata needs one stable slot after the largest possible layout.
+    (move slots, buffers)
+}
+
+priv fn raster_compact(msl: str, wgsl: str, entry: str, extended: bool) -> str fails { Error } {
+    let (slots, buffers) = raster_layout(entry, extended)
+    let bindings = Map.new<str,str>()
+    let globals = rx(r"@binding\((\d+)\) @group\((\d+)\) var(?:<[^>]+>)? (\w+) :")?
+    for item in globals.captures_all(wgsl) {
+        bindings.insert(group(item, wgsl, 3), "${group(item, wgsl, 2)}:${group(item, wgsl, 1)}")
+    }
+    let header = "//sgl:msl\n"
+    if r3d_refs().lookup(entry) is .Some(refs) {
+        slots.insert("7:0", RasterSlot { kind: "b", index: "$buffers", guard: "" })
+        bindings.insert("sgl_sizes", "7:0")
+        header.push("//sgl:sizes $entry $buffers $refs\n")
+    }
+
+    let stage = if entry.ends_with("_vs") { "vertex" } else { "fragment" }
+    let span = regex.find(rx("\\[\\[$stage\\]\\][^{]+")?, msl)
+        ?? fail Error { message: "missing Metal $stage signature in $entry" }
+    let signature = msl[span.lo..span.hi]
+    let arguments = rx(r"(\w+) \[\[(buffer|texture|sampler)\(\d+\)\]\]")?.captures_all(signature)
+    let conditional = Map.new<str,str>()
+    let rewritten = ""
+    let cursor: u64 = 0
+    for arg in arguments {
+        let name = group(arg, signature, 1)
+        let kind = group(arg, signature, 2)
+        let key = bindings.remove(name) ?? fail Error { message: "unexpected Metal resource $name in $entry" }
+        let slot = slots.get(key) ?? fail Error { message: "missing layout for $name ($key) in $entry" }
+        if !kind.starts_with(slot.kind) { fail Error { message: "wrong resource type for $name in $entry" } }
+        let attr = arg.get(0) ?? fail Error { message: "missing Metal attribute in $entry" }
+        rewritten.push(signature[cursor..attr.lo])
+        rewritten.push("$name [[$kind(${slot.index})")
+        if !slot.guard.is_empty() {
+            rewritten.push(", function_constant(${slot.guard})")
+            conditional.insert(name, slot.guard)
+        }
+        rewritten.push("]]")
+        cursor = attr.hi
+    }
+    let attributes = rx(r"\[\[(?:buffer|texture|sampler)\(")?
+    if !bindings.is_empty() || arguments.len() != regex.find_all(attributes, msl).len() {
+        fail Error { message: "stage resource mismatch $entry: ${std.text.join(bindings.keys(), ", ")}" }
+    }
+    rewritten.push(signature[cursor..])
+
+    // Slang omits flags unused by stage logic. Some still affect the slot
+    // indices, including water in source_vs and the modifier buffer in ink.
+    if rewritten.contains("sgl_modifiers") {
+        rewritten = "constant bool sgl_modifiers = SGL_DETAIL || MATERIAL_WET;\n$rewritten"
+    }
+    let next: u64 = 0
+    for fc in rx(r"function_constant\((\d+)\)")?.captures_all(msl) {
+        let id = std.num.parse_u64(group(fc, msl, 1)) ?? fail Error { message: "invalid constant in $entry" }
+        next = std.num.max(next, id + 1)
+    }
+    let declarations = ""
+    for flag in ["SGL_WATER_FOG", "SGL_DETAIL", "MATERIAL_WET"] {
+        if rewritten.contains(flag) && !msl.contains("fc_$flag [[") {
+            declarations.push("constant bool $flag [[function_constant($next)]];\n")
+            next += 1
+        }
+    }
+    let result = "${msl[0..span.lo]}$declarations$rewritten${msl[span.hi..]}"
+    for name in conditional.keys_view() {
+        let guard = conditional.get(name) ?? ""
+        result = sub_count(result, "    (\\(&kernelContext_\\d+\\)->$name = $name;)", "    if ($guard) $$1", 1)?
+    }
+    header.push(result)
+    move header
+}
+
+priv fn raster_stage(pack: Pack, job: RasterJob) -> (str,str)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let entry = job.entry
+    let path = "${root()?}/pkg/r3d/shaders/slang/Raster.slang"
+    let args: Vec<str> = ["-matrix-layout-row-major", "-no-mangle", "-line-directive-mode", "none", "-entry", entry.clone()]
+    let key = "r3d_Raster_$entry"
+    if job.scatter {
+        args.push("-DSGL_SCATTER")
+        key.push("_scatter")
+    }
+    if job.extended {
+        args.push("-DSGL_EXTENDED")
+        key.push("_extended")
+    }
+    if raster_caster(entry) || entry == "depth_vs" { args.push("-DSGL_PULL") }
+    let wgsl = compile(pack, path, "wgsl", args)?
+    args.append_move(["-capability", "metallib_3_1"])
+    let msl = metal_layout(compile(pack, path, "metal", args)?, .None)?
+    if raster_blend(entry) {
+        msl = sub_count(msl, "texture2d<float, access::read_write> water_span",
+            "texture2d<float, access::read> water_span", if msl.contains("KernelContext_") { 2 } else { 1 })?
+    }
+    if entry.ends_with("_vs") {
+        msl = sub_count(msl, r"\[\[position\]\];", "[[position, invariant]];", 1)?
+        // Indexed casters need DrawInstance locations before Slang's Metal
+        // offset for the preceding float3 position.
+        let span = regex.find(rx(r"struct vertexInput_\d+\s*\{[^}]*\}")?, wgsl)
+            ?? fail Error { message: "missing vertex inputs in $entry" }
+        let inputs = wgsl[span.lo..span.hi]
+        for item in rx(r"@location\((\d+)\) (\w+) :")?.captures_all(inputs) {
+            let loc = group(item, inputs, 1)
+            let name = group(item, inputs, 2)
+            let field = name[0..(name.rfind("_") ?? name.len())]
+            msl = sub_count(msl, "(${field}_\\d+ )\\[\\[attribute\\(\\d+\\)\\]\\]", "$$1[[attribute($loc)]]", 1)?
+        }
+    }
+    (move key, raster_compact(msl, wgsl, entry, job.extended)?)
+}
+
+priv fn raster_stages(pack: Pack, jobs: Vec<RasterJob>) -> Vec<(str,str)>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    (std.tasks.all_n(jobs.len(), pack.jobs) { i => try raster_stage(pack, jobs[i]) })?
+}
+
+priv fn build_raster(mut pack: Pack)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let stages = raster_stages(pack, raster_jobs())?
+    for (key, msl) in stages { metal(mut pack, key, msl, false)? }
+}

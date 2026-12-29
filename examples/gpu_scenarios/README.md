@@ -1,7 +1,7 @@
 # Headless GPU scenarios
 
 Run from the repository root with the [native build prerequisites](../../pkg/host/README.md).
-The build includes the [example shader pack](../../docs/getting-started.md#shader-packs-for-pinned-games).
+The build includes the [example shader pack](../../docs/getting-started.md#building-a-game).
 On macOS and Linux the native backend is Metal or Vulkan.
 
 ```sh

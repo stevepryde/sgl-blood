@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// The same per-pass table controls both Slang visibility checks and the
+// per-kind argument numbering used by metal_pipelines.m.
+priv fn velox_layouts() -> Map<str, Vec<str>> {
+    let material = "mat albedo repeat_map bump orm"
+    let view_group = "cam linear_sampler shadow_map cmp lamps probes"
+    let layouts = Map.new<str, Vec<str>>()
+    layouts.insert("screen", [])
+    layouts.insert("sky", ["cam"])
+    layouts.insert("caster", ["cam", "mat"])
+    layouts.insert("vs", ["cam", "mat"])
+    layouts.insert("shadow", "cam $material".split(" "))
+    layouts.insert("irradiance", ["cam", "shadow_map", "flux", "emitters"])
+    layouts.insert("reflected", "$view_group $material".split(" "))
+    layouts.insert("forward", "$view_group planar secondary $material".split(" "))
+    layouts.insert("ocean", ["cam"])
+    layouts.insert("water", ["cam", "linear_sampler", "shadow_map", "cmp", "planar", "scene", "coast"])
+    layouts.insert("billboard", ["cam", "sprites"])
+    layouts.insert("particle", ["cam"])
+    layouts.insert("gtao", ["cam", "scene"])
+    layouts.insert("compose", ["cam", "linear_sampler", "scene", "mist"])
+    for entry in ["meter", "reduce_meter", "upsample"] {
+        layouts.insert(entry.clone(), ["src_tex", "lin_sampler"])
+    }
+    layouts.insert("display", ["src_tex", "bloom_tex", "lin_sampler"])
+    move layouts
+}
+
+// Slang emits the union of all arguments and stores on every entry.
+// Post FX uses the same transformation for resource-free fullscreen vertices.
+priv fn pass_metal(msl: str, layouts: Map<str, Vec<str>>) -> str fails { Error } {
+    let signature = rx(r"^\[\[(?:vertex|fragment)\]\] \w+ (\w+)\(")?
+    // Velox keeps the position/vertex-id parameters preceding the camera
+    // with that argument. Post FX always retains vertex stage inputs.
+    let resource = if layouts.is_empty() {
+        rx(r", ([^()\[]+? (\w+) \[\[(buffer|texture|sampler)\()\d+\)\]\]")?
+    } else {
+        rx(r", ([^()]+? (\w+) \[\[(buffer|texture|sampler)\()\d+\)\]\]")?
+    }
+    let store = rx(r"^ +\(&kernelContext_\d+\)->(\w+) = (\w+);$")?
+    let result: Vec<str> = []
+    let active = false
+    let names: Vec<str> = []
+    for line in msl.split("\n") {
+        if (line.starts_with("[[vertex]]") || (!layouts.is_empty() && line.starts_with("[[fragment]]"))) {
+            let .Some(hit) = signature.captures(line) else {
+                fail Error { message: "unrecognized Metal entry: $line" }
+            }
+            let entry = group(hit, line, 1)
+            if !layouts.is_empty() {
+                names = layouts.get(entry) catch { _ => fail Error { message: "unknown Metal pass $entry" } }
+            }
+            let args = Map.new<str, (str, str)>()
+            let start: u64 = 0
+            let text = ""
+            for arg in resource.captures_all(line) {
+                let .Some((lo, hi)) = arg.group(0) else { fail Error { message: "invalid argument for $entry" } }
+                text.push(line[start..lo])
+                args.insert(group(arg, line, 2), (group(arg, line, 1), group(arg, line, 3)))
+                start = hi
+            }
+            let slots = Map.new<str, u64>()
+            for name in names {
+                let (prefix, kind) = args.get(name) catch {
+                    _ => fail Error { message: "$entry: missing Metal argument $name" }
+                }
+                let slot = slots.get(kind) ?? 0
+                text.push(", $prefix$slot)]]")
+                slots.insert(kind, slot + 1)
+            }
+            text.push(line[start..line.len()])
+            result.push(move text)
+            active = true
+            continue
+        }
+        if active && line.starts_with("}") { active = false }
+        if active && line.contains("(&kernelContext_") && store.captures(line) is .Some(hit) {
+            let name = group(hit, line, 1)
+            if name == group(hit, line, 2) && !names.contains(name) { continue }
+        }
+        result.push(line.clone())
+    }
+    std.text.join(result, "\n")
+}
+
+priv fn velox_scene(prelude: str) -> str fails { Error } {
+    let header = "//sgl:msl\n#include <metal_stdlib>\nusing namespace metal;\n"
+    // Index 0 is alpha_blend. Vector getters consume consecutive scalar slots.
+    let slot: u64 = 1
+    for hit in rx(r"(?m)^SCENE\((\w+), (\w+)\)")?.captures_all(prelude) {
+        let kind = group(hit, prelude, 1)
+        let name = group(hit, prelude, 2)
+        if kind == "float2" || kind == "float3" {
+            let parts: Vec<str> = []
+            let count: u64 = if kind == "float2" { 2 } else { 3 }
+            for i in 0..count {
+                let part = "${name}_$i"
+                header.push("constant float $part [[function_constant($slot)]];\n")
+                parts.push(part)
+                slot += 1
+            }
+            let values = std.text.join(parts, ", ")
+            header.push("constant $kind $name = $kind($values);\n")
+        } else {
+            header.push("constant $kind $name [[function_constant($slot)]];\n")
+            slot += 1
+        }
+    }
+    move header
+}
+
+priv fn velox_visibility(info: std.json.Value, entry: str, allowed: Vec<str>) fails { Error } {
+    try {
+        let bindings = info.get("entryPoints")?.at(0)?.get("bindings")?
+        if !bindings.is_array() { fail NotFound {} }
+        for i in 0..bindings.len() {
+            let item = bindings.at(i)?
+            let binding = item.get("binding")?
+            if binding.get("kind")?.as_str() != .Some("descriptorTableSlot") { continue }
+            let .Some(used) = binding.get("used")?.as_u64() else { fail NotFound {} }
+            let .Some(name) = item.get("name")?.as_str() else { fail NotFound {} }
+            if used != 0 && !allowed.contains(name) {
+                fail Error { message: "$entry cannot access $name in this pass" }
+            }
+        }
+    } catch { NotFound => fail Error { message: "missing Slang binding information for $entry" }, _ => ? }
+}
+
+priv struct VeloxStyle {
+    wgsl: str = ""
+    msl: str = ""
+    slang: Vec<str> = []
+}
+
+priv fn compile_style(pack: Pack, path: str, custom: bool) -> VeloxStyle
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let scratch = temp()?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let dir = scratch.path()
+    let source = "${root()?}/pkg/velox/shaders/slang"
+    let body = read(path)?
+    let api = read("$source/style_api.slang")?
+    // Charge weather helpers to the caller without shifting authored lines.
+    let weather = read("$source/weather.slang")?
+    let _ = check_shader("$body\n$weather", api, pack.slangc, scratch)?
+    let frame = "$dir/frame.slang"
+    write(frame, read("$source/frame.slang")?)?
+    write("$dir/style.slang", body)?
+    let args: Vec<str> = ["-I", source.clone(), "-matrix-layout-column-major", "-no-mangle", "-line-directive-mode", "none"]
+    let layouts = velox_layouts()
+    // Whole-module reflection doesn't report which resources an entry uses.
+    for entry in layouts.keys_view() {
+        let flags = args.clone()
+        flags.push("-entry")
+        flags.push(entry.clone())
+        let info = json(compile(pack, frame, "reflection", flags)?)?
+        velox_visibility(info, entry, layouts.get(entry) ?? [])?
+    }
+    let style = VeloxStyle {}
+    if custom || pack.target == "web" {
+        let wgsl = compile(pack, frame, "wgsl", args)?
+        style.wgsl = sub(wgsl, r"@id\(\d+\) override ", "override ")?
+        check_webgpu(style.wgsl)?
+    }
+    if custom || pack.target == "metal" {
+        args.push("-capability")
+        args.push("metallib_3_1")
+        let msl = pass_metal(compile(pack, frame, "metal", args)?, layouts)?
+        // Custom styles use preprocessor overrides in the driver's MSL path.
+        style.msl = if custom {
+            sub(msl, r"(?m)^constant bool .*\[\[function_constant.*\nconstant bool (\w+) = .* : (\w+);",
+                "#ifndef $1\n#define $1 $2\n#endif")?
+        } else { "${velox_scene(api)?}$msl" }
+    }
+    if custom || pack.target == "spirv" {
+        let includes = Map.new<str, str>()
+        includes.insert("style.slang", body)
+        style.slang = native_parts("$source/frame.slang", [], true, includes)?
+    }
+    move style
+}
+
+priv fn build_velox(mut pack: Pack) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let base = root()?
+    let styles: Vec<(str, str)> = [("velox_default", "$base/pkg/velox/shaders/slang/style.slang")]
+    if pack.examples {
+        styles.push(("velox_thalassa", "$base/examples/velox/thalassa.slang"))
+        if pack.target != "web" {
+            styles.push(("scenario_velox_displace", "$base/examples/gpu_scenarios/velox/velox_displace.slang"))
+        }
+    }
+    for (key, path) in styles {
+        let style = compile_style(pack, path, false)?
+        if pack.target == "metal" {
+            metal(mut pack, key, style.msl, true)?
+        } else if pack.target == "web" {
+            add(mut pack, key, [style.wgsl])?
+        } else {
+            add(mut pack, key, style.slang)?
+        }
+    }
+}
+
+priv fn velox_command(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let opts = author_options("style", args)?
+    let scratch = temp()?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let pack = Pack { target: "web", examples: false, cache: scratch.path(), slangc: opts.slangc }
+    check_compiler(pack)?
+    let style = compile_style(pack, opts.source, true) catch {
+        e => fail Error { message: "${opts.source}: ${e.message}" }
+    }
+    let access = if opts.public { "pub" } else { "priv" }
+    let ty = if opts.ns == "sgl.velox" { "Style" } else { "sgl.velox.Style" }
+    let text = "// Generated from ${basename(opts.source)} by sgl-shaders velox.\nnamespace ${opts.ns}\n\n"
+    text.push("$access const ${opts.name}: $ty = $ty {\n")
+    for (field, value) in [("wgsl", style.wgsl), ("msl", style.msl), ("slang", std.text.join(style.slang, ""))] {
+        text.push("    $field: ${literal(value)?}\n")
+    }
+    text.push("}\n")
+    write(opts.output, text)?
+}

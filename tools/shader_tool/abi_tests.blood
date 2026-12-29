@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv fn abi_scalar(kind: str) -> str fails { Error } {
+    match kind {
+        "u64" => "uint64_t",
+        "u32" => "uint32_t",
+        "i32" => "int32_t",
+        "f32" => "float",
+        _ => fail Error { message: "Unsupported GPU scalar $kind" },
+    }
+}
+
+// A Blood slice contributes a pointer and an element count on both hosts.
+priv fn abi_parameters(params: str) -> Vec<str> fails { Error } {
+    let types: Vec<str> = []
+    for param in params.split(",") {
+        if param.trim().is_empty() { continue }
+        let colon = param.find(":") catch {
+            NotFound { .. } => fail Error { message: "Invalid GPU parameter $param" },
+        }
+        let kind = param[colon + 1..param.len()].trim()
+        let writable = param.trim().starts_with("mut ")
+        if kind.starts_with("[") {
+            let pointer = match kind {
+                "[u8]" => "uint8_t *",
+                "[u32]" => "uint32_t *",
+                "[u64]" => "uint64_t *",
+                "[f32]" => "float *",
+                "[[f32; 4]]" => "float (*)[4]",
+                _ => fail Error { message: "Unsupported GPU slice $kind" },
+            }
+            types.push(if writable { pointer } else { "const $pointer" })
+            types.push("size_t")
+        } else {
+            if writable { fail Error { message: "Unsupported GPU parameter $param" } }
+            types.push(abi_scalar(kind)?)
+        }
+    }
+    types
+}
+
+// Only the full service view includes the actual link names (e.g. write_rows
+// maps to sgl_rows). Have Clang check each lowered type against the live header.
+priv fn abi_driver(repo: str, dir: str) -> Map<str, u64>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let output = command("blood", ["--slot", "abi", "show", "--json", "sgl.gpu.Driver"], repo)?
+    let service = json(output)?
+    let .Some(text) = service.get_view("text") else { fail Error { message: output } }
+    let decl = rx(r#"^fn\s+\w+\s*\(([^)]*)\)\s*(?:->\s*(\w+)\s*)?=\s*"(sgl_\w+)"$"#)?
+    let arities: Map<str, u64> = Map.new()
+    // Keep record.c first so our check cannot supply a missing mock include.
+    let probe = "#include \"record.c\"\n#include \"driver.h\"\n"
+    for raw in (text.as_str() ?? "").lines() {
+        let line = raw[0..raw.find("//") ?? raw.len()].trim()
+        if !line.starts_with("fn ") { continue }
+        let .Some(hit) = decl.captures(line) else {
+            fail Error { message: "Unsupported GPU declaration $line" }
+        }
+        let params = abi_parameters(group(hit, line, 1))?
+        let ret = if hit.text(line, 2) is .Some(kind) { abi_scalar(kind)? } else { "void" }
+        let name = group(hit, line, 3)
+        if arities.contains(name) { fail Error { message: "Duplicate GPU import $name" } }
+        let args = if params.is_empty() { "void" } else { std.text.join(params, ", ") }
+        probe.push("_Static_assert(_Generic(&$name, $ret (*)($args): 1, default: 0), \"$name\");\n")
+        arities.insert(name, params.len())
+    }
+    write("$dir/abi.c", probe)?
+    arities
+}
+
+priv fn abi_symbols(host: str, symbols: Vec<str>, driver: Map<str, u64>)
+    needs { std.r#test.Asserts } {
+    let missing = driver.clone()
+    for name in symbols {
+        if missing.remove(name).is_none() {
+            std.r#test.fail_msg("$host exports unexpected or duplicate $name")
+        }
+    }
+    for name in missing.keys_view() {
+        std.r#test.fail_msg("$host is missing $name")
+    }
+}
+
+priv fn abi_compare(repo: str, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { Error } {
+    let arities = abi_driver(repo, dir)?
+    let ast = command("clang", ["-std=c11", "-Xclang", "-ast-list", "-fsyntax-only", "driver.h"], dir)?
+    let declarations = ast.lines().filter { name => name.starts_with("sgl_") }
+    abi_symbols("driver.h", declarations, arities)
+
+    // Compile without any sibling packages. A header declaration alone
+    // must not count as an exported implementation.
+    let ir = command("clang", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-S", "-emit-llvm",
+        "abi.c", "-o", "-"], dir)?
+    let definitions: Vec<str> = []
+    for line in ir.lines() {
+        if !line.starts_with("define ") || line.starts_with("define internal ") { continue }
+        let start = line.find("@sgl_") ?? line.len()
+        if start < line.len() {
+            definitions.push(line[start + 1..line.find_from("(", start) ?? line.len()].clone())
+        }
+    }
+    abi_symbols("record.c", definitions, arities)
+
+    let node = """
+        import { webGPU } from "./web.mjs";
+        const { env } = webGPU(() => {});
+        const arities = {};
+        for (const [name, fn] of Object.entries(env)) {
+            if (typeof fn !== "function") throw new Error(name);
+            arities[name] = fn.length;
+        }
+        console.log(JSON.stringify(arities));
+        """
+    let result = command("node", ["--input-type=module", "-e", node], "$repo/pkg/gpu")?
+    let web = std.json.decode<Map<str, u64>>(result) ?? fail Error { message: result }
+    abi_symbols("web.mjs", web.keys(), arities)
+    let unsupported: Vec<str> = [
+        "sgl_layout_ray_maps", "sgl_group_ray_maps", "sgl_blas_create",
+        "sgl_blas_prepare_compact", "sgl_blas_compact_status", "sgl_blas_compact",
+        "sgl_tlas_create", "sgl_build_accel", "sgl_multi_draw_indexed_indirect",
+        "sgl_multi_draw_indirect", "sgl_metalfx_create", "sgl_metalfx_encode",
+    ]
+    arities.for_each { name, count =>
+        let actual = web.get(name) ?? 0
+        if actual != 0 || !unsupported.contains(name) {
+            std.r#test.assert_eq("web.mjs $name arity $actual, expected $count", actual, count)
+        }
+    }
+}
+
+test "GPU driver ABI matches the standalone mock, C header and WebGPU imports" {
+    provide { std.sys.Host } {
+        let repo = root()?
+        let dir = temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mock = "$repo/pkg/gpu_mock"
+        let gpu = "$repo/pkg/gpu"
+        for name in ["driver.h", "descriptors.h"] {
+            let path = "$mock/$name"
+            assert std.sys.Fs.lstat(path)?.kind == .File
+            let bytes = std.sys.Fs.read(path)?
+            std.r#test.assert_eq("Copy $gpu/$name to $path", bytes, std.sys.Fs.read("$gpu/$name")?)
+            std.sys.Fs.write(dir.join(name)?, bytes)?
+        }
+        let _ = std.sys.Fs.copy_file("$mock/record.c", dir.join("record.c")?)?
+        abi_compare(repo, dir.path()) catch {
+            Error { message } => std.r#test.fail_msg(message),
+        }
+    }
+}

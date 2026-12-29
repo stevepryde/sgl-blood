@@ -4,13 +4,12 @@ From the repository root, use the [web build prerequisites](../../docs/examples.
 
 ```sh
 scripts/build web
-python3 -m http.server --bind 127.0.0.1 8000
 ```
 
-Open [the example](http://127.0.0.1:8000/examples/r3d_web/) in a WebGPU browser.
-Serve the repository root so the page can load the GPU bridge,
+Serve the repository root on localhost port 8000. Open [the example](http://127.0.0.1:8000/examples/r3d_web/) in a WebGPU browser.
+The page loads the GPU bridge,
 `out/r3d_web.wasm` and the R3D, Fidelity and Post FX shader packs produced
-by the same build. See [prebuilt archives](../../docs/getting-started.md#shader-packs-for-pinned-games)
+by the same build. See [prebuilt archives](../../docs/getting-started.md#building-a-game)
 for SDK-free builds.
 
 [Blood](demo.blood) keeps a scene, renderer and view alive for three submissions.
@@ -28,6 +27,6 @@ Wait for `document.documentElement.dataset.result` to become `pass` or
 `fail`. On failure, the page displays the error in `output`.
 
 After `scripts/build web`, run both this example and Velox in headless Google
-Chrome with `uv run scripts/test-web.py`. The test starts its own loopback
+Chrome with the [Blood runner](../../docs/examples.md#browser-webgpu). The test starts its own loopback
 server and uses the installed browser. On Linux runners without a GPU, use
-`uv run scripts/test-web.py --swiftshader` for software rendering.
+`out/web_test --swiftshader` for software rendering.

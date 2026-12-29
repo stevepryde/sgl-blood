@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct GameAsset {
+    kind: str
+    slang: str
+    web: str
+    layout: GameLayout
+    inputs: Vec<GameInput>
+    flags: Map<str,bool>
+}
+
+priv struct GameLayout {
+    size: u64
+    alignment: u64
+    fields: Vec<GameField>
+}
+
+priv struct GameField {
+    name: str
+    offset: u64
+    size: u64
+}
+
+priv fn game_include(name: str) -> str needs { std.sys.Fs } fails { Error } {
+    read("${root()?}/pkg/r3d/shaders/slang/$name.slang")?.replace("#pragma once", "")
+}
+
+// Expose only the callback contract during isolated type and reachability checks.
+priv fn prelude(kind: str) -> str needs { std.sys.Fs } fails { Error } {
+    if kind == "material" || kind == "displacement" {
+        let depth = game_include("ShaderSceneDepth")?
+        let stubs = try {
+            depth.split_once("#ifndef SGL_SCENE_DEPTH")?.after.split_once("#else")?.before
+        } catch { _ => fail Error { message: "missing scene depth stubs in ShaderSceneDepth" } }
+        return "${game_include("ShaderTypes")?}${game_include("ViewDepth")?}${game_include("ShaderFilter")?}$stubs"
+    }
+    let context = game_include(callbacks(kind)?[0].context)?
+    if kind == "hdr" {
+        context.push(game_include("ViewDepth")?)
+        context.push("""
+
+        float3 effect_color(float2 uv) { return 0.; }
+        float effect_view_depth(float2 uv) { return 0.; }
+        float effect_distance(float2 uv) { return 0.; }
+        float3 effect_normal(float2 uv) { return 0.; }
+        uint effect_mask(float2 uv) { return 0u; }
+
+        """)
+    }
+    move context
+}
+
+priv fn game_wrapper(cb: Callback, target: str) -> str {
+    """
+    ${cb.result} ${cb.name}(${cb.arg} v, ${cb.context} c, ${cb.params} p) {
+        return $target(v, c, p);
+    }
+
+    """
+}
+
+priv fn game_native(entries: Vec<Callback>, source: str) -> str {
+    // Keep author helper names separate from globals in all renderer variants.
+    let params = entries[0].params
+    let text = "namespace sgl_game {\n${source.trim_end()}\n}\ntypedef sgl_game::$params $params;\n"
+    for cb in entries { text.push(game_wrapper(cb, "sgl_game::${cb.name}")) }
+    move text
+}
+
+priv fn game_probe(kind: str, cb: Callback) -> str {
+    if kind == "material" {
+        return """
+
+        [shader("vertex")]
+        float4 probe_vs(float4 x : POSITION) : SV_Position {
+            MaterialVertex v = (MaterialVertex)0;
+            VertexContext c = (VertexContext)0;
+            v.position = x.xyz;
+            c.previous = x.w > 0.;
+            return float4(material_vertex(v, c, probe_params).position, 1.);
+        }
+        [shader("fragment")]
+        float4 probe_fs(float4 x : SV_Position) : SV_Target {
+            MaterialSurface s = (MaterialSurface)0;
+            SurfaceContext c = (SurfaceContext)0;
+            c.pixel = x.xy;
+            s.base_color = x;
+            s = material_surface(s, c, probe_params);
+            return s.base_color + float4(s.emission, s.clearcoat);
+        }
+
+        """
+    }
+    let expression = "${cb.name}((${cb.arg})0, (${cb.context})0, probe_params)"
+    if kind == "glow" || kind == "hdr" {
+        return "[shader(\"fragment\")] ${cb.result} probe_fs() : SV_Target { return $expression; }"
+    }
+    """
+
+    [[vk::binding(2, 0)]] RWStructuredBuffer<${cb.result}> probe_output;
+    [shader("compute")][numthreads(1, 1, 1)]
+    void probe_cs() { probe_output[0] = $expression; }
+
+    """
+}
+
+priv fn game_layout(kind: str, params: str, data: std.json.Value) -> GameLayout fails { Error, NotFound } {
+    let resources = data.get("parameters")?
+    let uniform = std.json.Value.Null
+    let natural = std.json.Value.Null
+    for i in 0..resources.len() {
+        let resource = resources.at(i)?
+        match resource.get("name")?.as_str() ?? "" {
+            "probe_params" => uniform = resource.get("type")?.get("elementType")?
+            "probe_natural" => natural = resource.get("type")?.get("resultType")?
+            _ => ()
+        }
+    }
+    let _ = check_uniform_layout(natural, uniform, params, false)?
+    let info = natural.get("sizes")?.at(0)?
+    let size = layout_number(info, "value")?
+    let maximum: u64 = match kind { "sky" => 96, "hdr" => 256, _ => 4096 }
+    if size > maximum { fail Error { message: "$params requires $size bytes, limit $maximum" } }
+    let fields: Vec<GameField> = []
+    let members = natural.get("fields")?
+    for i in 0..members.len() {
+        let member = members.at(i)?
+        let binding = member.get("binding")?
+        let .Some(name) = member.get("name")?.as_str() else { fail NotFound {} }
+        fields.push(GameField {
+            name, offset: layout_number(binding, "offset")?, size: layout_number(binding, "size")?
+        })
+    }
+    GameLayout { size, alignment: layout_number(info, "alignment")?, fields }
+}
+
+priv fn game_reflect(kind: str, contract: str, native: str, cb: Callback, slangc: str, dir: str)
+    -> GameLayout needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let probe = """
+
+    [[vk::binding(0, 0)]] ConstantBuffer<${cb.params}> probe_params;
+    [[vk::binding(1, 0)]] StructuredBuffer<${cb.params}> probe_natural;
+
+    """
+    write("$dir/native.slang", "$contract$native$probe${game_probe(kind, cb)}")?
+    for target in ["spirv", "metal"] {
+        let args: Vec<str> = ["native.slang", "-target", target.clone(), "-matrix-layout-row-major", "-o", "native.$target"]
+        if target == "spirv" {
+            args.push("-reflection-json")
+            args.push("spirv.json")
+        }
+        let _ = command(slangc, args, dir)?
+    }
+    let data = json(read("$dir/spirv.json")?)?
+    game_layout(kind, cb.params, data) catch {
+        NotFound { .. } => fail Error { message: "missing reflected layout for ${cb.params}" }
+        Error { message } => fail Error { message }
+    }
+}
+
+priv fn compile_shader(kind: str, source: str, kinds: Vec<str>, slangc: str) -> GameAsset
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if source.len() > 1 << 20 { fail Error { message: "game shader exceeds 1 MiB" } }
+    if !kinds.is_empty() && kind != "material" && kind != "glow" && kind != "hdr" {
+        fail Error { message: "$kind shaders do not accept resource inputs" }
+    }
+    if kinds.len() > 64 { fail Error { message: "at most 64 shader input bindings are available" } }
+    let entries = callbacks(kind)?
+    let tmp = temp()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let contract = prelude(kind)?
+    let common = game_common(kinds)?
+    let stubs = game_stubs(kind, kinds, common)?
+    let (ir, derives) = check_shader(source, "$contract$stubs", slangc, tmp)?
+    let (inputs, flags, aliases) = game_analyze(kind, entries, kinds, ir, derives)?
+    let resources = game_resources(kind, kinds, inputs, common)?
+    let module_text = "$resources$source\n$aliases"
+    let slang = game_native(entries, module_text)
+    let layout = game_reflect(kind, contract, slang, entries[0], slangc, dir)?
+    let web = web_callbacks(kind, module_text, contract, tmp, slangc)?
+    GameAsset { kind: kind.clone(), slang, web, layout, inputs, flags }
+}
+
+priv fn game_blood(asset: GameAsset, name: str, ns: str, filename: str) -> str fails { Error } {
+    let prefix = if ns == "sgl.r3d" { "" } else { "sgl.r3d." }
+    let initial = std.text.ascii_upper_str(asset.kind[..1].clone())
+    let kind = "$initial${asset.kind[1..]}"
+    let text = """
+    // SPDX-License-Identifier: MIT OR Apache-2.0
+    // Generated from $filename by sgl-shaders r3d.
+    namespace $ns
+
+    pub fn $name() -> ${prefix}ShaderAsset {
+        ${prefix}ShaderAsset {
+            kind: .$kind,
+            slang: ${literal(asset.slang)?},
+            web: ${literal(asset.web)?},
+            layout: ${prefix}ShaderParamsLayout {
+                size: ${asset.layout.size}, alignment: ${asset.layout.alignment},
+                fields: [
+
+    """
+    for field in asset.layout.fields {
+        text.push("                ${prefix}ShaderParamField { name: \"${field.name}\", offset: ${field.offset}, size: ${field.size} },\n")
+    }
+    text.push("            ]\n        },\n")
+    if !asset.inputs.is_empty() {
+        text.push("        inputs: [\n")
+        for input in asset.inputs {
+            let ty = game_resource(input.kind)?
+            text.push("            ${prefix}ShaderInput { kind: .${ty.resource}, binding: ${input.binding}, stages: ${input.stages}, shades: ${input.shades} },\n")
+        }
+        text.push("        ],\n")
+    }
+    for key in asset.flags.keys_view() {
+        if asset.flags.get(key) ?? false { text.push("        $key: true,\n") }
+    }
+    text.push("    }\n}\n")
+    move text
+}
+
+priv fn shader_command(args: [str])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let opts = author_options("shader", args)?
+    let asset = compile_shader(opts.kind, read(opts.source)?, opts.inputs, opts.slangc) catch {
+        Error { message } => fail Error { message: "${opts.source}: $message" }
+    }
+    write(opts.output, game_blood(asset, opts.name, opts.ns, basename(opts.source))?)?
+}

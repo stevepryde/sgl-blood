@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Keep insertion order for both the source fragments and unique Metal jobs.
+// Map.ensure_str supplies the stable index without copying on a cache hit.
+priv struct Pack {
+    target: str
+    examples: bool
+    slangc: str
+    cache: str
+    jobs: u64 = 1
+    parts: Map<str, ()> = Map.new()
+    assets: Map<str, Vec<u64>> = Map.new()
+    sources: Map<str, ()> = Map.new()
+    libraries: Map<str, Vec<str>> = Map.new()
+}
+
+priv fn add(mut pack: Pack, key: str, pieces: Vec<str>) fails { Error } {
+    if pack.assets.contains(key) {
+        fail Error { message: "duplicate shader asset $key" }
+    }
+    let indices: Vec<u64> = []
+    for part in pieces {
+        if !part.is_empty() {
+            indices.push(pack.parts.ensure_str(part, ()))
+        }
+    }
+    pack.assets.insert(key.clone(), move indices)
+}
+
+// Split-stage pipelines provide their own descriptor. Both paths keep driver
+// directives outside the MSL so identical code shares a compiled library.
+priv fn metal(mut pack: Pack, key: str, msl: str, descriptor: bool) fails { Error } {
+    let header = "//sgl:msl\n"
+    if !msl.starts_with(header) || pack.libraries.contains(key) {
+        fail Error { message: "invalid Metal library $key" }
+    }
+    let start = header.len()
+    while msl[start..msl.len()].starts_with("//sgl:") {
+        start = (msl.find_from("\n", start) catch {
+            _ => fail Error { message: "unterminated Metal directive for $key" }
+        }) + 1
+    }
+    let id = pack.sources.ensure_str(msl[start..msl.len()], ())
+    pack.libraries.insert(key.clone(), ["$id.metallib", msl[header.len()..start].clone()])
+    if descriptor { add(mut pack, key, ["//sgl:library $key\n"])? }
+}
+
+@derive(std.Json)
+priv struct ArchiveIndex {
+    name: str
+    assets: Map<str, Vec<u64>>
+    parts: Vec<str>
+    libraries: Map<str, Vec<str>> // Key to [ZIP member, driver metadata].
+}
+
+priv fn pack_zip(move pack: Pack, name: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Error } {
+    let archive = zip.Archive.new()
+    if !pack.sources.is_empty() {
+        let paths = compile_metal(pack.cache, pack.sources.keys_view(), pack.jobs)?
+        for i in 0..paths.len() {
+            let bytes = std.sys.Fs.read(paths[i]) catch {
+                _ => fail Error { message: "cannot read ${paths[i]}" }
+            }
+            archive.put("$i.metallib", bytes, .Deflated) catch {
+                e => fail Error { message: "cannot pack ${paths[i]}: $e" }
+            }
+        }
+    }
+    let index = ArchiveIndex {
+        name: name.clone()
+        assets: move pack.assets
+        parts: pack.parts.keys()
+        libraries: move pack.libraries
+    }
+    archive.put("index.json", std.json.encode(index), .Deflated) catch {
+        e => fail Error { message: "cannot pack index.json: $e" }
+    }
+    std.sys.Stdio.eprintln("Packed ${index.assets.len()} assets and ${pack.sources.len()} Metal libraries")
+    archive.to_bytes()
+}
+
+priv struct LoadedPack {
+    index: ArchiveIndex
+    libraries: Map<str, Vec<u8>>
+}
+
+priv fn archive_key(key: str) fails { Error } {
+    if key.is_empty() { fail Error { message: "empty shader key" } }
+    for i in 0..key.len() {
+        if key.byte(i) != '_' && !std.text.is_ascii_alnum(key.byte(i)) {
+            fail Error { message: "invalid shader key ${quote(key)}" }
+        }
+    }
+}
+
+// Resolve and verify every referenced member before promotion, including on
+// archive-only runs with no linker output to trigger a CRC check.
+priv fn load_pack(data: [u8], name: str, target: str) -> LoadedPack fails { Error } {
+    let archive = zip.Archive.from_bytes(data) catch {
+        e => fail Error { message: "invalid shader archive: $e" }
+    }
+    let raw = archive.bytes("index.json", zip.Options {}) catch {
+        e => fail Error { message: "cannot unpack index.json: $e" }
+    }
+    let index = std.json.decode_bytes<ArchiveIndex>(raw) catch {
+        e => fail Error { message: "invalid shader index: $e" }
+    }
+    if index.name != name {
+        fail Error { message: "shader archive does not match this checkout, expected $name" }
+    }
+    let has_libraries = !index.libraries.is_empty()
+    if index.assets.is_empty() || index.parts.is_empty() || has_libraries != (target == "metal") {
+        fail Error { message: "incomplete or incompatible $target shader index" }
+    }
+    for i in 0..index.assets.len() {
+        let key = index.assets.keys_view()[i]
+        let indices = index.assets.values_view()[i]
+        archive_key(key)?
+        if indices.is_empty() { fail Error { message: "empty shader asset $key" } }
+        for id in indices {
+            if id >= index.parts.len() || index.parts[id].is_empty() {
+                fail Error { message: "invalid fragment $id for $key" }
+            }
+        }
+    }
+    let libraries = Map.new<str, Vec<u8>>()
+    for i in 0..index.libraries.len() {
+        let key = index.libraries.keys_view()[i]
+        let pair = index.libraries.values_view()[i]
+        archive_key(key)?
+        if pair.len() != 2 || !pair[0].ends_with(".metallib") {
+            fail Error { message: "invalid Metal library entry for $key" }
+        }
+        if !libraries.contains(pair[0]) {
+            let bytes = archive.bytes(pair[0], zip.Options {}) catch {
+                e => fail Error { message: "cannot unpack ${pair[0]}: $e" }
+            }
+            if bytes.is_empty() { fail Error { message: "empty Metal library for $key" } }
+            libraries.insert(pair[0].clone(), move bytes)
+        }
+    }
+    LoadedPack { index: move index, libraries: move libraries }
+}

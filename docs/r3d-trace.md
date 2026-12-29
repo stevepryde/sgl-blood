@@ -32,11 +32,11 @@ void observed(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lan
 ```
 
 Generate the factory inside your Blood package. Set `--namespace` to the
-package namespace. By default the script uses `.local/slang/bin/slangc`
+package namespace. The [Blood shader tool](getting-started.md#shader-cache-and-authoring) uses `.local/slang/bin/slangc`
 from the SGL checkout. Pass `--slangc` to select a different SDK path.
 
 ```sh
-python3 scripts/compile-r3d-trace.py shoot.slang --namespace demo \
+out/sgl-shaders trace shoot.slang --namespace demo \
     --name shoot_stage -o shoot_stage.blood
 ```
 

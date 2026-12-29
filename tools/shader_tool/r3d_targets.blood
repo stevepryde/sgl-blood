@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Keep the host's compact top-level uniform sizes. Never remove annotations
+// inside unrelated nested structures.
+priv fn r3d_uniform(text: str, name: str, fields: u64) -> str fails { Error } {
+    let pattern = "struct ${name}_std140_\\d+\\s*\\{[^}]+\\}"
+    let matches = rx(pattern)?.captures_all(text)
+    if matches.len() != 1 { fail Error { message: "expected one $name uniform" } }
+    let record = group(matches[0], text, 0)
+    text.replace(record, sub_count(record, r"@align\(\d+\) ", "", fields)?)
+}
+
+priv fn r3d_uniforms(source: str) -> str fails { Error } {
+    let wgsl = source.clone()
+    for name in ["PyramidConstants", "BloomSettings", "LocalExposureBloom", "MotionBlur", "DepthOfField"] {
+        if wgsl.contains("${name}_") && regex.is_match(rx("\\b${name}_\\w+")?, wgsl) {
+            let fields: u64 = match name {
+                "MotionBlur" => 2
+                "DepthOfField" => 5
+                _ => 1
+            }
+            wgsl = r3d_uniform(wgsl, name, fields)?
+        }
+    }
+    move wgsl
+}
+
+priv fn ray_query(flags: Vec<str>) -> bool {
+    flags.contains("BASELINE") || flags.contains("CANDIDATES")
+}
+
+priv fn ray_targets(wgsl: str, msl: str, flags: Vec<str>, entry: str) -> (str, str) fails { Error } {
+    let web = wgsl.clone()
+    let native = msl.clone()
+    if entry == "sky_environment_capture" || entry == "sky_environment_filter" {
+        web = r3d_uniform(web, "SkyEnvironmentStep", 5)?
+    }
+    // Reserve Slang's unused local ID for the dispatch workgroup count.
+    if entry == "traced_shadow_rays_observed" || entry == "reduce_rays" ||
+        entry == "sgl_leaves" || entry == "sky_environment_capture" {
+        web = sub_count(web, r"@builtin\(local_invocation_id\) (grid_\d+)", r"@builtin(num_workgroups) $1", 1)?
+        if !native.is_empty() {
+            native = sub_count(native, r"(uint3 grid_\d+) \[\[thread_position_in_threadgroup\]\]",
+                r"$1 [[threadgroups_per_grid]]", 1)?
+        }
+    }
+    if native.is_empty() { return (move web, "") }
+    if flags.contains("RAY_MAPS") {
+        // Tier 2 argument buffers store one resource ID per descriptor. Slang
+        // emits unsized arrays in the context and in the kernel signature.
+        native = sub_count(native, "using namespace metal;",
+            "using namespace metal;\ntemplate<typename T> struct SglArgWrap { T inner; };", 1)?
+        for name in ["ray_maps", "ray_samplers"] {
+            let ty = if name == "ray_maps" { "texture2d<float, access::sample>" } else { "sampler" }
+            let decl = "constant SglArgWrap<$ty>* $name"
+            let raw = "$ty  $name\\[\\]"
+            native = sub_count(native, "$raw;", "$decl;", 1)?
+            native = sub_count(native, "$raw([,)])", "$decl [[buffer(0)]]$$1", 1)?
+            native = sub_count(native, "(->$name\\[\\w+\\])", r"$1.inner", 1)?
+        }
+    }
+    if ray_query(flags) {
+        // Slang maps force-opacity but drops the first-hit flag.
+        native = sub_count(native, "raytracing::intersection_params params;",
+            "$$0\n                params.accept_any_intersection((flags & 4u) != 0u);", 1)?
+    }
+    (move web, move native)
+}
+
+// Slang expresses a workgroupUniformLoad as barrier/load/barrier. Restore the
+// proof of uniformity around branches leading to subsequent barriers.
+priv fn r3d_barriers(wgsl: str, entry: str) -> str fails { Error } {
+    let names: Vec<str> = match entry {
+        "traced_denoise_tile_classification" => ["g_FFX_DNSR_Shadows_false_count", "g_FFX_DNSR_Shadows_region_flags"]
+        "traced_denoise_filter" => ["denoise_tile_meta_data"]
+        "resolve_half" => ["tile_active_uniform"]
+        "world_classify" => ["tile_base"]
+        "world_prepare_tiles" => ["tiles_base"]
+        _ => []
+    }
+    let result = wgsl.clone()
+    for name in names {
+        let load = if name.ends_with("_false_count") { "atomicLoad\\(&\\($name\\)\\)" } else { name.clone() }
+        let pattern = r"workgroupBarrier\(\);\s+(var \w+ : (?:u32|vec4<u32>) = )"
+        pattern.push(load)
+        pattern.push(r";\s+workgroupBarrier\(\);")
+        result = sub_count(result, pattern, "$${1}workgroupUniformLoad(&$name);", 1)?
+    }
+    move result
+}
+
+priv fn r3d_modules(mut modules: Map<str, str>, dir: str, name: str) needs { std.sys.Fs } fails { Error } {
+    if modules.contains(name) || name == "Game.slang" { return }
+    let source = read("$dir/$name")?
+    modules.insert(name.clone(), source.clone())
+    for item in rx("#include \"([^\"]+)\"")?.captures_all(source) {
+        r3d_modules(mut modules, dir, group(item, source, 1))?
+    }
+}
+
+priv fn web_overrides(wgsl: str, module: str) -> str needs { std.sys.Fs } fails { Error } {
+    // Presets use names and can include switches eliminated by Slang.
+    let result = sub(wgsl, r"@id\(\d+\) override ", "override ")?
+    let modules = Map.new<str, str>()
+    r3d_modules(mut modules, "${root()?}/pkg/r3d/shaders/slang", "$module.slang")?
+    let declaration = rx(r"\[\[vk::constant_id\(\d+\)\]\] const (\w+) (\w+) = ([^;]+);")?
+    for name in modules.keys_view() {
+        let .Some(source) = modules.get_view(name) else { continue }
+        for item in declaration.captures_all(source) {
+            let key = group(item, source, 2)
+            if result.contains("override $key ") || result.contains("override $key:") { continue }
+            let ty = match group(item, source, 1) {
+                "bool" => "bool"
+                "uint" => "u32"
+                "int" => "i32"
+                "float" => "f32"
+                _ => fail Error { message: "unsupported constant type for $key" }
+            }
+            result.push("override $key: $ty = ${group(item, source, 3)};\n")
+        }
+    }
+    move result
+}

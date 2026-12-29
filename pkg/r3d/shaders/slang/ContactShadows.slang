@@ -337,7 +337,7 @@ void finish_pixel_fma(
 void contact_shadows(
     uint3 workgroup_id : SV_GroupID,
     uint3 local_invocation_id : SV_GroupThreadID,
-    // r3d_shaders.py maps this parameter to the dispatch grid size.
+    // The shader generator maps this parameter to the dispatch grid size.
     uint3 num_workgroups : SV_DispatchThreadID) {
 #ifdef SGL_NATIVE_SPIRV
     num_workgroups = spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };

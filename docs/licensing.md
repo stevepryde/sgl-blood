@@ -44,7 +44,7 @@ and `third-party-notices/`. The Windows build has an extra mimalloc notice.
 
 ### Windows
 
-The [Windows launcher](../scripts/game_build.ps1) copies `slang-compiler.dll`,
+The [Windows build](../tools/d3d12/build.ps1) with `-BinDir` copies `slang-compiler.dll`,
 `dxcompiler.dll` and `dxil.dll`. Supply the applicable redistribution documents
 from the **same Windows SDK** as the two DXC DLLs. Use one combined UTF-8 file
 or repeat `--dxc-notice` for separate files.

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv const CHECK_PRELUDE: str = """
+struct Surface { float value; };
+float scene_value(float x) { return x; }
+"""
+
+priv fn check_callback(source: str, expected: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let dir = temp()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let compiler = slang_path()?
+    let result = try check_shader(source, CHECK_PRELUDE, compiler, dir)
+    if result is .Err(e) {
+        if !expected.is_empty() && e.message.contains(expected) { return }
+        fail Error { message: "$source\nUnexpected diagnostic: ${e.message}" }
+    }
+    if !expected.is_empty() { fail Error { message: "Expected '$expected' for $source" } }
+}
+
+test "Slang checks isolated declarations and leaves renderer helpers outside the work budget" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let prelude = "$CHECK_PRELUDE\nfloat framework(float x) { while (x > 1.) x *= .5; return x; }"
+        let _ = check_shader("""
+            // #define X discard
+            typedef float Scalar;
+            typealias Pair = float2;
+            struct Params { Pair weights; };
+            static const uint N = 256u;
+            Scalar style(Surface s, Params p) {
+                /* [MaxIters(1)] */
+                [unroll] for (uint i = 0; i < N; ++i) {
+                    s.value += scene_value(p.weights[i % 2u]);
+                }
+                return framework(s.value);
+            }
+        """, prelude, slang_path()?, dir)?
+        check_callback("float style(Surface s) { return s.nonexistent; }", "nonexistent")?
+        check_callback("float style(float x) { return x + ; }", "authored.slang")?
+    }
+}
+
+test "Slang checks unused helpers for unproved loop bounds" {
+    provide { std.sys.Host } {
+        for body in [
+            "while (x > 0u) {}",
+            "for (;;) { ++x; }",
+            "[unroll] for (uint i=0; i<x; i++) x*=2u;",
+            "for (uint i=0; i<8; ++i) { if (x>0u) --i; x*=2u; }",
+            "for (uint i=0xfffffffeu; i<0xffffffffu; i+=2u) x+=i;"
+        ] {
+            check_callback("float style(float x) { return x; }\nuint unused(uint x) { $body return x; }", "statically proven bound")?
+        }
+    }
+}
+
+test "Slang charges nested work and sequential calls without overflow" {
+    provide { std.sys.Host } {
+        let kernel = "int kernel(int x) { for (int j=0; j<16; ++j) x+=j; return x; }\n"
+        check_callback("$kernel int style(int x) { for(int i=0; i<32; i+=2) x=kernel(x); return x; }", "")?
+        check_callback("$kernel int style(int x) { for(int i=0; i<33; i+=2) x=kernel(x); return x; }", "272 loop iterations")?
+        check_callback("$kernel int style(int x) { for(int i=0; i<16; ++i) x=kernel(x); return kernel(x); }", "272 loop iterations")?
+        check_callback("int style(int x) { for(int i=0; i<4; ++i) for(int j=0; j<65; ++j) x+=j; return x; }", "260 loop iterations")?
+        // Four 65536-iteration loops cost exactly 2^64.
+        check_callback("""
+            int style(int x) {
+                for(int i=0; i<65536; ++i) for(int j=0; j<65536; ++j)
+                for(int k=0; k<65536; ++k) for(int n=0; n<65536; ++n) x+=n;
+                return x;
+            }
+        """, "exceed the limit")?
+        check_callback("int recursive(int x) { if (x>0) return recursive(x-1); return x; }", "recursive shader calls")?
+    }
+}
+
+test "Slang resolves overloads and charges a shared tail once" {
+    provide { std.sys.Host } {
+        let helpers = """
+            int step1(int x) { for (int j=0; j<128; ++j) x+=j; return x; }
+            float step1(float x) { return x; }
+        """
+        check_callback("$helpers int style(int x) { if (x<0) x=step1(x); else x=step1(-x); return step1(x); }", "")?
+        check_callback("$helpers int style(int x) { return step1(step1(step1(x))); }", "384 loop iterations")?
+        check_callback("$helpers int style(int x) { switch(x) { case 1: x=step1(x); break; default: x=step1(-x); } return step1(x); }", "384 loop iterations")?
+        check_callback("float scene_value(int i) { while (i>0) --i; return i; }", "cannot overload")?
+    }
+}
+
+test "Slang rejects authored loop proof annotations and directives" {
+    provide { std.sys.Host } {
+        check_callback("int f(int x) { [ /* bound */ MaxIters(1)] while(x>0) x--; return x; }", "MaxIters")?
+        check_callback("#define N MaxIters(2)\nint f(int x) { [N] while(x>0) x--; return x; }", "'#' is unsupported")?
+        check_callback("int f(int x) { [Max\\\nIters(1)] while(x>0) x--; return x; }", "line continuations")?
+    }
+}
+
+test "Slang leaves entry points state and resources to the renderer" {
+    provide { std.sys.Host } {
+        check_callback(r#"[shader("fragment")] float4 fs() : SV_Target { return 0.; }"#, "stage semantics")?
+        check_callback("[[vk::binding(2, 0)]] Texture2D<float4> extra;", "Texture2D")?
+        check_callback("struct Params { Texture2D<float4> extra; };", "Texture2D")?
+        check_callback("[[vk::constant_id(1)]] const int mode = 1;", "stage semantics")?
+        check_callback("static float state = 1.;", "static const")?
+        check_callback("float uniform_input;", "static const")?
+        check_callback("float f(float x) { static float a=0.; return a+=x; }", "'static' is unsupported")?
+        check_callback("void helper() { discard; }", "'discard' is unsupported")?
+        check_callback("void helper(float x) { clip /* cut */ (x); }", "clip can discard")?
+        check_callback("void helper(float x) { clip<float>(x); }", "clip can discard")?
+        check_callback("import anotherModule;", "'import' is unsupported")?
+        check_callback("#pragma once", "'#' is unsupported")?
+    }
+}
+
+test "Slang permits derivatives after reconvergence and in plain blocks" {
+    provide { std.sys.Host } {
+        check_callback("""
+            float slope(float x) { return ddx(x) + ddy(x); }
+            float style(float x) {
+                { x += slope(x); }
+                if (x > 0.) x *= 2.;
+                for (int i = 0; i < 3; ++i) x -= .1;
+                return fwidth(x);
+            }
+        """, "")?
+    }
+}
+
+test "Slang rejects divergent derivatives including calls after an early return" {
+    provide { std.sys.Host } {
+        let helper = "float slope(float x) { return ddx_fine(x); }\n"
+        for source in [
+            "float f(float x) { if(x>0.) return fwidth(x); return 0.; }",
+            "float2 f(float2 x) { return x.x>0. ? ddy_coarse(x) : x; }",
+            "float f(float x) { for(int i=0; i<3; i++) x+=ddx(x); return x; }",
+            "$helper bool unused(float x) { return x>0. && slope(x)>0.; }",
+            "$helper float f(float x) { if (x<0.) return 0.; return slope(x); }",
+            "$helper float f(int x) { switch(x) { case 1: return slope(float(x)); default: return 0.; } }"
+        ] {
+            check_callback(source, "derivative requires uniform control flow")?
+        }
+    }
+}

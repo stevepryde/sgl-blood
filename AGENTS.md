@@ -78,8 +78,9 @@ roles when multi-model delegation is available:
 | `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`), dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
 | `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Slang → SPIR-V → SPIRV-Cross → HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
 | `tools/slang/` | Shared Slang compiler for native Vulkan and D3D12 pipeline specialization |
+| `tools/shader_tool/`, `tools/thalassa_assets/`, `tools/web_test/` | Standalone Blood packages for shaders, tour assets and headless Chrome readbacks |
 | `tools/notices/` | Blood CLI to [refresh source licences and generate game notices](docs/licensing.md) |
-| `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), `test-web.py`, [motion compiler](scripts/motion_compiler/README.md) |
+| `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), [motion compiler](scripts/motion_compiler/README.md) |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
 
@@ -127,7 +128,7 @@ tools/metal/build.sh && out/sgl-metal/shader_bridge_test && out/sgl-metal/metal_
 # Linux
 tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulkan_accel_test
 # Slang authoring and callback tests
-python3 -m unittest discover -s scripts/tests
+(cd tools/shader_tool && BLOOD_NO_VERDICT_CACHE=1 blood test)
 ```
 
 For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands.
@@ -174,7 +175,8 @@ scripts/build window        # macOS Metal window app  -> out/Velox.app
 scripts/build thalassa      # macOS Thalassa tour app -> out/Thalassa.app
 scripts/build benchmark     # Offscreen GPU benchmark -> out/benchmark
 scripts/build web           # out/velox.wasm and out/r3d_web.wasm
-uv run scripts/test-web.py  # Both readbacks in Chrome, add --swiftshader for software rendering
+(cd tools/web_test && blood build web_test.main -o ../../out/web_test)
+out/web_test                # Both readbacks in Chrome, add --swiftshader for software rendering
 ```
 
 ---
@@ -229,7 +231,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - `make_*` is treated as a constructor naming convention by Blood 0.0.26 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
    - In `match`, `is`, `let`, and `catch` patterns, `{ CONST }` always binds a local; write `{ CONST: CONST }` to match a const or unit variant.
-6. **Shader compilation.** Author game shaders in Slang. Use [the R3D compiler](scripts/compile-r3d-shader.py), [custom trace compiler](scripts/compile-r3d-trace.py) or [Velox style compiler](scripts/embed-velox.py). Keep built-in Slang and generator changes in Git. [Shader archives](docs/getting-started.md#shader-packs-for-pinned-games) and compiler caches belong in ignored `out/`. Use `python3 scripts/shaders.py` with `metal`, `web` or `spirv` and add `--examples` for demos. Mock tests require no pack. WebGPU consumes compressed WGSL. Metal specializes precompiled libraries and compiles custom R3D passes on demand. Vulkan and D3D12 specialize Slang at pipeline creation via `tools/slang/`. D3D12 then uses SPIRV-Cross and DXC. Keep ABI changes synced across `pkg/gpu/driver.h`, the three native backends, `pkg/gpu/web.mjs`, `pkg/gpu_mock/` and Blood callers.
+6. **Shader compilation.** Author game shaders in Slang. Use [the R3D compiler](tools/shader_tool/game.blood), [custom trace compiler](tools/shader_tool/trace.blood) or [Velox style compiler](tools/shader_tool/velox.blood). Keep built-in Slang and generator changes in Git. [Shader archives](docs/getting-started.md#building-a-game) and compiler caches belong in ignored `out/`. Use `out/sgl-shaders pack` with `metal`, `web` or `spirv` and add `--examples` for demos. Mock tests require no pack. WebGPU consumes compressed WGSL. Metal specializes precompiled libraries and compiles custom R3D passes on demand. Vulkan and D3D12 specialize Slang at pipeline creation via `tools/slang/`. D3D12 then uses SPIRV-Cross and DXC. Keep ABI changes synced across `pkg/gpu/driver.h`, the three native backends, `pkg/gpu/web.mjs`, `pkg/gpu_mock/` and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path. Record copied code in `licenses/upstreams.json` and [regenerate source and distribution notices](docs/licensing.md#maintaining-the-repository) when changing ports or dependency pins.
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. In `sgl.r3d`, use `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 9. **Metal & Slang/WGSL shader gotchas.**

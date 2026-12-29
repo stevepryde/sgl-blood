@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct MaterialCase {
+    vertex: str = ""
+    surface: str = ""
+    helpers: str = ""
+    fields: str = "float gain;"
+}
+
+priv fn material_case(c: MaterialCase) -> str {
+    """
+    struct ShaderParams { ${c.fields} };
+    ${c.helpers}
+    MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) {
+        ${c.vertex}
+        return v;
+    }
+    MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+        ${c.surface}
+        return s;
+    }
+    """
+}
+
+priv fn author_case(kind: str, source: str, inputs: Vec<str>) -> GameAsset
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    compile_shader(kind, source, inputs, slang_path()?)?
+}
+
+priv fn reject_game(kind: str, source: str, inputs: Vec<str>, reason: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let _ = author_case(kind, source, inputs) catch {
+        err => {
+            if !err.message.contains(reason) { fail err }
+            return
+        }
+    }
+    fail Error { message: "$kind shader should fail with '$reason': $source" }
+}
+
+priv fn field_layout(layout: GameLayout) -> Vec<(str, u64, u64)> {
+    let result: Vec<(str, u64, u64)> = []
+    for f in layout.fields { result.push((f.name.clone(), f.offset, f.size)) }
+    move result
+}
+
+test "material layout and dependencies include reachable helper reads" {
+    provide { std.sys.Host } {
+        let source = material_case(MaterialCase {
+            fields: "float weight; float3 tint; uint mode;"
+            vertex: "v.position.y += animate(ctx);"
+            surface: "s.clearcoat = shade(ctx);"
+            helpers: """
+                float animate(VertexContext c) { return c.phase; }
+                float shade(SurfaceContext c) {
+                    return c.sun_dir.x + scene_volume_path(c).length;
+                }
+                """
+        })
+        let asset = author_case("material", source, [])?
+        assert asset.layout.size == 32 && asset.layout.alignment == 16
+        assert field_layout(asset.layout) == [("weight", 0, 4), ("tint", 16, 12), ("mode", 28, 4)]
+        for key in ["reads_time", "vertex_reads_time", "reads_sun", "may_coat", "reads_volume_path"] {
+            assert asset.flags.get(key)?
+        }
+    }
+}
+
+test "unused overloads and write-only fields do not invalidate history" {
+    provide { std.sys.Host } {
+        let source = material_case(MaterialCase {
+            helpers: """
+                float shade(SurfaceContext c) {
+                    return c.sun_color.x + c.phase + scene_volume_path(c).length;
+                }
+                float shade(float x) { return x; }
+                void reset(out float v) { v = 0.; }
+                """
+            surface: """
+                SurfaceContext copy = ctx;
+                copy.sun_color.x = 0.;
+                reset(copy.time);
+                s.metallic = shade(p.gain);
+                """
+        })
+        let asset = author_case("material", source, [])?
+        for key in asset.flags.keys_view() { assert !asset.flags.get(key)? }
+    }
+}
+
+test "only the vertex stage reads the previous buffer snapshot" {
+    provide { std.sys.Host } {
+        let source = material_case(MaterialCase {
+            helpers: "float3 offset(VertexContext c) { return shader_vertex_0(c, 2u).xyz; }"
+            vertex: "v.position += offset(ctx);"
+            surface: "s.emission = shader_input_0(0u).xyz + shader_input_1(uint3(0)).xyz;"
+        })
+        let asset = author_case("material", source, ["buffer", "texture2d-array"])?
+        assert asset.inputs.len() == 2
+        assert asset.inputs[0].binding == 4 && asset.inputs[0].stages == 3
+        assert asset.inputs[1].binding == 6 && asset.inputs[1].stages == 2
+
+        // Ask Slang which bindings survive optimization in each entry point.
+        let dir = temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write("${dir.path()}/shader.slang", """
+            ${prelude("material")?}
+            ${asset.slang}
+            [shader("vertex")] float4 vs(float4 x : POSITION) : SV_Position {
+                VertexContext c = (VertexContext)0;
+                c.previous = x.y > 0.;
+                return float4(material_vertex((MaterialVertex)0, c, (ShaderParams)0).position, 1.);
+            }
+            [shader("fragment")] float4 fs() : SV_Target {
+                return float4(material_surface((MaterialSurface)0, (SurfaceContext)0,
+                                              (ShaderParams)0).emission, 1.);
+            }
+            """)?
+        for entry in ["vs", "fs"] {
+            let _ = command(slang_path()?, ["shader.slang", "-entry", entry.clone(), "-target", "spirv",
+                "-reflection-json", "bindings.json", "-o", "test.spv"], dir.path())?
+            let data = json(read("${dir.path()}/bindings.json")?)?
+            let bindings = data.get("entryPoints")?.at(0)?.get("bindings")?
+            let used: Vec<u64> = []
+            for i in 0..bindings.len() {
+                let binding = bindings.at(i)?.get("binding")?
+                if layout_number(binding, "used")? != 0 {
+                    assert layout_number(binding, "space")? == 1
+                    used.push(layout_number(binding, "index")?)
+                }
+            }
+            used.sort()
+            if entry == "vs" { assert used == [4, 5] } else { assert used == [4, 6] }
+        }
+    }
+}
+
+test "motion recovers position changes unless the changed vertex fields affect shading" {
+    provide { std.sys.Host } {
+        let vertex = "v.position.y += shader_vertex_0(ctx, float3(0), 0.).displacement.y;"
+        for surface in ["", "s.emission = ctx.position;"] {
+            let source = material_case(MaterialCase { vertex: vertex.clone(), surface: surface.clone() })
+            let asset = author_case("material", source, ["ocean"])?
+            assert asset.inputs[0].shades == !surface.is_empty()
+        }
+        let source = material_case(MaterialCase { vertex: "v.custom.xy = shader_vertex_0(ctx, uint2(0)).xy;" })
+        assert author_case("material", source, ["texture2d"])?.inputs[0].shades
+    }
+}
+
+test "material rejects invalid entries and stage access" {
+    provide { std.sys.Host } {
+        let base = material_case(MaterialCase {})
+        reject_game("material", base.replace("VertexContext ctx", "SurfaceContext ctx"), [], "expected MaterialVertex")?
+        reject_game("material", base.replace("material_surface", "other"), [], "expected MaterialSurface")?
+        reject_game("material", material_case(MaterialCase {
+            vertex: "v.position.y += depth();"
+            helpers: "float depth(){return scene_depth(0.);}"
+        }), [], "scene depth")?
+        reject_game("material", material_case(MaterialCase {
+            vertex: "v.position.y += ddx(ctx.time);"
+        }), [], "cannot take derivatives")?
+        reject_game("material", material_case(MaterialCase {
+            vertex: "v.position += shader_input_0(0u).xyz;"
+        }), ["buffer"], "use shader_vertex_0")?
+        reject_game("material", material_case(MaterialCase {
+            surface: "s.emission = shader_vertex_0((VertexContext)0, 0u).xyz;"
+        }), ["buffer"], "use shader_vertex_0")?
+        reject_game("material", material_case(MaterialCase {
+            helpers: "float4 unused(){return shader_input_0(0u);}"
+        }), ["buffer"], "no callback reads")?
+        reject_game("material", material_case(MaterialCase {
+            helpers: "export float helper(){return 0.;}"
+        }), [], "unsupported")?
+        reject_game("material", material_case(MaterialCase {
+            helpers: "float helper(){return sgl_field_4[0].x;}"
+        }), ["buffer"], "sgl_field_4")?
+    }
+}
+
+test "shader parameters must fit each stage and match uniform offsets" {
+    provide { std.sys.Host } {
+        for (fields, reason) in [
+            ("float4 data[257];", "limit 4096"),
+            ("float a[2];", "stride"),
+            ("bool enabled;", "32-bit"),
+            ("float first; Nested n;", "nonportable uniform offset")
+        ] {
+            let source = material_case(MaterialCase { fields: fields.clone() })
+            reject_game("material", "struct Nested { float value; };\n$source", [], reason)?
+        }
+        reject_game("sky", """
+            struct SkyLayerParams {float4 data[7];};
+            float3 sky_layer(float3 v, SkyLayerContext c, SkyLayerParams p) {return v;}
+            """, [], "limit 96")?
+        reject_game("hdr", """
+            struct EffectParams {float4 data[17];};
+            float3 hdr_effect(float3 v, EffectContext c, EffectParams p) {return v;}
+            """, [], "limit 256")?
+    }
+}
+
+test "matrix parameters use row-major slots even when a transpose would fit" {
+    provide { std.sys.Host } {
+        let surface = "s.emission = p.m[1] * p.gain;"
+        for matrix in ["float4x3", "row_major float4x3"] {
+            let source = material_case(MaterialCase { fields: "$matrix m; float gain;", surface: surface.clone() })
+            let asset = author_case("material", source, [])?
+            assert field_layout(asset.layout) == [("m", 0, 64), ("gain", 64, 4)]
+            assert asset.layout.size == 80
+        }
+        for matrix in ["column_major float4x3", "column_major float3x3", "matrix<float,4,3,MatrixLayoutMode::ColumnMajor>"] {
+            let source = material_case(MaterialCase { fields: "$matrix m; float gain;", surface: surface.clone() })
+            reject_game("material", source, [], "column_major")?
+        }
+    }
+}
+
+test "sky emission and displacement track time but reject resource inputs" {
+    provide { std.sys.Host } {
+        for (kind, source) in [
+            ("sky", """
+                struct SkyLayerParams {float gain;};
+                float3 sky_layer(float3 v, SkyLayerContext c, SkyLayerParams p) {
+                    return v * c.phase;
+                }
+                """),
+            ("emission", """
+                struct RayEmissionParams {float gain;};
+                float3 emission_surface(float2 uv, RayEmissionContext c, RayEmissionParams p) {
+                    return float3(uv, c.time);
+                }
+                """),
+            ("displacement", """
+                struct ShaderParams {float gain;};
+                MaterialVertex displace_vertex(MaterialVertex v, VertexContext c, ShaderParams p) {
+                    v.position.x += p.gain * c.time;
+                    return v;
+                }
+                """)
+        ] {
+            let asset = author_case(kind, source, [])?
+            assert asset.flags.get("reads_time")?
+            assert asset.layout.size == 4
+            reject_game(kind, source, ["buffer"], "do not accept resource")?
+        }
+    }
+}
+
+test "glow and HDR expose texture resources to fragments from binding zero" {
+    provide { std.sys.Host } {
+        let glow = author_case("glow", """
+            struct GlowParams {float gain;};
+            float4 glow_surface(float4 v, GlowContext c, GlowParams p) {
+                return v * shader_input_0(uint3(0));
+            }
+            """, ["texture3d"])?
+        let hdr = author_case("hdr", """
+            struct EffectParams {float gain;};
+            float3 hdr_effect(float3 v, EffectContext c, EffectParams p) {
+                if (effect_view_depth(c.uv) == SCENE_DEPTH_FAR) return v;
+                return effect_color(c.uv) + shader_input_0(uint2(c.pixel)).rgb;
+            }
+            """, ["texture2d"])?
+        for asset in [glow, hdr] {
+            assert asset.inputs.len() == 1
+            assert asset.inputs[0].binding == 0 && asset.inputs[0].stages == 2
+        }
+    }
+}
+
+test "compute callbacks cannot take derivatives even in unused functions" {
+    provide { std.sys.Host } {
+        reject_game("sky", """
+            struct SkyLayerParams {float x;};
+            float unused(float x){return fwidth(x);}
+            float3 sky_layer(float3 v, SkyLayerContext c, SkyLayerParams p){return v;}
+            """, [], "cannot take derivatives")?
+        reject_game("emission", """
+            struct RayEmissionParams {float x;};
+            float3 ray_emission(float2 u, RayEmissionContext c, RayEmissionParams p){
+                return float3(ddx(u.x));
+            }
+            """, [], "cannot take derivatives")?
+    }
+}

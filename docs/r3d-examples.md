@@ -57,7 +57,7 @@ before uploading its palette.
 ## Author a game shader
 
 Write callbacks in Slang. Compile each file into a Blood factory with the
-[pinned SDK](getting-started.md#2-slang-shaders) and Python 3. The factory
+[pinned SDK](getting-started.md#2-slang-shaders) and the [Blood shader tool](getting-started.md#shader-cache-and-authoring). The factory
 returns a `ShaderAsset` containing the native and browser code, parameter
 layout and resource bindings. Keep the source and generated asset together.
 
@@ -66,7 +66,7 @@ and [ocean gauge](../examples/gpu_scenarios/gauge.slang) are included in the
 example pack. To create a standalone game asset from the same source, use
 
 ```sh
-python3 scripts/compile-r3d-shader.py examples/gpu_scenarios/color_shader.slang \
+out/sgl-shaders r3d examples/gpu_scenarios/color_shader.slang \
     --kind material --namespace game --name color_shader -o game/color_shader.blood
 ```
 
@@ -102,26 +102,26 @@ fields and portable row-major matrices. The sky limit is 96 bytes, the HDR
 limit is 256 bytes and the other blocks allow 4,096 bytes. The asset is
 trusted build output. A scene checks the kind and device limits at registration.
 
-For [Velox styles](../pkg/velox/README.md), use `scripts/embed-velox.py`.
+For [Velox styles](../pkg/velox/README.md), use `out/sgl-shaders velox`.
 
 ## Change a built-in shader
 
 Author the built-in stage in [Slang](../pkg/r3d/shaders/slang/).
 If the resources change, update the matching Blood bindings and
-[pass layouts](../scripts/r3d_passes.py). On a Metal host with the
+[pass layouts](../tools/shader_tool/passes.blood). On a Metal host with the
 Slang 2026.24.2 SDK at `.local/slang`, run these commands from the repository root.
 
 ```sh
-python3 scripts/shaders.py metal --examples
+out/sgl-shaders pack metal --examples
 blood test sgl.r3d
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
 SGL_PIPELINE_CACHE=off out/gpu_scenarios
 ```
 
-The build scripts regenerate [the selected pack](getting-started.md#shader-packs-for-pinned-games)
+The build scripts regenerate [the selected pack](getting-started.md#building-a-game)
 on a cache miss. Commit the Slang sources and any changes to the generator.
 Keep the ZIP, compiler cache and generated native objects in ignored `out/`.
 
-WebGPU uses [callback shells](../scripts/r3d_web.py) generated from the same
+WebGPU uses [callback shells](../tools/shader_tool/web.blood) generated from the same
 Slang. Exercise the [browser pipeline](examples.md#browser-webgpu) as well
 as the native scene when changing a shared provider.

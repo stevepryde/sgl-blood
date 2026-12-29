@@ -1,6 +1,7 @@
 #Requires -Version 7.4
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Prepare native Windows Blood builds in the current PowerShell session.
+param([string] $BinDir)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
@@ -16,14 +17,24 @@ if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
 }
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
-$out = "$root\out\sgl-d3d12\msvc"
+$out = "$PWD\out\sgl-d3d12\msvc"
 New-Item -ItemType Directory -Force $out | Out-Null
 $slang = (Resolve-Path ($env:SGL_SLANG_ROOT ?? "$root\.local\slang")).Path
 $cross = (Resolve-Path ($env:SGL_SPIRV_CROSS_ROOT ?? "$root\.local\spirv-cross")).Path
 
 $pack = @('spirv', '--msvc', '--output', $out)
 if ($PWD.Path -eq $root -and $env:SGL_SHADER_EXAMPLES -ne '0') { $pack += '--examples' }
-python "$root\scripts\shaders.py" @pack
+$previous = $env:SGL_BUILD_ROOT, $env:BLOOD_DB, $env:BLOOD_CC
+$env:SGL_BUILD_ROOT = $PWD.Path
+$env:BLOOD_DB = $null
+$env:BLOOD_CC = $null
+Push-Location "$root\tools\shader_tool"
+try {
+    blood run shaders.main --release -- pack @pack
+} finally {
+    Pop-Location
+    $env:SGL_BUILD_ROOT, $env:BLOOD_DB, $env:BLOOD_CC = $previous
+}
 cl.exe /nologo /std:c11 /MD /O2 "/I$out" /c "$root\tools\shaders\assets.c" "/Fo$out\shader_index.obj"
 
 # Compile SPIRV-Cross and the backend with the same C++ ABI and runtime.
@@ -45,3 +56,7 @@ $env:LIB = "$out;$env:LIB"
 # The backend loads slang-compiler.dll, dxcompiler.dll and dxil.dll at run time.
 $sdk = Join-Path $env:WindowsSdkDir bin $env:WindowsSDKVersion x64
 $env:PATH = "$slang\bin;$sdk;$env:PATH"
+if ($BinDir) {
+    New-Item -ItemType Directory -Force $BinDir | Out-Null
+    Copy-Item "$slang\bin\slang-compiler.dll", "$sdk\dxcompiler.dll", "$sdk\dxil.dll" -Destination $BinDir
+}

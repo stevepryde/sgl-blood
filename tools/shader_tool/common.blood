@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv struct Error { message: str }
+
+priv fn parent(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+priv fn basename(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
+
+priv fn stem(path: str) -> str {
+    let name = basename(path)
+    let parts = name.rsplit_once(".") ?? return move name
+    move parts.before
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.path.resolve(path) ?? fail Error { message: "Cannot resolve $path" }
+}
+
+// The standalone binary runs at the checkout root. Blood runs and tests the
+// package in tools/shader_tool.
+priv fn root() -> str needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.exists("tools/shader_tool/package.blood") ?? false { return absolute(".")? }
+    absolute("../..")?
+}
+
+// Build adapters set the calling directory before entering the tool package.
+priv fn build_path(variable: str, fallback: str) -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var(variable) ?? return fallback.clone()
+    if path.is_empty() { return fallback.clone() }
+    std.path.join_in(std.path.host_flavor(), std.sys.Env.var("SGL_BUILD_ROOT") ?? "", path)
+}
+
+priv fn slang_path() -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let sdk = build_path("SGL_SLANG_ROOT", "${root()?}/.local/slang")
+    let name = if std.os.windows() { "slangc.exe" } else { "slangc" }
+    absolute("$sdk/bin/$name")?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed => fail Error { message: "Invalid UTF-8 in $path" }
+        _ => fail Error { message: "Cannot read $path" }
+    }
+    if raw.contains("\r") { return raw.replace("\r\n", "\n").replace("\r", "\n") }
+    move raw
+}
+
+priv fn directory(path: str) needs { std.sys.Fs } fails { Error } {
+    if !path.is_empty() {
+        std.sys.Fs.make_dir_all(path) catch { _ => fail Error { message: "Cannot create $path" } }
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    directory(parent(path))?
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail Error { message: "Cannot write $path" } }
+}
+
+priv fn temp() -> std.r#test.TempDir needs { std.sys.Fs } fails { Error } {
+    let base = "${root()?}/out"
+    directory(base)?
+    std.r#test.TempDir.new_in(base, "shader") ?? fail Error { message: "Cannot create a temporary directory in $base" }
+}
+
+priv fn invoke(program: str, args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let result = std.sys.Process.run_status(cmd) ?? fail Error { message: "Could not start $program" }
+    if result.status != .Code(0) {
+        fail Error { message: "$program (${result.status}): ${result.stderr.trim()}\n${result.stdout.trim()}" }
+    }
+    if result.stdout.contains("\r") { result.stdout = result.stdout.replace("\r\n", "\n") }
+    if result.stderr.contains("\r") { result.stderr = result.stderr.replace("\r\n", "\n") }
+    move result
+}
+
+priv fn command(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { Error } {
+    let result = invoke(program, args, cwd)?
+    move result.stdout
+}
+
+// Slang writes module dumps and version information to stderr.
+priv fn command_error_output(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { Error } {
+    let result = invoke(program, args, cwd)?
+    result.stdout.push(result.stderr)
+    move result.stdout
+}
+
+priv fn json(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) ?? fail Error { message: "Invalid JSON" }
+}
+
+priv fn quote(text: str) -> str {
+    std.json.Value.Str(text.clone()).encode()
+}
+
+priv fn rx(pattern: str) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { unicode: false, budget: .Runtime })
+        ?? fail Error { message: "Unsupported pattern $pattern" }
+}
+
+priv fn group(c: regex.Captures, hay: str, index: u64) -> str {
+    c.text(hay, index) ?? ""
+}
+
+priv fn sub_count(text: str, pattern: str, replacement: str, expected: u64) -> str fails { Error } {
+    let matches = rx(pattern)?.captures_all(text)
+    if expected != std.u64.MAX && matches.len() != expected {
+        fail Error { message: "$pattern: expected $expected matches, got ${matches.len()}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start: u64 = 0
+    for capture in matches {
+        let .Some(span) = capture.get(0) else { continue }
+        out.push_str(text[start..span.lo])
+        regex.expand_template_into(replacement, text, capture, mut out)
+        start = span.hi
+    }
+    out.push_str(text[start..])
+    std.bytes.Bytes.into_str(move out) ?? fail Error { message: "Invalid UTF-8 after replacing $pattern" }
+}
+
+priv fn sub(text: str, pattern: str, replacement: str) -> str fails { Error } {
+    sub_count(text, pattern, replacement, std.u64.MAX)?
+}

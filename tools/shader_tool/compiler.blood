@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv const SLANG_VERSION: str = "2026.24.2"
+
+priv fn digest(values: Vec<str>) -> str {
+    let hash = std.crypto.Sha256.new()
+    for value in values {
+        hash.update(value)
+        hash.update("\0")
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn compiler_io(err: std.sys.IoError) -> Error {
+    Error { message: "${err.path}: ${std.text.show(err.kind)}" }
+}
+
+priv fn check_compiler(pack: Pack) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    // slangc writes its version to stderr on macOS.
+    let version = command_error_output(pack.slangc, ["-version"], "")?.trim()
+    if version != SLANG_VERSION {
+        fail Error { message: "Slang $SLANG_VERSION required for shader generation, found $version" }
+    }
+    directory(pack.cache)?
+}
+
+// Hash includes in source order, preferring the including file's directory.
+// Memoize only within this tree: generated Game.slang/style.slang files can
+// change between calls, and absolute scratch paths must not affect the key.
+priv fn source_hash(path: str, includes: Vec<str>, pattern: regex.Matcher, mut seen: Map<str, str>) -> str
+    needs { std.sys.Fs } fails { Error } {
+    if seen.lookup(path) is .Some(key) { return key }
+    let text = read(path)?
+    let inputs: Vec<str> = [basename(path), text.clone()]
+    let dirs: Vec<str> = [parent(path)]
+    dirs.append_cloned(includes)
+    for hit in pattern.captures_all(text) {
+        let child = group(hit, text, 1)
+        for dir in dirs {
+            let file = "$dir/$child"
+            if std.sys.Fs.exists(file) ?? false {
+                inputs.push(source_hash(file, includes, pattern, mut seen)?)
+                break
+            }
+        }
+    }
+    let key = digest(inputs)
+    seen.insert(path.clone(), key.clone())
+    key
+}
+
+priv fn compiler_temp(cache: str) -> std.r#test.TempDir needs { std.sys.Fs } fails { Error } {
+    let full = absolute(cache)?
+    std.r#test.TempDir.new_in(full, "compiler") catch { err => fail compiler_io(err) }
+}
+
+priv fn publish_compiled(tmp: str, output: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.rename(tmp, output) catch { err => fail compiler_io(err) }
+}
+
+// A truncated intermediate would silently drop the corresponding shader
+// when the packer interns its source fragments.
+priv fn cached_output(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.kind == .File && info.len > 0
+}
+
+priv fn compile(pack: Pack, path: str, target: str, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    // One serialized module covers every entry for a structural variant.
+    let common: Vec<str> = []
+    let lowering: Vec<str> = []
+    let includes: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "-entry" || flag == "-capability" || flag == "-I" {
+            if i == args.len() { fail Error { message: "missing Slang argument after $flag" } }
+            if flag == "-I" {
+                includes.push(args[i].clone())
+            } else {
+                lowering.push(flag.clone())
+                lowering.push(args[i].clone())
+            }
+            i += 1
+        } else {
+            common.push(flag.clone())
+        }
+    }
+    let seen: Map<str, str> = Map.new()
+    let inputs: Vec<str> = [SLANG_VERSION, source_hash(path, includes, slang_includes()?, mut seen)?]
+    inputs.append_cloned(common)
+    let key = digest(inputs)
+    let code: Vec<str> = [key.clone(), target.clone()]
+    code.append_cloned(lowering)
+    let name = "${digest(code)}.$target"
+    let output = "${pack.cache}/$name"
+    if cached_output(output) { return read(output)? }
+
+    let scratch = compiler_temp(pack.cache)?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let dir = scratch.path()
+    for include in includes {
+        common.push("-I")
+        common.push(include.clone())
+    }
+    let module = path.clone()
+    if lowering.contains("-entry") {
+        module = "${pack.cache}/$key.slang-module"
+        if !cached_output(module) {
+            // Other workers may start lowering a different entry before us.
+            let lock = std.sys.Fs.lock_path(module) catch { err => fail compiler_io(err) }
+            defer std.sys.Fs.Lock.release(move lock)
+            if !cached_output(module) {
+                let tmp = "$dir/$key.slang-module"
+                let flags: Vec<str> = [path.clone()]
+                flags.append_cloned(common)
+                flags.push("-o")
+                flags.push(tmp.clone())
+                let _ = command(pack.slangc, flags, "")?
+                publish_compiled(tmp, module)?
+            }
+        }
+    }
+    // Whole-module effects skip serialization. Reflection still needs WGSL
+    // code generation to preserve per-entry binding usage.
+    let tmp = "$dir/$name"
+    let flags: Vec<str> = [module]
+    flags.append_move(move common)
+    flags.push("-target")
+    flags.push(if target == "reflection" { "wgsl" } else { target.clone() })
+    flags.append_move(move lowering)
+    if target == "reflection" {
+        flags.push("-reflection-json")
+        flags.push(tmp.clone())
+        flags.push("-o")
+        flags.push("$dir/entry.wgsl")
+    } else {
+        flags.push("-o")
+        flags.push(tmp.clone())
+    }
+    let _ = command(pack.slangc, flags, "")?
+    publish_compiled(tmp, output)?
+    read(output)?
+}
+
+priv fn compile_metal(cache: str, sources: [str], width: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let tool = command("xcrun", ["--sdk", "macosx", "-f", "metal"], "")?.trim()
+    let version = command(tool, ["--version"], "")?
+    let flags: Vec<str> = ["-std=metal3.1", "-mmacosx-version-min=15.0", "-fpreserve-invariance", "-Wno-unused-variable"]
+    let scratch = compiler_temp(cache)?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let dir = scratch.path()
+    let paths: Vec<str> = []
+    let pending: Vec<str> = []
+    let jobs: Vec<std.sys.Command> = []
+    for msl in sources {
+        let inputs: Vec<str> = [version.clone()]
+        inputs.append_cloned(flags)
+        inputs.push(msl.clone())
+        let key = digest(inputs)
+        let output = "$cache/$key.metallib"
+        paths.push(output.clone())
+        if cached_output(output) { continue }
+        let source = "$dir/$key.metal"
+        write(source, msl)?
+        let cmd = std.sys.command(tool)
+        cmd.args.append_cloned(flags)
+        cmd.args.push(source)
+        cmd.args.push("-o")
+        cmd.args.push("$dir/$key.metallib")
+        jobs.push(move cmd)
+        pending.push(output)
+    }
+    if jobs.is_empty() { return paths }
+    let results = std.sys.run_capture_batch(jobs, width) catch { err => fail compiler_io(err) }
+    for i in 0..results.len() {
+        if results[i].spawn is .Some(err) { fail compiler_io(err) }
+        if results[i].status != .Code(0) {
+            fail Error { message: "Metal compiler failed: ${std.text.from_utf8_lossy(results[i].stderr)}" }
+        }
+        publish_compiled("$dir/${basename(pending[i])}", pending[i])?
+    }
+    paths
+}

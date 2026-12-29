@@ -24,7 +24,7 @@ Author [built-in passes](r3d-examples.md#change-a-built-in-shader) in
 Vulkan and Direct3D 12 compile the selected entry with pipeline constants
 on demand. Metal also uses Slang for custom R3D programs.
 
-[The pack builder](../scripts/shaders.py) lowers the same Slang to WGSL for
+[The pack builder](../tools/shader_tool/) lowers the same Slang to WGSL for
 WebGPU. The browser loads `r3d.shaders.gz` and supplies shader assets on
 demand. Raster variants share code across layouts. WebGPU checks statically
 used resources, so the pack selects the fallback code for absent bindings

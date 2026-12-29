@@ -34,8 +34,9 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 
 ## Browser shader packs
 
-The [game build](../../docs/getting-started.md#shader-packs-for-pinned-games)
-places `sgl-gpu.mjs` and the shader files beside the Wasm. Load only the
+The [game build](../../docs/getting-started.md#building-a-game)
+places `sgl-gpu.mjs` and the shader files in `out/`. For a custom Wasm
+output directory, set `SGL_WEB_OUT` to that directory. Load only the
 packages you use. R3D also uses Fidelity and Post FX.
 Standalone renderers can load `velox.shaders.gz` or `r2d.shaders.gz` by itself.
 Serve the files as ordinary binary downloads. The bridge decompresses them

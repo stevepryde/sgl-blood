@@ -55,7 +55,7 @@ for host math and recording driver tests. The mock needs no shader pack. See
 ## Shader development
 
 After editing the [Slang sources](shaders/slang), rebuild the host or run
-`python3 scripts/shaders.py metal`, `web` or `spirv` for the selected target.
+[the Blood shader tool](../../docs/getting-started.md#shader-cache-and-authoring) with `metal`, `web` or `spirv` for the selected target.
 The pack contains the 12 FSR passes and two depth helpers. Pipeline constants
 select HDR, motion vector resolution, jitter cancellation and depth direction.
 Only Vulkan and Direct3D 12 need the Slang compiler at runtime.

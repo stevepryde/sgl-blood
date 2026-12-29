@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Inspect emitted WGSL so that aliases are resolved and ordinary identifiers
+// retain their Slang suffixes. Successful lowering can still require features
+// outside baseline WebGPU, or emit types that WGSL does not define.
+priv fn check_webgpu(wgsl: str) fails { Error } {
+    let feature = rx(r"(?m)^\s*(?:enable|requires)\s+([^;]+);")?
+    if feature.captures(wgsl) is .Some(m) {
+        let name = m.text(wgsl, 1) ?? ""
+        fail Error { message: "game shaders cannot enable the WebGPU feature $name" }
+    }
+    if regex.find(rx(r"\b[ifu](?:8|16|64)\b")?, wgsl) is .Some(span) {
+        let scalar = wgsl[span.lo..span.hi]
+        fail Error { message: "WebGPU does not support $scalar in game shaders, use a 32-bit type" }
+    }
+    let types = rx(r"\b(?:vec\d+|mat\d+x\d+)<\w+>")?
+    let supported = rx(r"vec[2-4]<(?:bool|[ifu]32)>|mat[2-4]x[2-4]<f32>")?
+    for m in types.captures_all(wgsl) {
+        let ty = group(m, wgsl, 0)
+        if !supported.matches(ty) {
+            fail Error { message: "unsupported WebGPU type $ty, use 2–4 components and float matrices" }
+        }
+    }
+}
+
+// A callback uses reflected storage offsets. For trace stages the Metal
+// bridge packs three-component vectors to 12 bytes, retaining their alignment.
+priv fn check_uniform_layout(natural: std.json.Value, uniform: std.json.Value, path: str, metal: bool) -> u64 fails { Error } {
+    uniform_size(natural, uniform, path, metal) catch {
+        NotFound { .. } => fail Error { message: "$path: missing Slang layout information" }
+        std.Overflow { .. } => fail Error { message: "$path: uniform size overflow" }
+        Error { message } => fail Error { message }
+    }
+}
+
+priv fn layout_number(node: std.json.Value, key: str) -> u64 fails { NotFound } {
+    let .Some(n) = node.get(key)?.as_u64() else { fail NotFound {} }
+    n
+}
+
+priv fn align_uniform(size: u64, ty: std.json.Value) -> u64 fails { NotFound, std.Overflow } {
+    let alignment = layout_number(ty.get("sizes")?.at(0)?, "alignment")?
+    if alignment == 0 { fail NotFound {} }
+    size.checked_add(alignment - 1)? / alignment * alignment
+}
+
+priv fn uniform_size(natural: std.json.Value, uniform: std.json.Value, path: str, metal: bool) -> u64 fails { Error, NotFound, std.Overflow } {
+    let kind = natural.get("kind")?.as_str() ?? ""
+    let count = natural.get("elementCount") ?? .Null
+    if kind != (uniform.get("kind")?.as_str() ?? "") || count != (uniform.get("elementCount") ?? .Null) {
+        fail Error { message: "$path: uniform types differ between targets" }
+    }
+    if kind == "struct" {
+        let fields = natural.get("fields") ?? .Null
+        if fields.len() == 0 {
+            fail Error { message: "$path: expected a nonempty parameter struct" }
+        }
+        let other = uniform.get("fields")?
+        if fields.len() != other.len() {
+            fail Error { message: "$path: uniform fields differ between targets" }
+        }
+        let end: u64 = 0
+        for i in 0..fields.len() {
+            let a = fields.at(i)?
+            let b = other.at(i)?
+            let name = a.get("name")?.as_str() ?? ""
+            let member = "$path.$name"
+            let ty = a.get("type")?
+            let size = uniform_size(ty, b.get("type")?, member, metal)?
+            let start = if metal { align_uniform(end, ty)? } else { layout_number(a.get("binding")?, "offset")? }
+            if start != layout_number(b.get("binding")?, "offset")? {
+                fail Error { message: "$member: nonportable uniform offset, pad the preceding field" }
+            }
+            end = start.checked_add(size)?
+        }
+        return align_uniform(end, natural)?
+    }
+    if kind == "array" {
+        let element = natural.get("elementType")?
+        let size = uniform_size(element, uniform.get("elementType")?, path, metal)?
+        let stride = if metal { align_uniform(size, element)? } else { layout_number(natural, "uniformStride")? }
+        let length = count.as_u64() ?? 0
+        if length == 0 || stride != layout_number(uniform, "uniformStride")? {
+            fail Error { message: "$path: uniform arrays require a fixed, 16-byte aligned stride" }
+        }
+        return stride.checked_mul(length)?
+    }
+    let scalar = if kind == "matrix" || kind == "vector" { natural.get("elementType")? } else { natural }
+    let ty = (scalar.get("scalarType") ?? .Null).as_str() ?? ""
+    if (scalar.get("kind")?.as_str() ?? "") != "scalar" || (ty != "float32" && ty != "int32" && ty != "uint32") {
+        fail Error { message: "$path: parameters require 32-bit float, int or uint data" }
+    }
+    if kind == "matrix" {
+        if !metal && ty != "float32" {
+            fail Error { message: "$path: callback matrices require float data" }
+        }
+        let rows = layout_number(natural, "rowCount")?
+        let columns = layout_number(natural, "columnCount")?
+        if ty == "float32" && (rows < 2 || rows > 4 || columns < 2 || columns > 4) {
+            fail Error { message: "$path: unsupported mat${rows}x$columns, use 2–4 rows and columns" }
+        }
+        if natural.get("sizes")? != uniform.get("sizes")? {
+            fail Error { message: "$path: expected a matrix with a 16-byte stride" }
+        }
+    }
+    if metal && kind == "vector" && count.as_u64() == .Some(3) { return 12 }
+    layout_number(natural.get("sizes")?.at(0)?, "value")?
+}

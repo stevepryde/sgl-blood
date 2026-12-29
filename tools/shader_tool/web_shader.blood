@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Shared by the renderer's imported declarations and the game's typed exports.
+priv struct Callback {
+    name: str
+    result: str
+    arg: str
+    context: str
+    params: str
+}
+
+priv fn callbacks(kind: str) -> Vec<Callback> fails { Error } {
+    let vertex = Callback { name: "material_vertex", result: "MaterialVertex", arg: "MaterialVertex",
+        context: "VertexContext", params: "ShaderParams" }
+    match kind {
+        "material" => [vertex, Callback { name: "material_surface", result: "MaterialSurface",
+            arg: "MaterialSurface", context: "SurfaceContext", params: "ShaderParams" }]
+        "displacement" => [vertex]
+        "glow" => [Callback { name: "glow_fragment", result: "float4", arg: "float4",
+            context: "GlowContext", params: "GlowParams" }]
+        "hdr" => [Callback { name: "hdr_effect", result: "float3", arg: "float3",
+            context: "EffectContext", params: "EffectParams" }]
+        "sky" => [Callback { name: "sky_layer", result: "float3", arg: "float3",
+            context: "SkyLayerContext", params: "SkyLayerParams" }]
+        "emission" => [Callback { name: "ray_emission", result: "float3", arg: "float2",
+            context: "RayEmissionContext", params: "RayEmissionParams" }]
+        _ => fail Error { message: "Unknown shader kind $kind" }
+    }
+}
+
+// Slang assigns distinct locations only to records crossing a stage boundary.
+// In subsets like pulled shadows Fragment is local, with @location(0) on every field.
+priv fn strip_non_io_attributes(wgsl: str) -> str fails { Error } {
+    let interfaces = Set.new<str>()
+    let stages = rx(r"@(?:vertex|fragment)\s+fn\s+\w+\s*\(([^{}]*)\{")?
+    let types = rx(r"(?::|->)\s*(?:@\w+(?:\([^)]*\))?\s*)*(\w+)")?
+    for stage in stages.captures_all(wgsl) {
+        let signature = group(stage, wgsl, 1)
+        for ty in types.captures_all(signature) {
+            let _ = interfaces.insert(group(ty, signature, 1))
+        }
+    }
+    let records = rx(r"\bstruct\s+(\w+)\s*\{[^}]*\}")?
+    let attributes = rx(r"@(?:invariant\b|(?:builtin|location|interpolate)\([^)]*\))[ \t]*")?
+    let output = ""
+    let start: u64 = 0
+    for record in records.captures_all(wgsl) {
+        if interfaces.contains(group(record, wgsl, 1)) { continue }
+        let .Some(span) = record.get(0) else { continue }
+        let attrs = regex.find_all(attributes, wgsl[span.lo..span.hi])
+        for i in 0..attrs.len() {
+            let attr = attrs[i]
+            output.push(wgsl[start..span.lo + attr.lo])
+            start = span.lo + attr.hi
+        }
+    }
+    output.push(wgsl[start..])
+    output
+}
+
+// WGSL intrinsics preserve exact spellings and keep the type-checking definitions
+// out of the game module. Only the renderer's plain declarations pass through here.
+priv fn web_imports(contract: str) -> str fails { Error } {
+    let plain = sub(contract, r"//[^\n]*|/\*[\s\S]*?\*/", " ")?
+    sub(plain, r"\b(?:struct|float[234]?(?:x[234])?|uint|bool|VolumePath)\s+(\w+)\s*[;({]",
+        "__target_intrinsic(wgsl, \"$$1\") $$0")?
+}
+
+priv fn web_callbacks(kind: str, source: str, contract: str, scratch: std.r#test.TempDir, slangc: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    // Link only the requested stages, even when a file also defines other callbacks.
+    let stages = callbacks(kind)?
+    let directory = scratch.path()
+    let prefix = "sgl_export_"
+    while source.contains(prefix) { prefix.push("x") }
+    let input = "${web_imports(contract)?}\n$source\n"
+    for cb in stages {
+        input.push("export ${cb.result} $prefix${cb.name}(${cb.arg} v, ${cb.context} c, ${cb.params} p) { return ${cb.name}(v, c, p); }\n")
+    }
+    write("$directory/callbacks.slang", input)?
+    let _ = command(slangc, ["callbacks.slang", "-target", "wgsl", "-no-mangle", "-O0",
+        "-matrix-layout-row-major", "-line-directive-mode", "none", "-o", "callbacks.wgsl"], directory)?
+    let wgsl = read("$directory/callbacks.wgsl")?
+    check_webgpu(wgsl)?
+
+    // Even with -no-mangle Slang numbers locals. Restore only the public symbols.
+    for cb in stages {
+        wgsl = sub_count(wgsl, "\\bfn $prefix${cb.name}_\\d+\\b", "fn ${cb.name}", 1)?
+    }
+    let params = stages[0].params
+    let pattern = rx("\\bstruct (${params}_\\d+)\\b")?
+    let .Some(record) = pattern.captures(wgsl) else {
+        fail Error { message: "Slang did not emit a WebGPU parameter block for $params" }
+    }
+    let symbol = group(record, wgsl, 1)
+    sub(wgsl, "\\b$symbol\\b", params)?
+}

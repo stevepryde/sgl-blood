@@ -186,7 +186,7 @@ bool parseMacros(std::string &lines, std::vector<slang::PreprocessorMacroDesc> &
     return true;
 }
 
-// scripts/slang_source.py emits one canonical declaration per link-time
+// tools/shader_tool/slang_source.blood emits one canonical declaration per link-time
 // constant. Keep structural macros in the session, hence in the module key.
 void splitOverrides(std::string_view source, std::vector<slang::PreprocessorMacroDesc> &defs,
                     std::string &exports, std::string &macros) {

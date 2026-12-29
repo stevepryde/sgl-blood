@@ -80,7 +80,7 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 | `sgl-metal` | [`tools/metal`](tools/metal/) | Direct Objective-C Metal 3 backend (default on macOS) with precompiled Metal libraries and function constants, HW RT, bindless ray maps & MetalFX |
 | `sgl-vulkan` | [`tools/vulkan`](tools/vulkan/) | Vulkan 1.3 with on-demand Slang to SPIR-V on Linux and Windows (MinGW) |
 | `sgl-d3d12` | [`tools/d3d12`](tools/d3d12/) | Direct3D 12 with Slang, SPIRV-Cross and DXC on Windows. See [x64 MSVC setup](tools/d3d12/build.ps1) |
-| Built-in shaders | [Shader packs for pinned games](docs/getting-started.md#shader-packs-for-pinned-games) | Use a prebuilt archive or build one backend from Slang. Mock tests need neither. |
+| Built-in shaders | [Shader packs for games](docs/getting-started.md#building-a-game) | Blood builds and caches shaders with the game. Mock tests need neither. |
 | Slang shaders | [Game shader guide](docs/r3d-examples.md#author-a-game-shader) | Compile custom R3D callbacks and [Velox styles](pkg/velox/README.md) for native and browser targets |
 
 ---

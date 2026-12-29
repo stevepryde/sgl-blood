@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+// Package built-in Slang as fragments for interning across shader variants.
+
+priv fn slang_includes() -> regex.Matcher fails { Error } {
+    rx(r#"(?m)^[ \t]*#include[ \t]+"([^"]+)"[ \t]*\n?"#)?
+}
+
+priv struct SlangPatterns {
+    include: regex.Matcher,
+    once: regex.Matcher,
+    constant: regex.Matcher,
+}
+
+priv fn specialize_constants(source: str, pattern: regex.Matcher) -> str fails { Error } {
+    let result = ""
+    let start: u64 = 0
+    for hit in pattern.captures_all(source) {
+        let .Some((lo, hi)) = hit.group(0) else { fail Error { message: "Invalid Slang constant" } }
+        let kind = group(hit, source, 1)
+        let name = group(hit, source, 2)
+        let value = group(hit, source, 3)
+        result.push(source[start..lo])
+        // Capture the driver's numeric macro, then restore a typed Slang
+        // identifier so member names later in the module stay intact.
+        result.push("#if defined(SGL_NATIVE_SPIRV) && !defined($name)\n")
+        result.push("extern static const $kind $name = $value;\n#else\n")
+        result.push("#ifndef $name\n#define $name $value\n#endif\n")
+        result.push("static const $kind sgl_native_override_$name = $kind($name);\n")
+        result.push("#undef $name\nstatic const $kind $name = sgl_native_override_$name;\n#endif")
+        start = hi
+    }
+    result.push(source[start..source.len()])
+    result
+}
+
+priv fn expand_slang(mut parts: Vec<str>, path: str, base: str,
+    includes: Map<str, str>, patterns: SlangPatterns) needs { std.sys.Fs } fails { Error } {
+    let source = read(path)?
+    if !source.ends_with("\n") { source.push("\n") }
+    // SPIRV-Cross emits an undeclared result for OpAtomicStore in HLSL.
+    // The built-in .store calls are atomics. Exchange and ignore the old value.
+    source = source.replace(".store(", ".exchange(")
+    if source.contains("vk::constant_id") {
+        source = specialize_constants(source, patterns.constant)?
+    }
+    // The first include may be inside an inactive branch. Leave the
+    // preprocessor in charge of which occurrence defines the guard.
+    if regex.find(patterns.once, source) is .Some(span) {
+        let relative = std.path.relative_in(std.path.host_flavor(), base, path).replace("\\", "/")
+        let guard = "SGL_ONCE_${std.enc.hex_str(relative)}"
+        source = "${source[0..span.lo]}#ifndef $guard\n#define $guard${source[span.hi..source.len()]}#endif\n"
+    }
+
+    let start: u64 = 0
+    for hit in patterns.include.captures_all(source) {
+        let .Some((lo, hi)) = hit.group(0) else { fail Error { message: "Invalid include in $path" } }
+        if lo > start { parts.push(source[start..lo].clone()) }
+        let child = group(hit, source, 1)
+        if includes.get_view(basename(child)) is .Some(literal) {
+            // Generator slots are literal text, never opened or expanded.
+            parts.push(if literal.ends_with("\n") { "$literal" } else { "$literal\n" })
+        } else {
+            expand_slang(mut parts, "${parent(path)}/$child", base, includes, patterns)?
+        }
+        start = hi
+    }
+    if start < source.len() { parts.push(source[start..source.len()].clone()) }
+}
+
+priv fn native_parts(path: str, defines: Vec<str>, column_major: bool, includes: Map<str, str>) -> Vec<str>
+    needs { std.sys.Fs } fails { Error } {
+    let header = if column_major { "//sgl:slang column-major\n" } else { "//sgl:slang\n" }
+    header.push("//sgl:module\n#define SGL_NATIVE_SPIRV 1\n#define SV_VertexID SV_VulkanVertexID\n")
+    for flag in defines {
+        let pair = std.text.split_once(flag, "=") ?? std.text.Pair { before: flag.clone(), after: "" }
+        let value = if pair.after.is_empty() { "1" } else { pair.after }
+        header.push("#define ${pair.before} $value\n")
+    }
+    let patterns = SlangPatterns {
+        include: slang_includes()?,
+        once: rx(r"(?m)^[ \t]*#pragma[ \t]+once\b")?,
+        constant: rx(r"(?m)^[ \t]*\[\[vk::constant_id\(\d+\)\]\]\s+const\s+(\w+)\s+(\w+)\s*=\s*([^;]+);")?,
+    }
+    let parts = [header]
+    expand_slang(mut parts, path, parent(path), includes, patterns)?
+    parts
+}
