@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+// The 1x1 diffuse axes dispatch shares the capture pipeline. Count only
+// the six-face capture and the filter passes writing this view's atlas.
+priv fn sky_work(sky: SkyStage, start: u32) -> (u32,u32) needs { sgl.gpu_mock.Record } {
+    let captures = 0u32
+    let filters = 0u32
+    for i in start.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
+        let d = stage_dispatch(i.to_u32())
+        if d.group == 0 || sgl.gpu_mock.Record.recorded_binding(d.group,8) != sky.output { continue }
+        if sgl.gpu_mock.Record.recorded_binding(d.group,7) == sky.input { filters += 1 }
+        else if d.z == 6 { captures += 1 }
+    }
+    (captures,filters)
+}
+
+priv fn warm_gi_sky(mut r: Renderer, mut s: Scene, mut views: Vec<ViewFrame>) needs { sgl.gpu.Driver } fails { SceneError } {
+    let settings = Settings.default()
+    settings.preset = .Low
+    settings.dynamic_gi = .Low
+    settings.antialiasing = .Off
+    views.push(test_frame(r,settings,51)?)
+    views[0].input.environment = .Sky(Sky.default())
+    r.render(mut s,1,mut views)?
+    assert r.finish_frame(mut s,mut views)
+    // Force a GI relight so illuminate prepares the sky before the view.
+    let sky = Sky.default()
+    sky.mie = 2.0
+    views[0].input.environment = .Sky(move sky)
+}
+
+@derive(Copy)
+priv enum SkyCut { Reset, Departure, Resize, Plan, Camera }
+priv fn gi_sky_cut(cut: SkyCut) needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    sgl.gpu_mock.Record.reset(134217728)
+    let gpu = UploadContext {device:1,queue:2}
+    let s = Scene.new(gpu,SceneOptions {})?
+    defer Scene.release(move s)
+    let r = Renderer.new(gpu)?
+    defer Renderer.release(move r)
+    let views = Vec.new<ViewFrame>()
+    defer release_views(move views)
+    if cut is .Departure { renderer_water(mut s)? }
+    if cut is .Plan { let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))? }
+    warm_gi_sky(mut r,mut s,mut views)?
+    match cut {
+        .Reset => views[0].view.reset_history()
+        .Departure => views[0].input.camera = test_camera(math.Vec3.X.scale(30.0))
+        .Resize => {
+            let settings = views[0].settings
+            views[0].view.resize([32;2],1.0,settings)?
+            views[0].output = .External(PostOutput.texture(ViewTarget {view_id:52,size:[32;2],format:.Rgba8UnormSrgb}))
+        }
+        .Plan => views[0].settings.scene_resolution = .Half
+        .Camera => {
+            // Even a current atlas must refresh on an explicit camera cut.
+            views[0].input.environment = .Sky(Sky.default())
+            views[0].input.hemisphere_light.intensity = 2.0
+            views[0].input.camera_cut = true
+        }
+    }
+    let start = sgl.gpu_mock.Record.dispatches()
+    if cut is .Plan { let _ = r.compile(mut s,2,mut views)? }
+    else { r.render(mut s,2,mut views)? }
+    assert r.gi is .Some(g) && !g.reused
+    assert sky_work(views[0].view.raster.sky,start) == (1u32,15u32)
+    if cut is .Plan {
+        assert sky_work(views[0].view.mirrors[0].picture.raster.sky,start) == (1u32,15u32)
+        assert views[0].view.render_size() == [64;2]
+        views[0].settings.scene_resolution = .Full
+    } else {
+        assert !views[0].view.stats().history_valid
+        assert r.discard_frame(mut s,mut views)
+        if cut is .Departure { views[0].input.camera = test_camera(math.Vec3.ZERO) }
+        views[0].input.camera_cut = false
+    }
+    let retry = sgl.gpu_mock.Record.dispatches()
+    r.render(mut s,3,mut views)?
+    assert views[0].view.stats().history_valid == (cut is .Plan)
+    // A plan cannot turn an ordinary sky edit into a cut on the next draw.
+    let filters = if cut is .Plan { 0u32 } else { 15u32 }
+    assert sky_work(views[0].view.raster.sky,retry) == (1u32,filters)
+    if cut is .Plan {
+        assert sky_work(views[0].view.mirrors[0].picture.raster.sky,retry) == (1u32,0u32)
+    }
+    assert r.finish_frame(mut s,mut views)
+}
+test "GI sky refreshes on reset" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { gi_sky_cut(.Reset)? }
+}
+test "GI sky refreshes on water departure" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { gi_sky_cut(.Departure)? }
+}
+test "GI sky refreshes on resize" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { gi_sky_cut(.Resize)? }
+}
+test "GI sky refreshes on planned resize without resetting history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { gi_sky_cut(.Plan)? }
+}
+test "GI sky planning leaves unchanged primary and mirror atlases idle until the next edit" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        warm_gi_sky(mut r,mut s,mut views)?
+        let edit = std.mem.replace(mut views[0].input.environment,.Sky(Sky.default()))
+        views[0].settings.scene_resolution = .Half
+        let _ = r.compile(mut s,2,mut views)?
+        views[0].settings.scene_resolution = .Full
+        let idle = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,3,mut views)?
+        assert sky_work(views[0].view.raster.sky,idle) == (0u32,0u32)
+        assert sky_work(views[0].view.mirrors[0].picture.raster.sky,idle) == (0u32,0u32)
+        assert r.finish_frame(mut s,mut views)
+        views[0].input.environment = move edit
+        let changed = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,4,mut views)?
+        assert sky_work(views[0].view.raster.sky,changed) == (1u32,0u32)
+        assert sky_work(views[0].view.mirrors[0].picture.raster.sky,changed) == (1u32,0u32)
+        assert r.finish_frame(mut s,mut views)
+    }
+}
+test "GI sky refreshes on camera cut even with unchanged atmosphere" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { gi_sky_cut(.Camera)? }
+}
+test "GI sky planning preserves a discarded mirror cut after the primary retries alone" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let pos = math.Vec3.NEG_Z.scale(3.0)
+        let id = renderer_mirror(mut s,pos)?
+        warm_gi_sky(mut r,mut s,mut views)?
+        views[0].view.reset_history()
+        r.render(mut s,2,mut views)?
+        assert r.discard_frame(mut s,mut views)
+        // Only the mirror still owes a cut after this submission.
+        s.set_planar_reflector(id,PlanarReflector.new(pos,math.Vec3.NEG_Z))?
+        r.render(mut s,3,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        s.set_planar_reflector(id,PlanarReflector.new(pos,math.Vec3.Z))?
+        let _ = r.compile(mut s,4,mut views)?
+        let start = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,5,mut views)?
+        assert views[0].view.stats().history_valid
+        assert sky_work(views[0].view.mirrors[0].picture.raster.sky,start) == (1u32,15u32)
+        assert r.finish_frame(mut s,mut views)
+    }
+}
+test "GI sky retries a water departure after a failed draw" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        renderer_water(mut s)?
+        warm_gi_sky(mut r,mut s,mut views)?
+        // HDR preparation fails after GI has already recorded the sky.
+        let id = s.add_hdr_effect(mock_shader(.Hdr),[])?
+        views[0].input.hdr_effect = .Some(HdrEffect.new(id,[])?)
+        views[0].input.camera = test_camera(math.Vec3.X.scale(30.0))
+        let start = sgl.gpu_mock.Record.dispatches()
+        assert (try r.render(mut s,2,mut views)) is .Err(.HdrEffectParameters {..})
+        assert sky_work(views[0].view.raster.sky,start) == (1u32,15u32)
+        assert views[0].view.committed_wet && !views[0].view.pending_wet
+        views[0].input.hdr_effect = .None
+        views[0].input.camera = test_camera(math.Vec3.ZERO)
+        let retry = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,3,mut views)?
+        assert !views[0].view.stats().history_valid
+        assert sky_work(views[0].view.raster.sky,retry) == (1u32,15u32)
+        assert r.finish_frame(mut s,mut views)
+    }
+}
+test "GI sky refreshes on discarded and submitted scene switches" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let other = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move other)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        warm_gi_sky(mut r,mut s,mut views)?
+        for commit in [false,true] {
+            let start = sgl.gpu_mock.Record.dispatches()
+            r.render(mut other,2,mut views)?
+            assert !views[0].view.stats().history_valid
+            assert sky_work(views[0].view.raster.sky,start) == (1u32,15u32)
+            if commit { assert r.finish_frame(mut other,mut views) }
+            else { assert r.discard_frame(mut other,mut views) }
+            let back = sgl.gpu_mock.Record.dispatches()
+            r.render(mut s,3,mut views)?
+            assert views[0].view.stats().history_valid == !commit
+            assert sky_work(views[0].view.raster.sky,back) == (1u32,15u32)
+            assert r.finish_frame(mut s,mut views)
+        }
+    }
+}
+
+test "GI sky rebuilds scene tables for identical skies and the atlas after a skyless switch" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let other = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move other)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        warm_gi_sky(mut r,mut s,mut views)?
+        // The sky uniform matches the previous scene. Each LUT still needs
+        // its own dispatch on the newly selected scene.
+        views[0].input.environment = .Sky(Sky.default())
+        let start = sgl.gpu_mock.Record.dispatches()
+        r.render(mut other,2,mut views)?
+        let sky = views[0].view.raster.sky
+        let tables = 0u32
+        for i in start.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
+            let d = stage_dispatch(i.to_u32())
+            if d.group == 0 { continue }
+            let output = sgl.gpu_mock.Record.recorded_binding(d.group,4)
+            if output == sky.transmittance && d.x == 16 && d.y == 8 { tables |= 1 }
+            if output == sky.multiple && d.x == 32 && d.y == 32 { tables |= 2 }
+            if output == sky.sky_view && d.x == 25 && d.y == 13 { tables |= 4 }
+        }
+        assert tables == 7
+        assert r.finish_frame(mut other,mut views)
+        // Consume the switch cut without touching the procedural sky.
+        views[0].input.environment = .None
+        r.render(mut s,3,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        views[0].input.environment = .Sky(Sky.default())
+        let back = sgl.gpu_mock.Record.dispatches()
+        r.render(mut s,4,mut views)?
+        assert views[0].view.stats().history_valid
+        assert sky_work(views[0].view.raster.sky,back) == (1u32,15u32)
+        assert r.finish_frame(mut s,mut views)
+    }
+}
