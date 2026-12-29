@@ -19,7 +19,7 @@ fn Scene.trace_tlas(s: Scene, enabled: bool) -> u64 {
 struct RayBlas {
     handle: u64 = 0, geometry: u64 = 0, generation: u64 = 0,
     built: bool = false, compacted: bool = false, copy: u64 = 0, copying: bool = false,
-    used: bool = false
+    used: bool = false, budgeted: bool = false
 }
 priv fn RayBlas.release(mut b: RayBlas) needs { sgl.gpu.Driver } {
     if b.copy != 0 { sgl.gpu.Driver.release(sgl.gpu.BLAS,b.copy) }
@@ -57,6 +57,7 @@ priv fn RayBlas.settle(mut b: RayBlas, submitted: bool) needs { sgl.gpu.Driver }
     if submitted { b.built = true }
     else if !b.built { b.release() }
     b.used = false
+    b.budgeted = false
 }
 
 @derive(Copy, Eq)
@@ -69,7 +70,14 @@ struct RayBuilds {
     primitives: u64 = 0, geometries: u64 = 0, form: RayQueryForm = .Baseline,
     vertices: u64 = 0
 }
+@derive(Copy, Eq)
+struct AccelKey {
+    edits: u64, statics: u64, origin: u64, materials: u64, models: u64, mask: u32, mixed: bool
+}
 struct RayAccel {
+    admission_eye: Option<math.Vec3> = .None
+    submitted: Option<AccelKey> = .None, trial: Option<AccelKey> = .None
+    reused: bool = false, compacting: Vec<u64> = []
     requested: bool = false, idle: bool = false, mixed: bool = false, eye: math.Vec3 = math.Vec3.ZERO,
     models: Vec<RayBlas> = [], deformed: Vec<RayBlas> = [],
     tlas: u64 = 0, capacity: u64 = 0, encoded: bool = false,
@@ -85,6 +93,18 @@ fn RayAccel.release(mut a: RayAccel) needs { sgl.gpu.Driver } {
 }
 fn RayAccel.settle(mut a: RayAccel, submitted: bool) needs { sgl.gpu.Driver } {
     if submitted && !a.requested { a.release(); return }
+    if a.reused {
+        // Only outstanding compact copies participated in this attempt.
+        for i in a.compacting {
+            a.models[i].used = true
+            a.models[i].settle(submitted)
+        }
+        a.requested = false
+        a.mixed = false
+        a.encoded = false
+        a.reused = false
+        return
+    }
     // No admissions were attempted. Unused BLASes are still resident, but
     // the previous submission's TLAS is never exposed to this encoder.
     if a.idle {
@@ -95,7 +115,13 @@ fn RayAccel.settle(mut a: RayAccel, submitted: bool) needs { sgl.gpu.Driver } {
         return
     }
     let commit = submitted && (a.encoded || a.builds.instances.is_empty())
-    for b in mut a.models { b.settle(commit) }
+    a.submitted = if commit { a.trial } else { .None }
+    a.trial = .None
+    a.compacting.clear()
+    for i in 0..a.models.len() {
+        a.models[i].settle(commit)
+        if a.models[i].built && !a.models[i].compacted { a.compacting.push(i) }
+    }
     for b in mut a.deformed { b.settle(commit) }
     if submitted { a.stats = if commit { a.pending } else { RayTracingStats {} } }
     a.pending = RayTracingStats {}
@@ -166,8 +192,28 @@ priv fn RayBuilds.resolve(mut work: RayBuilds, mut b: RayBlas, gpu: UploadContex
 
 @derive(Copy)
 struct RayAdmission { dense: u64, index: u32, distance: f32 }
-fn RaySource.plan_accel(mut rays: RaySource, gpu: UploadContext, objects: Slots<Instance>, models: Slots<Model>, mats: Materials)
+// A pending copy does not change the referenced BLAS. Once it completes
+// we must rebuild with the replacement handle, even after cancellation.
+priv fn RayAccel.reuse(mut a: RayAccel, key: AccelKey, queue: u64) -> bool needs { sgl.gpu.Driver } {
+    if a.submitted != .Some(key) || (a.admission_eye is .Some(eye) && eye != a.eye) { return false }
+    for i in a.compacting {
+        a.models[i].compact(queue)
+        if a.models[i].compacted { return false }
+    }
+    a.reused = true
+    a.encoded = a.stats.hardware != 0
+    true
+}
+fn RaySource.plan_accel(mut rays: RaySource, gpu: UploadContext, instances: Instances, models: Slots<Model>, mats: Materials, revision: u64, pending: bool = false)
     needs { sgl.gpu.Driver } fails { SceneError } {
+    let objects = instances.slots
+    let key = AccelKey {edits:instances.changes.revision,statics:instances.static_edits.revision,
+        origin:instances.origin.revision,materials:mats.draw_revision,models:revision,
+        mask:rays.header.visibility_mask,mixed:rays.accel.mixed}
+    if rays.accel.requested && !rays.accel.idle && !pending && rays.accel.reuse(key,gpu.queue) { return }
+    // A new plan can replace handles and portable coverage immediately.
+    // A discarded build must never qualify that state for reuse.
+    rays.accel.submitted = .None
     // Mixed submissions need the complete rigid BVH for software cameras.
     // Otherwise keep only the fallback set and invalidate cached static
     // leaves whenever a model is admitted, evicted or changes query form.
@@ -176,10 +222,12 @@ fn RaySource.plan_accel(mut rays: RaySource, gpu: UploadContext, objects: Slots<
     held.clear()
     if rays.accel.requested && !rays.accel.idle {
         if !rays.accel.mixed { for _ in 0..objects.record_count() { held.push(false) } }
+        rays.accel.trial = .Some(key)
         rays.accel.plan(gpu,objects,models,mats,rays.header.visibility_mask,mut held)?
     }
     if rays.accel.covered != held {
         rays.static_key = .None
+        rays.moving_key = .None
         std.mem.swap(mut rays.accel.covered,mut held)
     }
 }
@@ -193,6 +241,8 @@ priv fn RayAccel.plan(mut a: RayAccel, gpu: UploadContext, objects: Slots<Instan
     let entries = std.mem.replace(mut a.admissions,[])
     defer a.admissions = move entries
     entries.clear()
+    let vertices = 0u64
+    a.admission_eye = .None
     for i in 0..objects.len() {
         let item = objects.values[i]
         let .Some(model) = models.get_view(SlotKey {index:item.model.index,generation:item.model.generation}) else { fail .UnknownModel }
@@ -203,11 +253,25 @@ priv fn RayAccel.plan(mut a: RayAccel, gpu: UploadContext, objects: Slots<Instan
         }
         let index = objects.keys[i].index
         if index >= 16777216 { a.pending.left_out += 1; continue }
-        let delta = a.eye.max(item.bounds[0]).min(item.bounds[1]).sub(a.eye)
-        entries.push(RayAdmission {dense:i,index,distance:delta.dot(delta)})
+        if item.displaced is .Some(stream) {
+            // GPU displacement writes a fresh stream before every trace.
+            if !stream.materials.is_empty() { a.trial = .None }
+        } else if !model.deforms() {
+            let m = item.model.index.to_u64()
+            if a.models.len() <= m {
+                a.models.reserve(m+1-a.models.len())
+                while a.models.len() <= m { a.models.push(RayBlas {}) }
+            }
+            // Multiple placements share one build. Replacements of resident
+            // geometry do not consume the new-model budget in resolve.
+            if !a.models[m].budgeted && (a.models[m].handle == 0 || a.models[m].generation != item.model.generation) {
+                vertices += model.vertex_count.to_u64()
+                a.models[m].budgeted = true
+            }
+        }
+        entries.push(RayAdmission {dense:i,index,distance:0.0})
     }
     if entries.is_empty() { return }
-    entries.sort_unstable_by { x,y => if x.distance < y.distance { .Less } else if x.distance > y.distance { .Greater } else { x.index.cmp(y.index) } }
     let need = std.num.min(maximum,entries.len())
     if need > a.capacity {
         let capacity = std.num.min(maximum,std.num.max(need,a.capacity*2))
@@ -217,6 +281,18 @@ priv fn RayAccel.plan(mut a: RayAccel, gpu: UploadContext, objects: Slots<Instan
             a.tlas = next
             a.capacity = capacity
         }
+    }
+    if entries.len() > a.capacity || vertices > RAY_BUILD_VERTICES {
+        // A full device can reuse its selected subset at the same eye.
+        // Failed growth and unfinished BLAS work must retry even then.
+        if need > a.capacity || vertices > RAY_BUILD_VERTICES { a.trial = .None }
+        a.admission_eye = .Some(a.eye)
+        for candidate in mut entries {
+            let item = objects.values[candidate.dense]
+            let delta = a.eye.max(item.bounds[0]).min(item.bounds[1]).sub(a.eye)
+            candidate.distance = delta.dot(delta)
+        }
+        entries.sort_unstable_by { x,y => if x.distance < y.distance { .Less } else if x.distance > y.distance { .Greater } else { x.index.cmp(y.index) } }
     }
     for candidate in entries {
         if a.builds.instances.len() >= a.capacity { a.pending.left_out += 1; continue }
@@ -234,13 +310,10 @@ priv fn RayAccel.plan(mut a: RayAccel, gpu: UploadContext, objects: Slots<Instan
             let stream: RayVertices = if model.deforms() { .Deformed(item.deformation.positions) } else { .Displaced(candidate.dense,0) }
             blas = a.builds.resolve(mut a.deformed[slot],gpu,objects.keys[candidate.dense].generation,model,stream)
         } else {
-            if a.models.len() <= m {
-                a.models.reserve(m+1-a.models.len())
-                while a.models.len() <= m { a.models.push(RayBlas {}) }
-            }
             blas = a.builds.resolve(mut a.models[m],gpu,item.model.generation,model,.Rigid)
         }
         if blas == 0 {
+            a.trial = .None
             if model.deforms() || a.builds.vertices < RAY_BUILD_VERTICES { a.pending.left_out += 1 }
             continue
         }

@@ -118,7 +118,30 @@ fn Objects.write(mut objects: Objects, index: u32, instance: Instance, origin: R
     else { write_floats(mut data,instance.placement.shader_data) }
     objects.shader_data.write(index.to_u64()*32,data)
 }
+// Unlike motion history, these edits only need one submission. Retain
+// indices (including holes) across discarded attempts and slot reuse.
+struct InstanceChanges {
+    slots: Vec<u32> = [], marked: Vec<bool> = []
+    revision: u64 = 0, prepared: u64 = 0, moving: u64 = 0
+}
+fn InstanceChanges.mark(mut edits: InstanceChanges, index: u32, mobility: Mobility) {
+    edits.revision += 1
+    if mobility != .Static { edits.moving += 1 }
+    let i = index.to_u64()
+    // Every new slot is marked during insertion, in allocation order.
+    if edits.marked.len() == i { edits.marked.push(false) }
+    if edits.marked[i] { return }
+    edits.marked[i] = true
+    edits.slots.push(index)
+}
+fn InstanceChanges.finish(mut edits: InstanceChanges) {
+    // Edits after preparation belong to the next attempt as well.
+    if edits.revision != edits.prepared { return }
+    for index in edits.slots { edits.marked[index.to_u64()] = false }
+    edits.slots.clear()
+}
 pub struct Instances {
+    priv changes: InstanceChanges = InstanceChanges {}, priv movers: Set<u32> = Set.new<u32>()
     priv posed: PosedMeshes = PosedMeshes {}
     priv dispatch_bytes: Vec<u8> = []
     priv slots: Slots<Instance> = Slots {}, priv planned: Option<DrawDemand> = .None
@@ -138,6 +161,7 @@ fn Instances.touch_surface_data(mut t: Instances, i: u64) {
     t.slots.values[i].edit += 1
     let instance = t.slots.values[i]
     let key = t.slots.keys[i]
+    t.changes.mark(key.index,instance.mobility)
     let _ = t.dirty.insert(InstanceId {index:key.index,generation:key.generation})
     if instance.displaced is .Some(d) && d.selection == .Active {
         instance.mark_displacement(mut t.gi_edits,d.bounds)
@@ -149,6 +173,7 @@ fn Instances.touch(mut t: Instances, i: u64, coverage: bool = true) {
     if coverage { t.slots.values[i].edit += 1 }
     let instance = t.slots.values[i]
     let key = t.slots.keys[i]
+    t.changes.mark(key.index,instance.mobility)
     let _ = t.dirty.insert(InstanceId {index:key.index,generation:key.generation})
     if instance.mobility == .Static { t.static_edits.record(instance.bounds) }
     if instance.displaced is .Some(d) && d.selection == .Active {
@@ -218,6 +243,7 @@ pub fn Instances.add_world(mut t: Instances, mut models: Models, mats: Materials
     t.planned = .Some(move demand)
     models.slots.values[mi].references += 1
     let k = t.slots.insert(move instance)
+    if mobility != .Static { let _ = t.movers.insert(k.index) }
     t.touch(t.slots.len()-1)
     t.candidates.dirty = true
     InstanceId {index:k.index,generation:k.generation}
@@ -283,6 +309,8 @@ pub fn Instances.remove(mut t: Instances, id: InstanceId, mut models: Models) fa
     let mi = models.resolve(t.slots.values[i].model)?
     t.touch(i)
     let _ = t.dirty.remove(id)
+    let _ = t.movers.remove(id.index)
+    models.geometry.rays.clear_record(id.index)
     if id.index.to_u64()*ObjectUniform.BYTE_SIZE < t.objects.records.bytes.len() {
         t.objects.records.write(id.index.to_u64()*ObjectUniform.BYTE_SIZE,ObjectUniform {}.pack_bytes())
         t.objects.shader_data.write(id.index.to_u64()*32,[0u8;32])
@@ -368,23 +396,26 @@ pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: 
         t.slots.values[i].deformation.prepare(mut models.geometry.source)
         t.candidates.deformed(id.index,t.slots.values[i].deformation,models.get_view(t.slots.values[i].model)?)
     }
+    // Stable slot order for sparse mirror writes and footprint draws.
+    let sorted = t.changes.revision
+    t.changes.slots.sort_unstable()
     if models.ray_data == .Enabled {
         let pending = t.reclaim_displaced(mut models,materials,false)?
-        models.geometry.rays.plan_accel(gpu,t.slots,models.slots,materials)?
+        models.geometry.rays.plan_accel(gpu,t,models.slots,materials,models.revision,pending)?
         let key = [t.static_edits.revision,t.origin.revision,materials.draw_revision,models.revision,models.geometry.rays.header.visibility_mask.to_u64()]
         // Reserve mandatory records and trees first. Growing the table may
         // also need space occupied by previously resident private trees.
-        match try models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key) {
+        match try models.geometry.rays.prepare(t,models.slots,materials,limit,key) {
             .Ok(_) => {}
             .Err(.DeviceLimit) => {
                 pending = t.reclaim_displaced(mut models,materials,true)?
-                models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key)?
+                models.geometry.rays.prepare(t,models.slots,materials,limit,key)?
             }
             .Err(e) => fail move e
         }
         if pending && t.upload_displaced(mut models,limit)? {
             // Median-split TLAS sizes depend only on the candidate counts.
-            models.geometry.rays.prepare(t.slots,models.slots,materials,limit,key)?
+            models.geometry.rays.prepare(t,models.slots,materials,limit,key)?
         }
     }
     models.geometry.upload(gpu)?
@@ -421,9 +452,12 @@ pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: 
         t.slots.values[i].frame_positions = t.slots.values[i].deformation.positions
         t.frame_ids.push(id)
     }
+    if t.changes.revision != sorted { t.changes.slots.sort_unstable() }
+    t.changes.prepared = t.changes.revision
     t.frame_source = source_revision
 }
 pub fn Instances.finish_frame(mut t: Instances) {
+    t.changes.finish()
     t.static_edits.finish(t.frame_static)
     t.work.source_revision = t.frame_source
     for id in t.frame_ids {

@@ -11,15 +11,31 @@ pub struct Stand { id: InstanceId, mesh: u64 }
 struct Coverage {
     slot: SlotKey, mesh: u64, mark: Departure, edit: u64, material: u64, scatter: bool = false
 }
-// The two sorted snapshots retain coverage, never geometry or deformation
-// offsets. Diff against the last submission even when a slot was reused,
-// a retry skipped several edits, or an object vanished after preparation.
+// A patch replaces all meshes in one stable slot, including an empty
+// replacement for a removal. Only finish publishes the staged coverage.
+@derive(Copy)
+struct CoveragePatch { index: u64, start: u64, end: u64 }
+@derive(Eq)
+struct DepartureKey { bytes: [u8;92] }
+impl Hash for DepartureKey {
+    fn hash(v: DepartureKey) -> u64 {
+        std.hash.xxh64(v.bytes,0)
+    }
+}
 pub struct Footprints {
-    priv submitted: Vec<Coverage> = [], priv trial: Vec<Coverage> = []
+    priv submitted: Vec<Vec<Coverage>> = [], priv trial: Vec<Coverage> = []
+    priv patches: Vec<CoveragePatch> = [], priv populations: Vec<Coverage> = []
+    priv key: Option<[u64;4]> = .None, priv pending: Option<[u64;4]> = .None
+    priv scatter_start: Option<u64> = .None
+    priv departed: Map<DepartureKey,u64> = Map.new<DepartureKey,u64>()
     departures: Vec<Departure> = [], stands: Vec<Stand> = [], overflowed: bool = false
     priv triangles: u64 = 0
 }
 fn Footprints.clear_attempt(mut f: Footprints) {
+    f.pending = .None
+    f.scatter_start = .None
+    f.patches.clear()
+    f.departed.clear()
     f.trial.clear()
     f.stands.clear()
     f.departures.clear()
@@ -27,33 +43,59 @@ fn Footprints.clear_attempt(mut f: Footprints) {
     f.triangles = 0
 }
 fn Footprints.finish(mut f: Footprints) {
-    let old = std.mem.replace(mut f.submitted,[])
-    f.submitted = std.mem.replace(mut f.trial,move old)
+    if !f.patches.is_empty() {
+        let need = f.patches[f.patches.len()-1].index+1
+        if need > f.submitted.len() {
+            f.submitted.reserve(need-f.submitted.len())
+            while f.submitted.len() < need { f.submitted.push([]) }
+        }
+    }
+    for patch in f.patches {
+        f.submitted[patch.index].clear()
+        for i in patch.start..patch.end { f.submitted[patch.index].push(f.trial[i].clone()) }
+    }
+    if f.scatter_start is .Some(start) {
+        f.populations.clear()
+        for i in start..f.trial.len() { f.populations.push(f.trial[i].clone()) }
+    }
+    f.key = f.pending
     f.clear_attempt()
+}
+// Equal geometry shares a draw at the maximum outline reach. Canonicalize
+// signed zero so bit keys agree with floating-point equality.
+priv fn Departure.key(mark: Departure) -> DepartureKey {
+    let bytes = [0u8;92]
+    let i = 0u64
+    for column in matrix_columns(mark.pose) {
+        for v in column { if v != 0.0 { std.bytes.store_u32_le_slice(mut bytes,i,v.to_bits()) }; i += 4 }
+    }
+    for point in mark.bounds {
+        for v in array3(point) { if v != 0.0 { std.bytes.store_u32_le_slice(mut bytes,i,v.to_bits()) }; i += 4 }
+    }
+    std.bytes.store_u32_le_slice(mut bytes,88,mark.group)
+    DepartureKey {bytes}
 }
 fn Footprints.depart(mut f: Footprints, move mark: Departure) {
     if f.overflowed { return }
-    for other in mut f.departures {
-        if other.group == mark.group && other.bounds == mark.bounds && other.pose == mark.pose {
-            other.reach = std.num.max(other.reach,mark.reach)
-            return
-        }
+    let key = mark.key()
+    if f.departed.get_cloned(key) is .Some(i) {
+        f.departures[i].reach = std.num.max(f.departures[i].reach,mark.reach)
+        return
     }
-    if f.departures.len() >= MAX_FOOTPRINT_DRAWS { f.overflowed = true }
-    else { f.departures.push(move mark) }
+    if f.departures.len() >= MAX_FOOTPRINT_DRAWS { f.overflowed = true; return }
+    f.departed.insert(key,f.departures.len())
+    f.departures.push(move mark)
 }
 // Merge the submitted and trial lists in (kind, slot index, mesh) order.
 // Compare generations too when deciding whether coverage is unchanged.
-priv fn capture_footprint(mut f: Footprints, mut cursor: u64, move next: Coverage, moving: bool,
+priv fn capture_footprint(mut f: Footprints, submitted: [Coverage], mut cursor: u64, move next: Coverage, moving: bool,
     lost: bool, displaced: bool = false, deforming: bool = false) -> bool {
     let changed = true
-    while cursor < f.submitted.len() {
-        let old = f.submitted[cursor]
-        let same_kind = old.scatter == next.scatter
-        if !same_kind && old.scatter { break }
-        if same_kind && (old.slot.index > next.slot.index || (old.slot.index == next.slot.index && old.mesh > next.mesh)) { break }
+    while cursor < submitted.len() {
+        let old = submitted[cursor]
+        if old.slot.index > next.slot.index || (old.slot.index == next.slot.index && old.mesh > next.mesh) { break }
         cursor += 1
-        let same = same_kind && old.slot.index == next.slot.index && old.mesh == next.mesh
+        let same = old.slot.index == next.slot.index && old.mesh == next.mesh
         // A submitted moving pose and deformed bounds are still needed for a
         // later removal. Motion vectors already carry pose and deformation,
         // so compare only non-motion state without changing that snapshot.
@@ -84,14 +126,22 @@ fn Shaders.lost_displacement(shaders: Shaders, r: ShaderResources, id: MaterialI
     }
     false
 }
-fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials,
-    shaders: Shaders, resources: ShaderResources, scatter: Scatter) fails { SceneError } {
-    f.clear_attempt()
+priv fn Shaders.any_lost_displacement(shaders: Shaders, r: ShaderResources) -> bool {
+    for shader in shaders.surfaces.values {
+        if shader.history_users.is_empty() { continue }
+        for saved in shader.previous {
+            if saved is .Some(old) && old.pinned && !r.readable(old) { return true }
+        }
+    }
+    false
+}
+priv fn Footprints.patch(mut f: Footprints, index: u64, submitted: [Coverage], instances: Instances,
+    models: Models, materials: Materials, shaders: Shaders, resources: ShaderResources, check_loss: bool) fails { SceneError } {
+    let start = f.trial.len()
     let cursor = 0u64
-    for slot in instances.slots.locations {
-        if slot.generation == 0 { continue }
+    let slot = instances.slots.locations[index]
+    if slot.generation != 0 && instances.slots.values[slot.dense].placement.visible {
         let item = instances.slots.values[slot.dense]
-        if !item.placement.visible { continue }
         let key = instances.slots.keys[slot.dense]
         let id = InstanceId {index:key.index,generation:key.generation}
         let model = models.get_view(item.model)?
@@ -100,20 +150,17 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
             let mat = materials.get_view(mesh.material)?
             let v = mat.values
             if item.placement.blends(v) { continue }
-            let base: Option<[math.Vec3;2]> = .None
-            if mesh.ranges.sections > 0 {
-                base = .Some(if model.deforms() { item.deformation.bounds[i] } else { mesh.ranges.nodes[0].bounds })
-            }
-            let .Some(local) = models.level_bounds(base,mesh.lods)? else { continue }
+            let .Some(rest) = mesh.lod_union_bounds else { continue }
+            let local = if model.deforms() { item.deformation.bounds[i] } else { rest }
             let reach = 0.0f32
             if v.outline is .Some(ink) { reach = ink.max_pixels }
             let displacement = v.displacement()
             let mark = Departure {pose:item.pose,bounds:grown(local,displacement),
                 group:v.visibility_group | item.placement.visibility_group,reach}
             let next = Coverage {slot:key,mesh:i,mark,edit:item.edit,material:mat.revision}
-            let lost = shaders.lost_displacement(resources,mesh.material,v)?
+            let lost = check_loss && shaders.lost_displacement(resources,mesh.material,v)?
             let displaced = displacement > 0.0
-            let changed = capture_footprint(mut f,mut cursor,move next,item.mobility.is_moving(),lost,displaced,model.deforms())
+            let changed = capture_footprint(mut f,submitted,mut cursor,move next,item.mobility.is_moving(),lost,displaced,model.deforms())
             if !changed || displaced || f.overflowed { continue }
             if (!v.unlit && mat.coverage_moves) || (v.shader is .Some(shader) && shaders.get_view(shader.shader)?.validated.reads_time) { continue }
             let triangles = mesh.indices.len()/3
@@ -125,6 +172,31 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
             }
         }
     }
+    for i in cursor..submitted.len() { f.depart(submitted[i].mark.clone()) }
+    f.patches.push(CoveragePatch {index,start,end:f.trial.len()})
+}
+fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials,
+    shaders: Shaders, resources: ShaderResources, scatter: Scatter) fails { SceneError } {
+    f.clear_attempt()
+    let key = [models.revision,materials.revision,instances.origin.revision,scatter.revision]
+    f.pending = .Some(key)
+    let loss = shaders.any_lost_displacement(resources)
+    let full = loss || f.key != f.pending
+    let changed = instances.changes.slots
+    if !full && changed.is_empty() { return }
+    let prior = std.mem.replace(mut f.submitted,[])
+    defer f.submitted = move prior
+    let count = if full { instances.slots.locations.len() } else { changed.len() }
+    for j in 0..count {
+        let index = if full { j } else { changed[j].to_u64() }
+        let old: [Coverage] = if index < prior.len() { prior[index].view_of() } else { [] }
+        f.patch(index,old,instances,models,materials,shaders,resources,loss)?
+    }
+    if !full { return }
+    f.scatter_start = .Some(f.trial.len())
+    let submitted = std.mem.replace(mut f.populations,[])
+    defer f.populations = move submitted
+    let cursor = 0u64
     for slot in scatter.slots.locations {
         if slot.generation == 0 { continue }
         let pop = scatter.slots.values[slot.dense]
@@ -135,12 +207,12 @@ fn Footprints.prepare(mut f: Footprints, instances: Instances, models: Models, m
             let mat = materials.get_view(mesh.material)?
             let mark = Departure {pose:math.Mat4.IDENTITY,bounds:pop.bounds,group:mat.values.visibility_group,reach:0.0}
             let lost = shaders.lost_displacement(resources,mesh.material,mat.values)?
-            let _ = capture_footprint(mut f,mut cursor,Coverage {slot:scatter.slots.keys[slot.dense],mesh:i,mark,
+            let _ = capture_footprint(mut f,submitted,mut cursor,Coverage {slot:scatter.slots.keys[slot.dense],mesh:i,mark,
                 edit:pop.edit,material:mat.revision,scatter:true},false,lost)
         }
     }
-    while cursor < f.submitted.len() {
-        f.depart(f.submitted[cursor].mark.clone())
+    while cursor < submitted.len() {
+        f.depart(submitted[cursor].mark.clone())
         cursor += 1
     }
 }

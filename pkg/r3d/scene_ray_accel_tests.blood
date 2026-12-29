@@ -380,3 +380,95 @@ test "renderer scopes traced shadows and transmission to each view and rolls bac
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "incremental admission preserves dense order when neither budget binds" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,10000)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        defer Scene.release(move s)
+        let model = view_model(mut s,false)?
+        let far = view_place(mut s,model,-20.0)?
+        for _ in 0..9998 { let _ = view_place(mut s,model,-2.0)? }
+        let state = InstanceState.new(model)
+        let id = s.add_instance(state,.Moving)?
+        let attempt = record_accel(mut s)?
+        assert s.models.geometry.rays.accel.builds.meta[0] == far.index
+        assert s.finish_frame(attempt)
+        assert s.ray_tracing_stats().hardware == 10000
+        for i in 0..7 {
+            if i >= 4 {
+                state.pose = math.Mat4.from_translation(math.Vec3.X.scale(i.to_f32()))
+                s.set_instance(id,state)?
+            }
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            let builds = sgl.gpu_mock.Record.accel_builds()
+            let a = record_accel(mut s)?
+            if i == 3 {
+                assert sgl.gpu_mock.Record.accel_builds() == builds
+                assert s.footprints.trial.is_empty()
+            }
+            if i >= 4 {
+                assert s.footprints.trial.len() == 1 && s.footprints.departures.is_empty()
+                assert s.models.geometry.rays.instances.mirror.uploaded == 80
+            }
+            assert s.finish_frame(a)
+            if i == 3 || i == 6 {
+                assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+            }
+        }
+    }
+}
+test "incremental acceleration reuses a submitted TLAS until compaction or input changes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let mat = s.add_material(AssetMaterial.default(),SurfaceMaterial.default(),[])?
+        let model = s.add_model(PreparedModel.with_ray_displacement(ray_tetrahedron(mat)?)?)?
+        let id = s.add_instance(InstanceState.new(model),.Moving)?
+        let state = InstanceState.new(model)
+        for frame in 0..14 {
+            if frame == 5 || frame == 8 {
+                state.pose = math.Mat4.from_translation(math.Vec3.X.scale(frame.to_f32()))
+                s.set_instance(id,state)?
+            }
+            if frame == 9 { s.set_ray_visibility_mask(1) }
+            if frame == 10 { s.move_origin([1.0,0.0,0.0])? }
+            if frame == 11 { s.set_mesh_lods(model,0,[])? }
+            if frame == 12 {
+                let v = SurfaceMaterial.default()
+                v.visibility_group = 1
+                s.set_material(mat,AssetMaterial.default(),v,[])?
+            }
+            let builds = sgl.gpu_mock.Record.accel_builds()
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            let a = record_accel(mut s)?
+            // The mock makes a compact copy on frame one, ready on frame two.
+            let rebuild = frame == 0 || frame == 2 || frame == 5 || frame == 6 || (frame >= 8 && frame <= 12)
+            assert sgl.gpu_mock.Record.accel_builds()-builds == (if rebuild {1} else {0})
+            assert s.trace_tlas(true) != 0
+            if frame == 5 { assert s.discard_frame(a) }
+            else { assert s.finish_frame(a) }
+            if frame == 4 || frame == 8 {
+                assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+            }
+            assert s.ray_tracing_stats().hardware == 1
+        }
+        s.set_instance_ray_positions(id,.Some([[0.0,0.0,0.5],[1.0,0.0,0.5],[0.0,1.0,0.5],[0.0,0.0,-0.5]]))?
+        for retry in [false,true] {
+            let builds = sgl.gpu_mock.Record.accel_builds()
+            let a = record_accel(mut s)?
+            assert sgl.gpu_mock.Record.accel_builds() == builds+1
+            assert s.models.geometry.rays.accel.builds.words[0] == s.models.geometry.source.mirror.buffer
+            if retry { assert s.finish_frame(a) } else { assert s.discard_frame(a) }
+        }
+        s.set_instance_ray_positions(id,.None)?
+        let restored = record_accel(mut s)?
+        assert s.models.geometry.rays.accel.builds.words[0] == s.models.geometry.positions.mirror.buffer
+        assert s.finish_frame(restored)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
