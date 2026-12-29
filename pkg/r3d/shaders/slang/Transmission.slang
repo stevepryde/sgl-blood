@@ -78,10 +78,25 @@ float2 transmission_coordinates(float3 refractedRayExit,float2 fragCoord,float v
   return fragCoord;
  }
  let refractionCoords=ndcPos.xy/ndcPos.w;
- // Bounded one frame past each edge, beyond which the clamped sampler
- // returns the edge's texels whatever the distance, so a w near 0 leaves
- // no infinity for the filter's weights to make NaN of.
- let exitCoord=clamp(refractionCoords*float2(.5,-.5)+.5,float2(-1.),float2(2.));
+ // Bound the projection before scaling so a w near zero cannot
+ // leave an infinite offset. Clamping the exit alone would stretch
+ // the last texel over every fragment whose ray leaves the frame.
+ let rawExit=clamp(refractionCoords*float2(.5,-.5)+.5,float2(-1.),float2(2.));
+ let delta=rawExit-fragCoord;
+ let half_px=.5/max(transmission_frame_size(),float2(1.));
+ let lo=half_px;
+ let hi=float2(1.)-half_px;
+ let room_x=select(delta.x>=0.,hi.x-fragCoord.x,fragCoord.x-lo.x);
+ let room_y=select(delta.y>=0.,hi.y-fragCoord.y,fragCoord.y-lo.y);
+ // Keep the direction, easing to full displacement at three offsets
+ // from the edge. s*(2-s) uses at most two thirds of the room and
+ // has zero slope at s=1. Keep both select operands finite at rest.
+ let ad=abs(delta);
+ let span=3.*max(ad,float2(1e-6));
+ let sx=select(ad.x>1e-6,saturate(max(room_x,0.)/span.x),1.);
+ let sy=select(ad.y>1e-6,saturate(max(room_y,0.)/span.y),1.);
+ let scale=min(sx*(2.-sx),sy*(2.-sy));
+ let exitCoord=clamp(fragCoord+delta*scale,lo,hi);
  // Changed: the copy holds the nearest opaque surface at each texel, the
  // fragment's own surroundings in front of it included, which light
  // through the fragment never crossed. Where the one at the exit point's
