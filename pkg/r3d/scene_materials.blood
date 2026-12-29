@@ -8,6 +8,10 @@ pub struct FeatureCounts {
 }
 pub struct Materials {
     priv written: u64 = 0
+    // New shader users and parameter edits only. Keep these separate from
+    // reactive shading edits, which can also come from instance motion.
+    priv pending_params: Set<MaterialId> = Set.new<MaterialId>()
+    priv frame_params: Set<MaterialId> = Set.new<MaterialId>(), priv prepared: bool = false
     priv frame_edits: Set<MaterialId> = Set.new<MaterialId>()
     priv slots: Slots<Material> = Slots {}
     counts: FeatureCounts = FeatureCounts {}
@@ -61,6 +65,7 @@ pub fn Materials.add(mut t: Materials, gpu: UploadContext, layouts: BindLayouts,
     let id = MaterialId {index:k.index,generation:k.generation}
     t.draw_revision += 1
     t.mark(id)
+    if values.shader.is_some() { let _ = t.pending_params.insert(id) }
     id
 }
 fn Materials.fit_edit(mut t: Materials, i: u64, values: SurfaceMaterial, models: Models, instances: Instances)
@@ -100,15 +105,18 @@ pub fn Materials.set(mut t: Materials, id: MaterialId, models: Models, mut insta
     if m.untangented > 0 { m.sync_flags(mut t.written) }
     if old.values.shader is .Some(a) && values.shader is .Some(b) && a.shader == b.shader {
         m.params = old.params.clone()
-        m.submitted = old.submitted
-        m.frame = old.frame.clone()
+        m.frozen = old.frozen.clone()
         m.committed = old.committed.clone()
         if !m.params.is_empty() {
-            sgl.gpu.Driver.write(gpu.queue,m.this_frame,m.params)
+            sgl.gpu.Driver.write(gpu.queue,m.this_frame,m.recorded_params())
             t.written += 2*m.params.len()
-            if m.committed is .Some(previous) { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,previous) }
-            else { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,m.params) }
+            if m.committed.is_empty() { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,m.recorded_params()) }
+            else { sgl.gpu.Driver.write(gpu.queue,m.previous_frame,m.committed) }
         }
+    } else if old.values.shader.is_some() || values.shader.is_some() {
+        let _ = t.frame_params.remove(id)
+        if values.shader.is_some() { let _ = t.pending_params.insert(id) }
+        else { let _ = t.pending_params.remove(id) }
     }
     old.account(mut src,mut t.counts,-1)
     t.slots.values[i].owned.release()
@@ -125,19 +133,17 @@ pub fn Materials.set_params(mut t: Materials, id: MaterialId, queue: u64, data: 
         fail .ShaderParameters {expected:m.params.len().to_u32(),given:std.num.min(data.len(),std.u32.MAX.to_u64()).to_u32()}
     }
     if std.bytes.cmp(data,m.params) == .Equal { return }
-    let prepared = m.frame.is_some()
-    let this_frame = m.this_frame
-    let previous_frame = m.previous_frame
-    let submitted = m.submitted
-    for j in 0..data.len() { t.slots.values[i].params[j] = data[j] }
-    if prepared {
-        t.slots.values[i].params_dirty = true
+    // Queue writes precede submission. Freeze only the first late edit,
+    // and leave both GPU buffers untouched until this attempt settles.
+    if t.prepared && (!m.committed.is_empty() || t.frame_params.contains(id)) {
+        if m.frozen.is_empty() { t.slots.values[i].freeze_params() }
     } else {
-        sgl.gpu.Driver.write(queue,this_frame,data)
+        sgl.gpu.Driver.write(queue,m.this_frame,data)
         t.written += data.len()
-        if !submitted { sgl.gpu.Driver.write(queue,previous_frame,data); t.written += data.len() }
-        t.slots.values[i].params_dirty = false
+        if m.committed.is_empty() { sgl.gpu.Driver.write(queue,m.previous_frame,data); t.written += data.len() }
     }
+    t.slots.values[i].params.copy_from_slice(0,data,0,data.len())
+    let _ = t.pending_params.insert(id)
     // Parameter updates carry previous-frame buffers for motion and mark
     // edited shading via frame_edits; keep material.revision unchanged so
     // footprints do not emit whole-AABB reactive departures every frame.
@@ -147,43 +153,57 @@ pub fn Materials.set_params(mut t: Materials, id: MaterialId, queue: u64, data: 
 pub fn Materials.take_edits(mut t: Materials) -> Set<MaterialId> {
     std.mem.replace(mut t.edited,Set.new<MaterialId>())
 }
+fn Material.freeze_params(mut m: Material) {
+    m.frozen.push_bytes(m.params)
+}
+fn Material.recorded_params(m: Material) -> [u8] {
+    if m.frozen.is_empty() { m.params.view_of() } else { m.frozen.view_of() }
+}
+fn Material.commit_params(mut m: Material, queue: u64) -> u64 needs { sgl.gpu.Driver } {
+    // Before the first submission both buffers already contain the same data.
+    let data = m.recorded_params()
+    if std.bytes.cmp(m.committed,data) == .Equal { return 0 }
+    let written = if m.committed.is_empty() { 0u64 } else { data.len() }
+    if written != 0 { sgl.gpu.Driver.write(queue,m.previous_frame,data) }
+    m.committed.clear()
+    if m.frozen.is_empty() { m.committed.push_bytes(m.params) }
+    else { m.committed.push_bytes(m.frozen) }
+    written
+}
+pub fn Materials.prepare_frame(mut t: Materials) {
+    std.mem.swap(mut t.frame_params,mut t.pending_params)
+    t.prepared = true
+}
+fn Materials.settle_params(mut t: Materials, queue: u64, submitted: bool) needs { sgl.gpu.Driver } {
+    t.prepared = false
+    for id in t.frame_params.items_view() {
+        if submitted {
+            if t.slots.find(id.index,id.generation) is .Some(i) {
+                t.written += t.slots.values[i].commit_params(queue)
+            }
+        } else { let _ = t.pending_params.insert(id) }
+    }
+    t.frame_params.clear()
+    for id in t.pending_params.items_view() {
+        let .Some(i) = t.slots.find(id.index,id.generation) else { continue }
+        let m = t.slots.values[i]
+        if m.frozen.is_empty() { continue }
+        if m.frozen != m.params {
+            sgl.gpu.Driver.write(queue,m.this_frame,m.params)
+            t.written += m.params.len()
+            if m.committed.is_empty() { sgl.gpu.Driver.write(queue,m.previous_frame,m.params); t.written += m.params.len() }
+        }
+        t.slots.values[i].frozen.clear()
+    }
+}
 pub fn Materials.discard_frame(mut t: Materials, queue: u64) needs { sgl.gpu.Driver } {
     for id in t.frame_edits.items_view() { let _ = t.edited.insert(id) }
     t.frame_edits.clear()
-    for i in 0..t.slots.len() {
-        if t.slots.values[i].frame.take() is .Some(data) { t.slots.values[i].spare_params = move data }
-        if t.slots.values[i].params_dirty {
-            let m = t.slots.values[i]
-            if !m.params.is_empty() {
-                sgl.gpu.Driver.write(queue,m.this_frame,m.params); t.written += m.params.len()
-                if !m.submitted { sgl.gpu.Driver.write(queue,m.previous_frame,m.params); t.written += m.params.len() }
-            }
-            t.slots.values[i].params_dirty = false
-        }
-    }
-}
-pub fn Materials.prepare_frame(mut t: Materials, id: MaterialId) fails { SceneError } {
-    let i = t.resolve(id)?
-    let data = std.mem.replace(mut t.slots.values[i].spare_params,[])
-    data.clear()
-    data.push_bytes(t.slots.values[i].params)
-    t.slots.values[i].frame = .Some(move data)
+    t.settle_params(queue,false)
 }
 pub fn Materials.finish_frame(mut t: Materials, queue: u64) needs { sgl.gpu.Driver } {
     t.frame_edits.clear()
-    for i in 0..t.slots.len() {
-        if t.slots.values[i].frame.take() is .Some(data) {
-            if !data.is_empty() { sgl.gpu.Driver.write(queue,t.slots.values[i].previous_frame,data); t.written += data.len() }
-            t.slots.values[i].submitted = true
-            if t.slots.values[i].committed.take() is .Some(old) { t.slots.values[i].spare_params = move old }
-            t.slots.values[i].committed = .Some(move data)
-        }
-        if t.slots.values[i].params_dirty {
-            let m = t.slots.values[i]
-            if !m.params.is_empty() { sgl.gpu.Driver.write(queue,m.this_frame,m.params); t.written += m.params.len() }
-            t.slots.values[i].params_dirty = false
-        }
-    }
+    t.settle_params(queue,true)
 }
 pub fn Materials.set_with_resources(mut t: Materials, id: MaterialId, models: Models, mut instances: Instances, gpu: UploadContext, layouts: BindLayouts, common: Samplers,
     mut src: MaterialSources, mut resources: ShaderResources, authored: AssetMaterial, values: SurfaceMaterial, images: [TextureId]) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -203,6 +223,8 @@ pub fn Materials.remove(mut t: Materials, id: MaterialId, mut src: MaterialSourc
     if t.slots.values[i].references > 0 { fail .MaterialInUse }
     t.slots.values[i].account(mut src,mut t.counts,-1)
     t.slots.values[i].owned.release()
+    let _ = t.frame_params.remove(id)
+    let _ = t.pending_params.remove(id)
     let _ = t.slots.remove(id.index,id.generation)
     t.draw_revision += 1
     t.mark(id)
@@ -243,6 +265,10 @@ fn Materials.reload(mut t: Materials, gpu: UploadContext, tier: BindingTier, id:
         changes.push(ParameterChange {slot:i,entries:move entries,bytes:move bytes,current,previous,group})
     }
     for change in move changes {
+        let k = t.slots.keys[change.slot]
+        let user = MaterialId {index:k.index,generation:k.generation}
+        let _ = t.frame_params.remove(user)
+        let _ = t.pending_params.insert(user)
         t.slots.values[change.slot].install_params(move change)
     }
     for i in 0..t.slots.len() {
@@ -266,8 +292,6 @@ fn Material.install_params(mut m: Material, move change: ParameterChange) needs 
     m.this_frame = change.current
     m.previous_frame = change.previous
     m.params = move change.bytes
-    m.params_dirty = false
-    m.frame = .None
-    m.submitted = false
-    m.committed = .None
+    m.frozen.clear()
+    m.committed.clear()
 }

@@ -82,7 +82,7 @@ passes.update({
     "RayEmission": {"refresh": "t0 b1 b2"},
     "ProbePrefilter": {"prefilter": "t0 s1 t2 b5", "mip_reduce": "t3 t4"},
     "ProbeCulling": {"main": "t0 b1 b2 b3"},
-    "SkyMap": {"map_axes": lit + "/b0"},
+    "SkyMap": {"map_axes": "t0 s1 b2 b3"},
     "AmbientOcclusion": {"prefilter_depths": "b0 t1 t3 t7 t8 t9", "prefilter_depth4": "b0 t2 t10",
                          "main_pass": "b0 t2 t4 t5 t11 s12 t13", "denoise": "b0 t5 t6"},
     "AoTemporal": {entry: temporal for entry in ("resolve", "resolve_from_half", "resolve_from_working")},

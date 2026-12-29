@@ -19,6 +19,8 @@ priv struct SkyAtlasCycle { next: u8 = 0, active: bool = false, stale: bool = fa
 pub struct SkyStage {
     priv owned: Handles, priv programs: StagePrograms = StagePrograms {}, priv uniform: u64, priv aerial_params: u64,
     priv atlas: u64, priv output: u64, priv scratch: u64, priv input: u64, priv steps: Vec<u64>,
+    // The cached group pins the filtered view, which can change under the same ID.
+    priv map_key: Option<(EnvironmentId,u64,u32)> = .None, priv map_pending: bool = false,
     priv layer_committed: bool = false, priv layer_pending: bool = false,
     priv layer_id: Option<SkyLayerId> = .None, priv layer_id_pending: Option<SkyLayerId> = .None,
     priv committed: BytePacker = BytePacker {}, priv pending: BytePacker = BytePacker {},
@@ -51,6 +53,8 @@ pub fn SkyStage.new(gpu: UploadContext) -> SkyStage needs { sgl.gpu.Driver } fai
 }
 fn SkyStage.forget_scene(mut s: SkyStage) needs { sgl.gpu.Driver } {
     s.programs.release()
+    s.map_key = .None
+    s.map_pending = false
     s.cycle = .None
     s.committed.reset()
     s.aerial_committed.reset()
@@ -150,6 +154,8 @@ fn SkyStage.encode_frame(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, 
     // re-trace all 64 diffuse directions on steps 1..15 of a continuous layer.
     let need_axes = changed || layer_switched || (start == 0 && end > 0) || s.retry_capture
     if need_axes {
+        s.map_key = .None
+        s.map_pending = false
         let pass = passes.group(0,0)?
         s.programs.bind(d,pass,.SkyEnvironment,"sky_environment_capture",[input_binding(0,1,s.uniform),input_binding(3,3,sampler),
             input_binding(5,1,s.steps[0]),input_binding(6,5,s.sky_view),output_binding(8,13,5,s.output),input_binding(9,8,s.axes)],capture)?
@@ -180,13 +186,24 @@ fn SkyStage.encode_frame(mut s: SkyStage, scene: Scene, encoder: u64, sky: Sky, 
     s.layer_pending = sky.layer.is_some()
     s.layer_id_pending = layer_id
 }
-pub fn SkyStage.map_axes(mut s: SkyStage, scene: Scene, encoder: u64, lit: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn SkyStage.map_axes(mut s: SkyStage, scene: Scene, encoder: u64, id: EnvironmentId, yaw: f32) needs { sgl.gpu.Driver } fails { SceneError } {
+    let atlas = scene.environments.frame(.Some(id)).pmrem
+    let key = (id,atlas,yaw.to_bits())
+    if s.map_key == .Some(key) { return }
     let passes = ComputeGroups.new(encoder,0)
     defer passes.finish()
     let pass = passes.group(0,0)?
-    s.programs.bind(scene.gpu.device,pass,.SkyMap,"map_axes",[input_binding(0,8,s.axes)],
-        KernelOptions {before:StageSet {layout:scene.layouts.lit,group:lit}})?
+    // Procedural sky and map projection are mutually exclusive. Reuse the
+    // sky uniform for yaw and invalidate its mirror before the queue write.
+    s.programs.bind(scene.gpu.device,pass,.SkyMap,"map_axes",[
+        input_binding(0,6,atlas),input_binding(1,3,scene.samplers.environment),
+        input_binding(2,1,s.uniform),input_binding(3,8,s.axes)],KernelOptions {})?
     s.committed.reset()
+    s.pending.reset()
+    s.pending.floats([yaw,0.0,0.0,0.0])
+    s.pending.upload(scene.gpu.queue,s.uniform)
+    s.map_key = .Some(key)
+    s.map_pending = true
     s.pending.reset()
     s.cycle = .None
     s.cycle_pending = .None
@@ -200,6 +217,8 @@ pub fn SkyStage.copy_axes(s: SkyStage, encoder: u64, views: FrameViews) needs { 
     sgl.gpu.Driver.copy_buffer(encoder,s.axes,0,views.frame.buffer,752,96)
 }
 pub fn SkyStage.settle(mut s: SkyStage, finished: bool) {
+    if s.map_pending && !finished { s.map_key = .None }
+    s.map_pending = false
     if finished {
         s.layer_committed = s.layer_pending
         s.layer_id = s.layer_id_pending

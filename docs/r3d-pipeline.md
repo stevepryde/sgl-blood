@@ -148,13 +148,13 @@ rebases both current and submitted poses.
   position and index ranges are in elements. Run the deform stage before
   drawing. Bind the current buffers with `Objects.bind` or pass
   `Objects.buffers` to `Shaders.bind` for custom inputs.
-- Call `Materials.prepare_frame` for each drawn material and
+- Call `Materials.prepare_frame()` once per attempt and
   `Shaders.prepare_frame(id,mut resources)` for each drawn surface shader.
   After submission,
   call `Instances.finish_frame()`, `Materials.finish_frame(queue)`,
   `RenderTextures.finish_frame()` and `Shaders.finish` for submitted material
   shaders. On a discarded attempt skip those calls, release snapshots with
-  `Materials.discard_frame()` and `Shaders.discard_frame(mut resources)`,
+  `Materials.discard_frame(queue)` and `Shaders.discard_frame(mut resources)`,
   then prepare again.
 - `RenderTextures.replace(id,gpu,desc,mut materials)` resizes a target
   and rebinds its live materials. A failed resize keeps the previous picture.
