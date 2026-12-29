@@ -5,35 +5,50 @@ pub const CLUSTER_FRUSTUM: u32 = 3
 pub fn tile_count(screen: [u32;2]) -> [u32;2] {
     [(std.num.max(1,screen[0])-1)/CLUSTER_TILE_SIZE+1,(std.num.max(1,screen[1])-1)/CLUSTER_TILE_SIZE+1]
 }
-pub fn Frustum.reaches_box(f: Frustum, center: math.Vec3, size: math.Vec3, rotation: math.Quat) -> bool {
-    let inv = rotation.normalize_or_identity().conjugate()
+// Shape data is independent of translation. Always read the current center
+// from the scene so a render-origin change never needs to rebuild it.
+@derive(Copy)
+struct ClusterBox { inv: math.Quat, half: math.Vec3, radius: f32 }
+fn ClusterBox.new(size: math.Vec3, rotation: math.Quat) -> ClusterBox {
+    let half = size.scale(0.5)
+    // Bound rounding in quaternion rotation, normalization and dot product,
+    // and include the absolute tolerance in the plane test.
+    ClusterBox {inv:rotation.normalize_or_identity().conjugate(),half,radius:half.length()*(1.0+32.0*std.f32.EPSILON)+0.00001}
+}
+fn ClusterBox.reaches(b: ClusterBox, center: math.Vec3, f: Frustum) -> bool {
+    if !f.sphere(center,b.radius) { return false }
     for p in f.planes {
-        let radius = inv.mul_vec3(p.truncate()).abs().dot(size)*0.5
-        if p.dot(center.extend(1.0))+radius < -0.00001 { return false }
+        if p.dot(center.extend(1.0))+b.inv.mul_vec3(p.truncate()).abs().dot(b.half) < -0.00001 { return false }
     }
     true
 }
-pub fn Frustum.reaches_light(f: Frustum, l: Light) -> bool {
-    if !f.sphere(l.position,l.range) { return false }
-    // Support of the spherical sector on each inward plane. Rect lights
-    // illuminate only their forward hemisphere inside the range sphere.
+pub fn Frustum.reaches_box(f: Frustum, center: math.Vec3, size: math.Vec3, rotation: math.Quat) -> bool {
+    ClusterBox.new(size,rotation).reaches(center,f)
+}
+@derive(Copy)
+struct LightCone { axis: math.Vec3 = math.Vec3.ZERO, cosine: f32 = -1.0, sine: f32 = 0.0 }
+fn LightCone.new(l: Light) -> LightCone {
     let axis = math.Vec3.ZERO
     let angle = 0.0f32
     match l.shape {
-        .Point {..} => return true
+        .Point {..} => return LightCone {}
         .Spot {direction,outer_angle,..} => { axis = direction.normalize_or_zero(); angle = outer_angle }
         .Rect {direction,..} => { axis = direction.normalize_or_zero(); angle = 1.570796327 }
     }
-    let cosine = std.f32.cos(angle)
-    let sine = std.f32.sin(angle)
+    LightCone {axis,cosine:std.f32.cos(angle),sine:std.f32.sin(angle)}
+}
+fn LightCone.reaches(cone: LightCone, l: Light, f: Frustum) -> bool {
+    if !f.sphere(l.position,l.range) { return false }
+    if l.shape is .Point {..} { return true }
     for p in f.planes {
-        let d = axis.dot(p.truncate())
-        if d >= cosine { continue }
-        let support = d*cosine+std.f32.sqrt(std.num.max(0.0,1.0-d*d))*sine
+        let d = cone.axis.dot(p.truncate())
+        if d >= cone.cosine { continue }
+        let support = d*cone.cosine+std.f32.sqrt(std.num.max(0.0,1.0-d*d))*cone.sine
         if p.dot(l.position.extend(1.0))+l.range*std.num.max(0.0,support) < -0.00001 { return false }
     }
     true
 }
+pub fn Frustum.reaches_light(f: Frustum, l: Light) -> bool { LightCone.new(l).reaches(l,f) }
 @derive(Copy)
 pub struct ClusterSlices { screen: [u32;2], near: f32, far: f32, count: u32 }
 pub fn ClusterSlices.depth(s: ClusterSlices, z: u32) -> f32 {
@@ -44,7 +59,7 @@ pub fn ClusterSlices.index(s: ClusterSlices, depth: f32) -> u32 {
     if depth >= s.far { return s.count-1 }
     std.num.min(s.count-1,std.f32.floor(std.f32.log2(depth/s.near)*s.count.to_f32()/std.f32.log2(s.far/s.near)).to_u32())
 }
-fn slice_frustum(c: Camera, s: ClusterSlices, x: u32, y: u32, z: u32) -> Frustum {
+fn tile_frustum(c: Camera, s: ClusterSlices, x: u32, y: u32) -> Frustum {
     let w = s.screen[0].to_f32()
     let h = s.screen[1].to_f32()
     let left = x.to_f32()*CLUSTER_TILE_SIZE.to_f32()
@@ -54,16 +69,113 @@ fn slice_frustum(c: Camera, s: ClusterSlices, x: u32, y: u32, z: u32) -> Frustum
     let crop = math.Mat4.from_scale(math.Vec3.new(w/width,h/height,1.0))
     crop.w_axis.x = (w-2.0*left)/width-1.0
     crop.w_axis.y = 1.0-(h-2.0*top)/height
-    let f = Frustum.from_clip(crop.mul(c.projection).mul(c.view))
-    let row = c.view.transpose().z_axis
-    f.planes[4] = row.add(math.Vec4.new(0.0,0.0,0.0,s.depth(z+1)))
-    f.planes[5] = row.scale(-1.0).sub(math.Vec4.new(0.0,0.0,0.0,s.depth(z)))
-    move f
+    Frustum.from_clip(crop.mul(c.projection).mul(c.view))
+}
+// The exact cell test is a conjunction of independent plane pairs. After
+// broad projection, evaluate each pair once and visit the Cartesian product.
+struct ClusterSlab {
+    planes: [math.Vec4;2], errors: [math.Vec4;2], normal_length: f32 = 1.0
+}
+@derive(Copy)
+enum ClusterShape { Box(ClusterBox), Light { cone: LightCone, range: f32 } }
+fn ClusterSlab.reaches(s: ClusterSlab, center: math.Vec4, shape: ClusterShape) -> bool {
+    for i in 0..2 {
+        let p = s.planes[i]
+        let distance = p.dot(center)
+        match shape {
+            .Box(b) => {
+                if distance+b.radius*std.num.max(1.0,s.normal_length) < 0.0 { return false }
+                if distance+b.inv.mul_vec3(p.truncate()).abs().dot(b.half) < -0.00001 { return false }
+            }
+            .Light {cone,range} => {
+                if distance+range < -s.errors[i].dot(center.abs()) { return false }
+                if cone.cosine == -1.0 { continue }
+                let d = cone.axis.dot(p.truncate())
+                if d >= cone.cosine { continue }
+                let support = d*cone.cosine+std.f32.sqrt(std.num.max(0.0,1.0-d*d))*cone.sine
+                if distance+range*std.num.max(0.0,support) < -0.00001 { return false }
+            }
+        }
+    }
+    true
+}
+struct ClusterAxis { slabs: Vec<ClusterSlab> = [], hits: Vec<u64> = [] }
+fn ClusterAxis.project(mut a: ClusterAxis, center: math.Vec4, shape: ClusterShape, stride: u64, span: UploadSpan) -> bool {
+    a.hits.clear()
+    for i in span.start..span.end {
+        if a.slabs[i].reaches(center,shape) { a.hits.push(i*stride) }
+    }
+    !a.hits.is_empty()
+}
+// Project homogeneous intervals rather than dividing corners behind the
+// eye. Absolute matrix products bound cancellation in P*V and in the tile
+// crop. Include the sphere test's 32-epsilon allowance and the same budget
+// for forming and projecting the interval.
+struct ClusterProjection { slices: ClusterSlices, row: math.Vec4, clip: math.Mat4, magnitude: math.Mat4 }
+fn screen_span(value: f32, extent: f32, w0: f32, w1: f32, size: u32, count: u64) -> UploadSpan {
+    let low = value-extent
+    let high = value+extent
+    if low > w1 || high < -w1 { return UploadSpan {} }
+    let scale = size.to_f32()*0.5/CLUSTER_TILE_SIZE.to_f32()
+    let first = (1.0+std.num.min(low/w0,low/w1))*scale
+    let last = (1.0+std.num.max(high/w0,high/w1))*scale
+    // Closed boundaries belong to both neighboring tiles.
+    let start = std.num.clamp(std.f32.ceil(first)-1.0,0.0,(count-1).to_f32()).to_u64()
+    let end = std.num.clamp(std.f32.floor(last)+1.0,1.0,count.to_f32()).to_u64()
+    UploadSpan {start,end}
+}
+@derive(Copy)
+enum ClusterKind { Light, Decal, Fog }
+fn Clusters.project(mut c: Clusters, mut next: ClusterBuild, projection: ClusterProjection, center: math.Vec3, shape: ClusterShape, kind: ClusterKind, index: u32) {
+    let p = center.extend(1.0)
+    let width = c.columns.slabs.len()
+    let height = c.rows.slabs.len()
+    let s = projection.slices
+    let radius = match shape { .Box(b) => b.radius, .Light {range,..} => range }
+    let depth = -projection.row.dot(p)
+    let slab = c.depths.slabs[0]
+    let tolerance = slab.errors[0].max(slab.errors[1]).dot(p.abs())
+    let reach = radius*std.num.max(1.0,slab.normal_length)+tolerance
+    let z = UploadSpan {start:s.index(depth-reach).to_u64(),end:s.index(depth+reach).to_u64()+1}
+    // log2 and pow need not round in opposite directions. At exact splits
+    // include every touching slice using the actual shader-facing planes.
+    while z.start > 0 && c.depths.slabs[z.start-1].reaches(p,shape) { z.start -= 1 }
+    while z.end < c.depths.slabs.len() && c.depths.slabs[z.end].reaches(p,shape) { z.end += 1 }
+    if !c.depths.project(p,shape,width*height,z) { return }
+    let xs = UploadSpan {end:width}
+    let ys = UploadSpan {end:height}
+    if depth-reach > s.near {
+        let clip = projection.clip.mul_vec4(p)
+        let half = math.Vec3.splat(radius).extend(0.0)
+        let extent = projection.magnitude.mul_vec4(half.add(p.abs().add(half).scale(64.0*std.f32.EPSILON)))
+        let w0 = clip.w-extent.w
+        let w1 = clip.w+extent.w
+        if w0 > 0.0 && clip.is_finite() && extent.is_finite() && w1.is_finite() {
+            xs = screen_span(clip.x,extent.x,w0,w1,s.screen[0],width)
+            ys = screen_span(-clip.y,extent.y,w0,w1,s.screen[1],height)
+        }
+    }
+    if !c.columns.project(p,shape,1,xs) || !c.rows.project(p,shape,width,ys) { return }
+    for z in c.depths.hits {
+        for y in c.rows.hits {
+            for x in c.columns.hits {
+                let at = x+y+z
+                if kind is .Fog {
+                    if c.cells[at].fog.len() >= CLUSTER_MOST_ITEMS.to_u64() { next.dropped += 1 }
+                    else { c.cells[at].fog.push(index) }
+                } else if c.cells[at].lights.len()+c.cells[at].decals.len() >= CLUSTER_MOST_ITEMS.to_u64() {
+                    next.dropped += 1
+                } else if kind is .Light { c.cells[at].lights.push(index) }
+                else { c.cells[at].decals.push(index) }
+            }
+        }
+    }
 }
 struct WorldCell { lights: Vec<u32> = [], decals: Vec<u32> = [], fog: Vec<u32> = [] }
 @derive(Copy)
 struct ClusterBuild { grid: ClusterGrid, dropped: u64 = 0, has_decals: bool = false, candidates: u32 = 0 }
 pub struct Clusters {
+    priv columns: ClusterAxis = ClusterAxis {}, priv rows: ClusterAxis = ClusterAxis {}, priv depths: ClusterAxis = ClusterAxis {}
     priv next_words: Vec<u32> = [], priv next_fog: Vec<u32> = [],
     priv cells: Vec<WorldCell> = [], priv packer: BytePacker = BytePacker {},
     grid: ClusterGrid = ClusterGrid.LIST, words: Vec<u32> = [], fog: Vec<u32> = [],
@@ -89,7 +201,7 @@ fn Clusters.cell(mut c: Clusters, mut next: ClusterBuild, scene: Scene, index: u
         for slot in scene.lights.slots.locations {
             if slot.generation == 0 { continue }
             let light = scene.lights.slots.values[slot.dense]
-            if light.intensity <= 0.0 || light.color == [0.0;3] || !f.reaches_light(light) { continue }
+            if light.intensity <= 0.0 || light.color == [0.0;3] || !scene.lights.cones[scene.lights.slots.keys[slot.dense].index.to_u64()].reaches(light,f) { continue }
             if c.next_words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { next.dropped += 1; continue }
             c.next_words.push(scene.lights.slots.keys[slot.dense].index)
             c.next_words[at+1] += 1
@@ -98,7 +210,7 @@ fn Clusters.cell(mut c: Clusters, mut next: ClusterBuild, scene: Scene, index: u
     for slot in scene.decals.slots.locations {
         if slot.generation == 0 { continue }
         let d = scene.decals.slots.values[slot.dense]
-        if !f.reaches_box(d.position,d.size,d.rotation) { continue }
+        if !scene.decals.boxes[scene.decals.slots.keys[slot.dense].index.to_u64()].reaches(d.position,f) { continue }
         if c.next_words.len()-start >= CLUSTER_MOST_ITEMS.to_u64() { next.dropped += 1; continue }
         c.next_words.push(scene.decals.slots.keys[slot.dense].index)
         c.next_words[at+2] += 1
@@ -108,7 +220,7 @@ fn Clusters.cell(mut c: Clusters, mut next: ClusterBuild, scene: Scene, index: u
     c.next_fog[2*index] = c.next_fog.len().to_u32()
     for i in 0..scene.resources.fog.len() {
         let v = scene.resources.fog.values[i].volume
-        if !f.reaches_box(v.center,v.size,v.rotation) { continue }
+        if !scene.resources.fog_boxes[scene.resources.fog.keys[i].index.to_u64()].reaches(v.center,f) { continue }
         if c.next_fog[2*index+1] >= CLUSTER_MOST_ITEMS { next.dropped += 1; continue }
         c.next_fog.push(i.to_u32())
         c.next_fog[2*index+1] += 1
@@ -152,10 +264,54 @@ pub fn Clusters.frustum(mut c: Clusters, scene: Scene, camera: Camera, slices: C
     let limit = storage_limit(scene.gpu.device)
     let next = c.start(ClusterGrid {dimensions:[n[0],n[1],s.count],kind:CLUSTER_FRUSTUM,
         factors:[s.near,s.far,s.count.to_f32()/std.f32.log2(s.far/s.near),0.0]},tiles*s.count.to_u64(),limit)?
-    for i in 0..tiles*s.count.to_u64() {
-        let f = slice_frustum(camera,s,i.to_u32()%n[0],i.to_u32()/n[0]%n[1],(i/tiles).to_u32())
-        c.cell(mut next,scene,i,f,lights,limit)?
+    let total = tiles*s.count.to_u64()
+    c.reset_cells(total)
+    c.columns.slabs.clear()
+    c.rows.slabs.clear()
+    c.depths.slabs.clear()
+    let projection = ClusterProjection {slices:s,row:camera.view.transpose().z_axis,clip:camera.projection.mul(camera.view),
+        magnitude:abs_matrix(camera.projection).mul(abs_matrix(camera.view))}
+    // A crop only changes its own row of the clip matrix. Build each
+    // distinct pair once, retaining the original sphere error bounds.
+    for i in 0..std.num.max(n[0],n[1]).to_u64() {
+        let f = tile_frustum(camera,s,std.num.min(i.to_u32(),n[0]-1),std.num.min(i.to_u32(),n[1]-1))
+        if i < n[0].to_u64() { c.columns.slabs.push(ClusterSlab {planes:[f.planes[0],f.planes[1]],errors:[f.errors[0],f.errors[1]]}) }
+        if i < n[1].to_u64() { c.rows.slabs.push(ClusterSlab {planes:[f.planes[2],f.planes[3]],errors:[f.errors[2],f.errors[3]]}) }
+        if i == 0 {
+            let row = projection.row
+            let length = row.truncate().length()
+            let near = s.depth(0)
+            for z in 0..s.count.to_u64() {
+                let far = s.depth(z.to_u32()+1)
+                c.depths.slabs.push(ClusterSlab {planes:[row.add(math.Vec4.new(0.0,0.0,0.0,far)),
+                    row.scale(-1.0).sub(math.Vec4.new(0.0,0.0,0.0,near))],errors:[f.errors[4],f.errors[5]],normal_length:length})
+                near = far
+            }
+        }
     }
+    if lights {
+        for slot in scene.lights.slots.locations {
+            if slot.generation == 0 { continue }
+            let l = scene.lights.slots.values[slot.dense]
+            if l.intensity <= 0.0 || l.color == [0.0;3] { continue }
+            let id = scene.lights.slots.keys[slot.dense].index
+            c.project(mut next,projection,l.position,.Light {cone:scene.lights.cones[id.to_u64()],range:l.range},.Light,id)
+        }
+    }
+    for slot in scene.decals.slots.locations {
+        if slot.generation == 0 { continue }
+        let id = scene.decals.slots.keys[slot.dense].index
+        c.project(mut next,projection,scene.decals.slots.values[slot.dense].position,.Box(scene.decals.boxes[id.to_u64()]),.Decal,id)
+    }
+    for i in 0..scene.resources.fog.len() {
+        let id = scene.resources.fog.keys[i].index
+        c.project(mut next,projection,scene.resources.fog.values[i].volume.center,.Box(scene.resources.fog_boxes[id.to_u64()]),.Fog,i.to_u32())
+    }
+    for i in 0..scene.transient.fog.len() {
+        let v = scene.transient.fog[i]
+        c.project(mut next,projection,v.center,.Box(ClusterBox.new(v.size,v.rotation)),.Fog,(scene.resources.fog.len()+i).to_u32())
+    }
+    c.pack_cells(mut next,total,limit)?
     c.upload(next,scene.gpu,0)?
 }
 pub fn Clusters.list(mut c: Clusters, scene: Scene, f: Frustum, lights: bool) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -186,13 +342,13 @@ fn tile_coverage(clip: math.Mat4, half: math.Vec3, screen: [u32;2], tiles: [u32;
     }
     tile_span(low.x,high.x,tiles[0])*tile_span(low.y,high.y,tiles[1])
 }
-fn light_coverage(l: Light, view: math.Mat4, projection: math.Mat4, screen: [u32;2], tiles: [u32;2]) -> u64 {
+fn light_coverage(l: Light, cone: LightCone, view: math.Mat4, projection: math.Mat4, screen: [u32;2], tiles: [u32;2]) -> u64 {
     let center = l.position
     let radius = l.range
-    if l.shape is .Spot {direction,outer_angle,..} {
-        let cosine = std.f32.cos(outer_angle)
+    if l.shape is .Spot {..} {
+        let cosine = cone.cosine
         let r = 0.5*l.range/(cosine*cosine)
-        if r < radius { center = center.add(direction.normalize_or_zero().scale(r)); radius = r }
+        if r < radius { center = center.add(cone.axis.scale(r)); radius = r }
     }
     let clip = projection.mul(math.Mat4.from_translation(view.transform_point3(center)))
     tile_coverage(clip,math.Vec3.splat(radius),screen,tiles)
@@ -217,12 +373,13 @@ pub fn Clusters.tiles(mut c: Clusters, scene: Scene, view: ViewData, screen: [u3
         let index = c.next_words[3+i].to_u64()
         if i < c.next_words[1].to_u64() {
             let slots = scene.lights.slots
-            room += 2*light_coverage(slots.values[slots.locations[index].dense],v,p,screen,n)
+            room += 2*light_coverage(slots.values[slots.locations[index].dense],scene.lights.cones[index],v,p,screen,n)
         } else {
             let slots = scene.decals.slots
             let d = slots.values[slots.locations[index].dense]
-            let clip = p.mul(v).mul(math.Mat4.from_translation(d.position)).mul(math.Mat4.from_quat(d.rotation.normalize_or_identity()))
-            room += 2*tile_coverage(clip,d.size.scale(0.5),screen,n)
+            let shape = scene.decals.boxes[index]
+            let clip = p.mul(v).mul(math.Mat4.from_translation(d.position)).mul(math.Mat4.from_quat(shape.inv.conjugate()))
+            room += 2*tile_coverage(clip,shape.half,screen,n)
         }
         if room > available { break }
     }
@@ -270,21 +427,16 @@ priv fn box_half_extents(size: math.Vec3, rotation: math.Quat) -> math.Vec3 {
         inv.mul_vec3(math.Vec3.Z).abs().dot(size)*0.5
     )
 }
-priv fn light_reaches_aabb(l: Light, lo: math.Vec3, hi: math.Vec3) -> bool {
+priv fn light_reaches_aabb(l: Light, cone: LightCone, lo: math.Vec3, hi: math.Vec3) -> bool {
     let p = l.position
     let r = l.range
     if p.x+r < lo.x-0.00001 || p.x-r > hi.x+0.00001 ||
        p.y+r < lo.y-0.00001 || p.y-r > hi.y+0.00001 ||
        p.z+r < lo.z-0.00001 || p.z-r > hi.z+0.00001 { return false }
-    let axis = math.Vec3.ZERO
-    let angle = 0.0f32
-    match l.shape {
-        .Point {..} => return true
-        .Spot {direction,outer_angle,..} => { axis = direction.normalize_or_zero(); angle = outer_angle }
-        .Rect {direction,..} => { axis = direction.normalize_or_zero(); angle = 1.570796327 }
-    }
-    let cosine = std.f32.cos(angle)
-    let sine = std.f32.sin(angle)
+    if l.shape is .Point {..} { return true }
+    let axis = cone.axis
+    let cosine = cone.cosine
+    let sine = cone.sine
     let coords = [p.x,p.y,p.z]
     let lows = [lo.x,lo.y,lo.z]
     let highs = [hi.x,hi.y,hi.z]
@@ -330,13 +482,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
     let extent = math.Vec3.new(n[0].to_f32(),n[1].to_f32(),n[2].to_f32()).scale(hi)
     let grid_hi = origin.add(extent)
     let next = c.start(ClusterGrid {dimensions:n,kind:CLUSTER_WORLD,factors:[origin.x,origin.y,origin.z,inv_side]},total,limit)?
-    // Keep inactive cells and their lists for the next larger grid.
-    for _ in c.cells.len()..total { c.cells.push(WorldCell {}) }
-    for i in 0..total {
-        c.cells[i].lights.clear()
-        c.cells[i].decals.clear()
-        c.cells[i].fog.clear()
-    }
+    c.reset_cells(total)
     let stride_y = n[0].to_u64()
     let stride_z = n[0].to_u64()*n[1].to_u64()
     if lights {
@@ -344,8 +490,9 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
             if slot.generation == 0 { continue }
             let light = scene.lights.slots.values[slot.dense]
             if light.intensity <= 0.0 || light.color == [0.0;3] { continue }
-            if !light_reaches_aabb(light,origin,grid_hi) { continue }
             let idx = scene.lights.slots.keys[slot.dense].index
+            let cone = scene.lights.cones[idx.to_u64()]
+            if !light_reaches_aabb(light,cone,origin,grid_hi) { continue }
             c.cells[count].lights.push(idx)
             let p = light.position
             let r = light.range
@@ -362,7 +509,7 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
                     for x in x0..=x1 {
                         let cx = origin.x+x.to_f32()*hi
                         let clo = math.Vec3.new(cx,cy,cz)
-                        if light_reaches_aabb(light,clo,clo.add(math.Vec3.splat(hi))) {
+                        if light_reaches_aabb(light,cone,clo,clo.add(math.Vec3.splat(hi))) {
                             c.cells[base_yz+x.to_u64()].lights.push(idx)
                         }
                     }
@@ -416,6 +563,19 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
             }
         }
     }
+    c.pack_cells(mut next,total,limit)?
+    c.upload(next,scene.gpu,0)?
+}
+fn Clusters.reset_cells(mut c: Clusters, total: u64) {
+    // Keep inactive cells and their lists for the next larger grid.
+    for _ in c.cells.len()..total { c.cells.push(WorldCell {}) }
+    for i in 0..total {
+        c.cells[i].lights.clear()
+        c.cells[i].decals.clear()
+        c.cells[i].fog.clear()
+    }
+}
+fn Clusters.pack_cells(mut c: Clusters, mut next: ClusterBuild, total: u64, limit: u64) fails { SceneError } {
     let word_cap = std.num.min((limit-ClusterGrid.BYTE_SIZE)/4,std.u32.MAX.to_u64())
     for i in 0..total {
         let start = c.next_words.len()
@@ -441,5 +601,4 @@ pub fn Clusters.world(mut c: Clusters, scene: Scene, bounds: [math.Vec3;2], ligh
         c.next_fog[2*i+1] = kept_f.to_u32()
     }
     if std.num.max(c.next_words.len(),c.next_fog.len()) > word_cap { fail .DeviceLimit }
-    c.upload(next,scene.gpu,0)?
 }

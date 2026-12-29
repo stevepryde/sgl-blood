@@ -9,7 +9,13 @@ pub struct ShadowCaster {
     triangles: u32, visibility_group: u32, masked: bool, indexed: bool, casts_shadow: bool
 }
 struct MeshShadow { cells: Vec<ShadowCell> = [], groups: Vec<ShadowCell> = [], indices: Vec<u8> = [] }
+@derive(Copy)
+struct ShadowNode { part: RayPart, end: u64, indexed: bool }
 pub struct ShadowClusters {
+    priv nodes: Vec<ShadowNode> = [], priv items: Vec<RayPrimitive> = []
+    priv epoch: u64 = 0, priv dynamic: Set<MaterialId> = Set.new<MaterialId>()
+    priv bytes: Vec<u8> = [], priv bases: Map<u32,u64> = Map.new<u32,u64>()
+    priv keys: Vec<u64> = []
     casters: Vec<ShadowCaster> = []
     cells: Vec<ShadowCell> = [], groups: Vec<ShadowCell> = []
     indices: Mirror = Mirror {}, revision: u64 = 0
@@ -89,10 +95,49 @@ fn ShadowClusters.append(mut t: ShadowClusters, mesh: LiveMesh, item: Instance, 
         vertex_count:mesh.vertex_count,triangles:(mesh.indices.len()/3).to_u32(),visibility_group:vis,masked,
         indexed:mesh.indexed_caster(item.mobility),casts_shadow:mat.casts_shadow})
 }
+// Preorder with subtree end offsets. A directional query can skip whole
+// subtrees of single-section or paired meshes handled by GPU culling.
+fn ShadowClusters.branch(mut t: ShadowClusters, part: RayPart) -> bool {
+    let at = t.nodes.len()
+    t.nodes.push(ShadowNode {part,end:0,indexed:false})
+    let indexed = false
+    if part.end-part.start <= 4 {
+        for i in part.start..part.end {
+            if t.casters[t.items[i].index.to_u64()].indexed { indexed = true; break }
+        }
+    } else {
+        let parts = [part;4]
+        let n = ray_partition(mut t.items,mut parts,0,false)
+        for i in 0..n { if t.branch(parts[i]) { indexed = true } }
+    }
+    t.nodes[at].indexed = indexed
+    t.nodes[at].end = t.nodes.len()
+    indexed
+}
+fn ShadowClusters.query(t: ShadowClusters, mut out: Vec<u64>, mask: u32, indexed: bool, reaches: |[math.Vec3;2]| -> bool) {
+    out.clear()
+    let at = 0u64
+    while at < t.nodes.len() {
+        let node = t.nodes[at]
+        if (indexed && !node.indexed) || !reaches(node.part.bounds) { at = node.end; continue }
+        at += 1
+        if at != node.end { continue }
+        for j in node.part.start..node.part.end {
+            let ci = t.items[j].index.to_u64()
+            let c = t.casters[ci]
+            if (indexed && !c.indexed) || (c.visibility_group & mask) != c.visibility_group { continue }
+            if reaches(c.bounds) { out.push(ci) }
+        }
+    }
+}
 fn ShadowClusters.prepare(mut t: ShadowClusters, gpu: UploadContext, instances: Instances, models: Models, mats: Materials) needs { sgl.gpu.Driver } fails { SceneError } {
     if t.revision != instances.static_edits.revision || t.models != models.revision || t.materials != mats.revision || t.origin != instances.origin.revision {
-        let bytes = Vec.new<u8>()
-        let bases = Map.new<u32,u64>()
+        t.bytes.clear()
+        t.bases.clear()
+        t.dynamic.clear()
+        t.keys.clear()
+        t.nodes.clear()
+        t.items.clear()
         t.casters.clear()
         t.cells.clear()
         t.groups.clear()
@@ -104,17 +149,31 @@ fn ShadowClusters.prepare(mut t: ShadowClusters, gpu: UploadContext, instances: 
             for mesh in m.meshes {
                 let mat = mats.get_view(mesh.material)?
                 if !mesh.ranges.shadow.cells.is_empty() && !item.placement.blends(mat.values) {
-                    let base = bases.get(mesh.address) ?? bytes.len()/4
-                    if base == bytes.len()/4 {
+                    let base = t.bases.get(mesh.address) ?? t.bytes.len()/4
+                    if base == t.bytes.len()/4 {
                         let _ = checked_count(base+mesh.ranges.shadow.indices.len()/4,4,sgl.gpu.Driver.limit(gpu.device,1))?
-                        bytes.push_bytes(mesh.ranges.shadow.indices)
-                        bases.insert(mesh.address,base)
+                        t.bytes.push_bytes(mesh.ranges.shadow.indices)
+                        t.bases.insert(mesh.address,base)
                     }
-                    t.append(mesh,item,instances.slots.keys[i].index,base,mat)
+                    let slot = instances.slots.keys[i]
+                    let ci = checked_count(t.casters.len(),1,std.u32.MAX.to_u64())?
+                    t.append(mesh,item,slot.index,base,mat)
+                    t.keys.push(mix_caster(mix_caster(mix_caster(0x9e3779b97f4a7c15u64,slot.generation),mesh.address.to_u64()),mat.revision))
+                    if mat.casts_shadow {
+                        t.items.push(RayPrimitive {bounds:t.casters[ci.to_u64()].bounds,index:ci})
+                        if mat.values.shader.is_some() || mat.coverage_moves || mat.values.emission_render_texture.is_some() {
+                            let _ = t.dynamic.insert(mesh.material)
+                        }
+                    }
                 }
             }
         }
-        t.indices.replace_bytes(gpu,bytes,16,4)?
+        if !t.items.is_empty() {
+            let root = ray_part(t.items,0,t.items.len())
+            let _ = t.branch(root)
+        }
+        t.indices.replace_bytes(gpu,t.bytes,16,4)?
+        t.epoch = std.sync.next_unique_id()
         t.revision = instances.static_edits.revision
         t.origin = instances.origin.revision
         t.models = models.revision

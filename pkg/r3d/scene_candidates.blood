@@ -19,25 +19,46 @@ pub struct BlendedDraw { object: u32, mesh: u64 }
 struct DrawDemand {
     models_revision: u64, materials_revision: u64
     slots: u64 = 0, regions: u64 = 0, dispatches: u64 = 0, workgroups: u64 = 0
-    chains: Set<(u32,u32)> = Set.new<(u32,u32)>()
+    chains: Map<(u32,u32),u64> = Map.new<(u32,u32),u64>()
+    // Instances.remove has no Materials argument. Keep the draw classification
+    // for the same revision as the counts, including fully blended meshes.
+    classes: Map<MaterialId,DrawClass> = Map.new<MaterialId,DrawClass>()
 }
 fn DrawDemand.include(mut d: DrawDemand, models: Models, mats: Materials, model: Model, p: WorldPlacement) fails { SceneError } {
     for mesh in model.meshes {
+        if d.classes.contains(mesh.material) { continue }
+        let material = mats.get_view(mesh.material)?
+        let v = material.values
+        d.classes.insert(mesh.material,if v.blended() { .Blended } else if v.alpha is .Opaque { .Opaque } else { .Masked })
+    }
+    d.adjust(models,model,p,true)?
+}
+fn DrawDemand.adjust(mut d: DrawDemand, models: Models, model: Model, p: WorldPlacement, add: bool) fails { SceneError } {
+    for mesh in model.meshes {
         if model.deforms() && mesh.vertex_count > 0 {
-            d.dispatches += 1
-            d.workgroups += (mesh.vertex_count.to_u64()+63)/64
+            let groups = (mesh.vertex_count.to_u64()+63)/64
+            if add { d.dispatches += 1; d.workgroups += groups }
+            else { d.dispatches -= 1; d.workgroups -= groups }
         }
-        if (!p.visible && !p.capture_visible) || mesh.ranges.sections == 0 || p.blends(mats.get_view(mesh.material)?.values) { continue }
-        d.slots += 1
+        if (!p.visible && !p.capture_visible) || mesh.ranges.sections == 0 { continue }
+        let class = d.classes.get(mesh.material) ?? .Blended
+        if class == .Blended || (class == .Opaque && p.material_override is .Some(o) && o.fades()) { continue }
         let capacity = mesh.ranges.sections.to_u64()
-        if !mesh.lods.is_empty() { let _ = d.chains.insert((mesh.address,p.lod_bias.to_bits())) }
+        if !mesh.lods.is_empty() {
+            let key = (mesh.address,p.lod_bias.to_bits())
+            let count = d.chains.get(key) ?? 0
+            if add { d.chains.insert(key,count+1) }
+            else if count == 1 { let _ = d.chains.remove(key) }
+            else { d.chains.insert(key,count-1) }
+        }
         for lod in mesh.lods {
             if !(lod.max_error*p.lod_bias).is_finite() { fail .InvalidLod }
-            let alt = models.get_view(lod.model)?.meshes[lod.mesh]
+            let alternate = models.get_view(lod.model)?
+            let alt = alternate.meshes[lod.mesh]
             capacity = std.num.max(capacity,alt.ranges.sections.to_u64())
         }
-        d.regions += capacity
-        if d.regions > std.u32.MAX.to_u64() { fail .DeviceLimit }
+        if add { d.slots += 1; d.regions += capacity }
+        else { d.slots -= 1; d.regions -= capacity }
     }
 }
 fn DrawDemand.check(d: DrawDemand, limit: u64) fails { SceneError } {
@@ -50,28 +71,44 @@ fn DrawDemand.check(d: DrawDemand, limit: u64) fails { SceneError } {
     let _ = checked_count(d.dispatches,DeformDispatch.BYTE_SIZE,limit-DeformHeader.BYTE_SIZE)?
     let _ = checked_count(d.workgroups,1,std.u32.MAX.to_u64())?
 }
-fn Instances.demand(t: Instances, models: Models, mats: Materials, skip: Option<u64>) -> DrawDemand fails { SceneError } {
+fn Instances.demand(t: Instances, models: Models, mats: Materials) -> DrawDemand fails { SceneError } {
     let d = DrawDemand {models_revision:models.revision,materials_revision:mats.draw_revision}
     for i in 0..t.slots.len() {
-        if skip == .Some(i) { continue }
         let instance = t.slots.values[i]
         d.include(models,mats,models.get_view(instance.model)?,instance.placement)?
     }
     move d
 }
-// Reuse the previous placement count for a run of additions. An edit
-// invalidates it and a failed admission drops the tentative count.
+// Take ownership until admission succeeds. A structural revision or an
+// interrupted edit forces a fresh count, never a partially updated plan.
 fn Instances.pending_demand(mut t: Instances, models: Models, mats: Materials) -> DrawDemand fails { SceneError } {
     if t.planned.take() is .Some(d) && d.models_revision == models.revision && d.materials_revision == mats.draw_revision {
         return move d
     }
-    t.demand(models,mats,.None)?
+    t.demand(models,mats)?
+}
+fn Instances.replacement_demand(mut t: Instances, models: Models, mats: Materials, i: u64, model: Model, p: WorldPlacement, limit: u64) -> DrawDemand fails { SceneError } {
+    let d = t.pending_demand(models,mats)?
+    let old = t.slots.values[i]
+    let before = models.get_view(old.model)?
+    d.adjust(models,before,old.placement,false)?
+    d.include(models,mats,model,p)?
+    if (try d.check(limit)) is .Err(e) {
+        d.adjust(models,model,p,false)?
+        d.adjust(models,before,old.placement,true)?
+        t.planned = .Some(move d)
+        fail e
+    }
+    move d
 }
 fn LiveMesh.indexed_caster(mesh: LiveMesh, mobility: Mobility) -> bool {
     mobility == .Static && mesh.ranges.sections > 1 && !mesh.ranges.pairs && !mesh.ranges.shadow.cells.is_empty()
 }
 pub struct Candidates {
     priv packer: BytePacker = BytePacker {},
+    priv indexed: Vec<DrawCandidate> = []
+    priv set_ids: Map<DrawKey,u32> = Map.new<DrawKey,u32>()
+    priv chain_ids: Map<(u32,u32),u32> = Map.new<(u32,u32),u32>()
     priv gpu_casters: u64 = 0, priv gpu_caster_sets: Vec<bool> = []
     records: Mirror = Mirror {}, sets: Mirror = Mirror {}, chains: Mirror = Mirror {}
     draws: Vec<DrawCandidate> = [], keys: Vec<DrawKey> = [], groups: Vec<DrawSet> = []
@@ -82,13 +119,32 @@ pub struct Candidates {
     priv moving_shadow_casters: Vec<u64> = [], priv shader_static_casters: Vec<u64> = []
     priv deforming_ids: Vec<u64> = [], priv named_surfaces: Vec<BlendedDraw> = []
     priv by_mesh: Map<(u32,u32),u64> = Map.new<(u32,u32),u64>()
-    priv dirty: bool = true, priv models_revision: u64 = 0, priv materials_revision: u64 = 0
+    priv visibility_dirty: bool = false, priv dirty: bool = true, priv models_revision: u64 = 0, priv materials_revision: u64 = 0
 }
 fn Candidates.current(c: Candidates, models: Models, materials: Materials) -> bool {
     !c.dirty && c.models_revision == models.revision && c.materials_revision == materials.draw_revision
 }
+// Camera-only visibility changes leave capture draws and region capacities
+// intact. The cull shader reads OBJECT_VISIBLE for each instance. A set
+// needs a camera command if at least one of its instances is visible.
+fn Candidates.refresh_visibility(mut c: Candidates, instances: Slots<Instance>) {
+    c.opaque.clear()
+    for key in mut c.keys { key.visible = false }
+    for i in 0..c.draws.len() {
+        let draw = c.draws[i]
+        let dense = instances.locations[draw.object.to_u64()].dense
+        if instances.values[dense].placement.visible {
+            c.opaque.push(i.to_u32())
+            c.keys[draw.draw_set.to_u64()].visible = true
+        }
+    }
+}
 fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Models, materials: Materials) fails { SceneError } {
-    if c.current(models,materials) { return }
+    if c.current(models,materials) {
+        if c.visibility_dirty { c.refresh_visibility(instances); c.visibility_dirty = false }
+        return
+    }
+    c.visibility_dirty = false
     c.dirty = true
     c.moving_shadow_casters.clear()
     c.shader_static_casters.clear()
@@ -104,9 +160,9 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
     c.opaque.clear()
     c.captures.clear()
     c.by_mesh.clear()
-    let indexed = Vec.new<DrawCandidate>()
-    let sets = Map.new<DrawKey,u32>()
-    let chains = Map.new<(u32,u32),u32>()
+    c.indexed.clear()
+    c.set_ids.clear()
+    c.chain_ids.clear()
     for i in 0..instances.len() {
         let instance = instances.values[i]
         let p = instance.placement
@@ -141,9 +197,9 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
             let key = DrawKey {material:mesh.material,class,mirrored:instance.pose.determinant() < 0.0,
                 deforming:model.deforms(),stationary:instance.mobility == .Static,visibility_group:v.visibility_group|p.visibility_group,
                 shadows:casts,visible:p.visible,capture:p.capture_visible}
-            let set = sets.get(key) ?? c.keys.len().to_u32()
+            let set = c.set_ids.get(key) ?? c.keys.len().to_u32()
             if set.to_u64() == c.keys.len() {
-                sets.insert(key,set)
+                c.set_ids.insert(key,set)
                 c.keys.push(key)
                 let record = DrawSet {visibility_group:key.visibility_group,
                     flags:flag(casts,SET_CASTS_DIRECTIONAL_SHADOW)|flag(class == .Opaque,SET_PAIRS)}
@@ -157,12 +213,13 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
             let capacity = mesh.ranges.sections.to_u64()
             if !mesh.lods.is_empty() {
                 let k = (mesh.address,p.lod_bias.to_bits())
-                chain = chains.get(k) ?? c.levels.len().to_u32()
+                chain = c.chain_ids.get(k) ?? c.levels.len().to_u32()
                 let levels = LodChain {count:mesh.lods.len().to_u32()}
                 let combined = bounds
                 for l in 0..mesh.lods.len() {
                     let lod = mesh.lods[l]
-                    let alt = models.get_view(lod.model)?.meshes[lod.mesh]
+                    let alternate = models.get_view(lod.model)?
+                    let alt = alternate.meshes[lod.mesh]
                     capacity = std.num.max(capacity,alt.ranges.sections.to_u64())
                     let b = [alt.bounds.min,alt.bounds.max]
                     combined = union_bounds(combined,b)
@@ -171,7 +228,7 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
                 if chain.to_u64() == c.levels.len() {
                     levels.bounds_min = array3(combined[0])
                     levels.bounds_max = array3(combined[1])
-                    chains.insert(k,chain)
+                    c.chain_ids.insert(k,chain)
                     c.levels.push(move levels)
                 }
             }
@@ -182,7 +239,7 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
                 object,mesh:mesh.address,draw_set:set,chain,positions}
             if mesh.indexed_caster(instance.mobility) {
                 draw.flags = CANDIDATE_INDEXED_CASTER
-                indexed.push(draw)
+                c.indexed.push(draw)
             } else {
                 c.gpu_caster_sets[set.to_u64()] = true
                 c.draws.push(draw)
@@ -192,7 +249,7 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
     // Cascades dispatch only the prefix. Camera views still consume both
     // parts of the same buffer. Deformed meshes always stay in the prefix.
     c.gpu_casters = c.draws.len()
-    for draw in indexed { c.draws.push(draw) }
+    for draw in c.indexed { c.draws.push(draw) }
     for i in 0..c.draws.len() {
         let key = c.keys[c.draws[i].draw_set.to_u64()]
         if key.visible { c.opaque.push(i.to_u32()) }
@@ -205,16 +262,28 @@ fn Candidates.rebuild(mut c: Candidates, instances: Slots<Instance>, models: Mod
     for i in 0..c.groups.len() {
         c.groups[i].r#region = offset.to_u32()
         offset += c.groups[i].capacity.to_u64()
-        c.sets.write(i*DrawSet.BYTE_SIZE,c.groups[i].pack_bytes())
+        c.packer.reset()
+        c.groups[i].write_bytes(mut c.packer.buf)
+        c.sets.write(i*DrawSet.BYTE_SIZE,c.packer.bytes())
     }
     // A failed growth never published its extra slots. Only retire records
     // that were actually present in the GPU buffer.
     c.records.trim((c.records.capacity/DrawCandidate.BYTE_SIZE)*DrawCandidate.BYTE_SIZE)
-    for i in 0..c.draws.len() { c.records.write(i*DrawCandidate.BYTE_SIZE,c.draws[i].pack_bytes()) }
-    for i in c.draws.len()..c.records.bytes.len()/DrawCandidate.BYTE_SIZE {
-        c.records.write(i*DrawCandidate.BYTE_SIZE,DrawCandidate.FREE.pack_bytes())
+    for i in 0..c.draws.len() {
+        c.packer.reset()
+        c.draws[i].write_bytes(mut c.packer.buf)
+        c.records.write(i*DrawCandidate.BYTE_SIZE,c.packer.bytes())
     }
-    for i in 0..c.levels.len() { c.chains.write(i*LodChain.BYTE_SIZE,c.levels[i].pack_bytes()) }
+    for i in c.draws.len()..c.records.bytes.len()/DrawCandidate.BYTE_SIZE {
+        c.packer.reset()
+        DrawCandidate.FREE.write_bytes(mut c.packer.buf)
+        c.records.write(i*DrawCandidate.BYTE_SIZE,c.packer.bytes())
+    }
+    for i in 0..c.levels.len() {
+        c.packer.reset()
+        c.levels[i].write_bytes(mut c.packer.buf)
+        c.chains.write(i*LodChain.BYTE_SIZE,c.packer.bytes())
+    }
     c.named_surfaces.sort_unstable_by { a,b =>
         if a.object == b.object { a.mesh.cmp(b.mesh) } else { a.object.cmp(b.object) }
     }
