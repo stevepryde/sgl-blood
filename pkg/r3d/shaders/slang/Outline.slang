@@ -469,9 +469,14 @@ Fragment ink_vs(uint draw_vertex : SV_VertexID,DrawInstance drawn) {
 }
 StableOutput ink_stable(Fragment i) {
  unlit_alpha_discard(i,false);
+ // Ink is a screen-space silhouette. Flipping the hull normal makes
+ // underside ink face away from upward reflection rays.
+ let backward=float3(view.view[0].z,view.view[1].z,view.view[2].z);
+ let raw=select(projection_perspective(view.projection),view.eye_mip_bias.xyz-i.world,backward);
+ let v=outline_scaled_edge(raw);
  var safe=i;
- if (dot(i.normal,i.normal)<1e-12) {safe.normal=float3(0.,0.,-1.);}
- return stable_unlit(safe,false);
+ safe.normal=select(dot(v,v)>0.,v,float3(0.,0.,-1.));
+ return stable_unlit(safe,true);
 }
 float4 ink_color() {
  return camera_color(shade_unlit(unlit_surface(float4(ink.color,1.),float3(0.))));
