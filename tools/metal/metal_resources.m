@@ -66,7 +66,7 @@ uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
         return 0;
     if (size > d->metal.maxBufferLength)
         return fail(d, @"buffer exceeds device limit");
-    bool shared = (usage & 3) || ((usage & 8) && d->metal.hasUnifiedMemory);
+    bool shared = (usage & 3) != 0;
     return resource(
         d,
         [d->metal newBufferWithLength:size
@@ -86,8 +86,25 @@ uint64_t sgl_buffer(uint64_t device, uint64_t size, uint32_t usage) {
 @implementation SglUploadPage
 @end
 
+enum { UploadPageBytes = 1024 * 1024, IdleUploadPages = 3 };
+
+// Sweep once per upload batch and after a blocking poll. Keep a small
+// working set without mutating the queue from a GPU completion thread.
+void sgl_metal_reclaim_uploads(SglQueue *q) {
+    unsigned idle = 0;
+    for (NSUInteger i = q->pages.count; i > 0; i--) {
+        SglUploadPage *page = q->pages[i - 1];
+        if (page->owner && page->owner.status < MTLCommandBufferStatusCompleted)
+            continue;
+        page->owner = nil;
+        if (page->buffer.length > UploadPageBytes || ++idle > IdleUploadPages)
+            [q->pages removeObjectAtIndex:i - 1];
+    }
+}
+
 static SglBuffer stage(SglQueue *q, NSUInteger bytes, NSUInteger *offset) {
     if (!q->uploads) {
+        sgl_metal_reclaim_uploads(q);
         q->uploads = [q->metal commandBuffer];
         q->blit = [q->uploads blitCommandEncoder];
         if (!q->blit) {
@@ -100,15 +117,14 @@ static SglBuffer stage(SglQueue *q, NSUInteger bytes, NSUInteger *offset) {
     if (!p || bytes > p->buffer.length - p->used) {
         p = nil;
         for (SglUploadPage *candidate in q->pages) {
-            if (candidate->owner.status >= MTLCommandBufferStatusCompleted &&
-                candidate->buffer.length >= bytes) {
+            if (!candidate->owner && candidate->buffer.length >= bytes) {
                 p = candidate;
                 break;
             }
         }
         if (!p) {
             p = [SglUploadPage new];
-            NSUInteger capacity = MAX(1024 * 1024, (bytes + 255) & ~(NSUInteger)255);
+            NSUInteger capacity = MAX(UploadPageBytes, (bytes + 15) & ~(NSUInteger)15);
             if (capacity > q->device->metal.maxBufferLength) {
                 fail(q->device, @"upload exceeds device buffer limit");
                 return nil;
@@ -127,7 +143,7 @@ static SglBuffer stage(SglQueue *q, NSUInteger bytes, NSUInteger *offset) {
         q->current = p;
     }
     *offset = p->used;
-    p->used += (bytes + 255) & ~(NSUInteger)255;
+    p->used += (bytes + 15) & ~(NSUInteger)15;
     return p->buffer;
 }
 

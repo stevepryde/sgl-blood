@@ -8,6 +8,87 @@
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static uint64_t host, device, queue;
 
+// Observe residency, completion registrations and scratch slices at the encoder boundary.
+@interface AccelRecorder : NSObject {
+  @public
+    unsigned residency, handlers, builds, bindings;
+    NSUInteger end;
+}
+@end
+@implementation AccelRecorder
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {}
+- (void)setBuffer:(SglBuffer)b offset:(NSUInteger)o atIndex:(NSUInteger)i { bindings++; }
+- (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)threads {}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained *)resources
+               count:(NSUInteger)n usage:(MTLResourceUsage)usage {
+    assert(n == 2 && resources[0] && resources[1]);
+    residency++;
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { handlers++; }
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder { return (id)self; }
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accel
+                        descriptor:(MTLAccelerationStructureDescriptor *)desc
+                     scratchBuffer:(SglBuffer)scratch scratchBufferOffset:(NSUInteger)offset {
+    NSUInteger bytes = [accel.device accelerationStructureSizesWithDescriptor:desc].buildScratchBufferSize;
+    assert(offset >= end && !(offset % 256));
+    end = offset + bytes;
+    assert(end <= scratch.length);
+    builds++;
+}
+- (void)endEncoding {}
+@end
+
+static void parallelBuilds(void) {
+    uint32_t sizes[] = {3, 3, 1}, counts[] = {1, 1};
+    uint64_t handles[] = {sgl_blas_create(device, sizes, 3, 0), sgl_blas_create(device, sizes, 3, 0)};
+    assert(handles[0] && handles[1]);
+    uint64_t vb = sgl_buffer(device, 36, 8), ib = sgl_buffer(device, 12, 8);
+    float vertices[] = {0,0,0, 1,0,0, 0,1,0};
+    uint32_t indices[] = {0,1,2};
+    sgl_write(queue, vb, (const uint8_t *)vertices, sizeof(vertices));
+    sgl_write(queue, ib, (const uint8_t *)indices, sizeof(indices));
+    uint64_t geometry[] = {vb,12,0,3,ib,0,3,1, vb,8,0,3,ib,0,3,1};
+    SglEncoder *e = [SglEncoder new];
+    e->device = SGL_OBJECT(SglDevice *, device);
+    AccelRecorder *rec = [AccelRecorder new];
+    e->command = (id)rec;
+    sgl_build_accel(borrowed(e), handles, 2, counts, 2, geometry, 16, 0, NULL, 0, NULL, 0, NULL, 0);
+    MTLPrimitiveAccelerationStructureDescriptor *desc = [SGL_OBJECT(id, handles[0]) valueForKey:@"desc"];
+    MTLAccelerationStructureTriangleGeometryDescriptor *g = (id)desc.geometryDescriptors.firstObject;
+    assert(!rec->builds && !g.vertexBuffer && !g.indexBuffer);
+    geometry[9] = 12;
+    sgl_build_accel(borrowed(e), handles, 2, counts, 2, geometry, 16, 0, NULL, 0, NULL, 0, NULL, 0);
+    assert(rec->builds == 2 && !g.vertexBuffer && !g.indexBuffer);
+
+    // Submit the same batch on Metal and isolate each stage's page ownership
+    // from the TLAS pool and the encoder's generation tracking.
+    __weak id page;
+    @autoreleasepool {
+        uint64_t enc = sgl_host_encoder_new(host), tlas = sgl_tlas_create(device, 2, 0);
+        uint32_t meta[] = {1,1, 2,2};
+        float rows[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 1,0,0,1, 0,1,0,0, 0,0,1,0};
+        sgl_build_accel(enc, handles, 2, counts, 2, geometry, 16, tlas, handles, 2, meta, 4, rows, 24);
+        assert(sgl_host_encoder_submit(host, enc));
+        sgl_host_gpu_poll(host, 1);
+        for (unsigned stage = 1; stage <= 4; stage *= 2)
+            sgl_metal_bind_accel_resources(e, stage, (SglSlot){.kind = 4}, SGL_OBJECT(id, tlas));
+        page = e->compute.usedTlas;
+        assert(page && page == e->render.usedTlasVertex && page == e->render.usedTlasFragment);
+        sgl_metal_settle_builds(e, false);
+        sgl_release(13, tlas);
+    }
+    assert(page);
+    sgl_end_compute((uintptr_t)&e->compute);
+    assert(page);
+    sgl_end((uintptr_t)&e->render);
+    assert(!page);
+    sgl_release(1, vb);
+    sgl_release(1, ib);
+    sgl_release(12, handles[0]);
+    sgl_release(12, handles[1]);
+    puts("PASS disjoint BLAS scratch, rejected geometry cleanup and TLAS page lifetime");
+}
+
 static uint64_t pipeline(const char *source, uint64_t layout, uint64_t maps) {
     uint64_t shader = sgl_shader(device, (const uint8_t *)source, strlen(source));
     uint64_t pipe = sgl_compute_pipeline(device, shader, layout, maps, (const uint8_t *)"cs", 2, NULL, 0);
@@ -62,6 +143,28 @@ static void rayMaps(void) {
     uint64_t group = sgl_group_ex(device, layout, bindings, COUNT(bindings));
     uint64_t pipe = pipeline(source, layout, maps);
     uint64_t enc = sgl_host_encoder_new(host);
+    @autoreleasepool {
+        uint64_t other = pipeline(source, layout, maps);
+        SglEncoder *e = [SglEncoder new];
+        e->device = SGL_OBJECT(SglDevice *, device);
+        AccelRecorder *rec = [AccelRecorder new];
+        e->command = (id)rec;
+        e->compute.metal = (id)rec;
+        e->compute.bound.recorder = e;
+        uint64_t pass = (uintptr_t)&e->compute;
+        sgl_set_compute_group(pass, 0, group);
+        sgl_set_compute_group(pass, 1, table);
+        for (unsigned i = 0; i < 3; i++) {
+            sgl_set_compute_pipeline(pass, i == 1 ? other : pipe);
+            sgl_dispatch(pass, 4, 1, 1);
+        }
+        assert(rec->bindings == 9 && rec->residency == 1);
+        assert(!rec->handlers);
+        sgl_end_compute(pass);
+        sgl_release(9, other);
+    }
+    id<MTLSharedEvent> gate = [SGL_OBJECT(SglDevice *, device)->metal newSharedEvent];
+    [SGL_OBJECT(SglEncoder *, enc)->command encodeWaitForEvent:gate value:1];
     __weak id samplerTable = SGL_OBJECT(SglGroup *, table)->bindings[1].object;
     @autoreleasepool {
         dispatch(enc, pipe, group, table, 4);
@@ -69,6 +172,8 @@ static void rayMaps(void) {
     }
     assert(samplerTable);
     assert(sgl_host_encoder_submit(host, enc));
+    assert(samplerTable);
+    gate.signaledValue = 1;
     uint8_t pixels[16];
     assert(sgl_host_read_buffer(host, dst, sizeof(pixels), pixels, sizeof(pixels)));
     // Clamp selects the right texel. Repeat wraps to the left texel.
@@ -105,6 +210,7 @@ static uint64_t compactTriangle(void) {
     assert(copy);
     sgl_release(12, blas);
     sgl_host_gpu_poll(host, 1);
+    assert(![SGL_OBJECT(id, copy) valueForKey:@"command"]);
     sgl_blas_prepare_compact(copy);
     assert(sgl_blas_compact_status(copy) == 2);
     return copy;
@@ -246,6 +352,7 @@ int main(void) {
         queue = sgl_host_gpu_queue(host);
         assert(host && device && queue);
         rayMaps();
+        parallelBuilds();
         rays();
         metalFX();
         assert(!sgl_host_gpu_error(host));

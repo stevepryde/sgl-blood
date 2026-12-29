@@ -174,6 +174,7 @@ void sgl_host_gpu_poll(uint64_t h, int32_t wait) {
         SglQueue *q = HOST(h)->queue;
         sgl_metal_flush_uploads(q);
         [q->last waitUntilCompleted];
+        sgl_metal_reclaim_uploads(q);
     }
 }
 
@@ -229,6 +230,15 @@ static int32_t submit(uint64_t h, uint64_t encoder, id<CAMetalDrawable> drawable
             [enc->command presentDrawable:drawable];
         if (tracked)
             track(q, enc->command);
+        // Sampler IDs are not MTLResources. Retain all referenced tables
+        // through completion, without capturing the encoder or its command.
+        NSSet *samplers = enc->samplerTables;
+        if (samplers) {
+            [enc->command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)done;
+                (void)samplers;
+            }];
+        }
         sgl_metal_commit(q, enc->command);
         sgl_metal_settle_builds(enc, true);
         return 1;

@@ -97,10 +97,12 @@ typedef MTLAccelerationStructureTriangleGeometryDescriptor Triangle;
 @interface SglBlas : NSObject {
   @public
     Accel accel;
+    NSUInteger scratchBytes;
     MTLPrimitiveAccelerationStructureDescriptor *desc;
     SglBuffer sizeBuffer;
     id<MTLCommandBuffer> command;
     atomic_uint compactState;
+    bool completedSuccessfully; // prepare_compact may follow command completion.
     uint32_t instanceIndex;
 }
 @end
@@ -129,6 +131,7 @@ typedef MTLAccelerationStructureTriangleGeometryDescriptor Triangle;
 @interface SglTlas : NSObject {
   @public
     Accel accel;
+    NSUInteger scratchBytes;
     MTLInstanceAccelerationStructureDescriptor *desc;
     NSMutableArray<SglInstancePage *> *pages;
     SglInstancePage *submitted;
@@ -185,17 +188,14 @@ void sgl_metal_bind_accel_resources(SglEncoder *e, uint32_t stage, SglSlot slot,
         [compute setBuffer:table->arguments offset:0 atIndex:slot.index];
         // MTLResourceUsageRead replaces deprecated MTLResourceUsageSample on macOS 13+.
         if (table->textures) {
-            if (e->compute.usedMapTable != table) {
+            if (e->compute.usedTextureTable != table) {
                 [compute useResources:table->textures count:table->owners.count usage:MTLResourceUsageRead];
-                e->compute.usedMapTable = table;
+                e->compute.usedTextureTable = table;
             }
-        } else if (e->compute.usedMapTable != table) {
-            e->compute.usedMapTable = table;
-            // Sampler IDs in the argument buffer are not MTLResources.
-            [e->command addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                (void)done;
-                (void)table;
-            }];
+        } else {
+            if (!e->samplerTables)
+                e->samplerTables = [NSMutableSet new];
+            [e->samplerTables addObject:table];
         }
         return;
     }
@@ -265,19 +265,25 @@ static MTLAccelerationStructureUsage usage(uint32_t flags) {
     return value;
 }
 
-// One queue with tracked, serial builds. Grow scratch at creation time, so
-// failure can still select the portable path without poisoning the device.
-static Accel allocateAccel(SglDevice *d, MTLAccelerationStructureDescriptor *desc) {
+// Guarantee room for each individual build at creation so allocation
+// failure can still select the portable path. Batches can grow this arena.
+static bool ensureScratch(SglDevice *d, NSUInteger bytes) {
+    if (d->accelScratch.length >= bytes)
+        return true;
+    SglBuffer scratch = [d->metal newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!scratch)
+        return false;
+    d->accelScratch = scratch;
+    return true;
+}
+
+static Accel allocateAccel(SglDevice *d, MTLAccelerationStructureDescriptor *desc, NSUInteger *scratchBytes) {
     MTLAccelerationStructureSizes sizes = [d->metal accelerationStructureSizesWithDescriptor:desc];
-    NSUInteger bytes = MAX(1, sizes.buildScratchBufferSize);
-    if (!sizes.accelerationStructureSize || bytes > d->metal.maxBufferLength)
+    if (!sizes.accelerationStructureSize || sizes.buildScratchBufferSize > NSUIntegerMax - 255)
         return nil;
-    if (d->accelScratch.length < bytes) {
-        SglBuffer scratch = [d->metal newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-        if (!scratch)
-            return nil;
-        d->accelScratch = scratch;
-    }
+    *scratchBytes = (MAX(1, sizes.buildScratchBufferSize) + 255) & ~(NSUInteger)255;
+    if (*scratchBytes > d->metal.maxBufferLength || !ensureScratch(d, *scratchBytes))
+        return nil;
     return [d->metal newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 }
 
@@ -306,7 +312,7 @@ uint64_t sgl_blas_create(uint64_t device, const uint32_t *geometries, size_t geo
         [triangles addObject:g];
     }
     b->desc.geometryDescriptors = triangles;
-    b->accel = allocateAccel(d, b->desc);
+    b->accel = allocateAccel(d, b->desc, &b->scratchBytes);
     if (!b->accel)
         return 0;
     if (flags & 1) {
@@ -323,6 +329,7 @@ enum { Idle, Pending, Ready, Failed };
 // either side of completion. Serialize the handoff, including a retried build.
 static void trackCompact(SglBlas *b, id<MTLCommandBuffer> command) {
     @synchronized (b) {
+        b->completedSuccessfully = false;
         b->command = command;
         atomic_store(&b->compactState, Idle);
     }
@@ -332,8 +339,10 @@ static void trackCompact(SglBlas *b, id<MTLCommandBuffer> command) {
         if (!blas)
             return;
         @synchronized (blas) {
-            if (blas->command == done && atomic_load(&blas->compactState) == Pending) {
-                atomic_store(&blas->compactState, done.status == MTLCommandBufferStatusCompleted ? Ready : Failed);
+            if (blas->command == done) {
+                blas->completedSuccessfully = done.status == MTLCommandBufferStatusCompleted;
+                if (atomic_load(&blas->compactState) == Pending)
+                    atomic_store(&blas->compactState, blas->completedSuccessfully ? Ready : Failed);
                 blas->command = nil;
             }
         }
@@ -347,13 +356,7 @@ void sgl_blas_prepare_compact(uint64_t blas) {
     @synchronized (b) {
         if (atomic_load(&b->compactState) != Idle)
             return;
-        MTLCommandBufferStatus status = b->command.status;
-        if (b->command && status < MTLCommandBufferStatusCompleted) {
-            atomic_store(&b->compactState, Pending);
-        } else {
-            atomic_store(&b->compactState, status == MTLCommandBufferStatusCompleted ? Ready : Failed);
-            b->command = nil;
-        }
+        atomic_store(&b->compactState, b->command ? Pending : b->completedSuccessfully ? Ready : Failed);
     }
 }
 
@@ -408,7 +411,7 @@ uint64_t sgl_tlas_create(uint64_t device, uint32_t max_instances, uint32_t flags
     t->desc.instanceDescriptorStride = sizeof(Instance);
     t->desc.instanceCount = max_instances;
     t->desc.usage = usage(flags);
-    t->accel = allocateAccel(d, t->desc);
+    t->accel = allocateAccel(d, t->desc, &t->scratchBytes);
     if (!t->accel)
         return 0;
     t->pages = [NSMutableArray new];
@@ -480,9 +483,9 @@ static bool instances(SglTlas *t, SglEncoder *e, const uint64_t *handles, size_t
     return true;
 }
 
-static bool setupGeometry(SglBlas *b, size_t count, const uint64_t *words) {
+static bool validGeometry(SglBlas *b, size_t count, const uint64_t *words) {
     NSArray *geometries = b->desc.geometryDescriptors;
-    if (!count || count != geometries.count)
+    if (!b->desc || !count || count != geometries.count)
         return false;
     for (size_t i = 0; i < count; i++, words += 8) {
         Triangle *g = geometries[i];
@@ -496,14 +499,21 @@ static bool setupGeometry(SglBlas *b, size_t count, const uint64_t *words) {
             return false;
         if (ic && (start >= indices.length / 4 || ic > indices.length / 4 - start))
             return false;
-        g.vertexBuffer = vertices;
-        g.vertexBufferOffset = first * stride;
-        g.vertexStride = stride;
-        g.indexBuffer = ic ? indices : nil;
-        g.indexBufferOffset = ic ? start * 4 : 0;
-        g.opaque = words[7] != 0;
     }
     return true;
+}
+
+// Attach buffers only after validation and all fallible setup have succeeded.
+static void bindGeometry(SglBlas *b, const uint64_t *words) {
+    for (Triangle *g in b->desc.geometryDescriptors) {
+        g.vertexBuffer = SGL_OBJECT(SglBuffer, words[0]);
+        g.vertexBufferOffset = words[2] * words[1];
+        g.vertexStride = words[1];
+        g.indexBuffer = words[6] ? SGL_OBJECT(SglBuffer, words[4]) : nil;
+        g.indexBufferOffset = words[6] ? words[5] * 4 : 0;
+        g.opaque = words[7] != 0;
+        words += 8;
+    }
 }
 
 void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas_count,
@@ -520,15 +530,22 @@ void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas
                    tlas_transforms_len != 12 * tlas_count ||
                    (tlas_count && (!tlas_blas || !tlas_meta || !tlas_transforms)))))
             return;
+        // Bound extra batch storage. Larger individual builds already
+        // reserved their own minimum at creation. On pressure or overflow
+        // the tracked buffer safely serializes only reused slices.
+        NSUInteger limit = MIN(e->device->metal.maxBufferLength, 64u * 1024 * 1024);
+        NSUInteger batch = 0;
         size_t cursor = 0;
         for (size_t i = 0; i < blas_count; i++) {
             SglBlas *b = SGL_OBJECT(SglBlas *, blas_handles[i]);
             size_t count = blas_geom_counts[i];
             if (!b || count > (blas_geom_words_len - cursor) / 8 ||
-                !setupGeometry(b, count, blas_geom_words + cursor))
+                !validGeometry(b, count, blas_geom_words + cursor))
                 return;
+            batch += MIN(limit - batch, b->scratchBytes);
             cursor += count * 8;
         }
+        ensureScratch(e->device, MAX(batch, t ? t->scratchBytes : 0));
         if (t && !instances(t, e, tlas_blas, tlas_count, tlas_meta, tlas_transforms)) {
             fail(e->device, @"instance buffer allocation failed");
             return;
@@ -540,9 +557,17 @@ void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas
             return;
         }
         SglBuffer scratch = e->device->accelScratch;
+        NSUInteger offset = 0;
+        cursor = 0;
         for (size_t i = 0; i < blas_count; i++) {
             SglBlas *b = SGL_OBJECT(SglBlas *, blas_handles[i]);
-            [enc buildAccelerationStructure:b->accel descriptor:b->desc scratchBuffer:scratch scratchBufferOffset:0];
+            if (b->scratchBytes > scratch.length - offset)
+                offset = 0;
+            bindGeometry(b, blas_geom_words + cursor);
+            cursor += blas_geom_counts[i] * 8;
+            [enc buildAccelerationStructure:b->accel descriptor:b->desc scratchBuffer:scratch
+                         scratchBufferOffset:offset];
+            offset += b->scratchBytes;
             for (Triangle *g in b->desc.geometryDescriptors) {
                 g.vertexBuffer = nil;
                 g.indexBuffer = nil;
@@ -554,6 +579,7 @@ void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas
             }
         }
         if (t) {
+            // The dependent TLAS can reuse the BLAS arena from byte zero.
             t->desc.instancedAccelerationStructures = e->lastBuild->children;
             [enc buildAccelerationStructure:t->accel descriptor:t->desc scratchBuffer:scratch scratchBufferOffset:0];
             t->desc.instancedAccelerationStructures = nil;

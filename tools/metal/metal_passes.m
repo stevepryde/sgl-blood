@@ -273,19 +273,67 @@ void sgl_index(uint64_t h, uint64_t buffer) {
     sgl_index_ex(h, buffer, 0, 0, 1);
 }
 
+// Pipelines and groups may independently create the same sorted layout.
+static bool sameLayout(SglLayout *a, SglLayout *b) {
+    if (a == b)
+        return true;
+    if (!a || !b || a->count != b->count || a->dynamics != b->dynamics)
+        return false;
+    for (uint32_t i = 0; i < a->count; i++) {
+        const SglEntry *x = &a->entries[i], *y = &b->entries[i];
+        if (x->binding != y->binding || x->format != y->format || x->arrayCount != y->arrayCount ||
+            x->visibility != y->visibility || x->kind != y->kind || x->resourceKind != y->resourceKind ||
+            x->dynamicIndex != y->dynamicIndex)
+            return false;
+    }
+    return true;
+}
+
+// Flat Metal indices depend on every preceding layout. Reflected Slang
+// indices are entry-specific. Keep pending writes even across several switches.
+static void switchLayout(SglBindings *bound, const SglPipelineLayout *old, const SglPipelineLayout *next,
+                         const SglPlan *oldFragment, const SglPlan *fragment) {
+    unsigned prefix = 0;
+    if (old && !old->isSlang && !next->isSlang) {
+        while (prefix < next->groupCount && prefix < old->groupCount &&
+               sameLayout(old->layouts[prefix], next->layouts[prefix])) {
+            // A depth-only PSO may have skipped the fragment bindings.
+            if (fragment && fragment->count[prefix] != oldFragment->count[prefix])
+                break;
+            prefix++;
+        }
+    }
+    bound->dirty |= (1u << next->groupCount) - (1u << prefix);
+}
+
+static bool changedSizes(const SglSizeTable *old, const SglSizeTable *next) {
+    return next->count && (!old || old->slot != next->slot || old->count != next->count ||
+                           memcmp(old->refs, next->refs, next->count * sizeof(SglSizeRef)));
+}
+
 void sgl_set_pipeline(uint64_t h, uint64_t pipeline) {
     SglRenderPass *p = RENDER(h);
     SglRenderPipeline *r = SGL_OBJECT(SglRenderPipeline *, pipeline);
     if (!p || !r || p->pipeline == r)
         return;
-    p->pipeline = r;
-    p->bound.dirty = 0xf;
+    SglRenderPipeline *old = p->pipeline;
+    switchLayout(&p->bound, old ? &old->layout : NULL, &r->layout, old ? &old->fragment : NULL, &r->fragment);
+    if (changedSizes(old ? &old->vertex.sizes : NULL, &r->vertex.sizes))
+        p->bound.sizesDirty |= 1;
+    if (changedSizes(old ? &old->fragment.sizes : NULL, &r->fragment.sizes))
+        p->bound.sizesDirty |= 2;
     [p->metal setRenderPipelineState:r->state];
-    [p->metal setDepthStencilState:r->depth];
-    [p->metal setCullMode:r->cull];
-    [p->metal setFrontFacingWinding:r->winding];
-    [p->metal setDepthClipMode:r->clip];
-    [p->metal setDepthBias:r->bias slopeScale:r->slope clamp:0];
+    if (!old || old->depth != r->depth)
+        [p->metal setDepthStencilState:r->depth];
+    if (!old || old->cull != r->cull)
+        [p->metal setCullMode:r->cull];
+    if (!old || old->winding != r->winding)
+        [p->metal setFrontFacingWinding:r->winding];
+    if (!old || old->clip != r->clip)
+        [p->metal setDepthClipMode:r->clip];
+    if (!old || old->bias != r->bias || old->slope != r->slope)
+        [p->metal setDepthBias:r->bias slopeScale:r->slope clamp:0];
+    p->pipeline = r;
 }
 
 void sgl_set_compute_pipeline(uint64_t h, uint64_t pipeline) {
@@ -293,8 +341,11 @@ void sgl_set_compute_pipeline(uint64_t h, uint64_t pipeline) {
     SglComputePipeline *r = SGL_OBJECT(SglComputePipeline *, pipeline);
     if (!p || !r || p->pipeline == r)
         return;
+    SglComputePipeline *old = p->pipeline;
+    switchLayout(&p->bound, old ? &old->layout : NULL, &r->layout, NULL, NULL);
+    if (changedSizes(old ? &old->plan.sizes : NULL, &r->plan.sizes))
+        p->bound.sizesDirty |= 4;
     p->pipeline = r;
-    p->bound.dirty = 0xf;
     [p->metal setComputePipelineState:r->state];
 }
 
@@ -345,7 +396,7 @@ void sgl_set_compute_group(uint64_t h, uint32_t slot, uint64_t group) {
 
 static inline void flushSizes(SglBindings *bound, const SglSizeTable *table, unsigned stage,
                               id<MTLRenderCommandEncoder> r, id<MTLComputeCommandEncoder> c) {
-    if (!table->count)
+    if (!table->count || (!(bound->dirty & table->groupMask) && !(bound->sizesDirty & stage)))
         return;
     uint32_t sizes[MaxEntries] = {0};
     for (unsigned k = 0; k < table->count; k++) {
@@ -414,13 +465,27 @@ static inline void flush(SglBindings *bound, const SglPlan *plan, unsigned stage
     flushSizes(bound, &plan->inputSizes, stage, r, c);
 }
 
+static bool validGroups(SglBindings *bound, const SglPipelineLayout *layout) {
+    for (unsigned g = 0; g < layout->groupCount; g++) {
+        SglGroup *group = bound->groups[g];
+        if (group ? !sameLayout(group->layout, layout->layouts[g]) : layout->layouts[g]->count != 0) {
+            bound->invalid = true;
+            fail(bound->recorder->device, @"missing or incompatible bind group");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool renderReady(SglRenderPass *p) {
     if (!p || !p->pipeline || p->bound.invalid)
         return false;
-    if (p->bound.dirty) {
+    if (p->bound.dirty || p->bound.sizesDirty) {
+        if (!validGroups(&p->bound, &p->pipeline->layout))
+            return false;
         flush(&p->bound, &p->pipeline->vertex, 1, p->metal, nil);
         flush(&p->bound, &p->pipeline->fragment, 2, p->metal, nil);
-        p->bound.dirty = 0;
+        p->bound.dirty = p->bound.sizesDirty = 0;
     }
     return true;
 }
@@ -428,9 +493,11 @@ static bool renderReady(SglRenderPass *p) {
 static bool computeReady(SglComputePass *p) {
     if (!p || !p->pipeline || p->bound.invalid)
         return false;
-    if (p->bound.dirty) {
+    if (p->bound.dirty || p->bound.sizesDirty) {
+        if (!validGroups(&p->bound, &p->pipeline->layout))
+            return false;
         flush(&p->bound, &p->pipeline->plan, 4, nil, p->metal);
-        p->bound.dirty = 0;
+        p->bound.dirty = p->bound.sizesDirty = 0;
     }
     return true;
 }

@@ -32,6 +32,7 @@ static bool slangPlan(SglPlan *plan, const uint64_t *layouts, size_t count, uint
                     return false;
                 SglLayout *layout = SGL_OBJECT(SglLayout *, layouts[b.binding - 1]);
                 table->slot = b.metal_index;
+                table->groupMask = 1u << (b.binding - 1);
                 for (unsigned i = 0; i < layout->count; i++) {
                     SglEntry e = layout->entries[i];
                     if (!(e.visibility & stage) || (e.kind != 2 && e.kind != 8))
@@ -122,6 +123,7 @@ static bool parseSizes(const char *s, SglPlan *plan, const uint64_t *layouts, si
             if (i == layout->count || !(layout->entries[i].visibility & stage) ||
                 (layout->entries[i].kind != 2 && layout->entries[i].kind != 8))
                 return false;
+            plan->sizes.groupMask |= 1u << g;
             plan->sizes.refs[n] = (SglSizeRef){g + 1, i};
         }
         n++;
@@ -416,6 +418,14 @@ static void markImmutable(MTLPipelineBufferDescriptorArray *buffers, const uint6
     }
 }
 
+// Called after function() has validated the layout list.
+static void retainLayouts(SglPipelineLayout *layout, SglShader *shader, const uint64_t *handles, size_t count) {
+    layout->isSlang = shader->language == Slang;
+    layout->groupCount = count;
+    for (size_t i = 0; i < count; i++)
+        layout->layouts[i] = SGL_OBJECT(SglLayout *, handles[i]);
+}
+
 uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
                                  const uint8_t *entry, size_t len, const uint8_t *overrides, size_t bytes) {
     SglDevice *d = SGL_OBJECT(SglDevice *, device);
@@ -428,6 +438,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
                                       overrides, bytes, &p->plan, &p->threads);
         if (!fn)
             return fail(d, @"compute function creation failed");
+        retainLayouts(&p->layout, SGL_OBJECT(SglShader *, shader), layouts, count);
         desc.computeFunction = fn;
         markImmutable(desc.buffers, layouts, count, &p->plan, NULL, 0);
         NSError *err = nil;
@@ -532,6 +543,30 @@ static bool attributes(MTLRenderPipelineDescriptor *desc, const uint32_t *a, siz
     return true;
 }
 
+static id<MTLDepthStencilState> depthState(SglDevice *d, const uint32_t *s) {
+    MTLCompareFunction compare = sgl_metal_compare(s[6]);
+    unsigned key = compare | (s[5] << 3) | (s[9] << 4);
+    @synchronized (d) {
+        if (d->depthStates[key])
+            return d->depthStates[key];
+        MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
+        depth.depthWriteEnabled = s[5];
+        depth.depthCompareFunction = compare;
+        if (s[9]) {
+            MTLStencilDescriptor *st = [MTLStencilDescriptor new];
+            st.stencilCompareFunction = s[9] == 1   ? MTLCompareFunctionAlways
+                                        : s[9] == 2 ? MTLCompareFunctionEqual
+                                                    : MTLCompareFunctionNotEqual;
+            st.depthStencilPassOperation = s[9] == 1 ? MTLStencilOperationReplace : MTLStencilOperationKeep;
+            st.readMask = 0xff;
+            st.writeMask = s[9] == 1 ? 0xff : 0;
+            depth.frontFaceStencil = depth.backFaceStencil = st;
+        }
+        d->depthStates[key] = [d->metal newDepthStencilStateWithDescriptor:depth];
+        return d->depthStates[key];
+    }
+}
+
 static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
                                const uint8_t *vs, size_t vn, const uint8_t *fs, size_t fn,
                                const uint32_t *targets, size_t tn, const uint32_t *s, const uint8_t *overrides,
@@ -570,25 +605,11 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
                 target(desc.colorAttachments[i / 3], f, blend, effMask);
             }
         }
-        MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
-        if (s[4] == 6 || s[4] == 23) {
+        if (s[4] == 6 || s[4] == 23)
             desc.depthAttachmentPixelFormat = sgl_metal_format(s[4]);
-            depth.depthWriteEnabled = s[5];
-            depth.depthCompareFunction = sgl_metal_compare(s[6]);
-        }
         if (s[4] >= 22)
             desc.stencilAttachmentPixelFormat = sgl_metal_format(s[4]);
-        if (s[9]) {
-            MTLStencilDescriptor *st = [MTLStencilDescriptor new];
-            st.stencilCompareFunction = s[9] == 1   ? MTLCompareFunctionAlways
-                                        : s[9] == 2 ? MTLCompareFunctionEqual
-                                                    : MTLCompareFunctionNotEqual;
-            st.depthStencilPassOperation = s[9] == 1 ? MTLStencilOperationReplace : MTLStencilOperationKeep;
-            st.readMask = 0xff;
-            st.writeMask = s[9] == 1 ? 0xff : 0;
-            depth.frontFaceStencil = depth.backFaceStencil = st;
-        }
-        p->depth = [d->metal newDepthStencilStateWithDescriptor:depth];
+        p->depth = depthState(d, s);
         if (!p->depth)
             return fail(d, @"depth state creation failed");
         id<MTLFunction> vfn =
@@ -597,6 +618,7 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
             fn ? function(d, module, layouts, count, 2, fs, fn, overrides, bytes, &p->fragment, NULL) : nil;
         if (!vfn || (fn && !ffn))
             return fail(d, @"render function creation failed");
+        retainLayouts(&p->layout, module, layouts, count);
         desc.vertexFunction = vfn;
         if (ffn)
             desc.fragmentFunction = ffn;

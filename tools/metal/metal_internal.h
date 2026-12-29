@@ -32,7 +32,8 @@ enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
     NSURL *archiveURL;
     bool archiveDirty;
     atomic_bool failed;
-    SglBuffer accelScratch; // Tracked scratch shared by serial builds on the host queue.
+    SglBuffer accelScratch; // Tracked arena shared by builds on the host queue.
+    id<MTLDepthStencilState> depthStates[64]; // compare (3 bits), write (1), stencil (2)
 }
 @end
 static inline SglHandle fail(SglDevice *device, NSString *reason) {
@@ -114,7 +115,7 @@ typedef struct {
     uint8_t groupPlusOne, entry; // zero denotes a hole in the shader's table
 } SglSizeRef;
 typedef struct {
-    uint8_t slot, count;
+    uint8_t slot, count, groupMask;
     SglSizeRef refs[MaxEntries];
 } SglSizeTable;
 typedef struct {
@@ -122,6 +123,11 @@ typedef struct {
     uint8_t count[MaxGroups];
     SglSizeTable sizes, inputSizes;
 } SglPlan;
+typedef struct {
+    SglLayout *layouts[MaxGroups];
+    uint8_t groupCount;
+    bool isSlang;
+} SglPipelineLayout;
 @interface SglRenderPipeline : NSObject {
   @public
     id<MTLRenderPipelineState> state;
@@ -131,6 +137,7 @@ typedef struct {
     MTLWinding winding;
     MTLDepthClipMode clip;
     float bias, slope;
+    SglPipelineLayout layout;
     SglPlan vertex, fragment;
 }
 @end
@@ -138,16 +145,17 @@ typedef struct {
   @public
     id<MTLComputePipelineState> state;
     MTLSize threads;
+    SglPipelineLayout layout;
     SglPlan plan;
 }
 @end
 
-@class SglEncoder, SglInstancePage, SglTlasRead;
+@class SglEncoder, SglInstancePage, SglTlasRead, SglMapTable;
 typedef struct {
     __unsafe_unretained SglEncoder *recorder; // pass storage belongs to the encoder
     SglGroup *groups[MaxGroups];
     uint32_t offsets[MaxGroups][MaxEntries];
-    uint8_t dirty;
+    uint8_t dirty, sizesDirty; // group bits, stage bits
     bool invalid;
 } SglBindings;
 typedef struct {
@@ -157,15 +165,15 @@ typedef struct {
     SglBuffer index;
     NSUInteger offset;
     MTLIndexType type;
-    __unsafe_unretained id usedTlasVertex;
-    __unsafe_unretained id usedTlasFragment;
+    SglInstancePage *usedTlasVertex;
+    SglInstancePage *usedTlasFragment;
 } SglRenderPass;
 typedef struct {
     id<MTLComputeCommandEncoder> metal;
     SglComputePipeline *pipeline;
     SglBindings bound;
-    __unsafe_unretained id usedTlas;
-    __unsafe_unretained id usedMapTable;
+    SglInstancePage *usedTlas;
+    SglMapTable *usedTextureTable;
 } SglComputePass;
 @interface SglEncoder : NSObject {
   @public
@@ -177,11 +185,13 @@ typedef struct {
     MTLComputePassDescriptor *computeDesc;
     SglInstancePage *pendingBuilds, *lastBuild;
     SglTlasRead *tlasReads;
+    NSMutableSet<SglMapTable *> *samplerTables;
     SglRenderPass render;
     SglComputePass compute;
 }
 @end
 void sgl_metal_end_blit(SglEncoder *encoder);
+void sgl_metal_reclaim_uploads(SglQueue *queue);
 void sgl_metal_flush_uploads(SglQueue *queue);
 void sgl_metal_commit(SglQueue *queue, id<MTLCommandBuffer> command);
 MTLPixelFormat sgl_metal_format(uint32_t code);

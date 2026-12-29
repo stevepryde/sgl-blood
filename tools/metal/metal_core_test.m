@@ -11,6 +11,181 @@
 static uint64_t host, device, queue;
 enum { CopySrc = 4, CopyDst = 8, Vertex = 32, Uniform = 64, Storage = 128, Readback = 9, Target = 17 };
 
+// The driver can return the same state even for repeated creation calls.
+@interface DepthRecorder : NSObject {
+  @public
+    id<MTLDevice> gpu;
+    unsigned creations;
+}
+@end
+@implementation DepthRecorder
+- (id)forwardingTargetForSelector:(SEL)selector { return gpu; }
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)desc {
+    creations++;
+    return [gpu newDepthStencilStateWithDescriptor:desc];
+}
+@end
+
+// Count sends at the Metal boundary. Actual pipeline construction supplies
+// the binding plans, size metadata and depth states under test.
+@interface BindingRecorder : NSObject {
+  @public
+    unsigned buffers[4], sizes[8], raster, draws;
+}
+@end
+@implementation BindingRecorder
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state { raster++; }
+- (void)setCullMode:(MTLCullMode)mode { raster++; }
+- (void)setFrontFacingWinding:(MTLWinding)winding { raster++; }
+- (void)setDepthClipMode:(MTLDepthClipMode)mode { raster++; }
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp { raster++; }
+- (void)setFragmentBuffer:(SglBuffer)b offset:(NSUInteger)o atIndex:(NSUInteger)i { buffers[i]++; }
+- (void)setBuffer:(SglBuffer)b offset:(NSUInteger)o atIndex:(NSUInteger)i { buffers[i]++; }
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { sizes[i]++; }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { sizes[i]++; }
+- (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)v vertexCount:(NSUInteger)n { draws++; }
+- (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)threads { draws++; }
+@end
+
+static void pipelineSwitches(void) {
+    static const char source[] =
+        "//sgl:msl\n//sgl:sizes fs 4 0:0\n//sgl:sizes cs 4 0:0\n//sgl:sizes alt 5 0:0\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 vs() { return float4(0); }\n"
+        "fragment float4 fs(constant uint &s [[buffer(4)]]) { return float4(s); }\n"
+        "kernel void cs(constant uint &s [[buffer(4)]]) {}\n"
+        "kernel void alt(constant uint &s [[buffer(5)]]) {}\n";
+    uint64_t shader = sgl_shader(device, TEXT(source));
+    uint64_t buffer = sgl_buffer(device, 64, Storage | Uniform);
+    uint64_t layouts[4], groups[4];
+    for (unsigned i = 0; i < COUNT(layouts); i++) {
+        layouts[i] = sgl_layout(device, (uint32_t[]){i, 6, i ? 1 : 2}, 3);
+        groups[i] = sgl_group(device, layouts[i], (uint64_t[]){i, 1, buffer}, 3);
+        assert(groups[i]);
+    }
+    uint64_t material = sgl_group(device, layouts[2], (uint64_t[]){2, 1, buffer}, 3);
+    uint32_t target[] = {1, 0, 15}, state[10] = {1, 0, 0, 0, 6, 1, 1};
+    SglDevice *d = SGL_OBJECT(SglDevice *, device);
+    DepthRecorder *counter = [DepthRecorder new];
+    counter->gpu = d->metal;
+    d->metal = (id)counter;
+    uint64_t render[3];
+    for (unsigned i = 0; i < COUNT(render); i++) {
+        state[2] = i == 2 ? 2 : 0;
+        state[5] = i != 2;
+        render[i] = sgl_pipeline_3d(device, shader, layouts, 3, TEXT("vs"), TEXT("fs"), target, 3,
+                                    state, 10, NULL, 0, NULL, 0);
+        assert(render[i]);
+    }
+    d->metal = counter->gpu;
+    assert(counter->creations == 2);
+    assert(SGL_OBJECT(SglRenderPipeline *, render[0])->depth == SGL_OBJECT(SglRenderPipeline *, render[1])->depth);
+    assert(SGL_OBJECT(SglRenderPipeline *, render[0])->depth != SGL_OBJECT(SglRenderPipeline *, render[2])->depth);
+    SglEncoder *e = [SglEncoder new];
+    e->device = SGL_OBJECT(SglDevice *, device);
+    BindingRecorder *r = [BindingRecorder new];
+    e->render.metal = (id)r;
+    e->render.bound.recorder = e;
+    uint64_t pass = (uintptr_t)&e->render;
+    sgl_set_pipeline(pass, render[0]);
+    for (unsigned i = 0; i < 3; i++)
+        sgl_set_group(pass, i, groups[i]);
+    sgl_draw_vertices(pass, 0, 3);
+    assert(r->raster == 5 && r->sizes[4] == 1 && r->buffers[0] == 1);
+    sgl_set_group(pass, 2, material);
+    sgl_draw_vertices(pass, 0, 3);
+    assert(r->sizes[4] == 1 && r->buffers[2] == 2);
+    sgl_set_pipeline(pass, render[1]);
+    sgl_draw_vertices(pass, 0, 3);
+    assert(r->buffers[0] == 1 && r->buffers[1] == 1 && r->buffers[2] == 2);
+    assert(r->raster == 5);
+    sgl_set_pipeline(pass, render[2]);
+    sgl_draw_vertices(pass, 0, 3);
+    assert(r->raster == 7);
+    sgl_set_group(pass, 2, groups[3]);
+    sgl_draw_vertices(pass, 0, 3);
+    assert(sgl_host_gpu_error(host) && r->draws == 4);
+    sgl_host_gpu_clear_error(host);
+
+    // Like the outline pass, construct the pipeline's layout independently
+    // from the group. Only slot 1 changes its binding number.
+    uint64_t equivalent = sgl_layout_ex(device, (uint32_t[]){0, 6, 2, 0}, 4);
+    assert(equivalent && equivalent != layouts[0]);
+    uint64_t changed[] = {equivalent, layouts[3], layouts[2]};
+    uint64_t compute[] = {
+        sgl_compute_pipeline_ex(device, shader, layouts, 3, TEXT("cs"), TEXT("")),
+        sgl_compute_pipeline_ex(device, shader, changed, 3, TEXT("cs"), TEXT("")),
+        sgl_compute_pipeline_ex(device, shader, changed, 3, TEXT("alt"), TEXT(""))};
+    assert(compute[0] && compute[1] && compute[2]);
+    BindingRecorder *c = [BindingRecorder new];
+    e->compute.metal = (id)c;
+    e->compute.bound.recorder = e;
+    pass = (uintptr_t)&e->compute;
+    sgl_set_compute_pipeline(pass, compute[0]);
+    for (unsigned i = 0; i < 3; i++)
+        sgl_set_compute_group(pass, i, groups[i]);
+    sgl_dispatch(pass, 1, 1, 1);
+    sgl_set_compute_pipeline(pass, compute[1]);
+    sgl_set_compute_group(pass, 1, groups[3]);
+    sgl_dispatch(pass, 1, 1, 1);
+    assert(!sgl_host_gpu_error(host) && c->draws == 2);
+    assert(c->buffers[0] == 1 && c->buffers[1] == 2 && c->buffers[2] == 2);
+    assert(c->sizes[4] == 1);
+    sgl_set_compute_pipeline(pass, compute[2]);
+    sgl_dispatch(pass, 1, 1, 1);
+    assert(c->buffers[0] == 1 && c->sizes[5] == 1);
+    sgl_set_compute_pipeline(pass, compute[0]);
+    sgl_dispatch(pass, 1, 1, 1);
+    assert(sgl_host_gpu_error(host) && c->draws == 3);
+    sgl_host_gpu_clear_error(host);
+    for (unsigned i = 0; i < COUNT(render); i++) {
+        sgl_release(8, render[i]);
+        sgl_release(9, compute[i]);
+    }
+    for (unsigned i = 0; i < COUNT(layouts); i++) {
+        sgl_release(7, groups[i]);
+        sgl_release(6, layouts[i]);
+    }
+    sgl_release(6, equivalent);
+    sgl_release(7, material);
+    sgl_release(5, shader);
+    sgl_release(1, buffer);
+    puts("PASS pipeline prefix, size slots, layout rejection and raster changes");
+}
+
+static void uploadBurst(void) {
+    enum { MiB = 1024 * 1024 };
+    SglQueue *q = SGL_OBJECT(SglQueue *, queue);
+    uint64_t dst = sgl_buffer(device, 2 * MiB, CopyDst | Storage);
+    assert(SGL_OBJECT(SglBuffer, dst).storageMode == MTLStorageModePrivate);
+    NSMutableData *data = [NSMutableData dataWithLength:2 * MiB];
+    for (unsigned i = 0; i < 5; i++)
+        sgl_write(queue, dst, data.bytes, MiB);
+    sgl_write(queue, dst, data.bytes, 2 * MiB);
+    assert(q->pages.count >= 6);
+    NSArray *burst = [q->pages copy];
+    sgl_host_gpu_poll(host, 1);
+    uint8_t first[20] = {1}, second[4] = {42};
+    sgl_write(queue, dst, first, sizeof(first));
+    sgl_write_offset(queue, dst, 20, second, sizeof(second));
+    SglBuffer staging = [(id)q->current valueForKey:@"buffer"];
+    assert(((uint8_t *)staging.contents)[32] == 42);
+    assert(q->pages.count <= 3);
+    for (id page in burst) {
+        if (page != (id)q->current)
+            assert(![page valueForKey:@"owner"]);
+        if ([q->pages containsObject:page])
+            assert([(SglBuffer)[page valueForKey:@"buffer"] length] <= MiB);
+    }
+    uint8_t bytes[24];
+    assert(sgl_host_read_buffer(host, dst, sizeof(bytes), bytes, sizeof(bytes)));
+    assert(!memcmp(bytes, first, 20) && !memcmp(bytes + 20, second, 4));
+    sgl_release(1, dst);
+    puts("PASS private upload destination, aligned small blits and idle page trimming");
+}
+
 static void headlessFrames(void) {
     uint64_t src = sgl_buffer(device, 4, CopySrc | CopyDst), dst = sgl_buffer(device, 400, Readback);
     for (uint32_t i = 0; i < 100; i++) {
@@ -579,6 +754,8 @@ int main(void) {
         assert(sgl_limit(device, 1) == gpu.maxBufferLength && sgl_limit(device, 0) >= 16384);
         assert(sgl_host_gpu_has_timestamps(host) && sgl_host_gpu_timestamp_period(host) > 0);
         printf("PASS headless host on %s\n", gpu.name.UTF8String);
+        uploadBurst();
+        pipelineSwitches();
         trackedSubmission();
         ordering();
         transfers();
