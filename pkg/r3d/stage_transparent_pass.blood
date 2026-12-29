@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d
 
-// Each entry pair fixes the vertex format and group signatures. Custom
-// glow IDs include their generation, so retire variants when their shader is removed.
-@derive(Eq)
+// Glow IDs include their generation. Retire variants when their shader is removed.
 struct EffectKey {
     root: ShaderModule, vs: str, fs: str, wet: bool = false, custom: Option<GlowShaderId> = .None, owner: u64 = 0,
     constants: str = "", depth: u32 = 2, write: bool = false, targets: EffectTargets = EffectTargets {}
 }
-struct EffectProgram { key: EffectKey, pipeline: u64 }
 @derive(Copy, Eq)
 struct EffectTargets { words: [u32;15] = [0;15], count: u32 = 0 }
 fn EffectTargets.add(mut t: EffectTargets, format: u32, blend: u32, mask: u32) {
@@ -19,15 +16,13 @@ fn effect_signature(words: [u32]) -> EffectTargets {
     for word in words { t.words[t.count.to_u64()] = word; t.count += 1 }
     t
 }
-struct EffectLayout { words: Vec<u32>, layout: u64, slots: Vec<CachedGroup> = [] }
 struct EffectPrograms {
-    cache: Vec<EffectProgram> = [], layouts: Vec<EffectLayout> = [],
-    layout_words: Vec<u32> = [], words: Vec<u64> = [], raster: RasterScratch = RasterScratch {},
+    pipelines: ScreenPipelines = ScreenPipelines {}, layouts: StageLayouts = StageLayouts {}, raster: RasterScratch = RasterScratch {},
     samplers: Vec<(SamplerKey,u64)> = [], indices: Vec<Mirror> = [],
     order: Vec<(f32,u64)> = [], sorted: Vec<u8> = [], entries: Vec<StageBinding> = []
 }
 fn EffectPrograms.forget(mut p: EffectPrograms) needs { sgl.gpu.Driver } {
-    for layout in mut p.layouts { for slot in mut layout.slots { slot.release() } }
+    p.layouts.forget()
     p.raster.release()
 }
 fn EffectPrograms.sampler(mut p: EffectPrograms, d: u64, key: SamplerKey) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
@@ -38,17 +33,23 @@ fn EffectPrograms.sampler(mut p: EffectPrograms, d: u64, key: SamplerKey) -> u64
     id
 }
 fn EffectPrograms.release(mut p: EffectPrograms) needs { sgl.gpu.Driver } {
-    p.forget()
-    for layout in p.layouts { sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout.layout) }
+    p.raster.release()
+    p.pipelines.release()
+    p.layouts.release()
     for sampler in p.samplers { sgl.gpu.Driver.release(sgl.gpu.SAMPLER,sampler.1) }
     for indices in mut p.indices { indices.release() }
-    for item in p.cache { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,item.pipeline) }
     p = EffectPrograms {}
 }
 fn EffectPrograms.bind(mut p: EffectPrograms, scene: Scene, pass: u64, move k: EffectKey, sets: [StageSet]) needs { sgl.gpu.Driver } fails { SceneError } {
+    let saved_layouts = p.layouts.entries.len()
+    errdefer p.layouts.rollback(saved_layouts)
+    let saved_pipelines = p.pipelines.entries.len()
+    errdefer p.pipelines.rollback(saved_pipelines)
     let d = scene.gpu.device
-    let pipeline = 0u64
-    for item in p.cache { if item.key == k { pipeline = item.pipeline; break } }
+    let key = ScreenState {root:k.root,layouts:PipelineLayouts.of(sets),targets:k.targets,depth:k.depth,write:k.write,
+        wet:k.wet,custom:k.custom,owner:k.owner}
+    let program = ScreenShader {vs:k.vs,fs:k.fs,constants:k.constants,source:""}
+    let pipeline = p.pipelines.lookup(key,program)
     if pipeline == 0 {
         let source = if k.custom is .Some(id) {
             let target = sgl.gpu.Driver.limit(d,30)
@@ -56,60 +57,28 @@ fn EffectPrograms.bind(mut p: EffectPrograms, scene: Scene, pass: u64, move k: E
             if target == 0 { glow_program(.Some(shader.validated.source.clone()),k.wet) }
             else { native_program("Glow",shader.validated.source,if k.wet { "#define SGL_WET 1\n" } else { "" }) }
         } else { builtin_source(d,k.root,k.vs,k.fs,false,false,k.wet) }
-        let shader = sgl.gpu.Driver.shader(d,source)
-        if shader == 0 { fail .GpuAllocation }
-        defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
-        let layouts = Vec.new<u64>()
-        for set in sets { layouts.push(set.layout) }
-        let state = [1u32,0,0,0,flag(k.depth != 0,6),flag(k.write,1),k.depth,0,0,0]
         let attrs = Vec.new<u32>()
         if k.root == .Glow { glow_layout().append_attributes(0,mut attrs) }
         if k.root == .Mist { mist_layout().append_attributes(0,mut attrs) }
         if k.vs == "footprint_vs" { draw_instance_layout().append_attributes(0,mut attrs) }
         if k.root == .Heat || k.root == .HeatWet { attrs = [0u32,24,0,0,0,2,0,24,0,1,12,1,0,24,0,2,20,5].to_vec() }
-        pipeline = sgl.gpu.Driver.pipeline_3d(d,shader,layouts,k.vs,k.fs,k.targets.words[..k.targets.count.to_u64()],state,k.constants,attrs)
-        if pipeline == 0 { fail .GpuAllocation }
+        pipeline = p.pipelines.compile(d,key,program,source,attrs)?
         if k.custom.is_some() {
-            let i = p.cache.len()
+            let i = p.pipelines.entries.len()
             while i > 0 {
                 i -= 1
-                if p.cache[i].key.custom is .Some(id) && (p.cache[i].key.owner != scene.identity ||
+                if p.pipelines.entries[i].key.custom is .Some(id) && (p.pipelines.entries[i].key.owner != scene.identity ||
                     (try scene.sources.shaders.get_glow_view(id)) is .Err(_)) {
-                    if (try p.cache.remove(i)) is .Ok(retired) { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,retired.pipeline) }
+                    if (try p.pipelines.entries.remove(i)) is .Ok(retired) { retired.release() }
                 }
             }
         }
-        p.cache.push(EffectProgram {key:move k,pipeline})
     }
-    sgl.gpu.Driver.set_pipeline(pass,pipeline)
-    for i in 0..sets.len() { sgl.gpu.Driver.set_group(pass,i.to_u32(),sets[i].group) }
-}
-// Share layouts by descriptor and isolate draws by batch index. Retain
-// rotating inputs in each slot independently of the number of draws.
-fn EffectLayout.bind(mut item: EffectLayout,d: u64,slot: u64,words: [u64]) -> StageSet needs { sgl.gpu.Driver } fails { SceneError } {
-    if item.slots.len() <= slot {
-        item.slots.reserve(slot+1-item.slots.len())
-        while item.slots.len() <= slot { item.slots.push(CachedGroup {}) }
-    }
-    StageSet {layout:item.layout,group:item.slots[slot].get(d,item.layout,words)?}
+    p.layouts.commit()
+    apply_screen(pass,pipeline,sets)
 }
 fn EffectPrograms.effect_set(mut p: EffectPrograms, d: u64, visibility: u32, bindings: [StageBinding], slot: u64 = 0) -> StageSet needs { sgl.gpu.Driver } fails { SceneError } {
-    p.layout_words.clear()
-    for b in bindings {
-        p.layout_words.push(b.slot); p.layout_words.push(visibility); p.layout_words.push(b.kind); p.layout_words.push(b.format)
-    }
-    write_stage_words(mut p.words,bindings)
-    for item in mut p.layouts {
-        if item.words.view_of() != p.layout_words.view_of() { continue }
-        return item.bind(d,slot,p.words)?
-    }
-    let layout = sgl.gpu.Driver.layout_ex(d,p.layout_words)
-    if layout == 0 { fail .GpuAllocation }
-    errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
-    let item = EffectLayout {layout,words:p.layout_words.clone()}
-    let set = item.bind(d,slot,p.words)?
-    p.layouts.push(move item)
-    set
+    p.layouts.bind(d,visibility,bindings,slot)?
 }
 fn effect_targets(blend: u32, masks: bool) -> EffectTargets {
     let targets = effect_signature([5,blend,15])
@@ -120,20 +89,11 @@ priv fn effect_pass(encoder: u64, views: [u64], load: u32, depth: u64, write: bo
     effect_pass_timed(encoder,views,load,depth,write,clear,TimestampPair {})?
 }
 priv fn effect_pass_timed(encoder: u64, views: [u64], load: u32, depth: u64, write: bool, clear: bool, time: TimestampPair) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let ops = [1u32;10]
-    for i in 0..views.len() { ops[i*2] = (load>>i.to_u32()) & 1 }
-    let z = [flag(!clear,1),1,flag(!write,1)]
-    let colors = [0.0f32;20]
-    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views,[],ops[..views.len()*2],colors[..views.len()*4],depth,
-        z[..if depth == 0 {0u64} else {3u64}],0.0,0,time.query,time.start,time.end)
-    if pass == 0 { fail .GpuAllocation }
-    pass
+    begin_screen_pass(encoder,views,load,depth,write,clear,time)?
 }
 fn TransparentStage.effect_snapshot(mut s: TransparentStage, gpu: UploadContext, encoder: u64, color: ViewTarget) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     if s.snapshot.size != color.size || s.snapshot.format != color.format {
-        let h = Handles {}
-        errdefer h.release()
-        let next = h.frame_target(gpu,color.size,color.format,6)?
+        let next = ViewTarget.allocate(gpu,color.size,color.format,6)?
         if s.snapshot.texture != 0 { s.effects.forget() }
         s.snapshot.release()
         s.snapshot = next

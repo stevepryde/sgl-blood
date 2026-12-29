@@ -3,103 +3,49 @@ namespace sgl.r3d
 
 // Fullscreen passes use groups 0 and 1. World classification and denoise
 // share the trace's receiver numbering, leaving groups 1 and 2 empty.
-struct ReflectionPass {
-    root: ShaderModule, entry: str, constants: str, targets: Vec<u32>, pipeline: u64,
-    first: u64, second: u64, a: Vec<CachedGroup> = [], b: CachedGroup = CachedGroup {}
-}
 struct ReflectionPasses {
-    owned: Handles = Handles {}, programs: Vec<ReflectionPass> = [], empty: StageSet = StageSet {},
-    scratch_a: Vec<u64> = [], scratch_b: Vec<u64> = []
+    layouts: StageLayouts = StageLayouts {}, compute: ComputePipelines = ComputePipelines {}, screen: ScreenPipelines = ScreenPipelines {}
 }
-fn ReflectionPasses.forget(mut p: ReflectionPasses) needs { sgl.gpu.Driver } {
-    for k in mut p.programs { for group in mut k.a { group.release() }; k.b.release() }
-}
+fn ReflectionPasses.forget(mut p: ReflectionPasses) needs { sgl.gpu.Driver } { p.layouts.forget() }
 fn ReflectionPasses.release(mut p: ReflectionPasses) needs { sgl.gpu.Driver } {
-    p.forget()
-    p.owned.release()
-    p = ReflectionPasses {}
-}
-fn reflection_layout(mut h: Handles, device: u64, visibility: u32, bindings: [StageBinding]) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let words = Vec.new<u32>()
-    for b in bindings { words.push(b.slot); words.push(visibility); words.push(b.kind); words.push(b.format) }
-    h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(device,words))?
+    p.compute.release()
+    p.screen.release()
+    p.layouts.release()
 }
 fn ReflectionPasses.bind(mut p: ReflectionPasses, d: u64, pass: u64, root: ShaderModule, entry: str,
     targets: [u32], constants: str, a: [StageBinding], b: [StageBinding], slot: u64 = 0) needs { sgl.gpu.Driver } fails { SceneError } {
+    let saved_layouts = p.layouts.begin()
+    errdefer p.layouts.rollback(saved_layouts)
+    let saved_compute = p.compute.entries.len()
+    errdefer p.compute.rollback(saved_compute)
+    let saved_screen = p.screen.entries.len()
+    errdefer p.screen.rollback(saved_screen)
     let compute = targets.is_empty()
-    let index = p.programs.len()
-    for i in 0..index {
-        let k = p.programs[i]
-        if k.root == root && (k.second != 0) == !b.is_empty() && k.entry == entry && k.constants == constants && k.targets.view_of() == targets { index = i; break }
-    }
-    if index == p.programs.len() {
-        let h = Handles {}
-        errdefer h.release()
-        let code = builtin_source(d,root,if compute {""} else {"fullscreen_vs"},entry,false,false,false,!b.is_empty())
-        let shader = sgl.gpu.Driver.shader(d,code)
-        if shader == 0 { fail .GpuAllocation }
-        defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
-        let visibility = if compute {4u32} else {2u32}
-        let first = reflection_layout(mut h,d,visibility,a)?
-        let layouts = [first].to_vec()
-        let empty = p.empty
-        if compute {
-            if empty.layout == 0 {
-                empty.layout = reflection_layout(mut h,d,4,[])?
-                empty.group = h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,empty.layout,[]))?
-            }
-            layouts.push(empty.layout)
-            layouts.push(empty.layout)
-        }
-        let second = 0u64
-        if !b.is_empty() { second = reflection_layout(mut h,d,visibility,b)?; layouts.push(second) }
-        let pipeline = if compute {
-            h.keep(sgl.gpu.COMPUTE_PIPELINE,sgl.gpu.Driver.compute_pipeline_ex(d,shader,layouts,entry,constants))?
-        } else {
-            h.keep(sgl.gpu.PIPELINE,sgl.gpu.Driver.pipeline_3d(d,shader,layouts,"fullscreen_vs",entry,targets,[1,0,0,0,0,0,0,0,0,0],constants,[]))?
-        }
-        for item in h.entries { p.owned.entries.push(item) }
-        p.empty = empty
-        p.programs.push(ReflectionPass {root,entry:entry.clone(),constants:constants.clone(),targets:targets.to_vec(),pipeline,first,second})
-    }
-    let first = p.programs[index].first
-    let second = p.programs[index].second
-    write_stage_words(mut p.scratch_a,a)
-    write_stage_words(mut p.scratch_b,b)
-    while p.programs[index].a.len() <= slot { p.programs[index].a.push(CachedGroup {}) }
-    let ga = p.programs[index].a[slot].get(d,first,p.scratch_a)?
-    let gb = if second == 0 { 0u64 } else { p.programs[index].b.get(d,second,p.scratch_b)? }
+    let visibility = if compute {4u32} else {2u32}
+    let first = p.layouts.bind(d,visibility,a,slot)?
+    let second = if b.is_empty() { StageSet {} } else { p.layouts.bind(d,visibility,b,slot)? }
     if compute {
-        sgl.gpu.Driver.set_compute_pipeline(pass,p.programs[index].pipeline)
-        sgl.gpu.Driver.set_compute_group(pass,0,ga)
-        sgl.gpu.Driver.set_compute_group(pass,1,p.empty.group)
-        sgl.gpu.Driver.set_compute_group(pass,2,p.empty.group)
-        sgl.gpu.Driver.set_compute_group(pass,3,gb)
+        let empty = p.layouts.bind(d,4,[])?
+        let sets = [first,empty,empty,second]
+        let key = ComputeKey {root,layouts:PipelineLayouts.of(sets),deferred_gi:!b.is_empty()}
+        apply_compute(pass,p.compute.select(d,key,entry,constants,"")?,sets)
     } else {
-        sgl.gpu.Driver.set_pipeline(pass,p.programs[index].pipeline)
-        sgl.gpu.Driver.set_group(pass,0,ga)
-        if gb != 0 { sgl.gpu.Driver.set_group(pass,1,gb) }
+        let sets = [first,second]
+        let key = ScreenState {root,layouts:PipelineLayouts.of(sets),targets:effect_signature(targets),deferred_gi:!b.is_empty()}
+        let program = ScreenShader {vs:"fullscreen_vs",fs:entry,constants,source:""}
+        apply_screen(pass,p.screen.select(d,key,program)?,sets)
     }
+    p.layouts.commit()
 }
 fn reflection_pass(encoder: u64, views: [u64], load: bool, depth: u64) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     reflection_pass_timed(encoder,views,load,depth,TimestampPair {})?
 }
 fn reflection_pass_timed(encoder: u64, views: [u64], load: bool, depth: u64, time: TimestampPair) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let ops = [flag(load,1),1,0,1,0,1]
-    let clear = [0.0f32;12]
-    let z = [1u32,1,1]
-    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views,[],ops[0..views.len()*2],clear[0..views.len()*4],
-        depth,z[0..if depth == 0 {0u64} else {3u64}],0.0,0,time.query,time.start,time.end)
-    if pass == 0 { fail .GpuAllocation }
-    pass
+    begin_screen_pass(encoder,views,flag(load,1),depth,false,false,time)?
 }
 fn Handles.reflection_target(mut h: Handles, gpu: UploadContext, size: [u32;2], format: u32, usage: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let tex = h.image(gpu,size[0],size[1],1,1,format,4|usage)?
     h.sampled(tex,1,1,1,0)?
-}
-fn reflection_size(d: u64, size: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
-    if size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
-    if std.num.max(size[0],size[1]).to_u64() > sgl.gpu.Driver.limit(d,0) { fail .DeviceLimit }
 }
 fn reflection_extent(mut bytes: Vec<u8>, size: [u32;2]) {
     let w = size[0].to_f32()

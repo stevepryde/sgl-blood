@@ -7,89 +7,87 @@ namespace sgl.r3d
 struct StageBinding { slot: u32, kind: u32, resource: u64, format: u32 = 0, offset: u64 = 0, size: u64 = 0 }
 fn input_binding(slot: u32, kind: u32, resource: u64) -> StageBinding { StageBinding {slot,kind,resource} }
 fn output_binding(slot: u32, kind: u32, format: u32, resource: u64) -> StageBinding { StageBinding {slot,kind,format,resource} }
-struct StageProgram {
-    root: ShaderModule, entry: str, constants: str, layer: Option<SkyLayerId>, half: bool, depth_r16: bool, layouts: Vec<u64>, kernel: ViewKernel
-}
-struct StagePrograms { programs: Vec<StageProgram> = [], scratch_words: Vec<u64> = [] }
-fn StagePrograms.forget(mut p: StagePrograms) needs { sgl.gpu.Driver } {
-    for item in mut p.programs { item.kernel.group.release() }
-}
-fn StagePrograms.release(mut p: StagePrograms) needs { sgl.gpu.Driver } {
-    for item in mut p.programs { item.kernel.release() }
-    p.programs.clear()
-}
-@derive(Copy)
-struct StageSet { layout: u64 = 0, group: u64 = 0 }
 struct KernelOptions {
-    layer: Option<SkyLayerId> = .None, layer_source: str = "",
-    constants: str = "", half: bool = false, depth_r16: bool = false,
+    layer: Option<SkyLayerId> = .None, layer_source: view str = "", constants: str = "", half: bool = false, depth_r16: bool = false,
     before: StageSet = StageSet {}, after: StageSet = StageSet {}, maps: StageSet = StageSet {}
 }
-fn StagePrograms.select(mut p: StagePrograms, device: u64, root: ShaderModule, entry: str, bindings: [StageBinding],
-    o: KernelOptions) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let layouts = [o.before.layout,o.after.layout,o.maps.layout]
-    for i in 0..p.programs.len() {
-        let k = p.programs[i]
-        if k.root == root && k.layer == o.layer && k.entry == entry && k.constants == o.constants && k.half == o.half && k.depth_r16 == o.depth_r16 && k.layouts.view_of() == layouts { return i }
+@derive(Eq)
+struct ComputeKey {
+    root: ShaderModule, layouts: PipelineLayouts, layer: Option<SkyLayerId> = .None,
+    half: bool = false, depth_r16: bool = false, arrays: bool = false, deferred_gi: bool = false
+}
+struct ComputeProgram { key: ComputeKey, entry: str, constants: str, layer_source: str, pipeline: u64 }
+fn ComputeProgram.release(p: ComputeProgram) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.COMPUTE_PIPELINE,p.pipeline)
+    p.key.layouts.release()
+}
+struct ComputePipelines { entries: Vec<ComputeProgram> = [] }
+fn ComputePipelines.rollback(mut p: ComputePipelines, saved: u64) needs { sgl.gpu.Driver } {
+    while p.entries.len() > saved {
+        let .Ok(item) = try p.entries.pop() else { break }
+        item.release()
     }
-    let words = Vec.new<u32>()
-    for b in bindings { words.push(b.slot); words.push(4); words.push(b.kind); words.push(b.format) }
-    let source = if o.layer.is_some() { sky_layer_source(device,root,o.layer_source) }
-        else if root == .Voxelize { voxelize_source(device,entry,o.maps.layout != 0)? } else { builtin_source(device,root,"",entry,o.half,o.depth_r16) }
+}
+fn ComputePipelines.release(mut p: ComputePipelines) needs { sgl.gpu.Driver } { p.rollback(0) }
+fn ComputePipelines.select(mut p: ComputePipelines, device: u64, key: ComputeKey, entry: str, constants: str, layer_source: view str) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    for k in p.entries {
+        if k.key == key && k.entry == entry && k.constants == constants && k.layer_source == layer_source { return k.pipeline }
+    }
+    let source = if key.layer.is_some() { sky_layer_source(device,key.root,layer_source) }
+        else if key.root == .Voxelize { voxelize_source(device,entry,key.arrays)? }
+        else { builtin_source(device,key.root,"",entry,key.half,key.depth_r16,false,key.deferred_gi) }
     let shader = sgl.gpu.Driver.shader(device,source)
     if shader == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
-    let layout = sgl.gpu.Driver.layout_ex(device,words)
-    if layout == 0 { fail .GpuAllocation }
-    errdefer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
-    let groups = Vec.new<u64>()
-    if o.before.layout != 0 { groups.push(o.before.layout) }
-    groups.push(layout)
-    if o.after.layout != 0 { groups.push(o.after.layout) }
-    if o.maps.layout != 0 { groups.push(o.maps.layout) }
-    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(device,shader,groups,entry,o.constants)
+    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(device,shader,key.layouts.ids[..key.layouts.count],entry,constants)
     if pipeline == 0 { fail .GpuAllocation }
-    p.programs.push(StageProgram {root,layer:o.layer,entry:entry.clone(),constants:o.constants.clone(),half:o.half,depth_r16:o.depth_r16,layouts:layouts.to_vec(),kernel:ViewKernel {layout,pipeline}})
-    p.programs.len()-1
+    key.layouts.retain()
+    p.entries.push(ComputeProgram {key:key.clone(),entry:entry.clone(),constants:constants.clone(),layer_source:layer_source.to_owned(),pipeline})
+    pipeline
+}
+fn apply_compute(pass: u64, pipeline: u64, sets: [StageSet]) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.set_compute_pipeline(pass,pipeline)
+    let slot = 0u32
+    for set in sets {
+        if set.layout == 0 { continue }
+        sgl.gpu.Driver.set_compute_group(pass,slot,set.group)
+        slot += 1
+    }
+}
+struct StagePrograms { layouts: StageLayouts = StageLayouts {}, pipelines: ComputePipelines = ComputePipelines {} }
+fn StagePrograms.forget(mut p: StagePrograms) needs { sgl.gpu.Driver } { p.layouts.forget() }
+fn StagePrograms.release(mut p: StagePrograms) needs { sgl.gpu.Driver } {
+    p.pipelines.release()
+    p.layouts.release()
+}
+@derive(Copy, Eq)
+struct SelectedCompute { pipeline: u64, index: u64 }
+fn KernelOptions.sets(o: KernelOptions, local: StageSet) -> [StageSet;4] { [o.before,local,o.after,o.maps] }
+// Pipeline warming needs only the binding signatures, before resources exist.
+fn StagePrograms.select(mut p: StagePrograms, device: u64, root: ShaderModule, entry: str, bindings: [StageBinding],
+    o: KernelOptions) -> SelectedCompute needs { sgl.gpu.Driver } fails { SceneError } {
+    let saved_layouts = p.layouts.entries.len()
+    errdefer p.layouts.rollback(saved_layouts)
+    let saved_pipelines = p.pipelines.entries.len()
+    errdefer p.pipelines.rollback(saved_pipelines)
+    let index = p.layouts.intern(device,4,bindings)?
+    let sets = o.sets(StageSet {layout:p.layouts.entries[index].layout})
+    let key = ComputeKey {root,layouts:PipelineLayouts.of(sets),layer:o.layer,half:o.half,depth_r16:o.depth_r16,arrays:o.maps.layout != 0}
+    SelectedCompute {index,pipeline:p.pipelines.select(device,key,entry,o.constants,o.layer_source)?}
 }
 fn StagePrograms.bind(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
-    bindings: [StageBinding], o: KernelOptions) needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = p.select(device,root,entry,bindings,o)?
-    write_stage_words(mut p.scratch_words,bindings)
-    let group = p.programs[i].kernel.bind(device,p.scratch_words)?
-    p.apply(pass,i,group,o)
-}
-fn StagePrograms.bind_slot(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
-    bindings: [StageBinding], o: KernelOptions, mut slot: CachedGroup) needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = p.select(device,root,entry,bindings,o)?
-    write_stage_words(mut p.scratch_words,bindings)
-    let group = slot.get(device,p.programs[i].kernel.layout,p.scratch_words)?
-    p.apply(pass,i,group,o)
-}
-fn StagePrograms.apply(p: StagePrograms, pass: u64, i: u64, group: u64, o: KernelOptions) needs { sgl.gpu.Driver } {
-    sgl.gpu.Driver.set_compute_pipeline(pass,p.programs[i].kernel.pipeline)
-    if o.before.layout != 0 { sgl.gpu.Driver.set_compute_group(pass,0,o.before.group) }
-    sgl.gpu.Driver.set_compute_group(pass,flag(o.before.layout != 0,1),group)
-    if o.after.layout != 0 { sgl.gpu.Driver.set_compute_group(pass,1+flag(o.before.layout != 0,1),o.after.group) }
-    if o.maps.layout != 0 { sgl.gpu.Driver.set_compute_group(pass,2,o.maps.group) }
-}
-// Scatter runs and wave steps each have a stable slot. Keep their rotating
-// resources local to that slot instead of evicting other runs from the kernel.
-fn StagePrograms.run_slot(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
-    bindings: [StageBinding], grid: [u32;2], move constants: str, mut groups: Vec<CachedGroup>, slot: u64) needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = p.select(device,root,entry,bindings,KernelOptions {constants:move constants})?
-    write_stage_words(mut p.scratch_words,bindings)
-    if slot >= groups.len() {
-        groups.reserve(slot+1-groups.len())
-        while groups.len() <= slot { groups.push(CachedGroup {}) }
-    }
-    let kernel = p.programs[i].kernel
-    let group = groups[slot].get(device,kernel.layout,p.scratch_words)?
-    kernel.dispatch(pass,group,grid)
+    bindings: [StageBinding], o: KernelOptions, slot: u64 = 0) needs { sgl.gpu.Driver } fails { SceneError } {
+    let saved_layouts = p.layouts.entries.len()
+    errdefer p.layouts.rollback(saved_layouts)
+    let saved_pipelines = p.pipelines.entries.len()
+    errdefer p.pipelines.rollback(saved_pipelines)
+    let selected = p.select(device,root,entry,bindings,o)?
+    let local = p.layouts.group(device,selected.index,bindings,slot)?
+    apply_compute(pass,selected.pipeline,o.sets(local))
 }
 fn StagePrograms.run(mut p: StagePrograms, device: u64, pass: u64, root: ShaderModule, entry: str,
-    bindings: [StageBinding], grid: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
-    p.bind(device,pass,root,entry,bindings,KernelOptions {})?
+    bindings: [StageBinding], grid: [u32;2], slot: u64 = 0, move constants: str = "") needs { sgl.gpu.Driver } fails { SceneError } {
+    p.bind(device,pass,root,entry,bindings,KernelOptions {constants:move constants},slot)?
     sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
 }
 fn Handles.stage_buffer(mut h: Handles, device: u64, bytes: u64, usage: u32) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {

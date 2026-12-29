@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+fn cache_test_set(mut h: Handles) -> StageSet needs { sgl.gpu.Driver } fails { SceneError } {
+    let layout = h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(1,[]))?
+    StageSet {layout,group:h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(1,layout,[]))?}
+}
+test "stage cache maps follow all populated compute sets" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let before = cache_test_set(mut h)?
+        let after = cache_test_set(mut h)?
+        let maps = cache_test_set(mut h)?
+        let p = StagePrograms {}
+        for o in [KernelOptions {maps},KernelOptions {before,maps},KernelOptions {after,maps},KernelOptions {before,after,maps}] {
+            let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+            defer sgl.gpu.Driver.end_compute(pass)
+            p.bind(1,pass,.Cull,"main",[],o)?
+            sgl.gpu.Driver.dispatch(pass,1,1,1)
+        }
+        let short = stage_dispatch(0)
+        let prefix = stage_dispatch(1)
+        let suffix = stage_dispatch(2)
+        let full = stage_dispatch(3)
+        p.release()
+        h.release()
+        assert short.group1 == maps.group && short.group2 == 0
+        assert prefix.group == before.group && prefix.group1 == short.group && prefix.group2 == maps.group
+        assert suffix.group == short.group && suffix.group1 == after.group && suffix.group2 == maps.group
+        assert full.group == before.group && full.group2 == after.group && full.group3 == maps.group
+    }
+}
+test "stage cache screen sets compact into the slots of the compiled layouts" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:2}
+        let scene = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move scene)
+        let h = Handles {}
+        let target = h.frame_target(gpu,[8;2],.Rgba16Float,16)?
+        let valid = cache_test_set(mut h)?
+        let ignored = cache_test_set(mut h)?
+        let effects = EffectPrograms {}
+        let draw = sgl.gpu_mock.Draw {}
+        for sets in [[StageSet {},valid],[valid,StageSet {group:ignored.group}]] {
+            let pass = effect_pass(1,[target.view_id],0,0,false,false)?
+            defer sgl.gpu.Driver.end(pass)
+            effects.bind(scene,pass,EffectKey {root:.TransmissionCopy,vs:"fullscreen_vs",fs:"transmission_copy_fs",
+                depth:0,targets:effect_targets(0,false)},sets)?
+            sgl.gpu.Driver.draw(pass,0,3,1,0)
+            let index = sgl.gpu_mock.Record.passes()-1
+            sgl.gpu_mock.Record.draw(index,0,mut draw)
+            assert draw.frame_group == valid.group
+            assert sgl.gpu_mock.Record.render_group(index) == valid.group
+        }
+        effects.release()
+        h.release()
+        Scene.release(move scene)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache caught bind failure preserves the pending group for an earlier set" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let a = h.stage_buffer(1,256,64)?
+        let b = h.stage_buffer(1,256,192)?
+        let layouts = StageLayouts {}
+        let _ = layouts.bind(1,2,[input_binding(0,1,a)])?
+        let saved = layouts.begin()
+        errdefer layouts.rollback(saved)
+        let pending = layouts.bind(1,2,[input_binding(0,1,b)])?
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        assert (try layouts.bind(1,2,[input_binding(0,2,b)])) is .Err(.GpuAllocation)
+        layouts.commit()
+        let reused = layouts.bind(1,2,[input_binding(0,1,b)])?
+        assert reused.group == pending.group
+        layouts.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache compute keys hold borrowed layouts after forgetting groups" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let o = KernelOptions {before:cache_test_set(mut h)?,after:cache_test_set(mut h)?,maps:cache_test_set(mut h)?}
+        let p = StagePrograms {}
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        p.bind(1,pass,.Cull,"main",[],o)?
+        sgl.gpu.Driver.end_compute(pass)
+        p.forget()
+        let start = sgl.gpu_mock.Record.released()
+        h.release()
+        // Only the three external groups may die while the pipeline is cached.
+        assert sgl.gpu_mock.Record.released()-start == 3
+        p.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache reflections omit absent compute receiver group" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let p = ReflectionPasses {}
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        p.bind(1,pass,.WorldClassify,"world_classify",[],"",[],[])?
+        sgl.gpu.Driver.dispatch(pass,1,1,1)
+        sgl.gpu.Driver.end_compute(pass)
+        let cmd = stage_dispatch(0)
+        assert cmd.group != 0 && cmd.group1 != 0 && cmd.group2 != 0 && cmd.group3 == 0
+        p.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache dynamic uniforms and acceleration structures use driver resource tags" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let uniform = h.stage_buffer(1,256,64)?
+        let accel = h.keep(sgl.gpu.TLAS,sgl.gpu.Driver.tlas_create(1,1,0))?
+        let words = Vec.new<u64>()
+        write_stage_words(mut words,[input_binding(0,28,uniform),input_binding(1,30,accel)])
+        assert words[1] == 1 && words[6] == 4
+        let layout = h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(1,[0,4,28,0,1,4,30,0]))?
+        let cache = CachedGroup {}
+        let group = cache.get(1,layout,words)?
+        assert sgl.gpu_mock.Record.bound(group,0) == uniform && sgl.gpu_mock.Record.bound(group,1) == accel
+        h.release()
+        cache.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache compute and reflection keys distinguish binding signatures" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let buf = h.stage_buffer(1,256,192)?
+        let p = StagePrograms {}
+        let r = ReflectionPasses {}
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        for kind in [1u32,2] {
+            p.bind(1,pass,.Cull,"main",[input_binding(0,kind,buf)],KernelOptions {})?
+            sgl.gpu.Driver.dispatch(pass,1,1,1)
+        }
+        for pair in [[1u32,1],[2,1],[1,2]] {
+            r.bind(1,pass,.WorldClassify,"world_classify",[],"",[input_binding(0,pair[0],buf)],[input_binding(0,pair[1],buf)])?
+            sgl.gpu.Driver.dispatch(pass,1,1,1)
+        }
+        sgl.gpu.Driver.end_compute(pass)
+        r.release()
+        p.release()
+        h.release()
+        assert stage_dispatch(0).pipeline != stage_dispatch(1).pipeline
+        assert stage_dispatch(2).pipeline != stage_dispatch(3).pipeline && stage_dispatch(2).pipeline != stage_dispatch(4).pipeline
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache fullscreen differentiates shader state and both layouts" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let gpu = UploadContext {device:1,queue:2}
+        let target = h.frame_target(gpu,[8;2],.Rgba16Float,16)?
+        let stencil = h.frame_target(gpu,[8;2],.Stencil8,16)?
+        let buf = h.stage_buffer(1,256,192)?
+        let screen = Fullscreen {}
+        let seen = Vec.new<u64>()
+        let user = cache_test_set(mut h)?
+        let other = cache_test_set(mut h)?
+        let storage = h.stage_image(gpu,[8;2],1,5)?
+        for i in 0..11 {
+            let o = ScreenPass {root:.ToneMap,fs:"fs",source:if i == 4 {"edited"} else {"initial"}}
+            if i == 1 { o.vs = "other" }
+            if i == 2 { o.blend = 1 }
+            if i == 3 { o.stencil = 1; o.mask = stencil.view_id }
+            if i == 5 { o.user = user }
+            if i == 6 { o.user = other }
+            let b = [if i == 10 {output_binding(0,13,5,storage)} else {input_binding(0,if i == 9 {2} else {1},buf)}]
+            screen.draw(1,1,target,o,[input_binding(0,if i == 7 {2} else {1},buf)],b[..if i >= 8 {1u64} else {0u64}])?
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(i.to_u32(),0,mut draw)
+            for prior in seen { assert prior != draw.pipeline }
+            seen.push(draw.pipeline)
+        }
+        screen.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache fullscreen retains the user layout until release" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let screen = Fullscreen {}
+        let o = ScreenPass {root:.ToneMap,fs:"fs",user:cache_test_set(mut h)?}
+        let targets = Handles {}
+        let target = targets.frame_target(UploadContext {device:1,queue:2},[8;2],.Rgba16Float,16)?
+        screen.draw(1,1,target,o,[],[])?
+        targets.release()
+        screen.forget()
+        let start = sgl.gpu_mock.Record.released()
+        h.release()
+        assert sgl.gpu_mock.Record.released()-start == 1
+        screen.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache backdrop keeps distinct live layouts for one sky layer" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let stage = OpaqueStage.new(gpu)?
+        let id = s.add_sky_layer(mock_shader(.Sky))?
+        let a = SkyBindings.new(s,id)?
+        let b = SkyBindings.new(s,id)?
+        let key = PipelineKey {pass:.Lighting,tier:s.layouts.tier}
+        let first = stage.background(s,key,.Some(a.bindings()))?
+        let second = stage.background(s,key,.Some(b.bindings()))?
+        let start = sgl.gpu_mock.Record.released()
+        a.release()
+        b.release()
+        assert first != second && sgl.gpu_mock.Record.released()-start == 6
+        stage.release()
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache GI rebuild reuses twenty dirty chunk and batch pairs" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let s = Scene.new(UploadContext {device:1,queue:2},SceneOptions {})?
+        errdefer Scene.release(move s)
+        let attempt = s.begin_frame()
+        s.prepare_view(test_camera(math.Vec3.ZERO),[64;2])?
+        let gi = DynamicGiStage.new(1,.High)?
+        // Ten 64-brick uploads, with one section spilling into a second batch.
+        gi.dirty_scratch = Vec.filled(640*16,0u8)
+        gi.sections_scratch = Vec.filled(8193*16,0u8)
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        gi.rebuild(s,pass)?
+        let resources = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        let start = sgl.gpu_mock.Record.dispatches()
+        gi.rebuild(s,pass)?
+        let allocations = std.perf.heap_allocs()-heap
+        let created = sgl.gpu_mock.Record.resources()-resources
+        let pairs = 0u32
+        for i in start..sgl.gpu_mock.Record.dispatches() {
+            let cmd = stage_dispatch(i)
+            if cmd.indirect != 0 && cmd.offset == 0 { pairs += 1 }
+        }
+        sgl.gpu.Driver.end_compute(pass)
+        gi.release()
+        assert s.discard_frame(attempt)
+        Scene.release(move s)
+        assert pairs == 20
+        assert created == 0 && allocations == 0
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache rollback drops a new compute pipeline when group creation fails" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let o = KernelOptions {before:cache_test_set(mut h)?}
+        let p = StagePrograms {}
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        p.bind(1,pass,.Cull,"main",[],o)?
+        sgl.gpu.Driver.dispatch(pass,1,1,1)
+        let buf = h.stage_buffer(1,256,64)?
+        let bindings = [input_binding(0,1,buf)]
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        // Layout, shader and pipeline succeed before the group fails.
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try p.bind(1,pass,.Cull,"main",bindings,o)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        p.bind(1,pass,.Cull,"main",[],o)?
+        sgl.gpu.Driver.dispatch(pass,1,1,1)
+        assert stage_dispatch(0).pipeline == stage_dispatch(1).pipeline && stage_dispatch(0).group1 == stage_dispatch(1).group1
+        p.bind(1,pass,.Cull,"main",bindings,o)?
+        sgl.gpu.Driver.end_compute(pass)
+        p.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache rollback releases fullscreen groups and pipeline on rejected pass" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let o = ScreenPass {root:.ToneMap,fs:"fs",user:cache_test_set(mut h)?}
+        let screen = Fullscreen {}
+        let target = h.frame_target(UploadContext {device:1,queue:2},[8;2],.Rgba16Float,16)?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        // No attachment. The driver rejects the pass after pipeline creation.
+        assert (try screen.draw(1,1,ViewTarget {},o,[],[])) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        screen.draw(1,1,target,o,[],[])?
+        screen.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache rollback releases first reflection set when second fails" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let buf = h.stage_buffer(1,256,192)?
+        let a = [input_binding(0,1,buf)]
+        let b = [input_binding(0,2,buf)]
+        let p = ReflectionPasses {}
+        let pass = sgl.gpu.Driver.begin_compute(1,0,0,0)
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+4)
+        assert (try p.bind(1,pass,.WorldClassify,"world_classify",[],"",a,b)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        p.bind(1,pass,.WorldClassify,"world_classify",[],"",a,b)?
+        sgl.gpu.Driver.end_compute(pass)
+        p.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "stage cache rollback preserves warmed slots on a rejected resource change" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let screen = Fullscreen {}
+        let o = ScreenPass {root:.ToneMap,fs:"fs"}
+        let target = h.frame_target(UploadContext {device:1,queue:2},[8;2],.Rgba16Float,16)?
+        let a = [input_binding(0,1,h.stage_buffer(1,256,64)?)]
+        let b = [input_binding(0,1,h.stage_buffer(1,256,64)?)]
+        screen.draw(1,1,target,o,a,[])?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        assert (try screen.draw(1,1,ViewTarget {},o,b,[])) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        let resources = sgl.gpu_mock.Record.resources()
+        screen.draw(1,1,target,o,a,[])?
+        assert sgl.gpu_mock.Record.resources() == resources
+        screen.release()
+        h.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
