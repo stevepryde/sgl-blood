@@ -26,8 +26,7 @@ xcrun libtool -static -no_warning_for_no_symbols -o "$tmp/libsgl_metal.a" \
     "${objects[@]}" "$tmp/slang_bridge.o"
 mv -f "$tmp/libsgl_metal.a" "$out/libsgl_metal.a"
 if [[ ${1:-} == --lib-only ]]; then exit 0; fi
-clang++ -std=c++17 -fobjc-arc "${flags[@]}" tools/metal/shader_bridge_test.mm \
-    "$out/libsgl_metal.a" \
+clang++ -std=c++17 -fobjc-arc "${flags[@]}" -I"$slang/include" tools/metal/shader_bridge_test.mm \
     -framework Metal -framework Foundation -o "$out/shader_bridge_test"
 for test in metal_core_test metal_accel_test; do
     "${objc[@]}" "tools/metal/$test.m" "$out/libsgl_metal.a" -lc++ \

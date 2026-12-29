@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <list>
 #include <mutex>
 #include <regex>
 #include <string>
@@ -21,11 +22,45 @@
 namespace {
 using Slang::ComPtr;
 
+// Retain serialized IR, not the session and all of its linked specializations.
+struct Module {
+    std::string source, overrides;
+    ComPtr<slang::IBlob> ir;
+};
+
 // The SDK's inline reflection helpers call exported functions directly. Resolve
 // those through the same handle as the session factory to avoid a load command.
 struct Compiler {
     std::mutex mutex;
     ComPtr<slang::IGlobalSession> global;
+    std::string buildTag;
+    std::list<Module> modules;
+
+    slang::IModule *loadModule(slang::ISession *session, const std::string &source,
+                               const char *overrides, slang::IBlob **diag) {
+        for (auto m = modules.begin(); m != modules.end(); ++m) {
+            if (m->overrides != overrides || m->source != source) continue;
+            modules.splice(modules.begin(), modules, m);
+            return session->loadModuleFromIRBlob("sgl", "sgl.slang-module", m->ir, diag);
+        }
+        auto module = session->loadModuleFromSourceString("sgl", "sgl.slang", source.c_str(), diag);
+        ComPtr<slang::IBlob> ir;
+        if (module && SLANG_SUCCEEDED(module->serialize(ir.writeRef()))) {
+            modules.push_front({source, overrides, ir});
+            // Match the SPIR-V compiler's limits on search cost and retained data.
+            if (modules.size() > 64) modules.pop_back();
+            size_t bytes = 0;
+            for (auto m = modules.begin(); m != modules.end(); ++m) {
+                bytes += m->source.size() + m->overrides.size() + m->ir->getBufferSize();
+                if (bytes > 64 * 1024 * 1024) {
+                    modules.erase(m, modules.end());
+                    break;
+                }
+            }
+        }
+        return module;
+    }
+
     SlangCapabilityID metal31 = SLANG_CAPABILITY_UNKNOWN;
 
 #define REFLECTION_API(X) \
@@ -68,6 +103,7 @@ struct Compiler {
             SLANG_SUCCEEDED(create(SLANG_API_VERSION, global.writeRef()))) {
 #undef LOAD
 #undef REFLECTION_API
+            buildTag = global->getBuildTagString();
             metal31 = global->findCapability("metallib_3_1");
             // Leave the successful library loaded for the lifetime of Slang.
             if (metal31 != SLANG_CAPABILITY_UNKNOWN) return true;
@@ -254,9 +290,11 @@ bool engineLayout(std::string &msl, SlangStage stage, bool gridCount, std::vecto
         if (tables) msl.insert(0, "template<typename T> struct SglRayEntry { T inner; };\n");
         // Slang's helper maps the opacity flags but omits ACCEPT_FIRST_HIT.
         constexpr std::string_view params = "raytracing::intersection_params params;";
-        auto at = msl.find(params);
-        if (at != std::string::npos)
-            msl.insert(at + params.size(), "\n                params.accept_any_intersection((flags & 4u) != 0u);");
+        constexpr std::string_view accept = "\n                params.accept_any_intersection((flags & 4u) != 0u);";
+        for (size_t at = 0; (at = msl.find(params, at)) != std::string::npos; at += accept.size()) {
+            at += params.size();
+            msl.insert(at, accept);
+        }
     }
     return true;
 }
@@ -306,6 +344,12 @@ struct MslHash {
 std::string mslCacheDir() {
     const char *env = std::getenv("SGL_PIPELINE_CACHE");
     if (env && (!*env || !std::strcmp(env, "0") || !std::strcmp(env, "off"))) return {};
+    if (env) {
+        // The override names the binary archive file. Keep MSL beside it.
+        std::string file(env);
+        auto slash = file.find_last_of('/');
+        return slash == std::string::npos ? "msl" : file.substr(0, slash + 1) + "msl";
+    }
     const char *home = std::getenv("HOME");
     if (!home || !*home) return {};
     return std::string(home) + "/.cache/sgl-blood/msl";
@@ -327,7 +371,7 @@ struct MslCacheHeader {
     uint32_t msl_len;
 };
 constexpr uint32_t MSL_CACHE_MAGIC = 0x4D534C43u; // "MSLC"
-constexpr uint32_t MSL_CACHE_VERSION = 1u;
+constexpr uint32_t MSL_CACHE_VERSION = 2u;
 
 std::string mslCacheFile(const uint8_t *src, size_t len, uint32_t stage, const char *entry, const char *overrides) {
     std::string dir = mslCacheDir();
@@ -335,6 +379,7 @@ std::string mslCacheFile(const uint8_t *src, size_t len, uint32_t stage, const c
     MslHash h;
     uint32_t v = MSL_CACHE_VERSION;
     h.feed(&v, sizeof(v));
+    h.feedStr(compiler().buildTag.c_str());
     h.feed(&stage, sizeof(stage));
     h.feedStr(entry);
     h.feedStr(overrides ? overrides : "");
@@ -435,8 +480,8 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         auto header = std::string_view(source).substr(0, source.find_first_of("\r\n"));
         bool columnMajor = header == "//sgl:slang column-major";
         bool gridCount = header == "//sgl:slang metal grid";
-        out->engine_layout = gridCount || header == "//sgl:slang metal";
-        if (!columnMajor && header != "//sgl:slang" && !out->engine_layout)
+        bool engine = gridCount || header == "//sgl:slang metal";
+        if (!columnMajor && header != "//sgl:slang" && !engine)
             return fail(out, "invalid Slang source header");
         std::string lines(overrides ? overrides : "");
         std::vector<slang::PreprocessorMacroDesc> defs;
@@ -444,6 +489,7 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
 
         std::string cachePath = mslCacheFile(src, len, stage, entry, overrides);
         if (loadMslCache(cachePath, out)) return 1;
+        out->engine_layout = engine;
 
         auto &api = compiler();
         // Slang global sessions and their children require external synchronization.
@@ -467,7 +513,7 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
             return fail(out, "cannot create Slang session");
 
         ComPtr<slang::IBlob> diag, code;
-        auto module = session->loadModuleFromSourceString("sgl", "sgl.slang", source.c_str(), diag.writeRef());
+        auto module = api.loadModule(session, source, overrides ? overrides : "", diag.writeRef());
         if (!module) return fail(out, "cannot load Slang module", diag);
         ComPtr<slang::IEntryPoint> ep;
         if (SLANG_FAILED(module->findAndCheckEntryPoint(entry, kind, ep.writeRef(), diag.writeRef())))

@@ -24,7 +24,11 @@ static void openArchive(SglDevice *d) {
                    stringByAppendingPathComponent:@".cache/sgl-blood/metal_binary_archive.metallib"];
     d->archiveURL = [NSURL fileURLWithPath:file];
     MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:file])
+    // Match Vulkan's startup budget. Repeatedly merging historical pipelines
+    // can produce multi-GB archives that Metal opens but cannot extend reliably.
+    // The old file remains intact until a fresh archive serializes successfully.
+    unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil] fileSize];
+    if (size && size < 128 * 1024 * 1024)
         desc.url = d->archiveURL;
     d->archive = [d->metal newBinaryArchiveWithDescriptor:desc error:nil];
     if (!d->archive && desc.url) {
@@ -47,6 +51,8 @@ uint64_t sgl_host_gpu_open_metal_layer(void *layer) {
         if (![d->metal supportsFamily:MTLGPUFamilyApple7])
             return 0;
         d->libraries = [NSMutableDictionary new];
+        d->runtimeLibraries = [NSCache new];
+        d->runtimeLibraries.countLimit = 64;
         SglQueue *q = [SglQueue new];
         q->device = d;
         q->metal = [d->metal newCommandQueue];
@@ -290,6 +296,7 @@ int32_t sgl_host_timing_init(uint64_t h, uint32_t capacity) {
         NSError *err = nil;
         SglTiming *slot = &host->ring[i];
         slot->submitted = nil;
+        slot->written = [NSMutableData dataWithLength:((size_t)capacity + 7) / 8];
         slot->samples = [host->device->metal newCounterSampleBufferWithDescriptor:desc error:&err];
         if (!slot->samples)
             return fail(host->device, err.localizedDescription);
@@ -309,14 +316,16 @@ uint64_t sgl_host_timing_acquire(uint64_t h, uint32_t *out) {
     uint32_t i = (host->first + host->busy) % SGL_HOST_TIMING_SLOTS;
     if (out)
         *out = i;
-    return borrowed(host->ring[i].samples);
+    SglTiming *slot = &host->ring[i];
+    memset(slot->written.mutableBytes, 0, slot->written.length);
+    return (uintptr_t)slot;
 }
 
 void sgl_host_timing_mark_submitted(uint64_t h, uint32_t i, uint32_t count) {
     SglHost *host = HOST(h);
-    uint32_t next;
-    if (!sgl_host_timing_acquire(h, &next) || i != next || !count || count > host->capacity ||
-        !host->queue->last)
+    if (!host || host->busy == SGL_HOST_TIMING_SLOTS ||
+        i != (host->first + host->busy) % SGL_HOST_TIMING_SLOTS ||
+        !count || count > host->capacity || !host->queue->last)
         return;
     host->ring[i].submitted = host->queue->last;
     host->ring[i].count = count;
@@ -343,14 +352,15 @@ uint32_t sgl_host_timing_read(uint64_t h, uint32_t *out, uint64_t *ticks, size_t
         if (data.length != n * sizeof(MTLCounterResultTimestamp))
             return fail(host->device, @"could not resolve timestamp samples");
         const MTLCounterResultTimestamp *samples = data.bytes;
-        for (uint32_t i = 0; i < n; i++)
-            if (samples[i].timestamp == MTLCounterErrorValue)
-                return fail(host->device, @"invalid timestamp sample");
         if (out)
             *out = index;
         if (!ticks || maxTicks < n)
             return 0;
-        memcpy(ticks, data.bytes, n * sizeof(*ticks));
+        const uint8_t *written = slot->written.bytes;
+        for (uint32_t i = 0; i < n; i++) {
+            bool valid = (written[i / 8] & (1u << (i % 8))) && samples[i].timestamp != MTLCounterErrorValue;
+            ticks[i] = valid ? samples[i].timestamp : 0;
+        }
         return n;
     }
 }

@@ -357,6 +357,18 @@ static void traceStorage(void) {
     puts("PASS trace local IDs, float3 storage strides, record fields, arrays and matrices");
 }
 
+// Metal does not deterministically return the sentinel on empty passes.
+// Substitute only the resolved data, after a real sampled command completes.
+@interface CounterError : NSObject
+@end
+@implementation CounterError
+- (NSData *)resolveCounterRange:(NSRange)range {
+    assert(range.location == 0 && range.length == 2);
+    MTLCounterResultTimestamp samples[] = {{MTLCounterErrorValue}, {123}};
+    return [NSData dataWithBytes:samples length:sizeof(samples)];
+}
+@end
+
 static void computeAndTiming(void) {
     static const char source[] =
         "//sgl:slang metal\n"
@@ -417,6 +429,19 @@ static void computeAndTiming(void) {
         printf("slot %u: %.0f ns\n", slot, (ticks[1] - ticks[0]) * (double)sgl_host_gpu_timestamp_period(host));
     }
     assert(!sgl_host_timing_busy(host) && sgl_host_timing_acquire(host, &slot) && slot == 0);
+    // A dropped attempt followed by a skipped pass must not expose slot 0's old ticks.
+    uint64_t abandoned = sgl_host_timing_acquire(host, &slot);
+    uint64_t attempt = sgl_host_encoder_new(host);
+    sgl_end_compute(sgl_begin_compute(attempt, abandoned, 0, 1));
+    sgl_host_encoder_drop(attempt);
+    assert(sgl_host_timing_acquire(host, &slot) && slot == 0);
+    assert(sgl_host_encoder_submit(host, sgl_host_encoder_new(host)));
+    sgl_host_timing_mark_submitted(host, slot, 2);
+    sgl_host_gpu_poll(host, 1);
+    uint64_t skipped[2];
+    assert(sgl_host_timing_read(host, NULL, skipped, 2) == 2);
+    assert(!skipped[0] && !skipped[1]);
+
     // The GPU start/end times come from Metal in seconds independently
     // of the sample counter. Amortize command overhead over many dispatches.
     uint64_t query = sgl_host_timing_acquire(host, &slot);
@@ -438,10 +463,52 @@ static void computeAndTiming(void) {
     double gpu = (command.GPUEndTime - command.GPUStartTime) * 1e9;
     printf("1024 dispatches: %.0f ns counters, %.0f ns command, %llu ns wall\n", ns, gpu, elapsed);
     assert(ns <= elapsed && ns > gpu * 0.5 && ns < gpu * 1.1);
-    puts("PASS timestamp ring and nanosecond conversion");
+    query = sgl_host_timing_acquire(host, &slot);
+    enc = sgl_host_encoder_new(host);
+    uint64_t tex = sgl_texture(device, 4, 4, 1, 1, 1, Target);
+    uint64_t view = sgl_view(tex, 0, 1);
+    pass = sgl_begin(enc, view, 0, 0, 0, 1, query, 0, 1);
+    assert(pass);
+    sgl_end(pass);
+    assert(sgl_host_encoder_submit(host, enc));
+    sgl_host_timing_mark_submitted(host, slot, 2);
+    sgl_host_gpu_poll(host, 1);
+    SGL_OBJECT(SglHost *, host)->ring[slot].samples = (id)[CounterError new];
+    assert(sgl_host_timing_read(host, NULL, samples, 2) == 2);
+    assert(!samples[0] && samples[1] == 123 && !sgl_host_gpu_error(host));
+    sgl_release(3, view);
+    sgl_release(4, tex);
+    puts("PASS timestamp ring, gaps, unavailable samples and nanosecond conversion");
     sgl_release(7, group);
     sgl_release(1, output);
     sgl_release(9, pipe);
+}
+
+static void stencilClear(void) {
+    uint64_t tex = sgl_texture(device, 4, 4, 1, 22, 1, Target);
+    uint64_t view = sgl_view(tex, 0, 1);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint32_t ops[] = {0, 1, 0, 0, 1, 0};
+    // Seed via independent stencil ops, then overwrite with shared depth/stencil ops.
+    for (unsigned n = 6; n; n -= 3) {
+        uint64_t pass = sgl_begin_render_3d(enc, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                             view, ops, n, 1, n == 6 ? 11 : 73, 0, 0, 0);
+        assert(pass);
+        sgl_end(pass);
+    }
+    id<MTLCommandBuffer> command = SGL_OBJECT(SglEncoder *, enc)->command;
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    id<MTLBuffer> dst = [command.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    [blit copyFromTexture:SGL_OBJECT(SglTexture, tex) sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                 toBuffer:dst destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:0];
+    [blit endEncoding];
+    assert(sgl_host_encoder_submit(host, enc));
+    sgl_host_gpu_poll(host, 1);
+    assert(*(uint8_t *)dst.contents == 73);
+    sgl_release(3, view);
+    sgl_release(4, tex);
+    puts("PASS shared stencil clear");
 }
 
 static void slang(void) {
@@ -520,6 +587,7 @@ int main(void) {
         offlineWorkgroup();
         offlineSizes();
         traceStorage();
+        stencilClear();
         computeAndTiming();
         slang();
         assert(!sgl_host_gpu_error(host));

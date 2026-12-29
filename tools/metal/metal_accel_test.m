@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // MTL_DEBUG_LAYER=1 out/sgl-metal/metal_accel_test
 #import "metal_internal.h"
+#import <MetalFX/MetalFX.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -215,6 +216,8 @@ static void metalFX(void) {
     sgl_clear_buffer(enc, readback, 0, Pitch * Out);
     id<MTLCommandBuffer> command = SGL_OBJECT(SglEncoder *, enc)->command;
     assert(sgl_metalfx_encode(enc, scaler, color, depth, motion, out, 0, 0, -In, -In, 1));
+    id<MTLFXTemporalScaler> fx = SGL_OBJECT(id<MTLFXTemporalScaler>, scaler);
+    assert(fx && !fx.colorTexture && !fx.depthTexture && !fx.motionTexture && !fx.outputTexture);
     assert(SGL_OBJECT(SglEncoder *, enc)->command == command);
     sgl_copy_texture_to_buffer(enc, out, 0, 0, 0, 0, Out, Out, readback, 0, Pitch, Out);
     assert(sgl_host_encoder_submit(host, enc));

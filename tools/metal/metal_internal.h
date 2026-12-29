@@ -22,10 +22,12 @@ typedef id<MTLTexture> SglView;
 typedef id<MTLSamplerState> SglSampler;
 enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
 
+@class SglRuntimeLibrary;
 @interface SglDevice : NSObject {
   @public
     id<MTLDevice> metal;
     NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
+    NSCache<NSArray *, SglRuntimeLibrary *> *runtimeLibraries;
     id<MTLBinaryArchive> archive;
     NSURL *archiveURL;
     bool archiveDirty;
@@ -57,6 +59,7 @@ static inline SglHandle resource(SglDevice *device, id obj, NSString *reason) {
 @end
 typedef struct {
     id<MTLCounterSampleBuffer> samples;
+    NSMutableData *written; // One bit per sample, reset on acquisition.
     id<MTLCommandBuffer> submitted;
     uint32_t count;
 } SglTiming;

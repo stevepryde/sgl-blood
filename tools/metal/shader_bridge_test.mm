@@ -2,7 +2,8 @@
 // tools/metal/build.sh && MTL_DEBUG_LAYER=1 out/sgl-metal/shader_bridge_test
 // SGL_SLANG_LIB=/nonexistent/libslang.dylib out/sgl-metal/shader_bridge_test --absent
 #import <Metal/Metal.h>
-#include "shader_bridge.h"
+// Exercise the internal lowering pass and simulate an SDK change in this process.
+#include "slang_bridge.cpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,72 @@ static id<MTLFunction> compile(id<MTLDevice> device, SglMslResult &result) {
     }
     sgl_msl_free(&result);
     return function;
+}
+
+// Use an observable substitute for Metal's opaque intersection parameters.
+// A closest hit is also a legal first hit, so a scene cannot distinguish the modes.
+static void rayQueries(id<MTLDevice> device) {
+    std::string msl = R"(
+        #include <metal_stdlib>
+        namespace raytracing {
+            struct intersection_params {
+                bool any = false;
+                void accept_any_intersection(bool enabled) { any = enabled; }
+            };
+        }
+        bool first(uint flags) {
+            raytracing::intersection_params params;
+            return params.any;
+        }
+        bool second(uint flags) {
+            raytracing::intersection_params params;
+            return params.any;
+        }
+        [[kernel]] void probe(device uint *results [[buffer(0)]]) {
+            results[0] = first(4);
+            results[1] = second(4);
+            results[2] = second(1);
+        }
+    )";
+    std::vector<SglMslBinding> bindings;
+    assert(engineLayout(msl, SLANG_STAGE_COMPUTE, false, bindings));
+    SglMslResult result{};
+    result.msl_source = strdup(msl.c_str());
+    result.msl_len = msl.size();
+    result.entry_name = strdup("probe");
+    auto pipeline = [device newComputePipelineStateWithFunction:compile(device, result) error:nil];
+    assert(pipeline);
+    auto buffer = [device newBufferWithLength:12 options:MTLResourceStorageModeShared];
+    auto command = [[device newCommandQueue] commandBuffer];
+    auto enc = [command computeCommandEncoder];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:buffer offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    assert(command.status == MTLCommandBufferStatusCompleted);
+    auto modes = static_cast<uint32_t *>(buffer.contents);
+    assert(modes[0] && modes[1] && !modes[2]);
+}
+
+static void diskCache() {
+    auto files = NSFileManager.defaultManager;
+    NSString *root = [@"out" stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *dir = [root stringByAppendingPathComponent:@"msl"];
+    setenv("SGL_PIPELINE_CACHE", [root stringByAppendingPathComponent:@"test.metallib"].fileSystemRepresentation, 1);
+    auto translate = [&] {
+        const char src[] = "//sgl:slang\n[shader(\"compute\")][numthreads(1,1,1)] void cached() {}";
+        SglMslResult result{};
+        assert(sgl_slang_to_msl((const uint8_t *)src, sizeof(src)-1, 4, "cached", "", &result));
+        sgl_msl_free(&result);
+        return [files contentsOfDirectoryAtPath:dir error:nil].count;
+    };
+    assert(translate() == 1);
+    assert(translate() == 1);
+    compiler().buildTag += "-different-sdk";
+    assert(translate() == 2);
+    assert([files removeItemAtPath:root error:nil]);
 }
 
 int main(int argc, char **) {
@@ -86,6 +153,7 @@ int main(int argc, char **) {
             assert(!translate(4, "main") && result.error);
             sgl_msl_free(&result);
         }
+        if (argc == 1) { rayQueries(device); diskCache(); }
         puts("Metal shader bridge passed");
     }
 }

@@ -257,6 +257,83 @@ static id<MTLFunction> specialize(id<MTLLibrary> library, NSString *name, NSStri
     return fn;
 }
 
+// Keep reflection with the compiled library. Binding plans still depend on
+// the caller's layouts and must be checked for every pipeline.
+@interface SglRuntimeLibrary : NSObject {
+  @public
+    id<MTLLibrary> library;
+    NSString *metadata;
+    SglMslResult slang;
+}
+@end
+@implementation SglRuntimeLibrary
+- (void)dealloc {
+    sgl_msl_free(&slang);
+}
+@end
+
+static SglRuntimeLibrary *compileLibrary(SglDevice *d, SglShader *shader, uint8_t stage,
+                                         NSString *name, NSString *defs) {
+    SglRuntimeLibrary *compiled = [SglRuntimeLibrary new];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    options.mathMode = MTLMathModeFast;
+    options.preserveInvariance = YES;
+    NSString *source = nil;
+    if (shader->language == MSL) {
+        source = utf8(shader->source.bytes, shader->source.length);
+        if (defs.length) {
+            NSMutableDictionary *macros = [NSMutableDictionary new];
+            for (NSString *line in [defs componentsSeparatedByString:@"\n"]) {
+                if (!line.length)
+                    continue;
+                NSArray *parts = [line componentsSeparatedByString:@"="];
+                if (parts.count != 2)
+                    return nil;
+                macros[parts[0]] = parts[1];
+            }
+            options.preprocessorMacros = macros;
+        }
+        compiled->metadata = source;
+    } else {
+        SglMslResult *result = &compiled->slang;
+        if (!sgl_slang_to_msl(shader->source.bytes, shader->source.length, stage, name.UTF8String,
+                              defs.UTF8String, result)) {
+            if (result->error)
+                NSLog(@"sgl.metal %@: %s", name, result->error);
+            return nil;
+        }
+        source = utf8(result->msl_source, result->msl_len);
+        free(result->msl_source);
+        result->msl_source = NULL;
+    }
+    if (!source)
+        return nil;
+    NSError *err = nil;
+    compiled->library = [d->metal newLibraryWithSource:source options:options error:&err];
+    if (!compiled->library) {
+        NSLog(@"sgl.metal %@: %@", name, err);
+        return nil;
+    }
+    return compiled;
+}
+
+static SglRuntimeLibrary *runtimeLibrary(SglDevice *d, SglShader *shader, uint8_t stage,
+                                         NSString *name, NSString *defs) {
+    // MSL contains all entry points, whereas Slang emits one stage per library.
+    // Key by immutable source so released shader addresses can safely be reused.
+    NSArray *key = shader->language == MSL ? @[ shader->source, defs ] : @[ shader->source, defs, @(stage), name ];
+    @synchronized (d->runtimeLibraries) {
+        SglRuntimeLibrary *compiled = [d->runtimeLibraries objectForKey:key];
+        if (!compiled) {
+            compiled = compileLibrary(d, shader, stage, name, defs);
+            if (compiled)
+                [d->runtimeLibraries setObject:compiled forKey:key];
+        }
+        return compiled;
+    }
+}
+
 // Compile one independent argument table per stage. Slots 23..30 are
 // reserved for vertex streams, so even a sizes table can never alias one.
 static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t *layouts, size_t count,
@@ -291,57 +368,25 @@ static id<MTLFunction> function(SglDevice *d, SglShader *shader, const uint64_t 
             return nil;
         return specialize(shader->libraries[i], name, [shader->constants stringByAppendingString:defs]);
     }
-    MTLCompileOptions *options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_1;
-    options.mathMode = MTLMathModeFast;
-    options.preserveInvariance = YES;
-    NSString *source = nil;
+    SglRuntimeLibrary *compiled = runtimeLibrary(d, shader, stage, name, defs);
+    if (!compiled)
+        return nil;
     if (shader->language == MSL) {
-        source = utf8(shader->source.bytes, shader->source.length);
-        if (bytes) {
-            NSMutableDictionary *macros = [NSMutableDictionary new];
-            for (NSString *line in [defs componentsSeparatedByString:@"\n"]) {
-                if (!line.length)
-                    continue;
-                NSArray *parts = [line componentsSeparatedByString:@"="];
-                if (parts.count != 2)
-                    return nil;
-                macros[parts[0]] = parts[1];
-            }
-            options.preprocessorMacros = macros;
-        }
-        if (!shaderMetadata(source, name, threads, plan, layouts, count, stage, buffers, -1))
+        if (!shaderMetadata(compiled->metadata, name, threads, plan, layouts, count, stage, buffers, -1))
             return nil;
     } else {
-        SglMslResult result = {0};
+        const SglMslResult *result = &compiled->slang;
         int sizesSlot = -1;
-        bool ok = sgl_slang_to_msl(shader->source.bytes, shader->source.length, stage, name.UTF8String,
-                                    defs.UTF8String, &result);
-        if (ok)
-            ok = slangPlan(plan, layouts, count, stage, &result, &sizesSlot);
-        if (ok && sizesSlot >= 0)
-            ok = shaderMetadata(utf8(shader->source.bytes, shader->source.length), name, NULL, plan,
-                                layouts, count, stage, 0, sizesSlot);
-        if (ok) {
-            source = utf8(result.msl_source, result.msl_len);
-            name = @(result.entry_name);
-            if (threads)
-                *threads =
-                    MTLSizeMake(result.workgroup_size[0], result.workgroup_size[1], result.workgroup_size[2]);
-        } else if (result.error)
-            NSLog(@"sgl.metal %@: %s", name, result.error);
-        sgl_msl_free(&result);
-        if (!ok)
+        if (!slangPlan(plan, layouts, count, stage, result, &sizesSlot))
             return nil;
+        if (sizesSlot >= 0 && !shaderMetadata(utf8(shader->source.bytes, shader->source.length), name, NULL,
+                                              plan, layouts, count, stage, 0, sizesSlot))
+            return nil;
+        if (threads)
+            *threads = MTLSizeMake(result->workgroup_size[0], result->workgroup_size[1], result->workgroup_size[2]);
+        name = @(result->entry_name);
     }
-    if (!source)
-        return nil;
-    NSError *err = nil;
-    id<MTLLibrary> library = [d->metal newLibraryWithSource:source options:options error:&err];
-    id<MTLFunction> fn = [library newFunctionWithName:name];
-    if (!fn)
-        NSLog(@"sgl.metal %@: %@", name, err);
-    return fn;
+    return [compiled->library newFunctionWithName:name];
 }
 
 static void markImmutable(MTLPipelineBufferDescriptorArray *buffers, const uint64_t *layouts, size_t count,

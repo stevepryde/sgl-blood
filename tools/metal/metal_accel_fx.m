@@ -562,14 +562,6 @@ void sgl_build_accel(uint64_t encoder, const uint64_t *blas_handles, size_t blas
     }
 }
 
-@interface SglMetalFx : NSObject {
-  @public
-    id<MTLFXTemporalScaler> scaler;
-}
-@end
-@implementation SglMetalFx
-@end
-
 uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
                             uint32_t color_fmt, uint32_t depth_fmt, uint32_t motion_fmt, uint32_t out_fmt) {
     if (!in_w || !in_h || !out_w || !out_h || !sgl_limit(device, 27))
@@ -588,10 +580,9 @@ uint64_t sgl_metalfx_create(uint64_t device, uint32_t in_w, uint32_t in_h, uint3
         return 0;
     desc.autoExposureEnabled = NO;
     desc.inputContentPropertiesEnabled = NO;
-    SglMetalFx *fx = [SglMetalFx new];
-    fx->scaler = [desc newTemporalScalerWithDevice:d->metal];
-    fx->scaler.depthReversed = YES;
-    return fx->scaler ? owned(fx) : 0;
+    id<MTLFXTemporalScaler> fx = [desc newTemporalScalerWithDevice:d->metal];
+    fx.depthReversed = YES;
+    return fx ? owned(fx) : 0;
 }
 
 uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_tex, uint64_t depth_tex,
@@ -601,7 +592,7 @@ uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_te
     if (!e || !scaler || !color_tex || !depth_tex || !motion_tex || !out_tex)
         return 0;
     sgl_metal_end_blit(e);
-    id<MTLFXTemporalScaler> fx = SGL_OBJECT(SglMetalFx *, scaler)->scaler;
+    id<MTLFXTemporalScaler> fx = SGL_OBJECT(id<MTLFXTemporalScaler>, scaler);
     fx.colorTexture = SGL_OBJECT(SglTexture, color_tex);
     fx.depthTexture = SGL_OBJECT(SglTexture, depth_tex);
     fx.motionTexture = SGL_OBJECT(SglTexture, motion_tex);
@@ -612,5 +603,9 @@ uint32_t sgl_metalfx_encode(uint64_t encoder, uint64_t scaler, uint64_t color_te
     fx.motionVectorScaleY = motion_scale_y;
     fx.reset = reset != 0;
     [fx encodeToCommandBuffer:e->command];
+    fx.colorTexture = nil;
+    fx.depthTexture = nil;
+    fx.motionTexture = nil;
+    fx.outputTexture = nil;
     return 1;
 }

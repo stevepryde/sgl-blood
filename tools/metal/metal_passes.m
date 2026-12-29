@@ -90,8 +90,12 @@ void sgl_copy_texture_to_buffer(uint64_t enc, uint64_t src, uint32_t mip, uint32
         destinationBytesPerImage:volume ? (NSUInteger)pitch * imageRows : 0];
 }
 
-static NSUInteger sampleIndex(uint32_t index) {
-    return index == UINT32_MAX ? MTLCounterDontSample : index;
+static NSUInteger sampleIndex(SglTiming *slot, uint32_t index) {
+    if (!slot || index >= slot->samples.sampleCount)
+        return MTLCounterDontSample;
+    uint8_t *written = slot->written.mutableBytes;
+    written[index / 8] |= 1u << (index % 8);
+    return index;
 }
 
 static void attachment(MTLRenderPassAttachmentDescriptor *desc, SglView texture, const uint32_t *ops,
@@ -152,15 +156,17 @@ uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t n, 
             }
             if (tex.pixelFormat == MTLPixelFormatStencil8 ||
                 tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
-                attachment(desc.stencilAttachment, tex, z + 3, zn == 3 || z[5]);
+                const uint32_t *stencil = zn == 3 ? z : z + 3;
+                attachment(desc.stencilAttachment, tex, stencil, stencil[2]);
                 desc.stencilAttachment.clearStencil = stencilClear;
             }
         }
         MTLRenderPassSampleBufferAttachmentDescriptor *ts = desc.sampleBufferAttachments[0];
-        ts.sampleBuffer = SGL_OBJECT(id<MTLCounterSampleBuffer>, query);
-        ts.startOfVertexSampleIndex = query ? sampleIndex(start) : MTLCounterDontSample;
+        SglTiming *slot = (SglTiming *)(uintptr_t)query;
+        ts.sampleBuffer = slot ? slot->samples : nil;
+        ts.startOfVertexSampleIndex = sampleIndex(slot, start);
         ts.endOfVertexSampleIndex = ts.startOfFragmentSampleIndex = MTLCounterDontSample;
-        ts.endOfFragmentSampleIndex = query ? sampleIndex(end) : MTLCounterDontSample;
+        ts.endOfFragmentSampleIndex = sampleIndex(slot, end);
         e->render.metal = [e->command renderCommandEncoderWithDescriptor:desc];
         if (!e->render.metal)
             return fail(e->device, @"render pass creation failed");
@@ -197,9 +203,10 @@ uint64_t sgl_begin_compute(uint64_t encoder, uint64_t query, uint32_t start, uin
         if (!e->computeDesc)
             e->computeDesc = [MTLComputePassDescriptor new];
         MTLComputePassSampleBufferAttachmentDescriptor *ts = e->computeDesc.sampleBufferAttachments[0];
-        ts.sampleBuffer = SGL_OBJECT(id<MTLCounterSampleBuffer>, query);
-        ts.startOfEncoderSampleIndex = query ? sampleIndex(start) : MTLCounterDontSample;
-        ts.endOfEncoderSampleIndex = query ? sampleIndex(end) : MTLCounterDontSample;
+        SglTiming *slot = (SglTiming *)(uintptr_t)query;
+        ts.sampleBuffer = slot ? slot->samples : nil;
+        ts.startOfEncoderSampleIndex = sampleIndex(slot, start);
+        ts.endOfEncoderSampleIndex = sampleIndex(slot, end);
         e->compute.metal = [e->command computeCommandEncoderWithDescriptor:e->computeDesc];
         if (!e->compute.metal)
             return fail(e->device, @"compute pass creation failed");
