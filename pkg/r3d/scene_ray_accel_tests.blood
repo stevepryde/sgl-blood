@@ -264,3 +264,119 @@ test "GI-only acceleration sleeps across idle frames and wakes for edits or a se
         }
     }
 }
+
+test "renderer scopes traced shadows and transmission to each view and rolls back resized targets" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        ray_device(1,8)
+        sgl.gpu_mock.Record.limit(6,48)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let opaque = view_model(mut s,false)?
+        let _ = view_place(mut s,opaque,-2.0)?
+        let glass = SurfaceMaterial.default()
+        glass.transmission = 0.8
+        glass.visibility_group = 1
+        glass.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+        glass.planar_reflector = .Some(s.add_planar_reflector(PlanarReflector.new(math.Vec3.NEG_Z.scale(3.0),math.Vec3.Z))?)
+        let mat = s.add_material(AssetMaterial.default(),glass,[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let _ = view_place(mut s,model,-3.0)?
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        let settings = ray_settings()
+        settings.dynamic_gi = .Off
+        settings.screen_space_reflections = .Off
+        settings.world_space_reflections = .Off
+        views.push(test_frame(r,settings,51)?)
+
+        // Planar pictures retire when off screen. Isolate glass residency
+        // during the pan, then exercise the mirror with both features below.
+        views[0].settings.planar_reflections = .Off
+        views[0].input.visibility_mask = 1
+        let reverse = math.Mat4.from_rotation_y(std.f32.PI)
+        views[0].input.camera.view = reverse
+        let _ = r.compile(mut s,1,mut views)?
+        let warmed = views[0].view.raster.targets.transmission.view_id
+        assert warmed != 0 && !views[0].view.raster.views.transmission
+        views[0].input.camera.view = math.Mat4.IDENTITY
+        for _ in 0..6 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        let pan_heap = std.perf.heap_allocs()
+        let pan_resources = sgl.gpu_mock.Record.resources()
+        for away in [true,false] {
+            views[0].input.camera.view = if away { reverse } else { math.Mat4.IDENTITY }
+            let first = sgl.gpu_mock.Record.passes()
+            r.render(mut s,1,mut views)?
+            let raster = views[0].view.raster
+            assert raster.views.blended.batches.is_empty() == away && raster.views.transmission != away
+            assert raster.targets.transmission.view_id == warmed
+            let copied = for i in first..sgl.gpu_mock.Record.passes() {
+                if transparent_pass_at(i).view_id == raster.targets.transmission_mips[0] { break true }
+            } else { false }
+            assert copied != away
+            assert r.finish_frame(mut s,mut views)
+            assert sgl.gpu_mock.Record.resources() == pan_resources && std.perf.heap_allocs() == pan_heap
+        }
+
+        views[0].settings.planar_reflections = .Half
+        for (shadows,visible) in [(false,false),(true,false),(true,true),(false,true),(false,false)] {
+            views[0].settings.ray_traced_shadows = shadows
+            views[0].input.visibility_mask = if visible { 1 } else { 0 }
+            for _ in 0..6 {
+                r.render(mut s,1,mut views)?
+                assert r.finish_frame(mut s,mut views)
+            }
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            assert sgl.gpu_mock.Record.resources() == resources && std.perf.heap_allocs() == heap
+            let t = views[0].view.raster.targets
+            assert (t.shadow_mask.texture != 0) == shadows
+            assert (t.transmission.texture != 0) == visible
+            if !visible { assert t.transmission_mips.is_empty() }
+            if !visible && !shadows {
+                views[0].settings.ray_traced_shadows = true
+                views[0].input.visibility_mask = 1
+                r.render(mut s,1,mut views)?
+                assert views[0].view.raster.targets.shadow_mask.texture != 0 && views[0].view.raster.targets.transmission.texture != 0
+                assert r.discard_frame(mut s,mut views)
+                let restored = views[0].view.raster.targets
+                assert restored.shadow_mask.texture == 0 && restored.transmission.texture == 0 && restored.transmission_mips.is_empty()
+            }
+            if !visible || !shadows { continue }
+            let copy = views[0].view.raster.targets.transmission.view_id
+            let shadow = views[0].view.raster.targets.shadow_mask.view_id
+            let mip = views[0].view.raster.targets.transmission_mips[6]
+            assert sgl.gpu_mock.Record.view_layers(shadow) == 4 && sgl.gpu_mock.Record.mip_count(copy) == 7
+            // The reflected camera excludes its own glass surface.
+            let mirror = views[0].view.mirrors[0].picture.raster.targets
+            assert mirror.shadow_mask.texture == 0 && mirror.transmission.texture == 0
+            for resize in [true,false] {
+                views[0].settings.scene_resolution = if resize { .Half } else { .Full }
+                views[0].settings.ray_traced_shadows = resize
+                views[0].input.visibility_mask = if resize { 1 } else { 0 }
+                r.render(mut s,1,mut views)?
+                let staged = views[0].view.raster.targets
+                if resize {
+                    assert staged.shadow_mask.size == [32;2] && staged.transmission_mips.len() == 6
+                } else {
+                    assert staged.shadow_mask.texture == 0 && staged.transmission.texture == 0 && staged.transmission_mips.is_empty()
+                }
+                assert r.discard_frame(mut s,mut views)
+                let restored = views[0].view.raster.targets
+                assert restored.shadow_mask.view_id == shadow && restored.transmission.view_id == copy
+                assert restored.transmission_mips[6] == mip && sgl.gpu_mock.Record.mip(mip) == 6
+            }
+        }
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

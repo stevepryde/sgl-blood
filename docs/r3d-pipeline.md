@@ -380,6 +380,12 @@ to that cache. Record their use before replacing or releasing them.
   `TargetOptions` before recording. Only changed attachments are replaced.
   An allocation failure leaves the previous set usable. Set `masks` when
   drawing temporal masks and `keep_masks` to hold them between uses.
+  Set `shadow_mask` for traced shadows. Contact shadows use their own mask.
+  After `prepare`, set `TargetOptions.transmission` from `FrameViews.transmission_target`.
+  This keeps the scene mip chain resident for eligible glass on the extended
+  binding tier even when the camera turns away. Visibility masks, mirror
+  exclusions and the active water surface still limit eligibility.
+  `FrameViews.transmission` controls the copy and mip passes for visible draws.
 - Call `begin_depth` before writing opaque and receiver depth. Call
   `finish_depth` only for a finished frame. A retry preserves the previous
   depths. `CaptureTargets.resize` manages a six-face probe and a separate
