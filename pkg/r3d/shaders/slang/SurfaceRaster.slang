@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-// Preserve authored opaque normals. On transmitting receivers, move an
-// invalid normal toward the visible face without reversing its tangent.
-float3 surface_valid_normal(float3 n,float3 dx,float3 dy,float3 v) {
+// Preserve authored opaque normals. On front-facing transmitting receivers,
+// move an invalid normal toward the visible face without reversing its
+// tangent; on back faces (e.g. underwater TIR), keep steep visible normals
+// and only clamp away-facing ones above grazing.
+float3 surface_valid_normal(float3 n,float3 dx,float3 dy,float3 v,bool front) {
  if ((material.flags&MATERIAL_TRANSMISSIVE)==0u) { return n; }
  let nv=dot(n,v);
  // Test the angle between derivatives independently of world texel size.
- if (dot(dx,dx)>1e-30 && dot(dy,dy)>1e-30) {
+ if (front && dot(dx,dx)>1e-30 && dot(dy,dy)>1e-30) {
   let face_raw=cross(normalize(dx),normalize(-dy));
   if (dot(face_raw,face_raw)>1e-12) {
    let face=normalize(face_raw);
@@ -58,7 +60,7 @@ Surface raster_surface(Fragment i,bool front,MaterialSurface m,ClusterRange clus
  }
  let base_kernel=pbr_kernel_roughness(decaled.normal);
  let v=material_view(i.world);
- let n=surface_valid_normal(decaled.normal,position_dx,position_dy,v);
+ let n=surface_valid_normal(decaled.normal,position_dx,position_dy,v,front);
  var anisotropy=float4(0.);
  if (anisotropy_enabled && material.anisotropy_strength>0.) {
   anisotropy=surface_anisotropy(i,front,n);
@@ -109,7 +111,7 @@ Surface raster_surface(Fragment i,bool front,MaterialSurface m,ClusterRange clus
   if (material.coat<=0. && s.coat<=0.) {
    s.coat_normal=n;
   } else {
-   s.coat_normal=surface_valid_normal(s.coat_normal,position_dx,position_dy,v);
+   s.coat_normal=surface_valid_normal(s.coat_normal,position_dx,position_dy,v,front);
   }
   s.coat_roughness=pbr_filtered_roughness(m.coat_roughness,coat_kernel+coat_toksvig);
  }
