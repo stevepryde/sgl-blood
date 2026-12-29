@@ -4,7 +4,7 @@
 // for feedback endpoints and Salvi variance statistics, with Playdead's YCoCg conversion
 // (revision 4795aa0007d464371abe60b7b28a1cf893a4e349, MIT, LICENSE-playdead.txt) and
 // SGL's sequential component-wise 1.5-sigma YCoCg + linear RGB clamping.
-// See crates/sgl-post-fx/PROVENANCE.md and specs/sgl3d-history/taa.md.
+// See ../../PROVENANCE.md.
 #include "FullScreenTriangleVS.slang"
 
 static const float MAX_HALF_FLOAT = 65504.0;

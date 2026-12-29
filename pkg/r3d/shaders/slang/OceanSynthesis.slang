@@ -2,7 +2,7 @@
 #pragma once
 // Directional displacement and two-for-one real transforms after Wicked
 // Engine 4323a33, WickedEngine/wiOcean.cpp and shaders/oceanSimulatorCS.hlsl
-// (MIT, ../LICENSE-wicked.txt). Radix-2 inverse transform in workgroup
+// (MIT, ../../LICENSE-wicked.txt). Radix-2 inverse transform in workgroup
 // memory. Four complex lanes carry all eight real fields, including exact
 // spatial derivatives. The first axis writes transposed rows.
 static const uint SIDE = 64u;

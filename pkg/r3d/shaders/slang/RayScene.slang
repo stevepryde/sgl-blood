@@ -549,7 +549,7 @@ float3 scene_world_geometric(float4x4 normal_matrix,float3 positions[3]) {
 // Lifts a surface point `position` along unit `normal` by a scale-adaptive
 // offset so rays clear f32 rounding on the receiver's plane. Ports NVIDIA
 // Falcor 759aad0's computeRayOrigin (Source/Falcor/Utils/Geometry/
-// GeometryHelpers.slang; BSD-3-Clause, src/LICENSE-falcor.txt), Wächter and
+// GeometryHelpers.slang; BSD-3-Clause, ../../LICENSE-falcor.txt), Wächter and
 // Binder (Ray Tracing Gems, ch. 6).
 float3 scene_offset_ray_origin(float3 position,float3 normal,float f_scale,float i_scale) {
  let origin=1./16.;

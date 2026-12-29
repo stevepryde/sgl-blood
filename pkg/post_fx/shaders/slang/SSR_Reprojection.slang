@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Adapted from DiligentFX SSR_ComputeTemporalAccumulation.fx at
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b. Copyright Diligent Graphics LLC,
-// Apache License 2.0 (vendor/DiligentFX/License.txt).
+// Apache License 2.0 (../../LICENSE-diligentfx.txt).
 // Camera and motion transport both end in the previous jittered pixel grid.
 #include "BasicStructures.slang"
 #include "PostFX_Common.slang"

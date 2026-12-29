@@ -8,7 +8,7 @@
 // distribution's alpha. Bevy 9d12036 crates/bevy_pbr/src/render/
 // pbr_lighting.wesl, MIT OR Apache-2.0 (LICENSE-bevy.txt); Filament ef1a133
 // shaders/src, Apache-2.0 (LICENSE-filament.txt); three.js r185
-// src/nodes/functions, MIT (stages/post/smaa/LICENSE-three.txt). Modified:
+// src/nodes/functions, MIT (../../LICENSE-three.txt). Modified:
 // translated to WGSL.
 // The least perceptual roughness a surface shades at: Filament's desktop
 // MIN_PERCEPTUAL_ROUGHNESS (surface_material.fs), at raster fragments and ray
@@ -131,7 +131,7 @@ float3 pbr_fresnel_schlick(float c,float3 f0,float f90) {
 // volume whose attenuation coefficient per metre is `attenuation`: 1 where
 // the attenuation distance is infinite, whose coefficient is 0. three.js r185's
 // volumeAttenuation (2431a09f src/nodes/functions/PhysicalLightingModel.js;
-// MIT, stages/post/smaa/LICENSE-three.txt), which the refracted lobe
+// MIT, ../../LICENSE-three.txt), which the refracted lobe
 // (transmission.wgsl) and the diffusely transmitted one (surface.wgsl) take.
 float3 volumeAttenuation(float transmissionDistance,float3 attenuation) {
  return exp(-attenuation*transmissionDistance);

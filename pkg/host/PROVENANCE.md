@@ -6,5 +6,6 @@ implementations of the `sgl_*` and `sgl_host_*` C ABI are
 [Vulkan 1.3](../../tools/vulkan/) on Linux and Windows, and
 [Direct3D 12](../../tools/d3d12/) on Windows.
 
-The former Rust backend wrapped `wgpu` 30 (`gfx-rs/wgpu`, dual-licensed
-MIT OR Apache-2.0) and `objc2-metal` / `objc2-metal-fx` (MIT).
+Direct3D 12 links [SPIRV-Cross](../../licenses/native/SPIRV-Cross.txt)
+and uses DXC. The native backends can load the Slang compiler.
+See [shipping notices](../../docs/licensing.md) for runtime distribution.

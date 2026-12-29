@@ -2,8 +2,8 @@
 // Slang port of DiligentFX Shaders/PostProcess/ScreenSpaceReflection/public/ScreenSpaceReflectionStructures.fxh
 // (https://github.com/DiligentGraphics/DiligentFX, revision
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
-// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
-// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// licensed under the Apache License, Version 2.0 (../../LICENSE-diligentfx.txt).
+// Modified: translated from HLSL via WGSL to Slang; see ../../PROVENANCE.md.
 // DFX-25 takes SSR_TEMPORAL_VARIANCE_GAMMA
 // from Wicked Engine's ssr_temporalCS.hlsl (revision
 // 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT).

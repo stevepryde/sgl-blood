@@ -4,7 +4,7 @@
 // probe_sampling.wgsl's pmrem_bilinear: the direction through each texel of a
 // level's faces, and the GGX filter from one level to the next. Ported from
 // three.js 2431a09f46f34c560bc8e44b33be0e567723d5b9 src/extras/PMREMGenerator.js
-// (MIT, src/stages/post/smaa/LICENSE-three.txt): _createPlanes' faces, each
+// (MIT, ../../LICENSE-three.txt): _createPlanes' faces, each
 // face's quad reaching one texel past its edges (the face border
 // pmrem_bilinear reads), _getCommonVertexShader's getDirection, and
 // _getGGXShader's Heitz 2018 VNDF importance sampling over a Hammersley set,

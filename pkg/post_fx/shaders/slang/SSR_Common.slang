@@ -2,8 +2,8 @@
 // Slang port of DiligentFX Shaders/PostProcess/ScreenSpaceReflection/private/SSR_Common.fxh
 // (https://github.com/DiligentGraphics/DiligentFX, revision
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
-// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
-// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// licensed under the Apache License, Version 2.0 (../../LICENSE-diligentfx.txt).
+// Modified: translated from HLSL via WGSL to Slang; see ../../PROVENANCE.md.
 // VanDerCorputSequenceBase2, HammersleySequence, VogelDiskSample and
 // MapSquareToDisk are unused by the passes and omitted.
 

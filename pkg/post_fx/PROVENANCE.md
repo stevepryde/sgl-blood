@@ -1,24 +1,19 @@
 # Provenance and algorithm notes
 
-The initial Rust/WGSL implementation was ported from DiligentFX revision
-`f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b` and
-DiligentCore revision `18bfa7b7563a0ef5b5fe074d37c2e8304100e965`
-(`HLSLDefinitions.fxh`), retained unedited in `vendor/`.
+The Blood implementation adapts [SGL’s post effects](https://github.com/stevepryde/sgl/tree/a5bdb34e44bba3e50072561d86806a347c5e0277/crates/sgl-post-fx)
+in [Slang](shaders/slang/) and Blood. The original shaders derive from
+[DiligentFX](https://github.com/DiligentGraphics/DiligentFX/tree/f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b)
+and [DiligentCore](https://github.com/DiligentGraphics/DiligentCore/tree/18bfa7b7563a0ef5b5fe074d37c2e8304100e965)
+(`HLSLDefinitions.fxh`). See the [Apache licence](LICENSE-diligentfx.txt).
 
-The blue-noise tables of
-`vendor/DiligentFX/PostProcess/Common/src/SamplerBlueNoiseErrorDistribution_128x128_OptimizedFor_2d2d2d2d_1spp.cpp`
-(`Sobol_256d` and `ScramblingTile`) ship as `src/blue_noise/*.bin`, the
-same bytes without the C++ text. `scripts/blue-noise-tables.ts` writes them from that
-file, and `post_fx_context::tests` compares them with it entry for entry
-(#895). A build without debug assertions embeds `shaders/wgsl/` without its
-comments, indentation or trailing whitespace (`src/wgsl.rs`); the files keep
-the port's text.
+[blue_noise.blood](blue_noise.blood) embeds the `Sobol_256d` and
+`ScramblingTile` tables from DiligentFX’s
+`PostProcess/Common/src/SamplerBlueNoiseErrorDistribution_128x128_OptimizedFor_2d2d2d2d_1spp.cpp`.
 
-`sgl-post-fx` is now an SGL-owned effects library, evolving under
-[RD-2](https://github.com/stevepryde/sgl/blob/a5bdb34e44bba3e50072561d86806a347c5e0277/specs/sgl3d.md#rendering-development). Upstream equivalence and
-feature parity are not requirements. Keep source attribution and licences,
-and maintain notes when they explain an algorithm or implementation decision;
-new changes do not require an exhaustive difference catalogue.
+## Historical implementation notes
+
+Paths, benchmarks and test names below refer to the original SGL checkout.
+Shader comments use the DFX numbers to identify individual adaptations.
 
 `PostFXContext::prepare_resources` records the complete latest frame
 description before returning when its render resources still match (#731).

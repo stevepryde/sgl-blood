@@ -28,7 +28,7 @@
 // the view's facing (shading/sprite.wgsl). Unlit: the image's texel, sampled
 // as sRGB colour, times the sprite's tint, as three.js r187's
 // SpriteMaterial's colour is its map times its colour and opacity
-// (ShaderLib/sprite.glsl.js; MIT, stages/post/smaa/LICENSE-three.txt), then
+// (ShaderLib/sprite.glsl.js; MIT, ../../LICENSE-three.txt), then
 // fogged where it lies.
 [[vk::binding(0, 1)]] ConstantBuffer<SpriteBatch> sprite_batch;
 [[vk::binding(1, 1)]] StructuredBuffer<SpriteRecord> sprite_records;

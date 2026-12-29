@@ -11,7 +11,7 @@
 // where the level above is twice its size, as three.js r185's WebGPU
 // backend builds a texture's mipmaps
 // (src/renderers/webgpu/utils/WebGPUTexturePassUtils.js 49-120, 317-333;
-// commit 2431a09f, MIT, see stages/post/smaa/LICENSE-three.txt). The first
+// commit 2431a09f, MIT, see ../../LICENSE-three.txt). The first
 // level is drawn with the full-screen triangle (fullscreen_vs) and reads
 // the composed frame through finite_scene_color (shading/scene_color.wgsl),
 // so every level is finite: a texel of +infinity would filter into infinity

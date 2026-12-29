@@ -9,7 +9,7 @@
 // Ports Wicked Engine 2ff1d9e's screenspaceshadowCS.hlsl 104–106, 124–127,
 // 153–159 and 186–188 under RTSHADOW, with get_tangentspace and
 // hemispherepoint_cos from globals.hlsli 1452–1478 (MIT,
-// src/LICENSE-wicked.txt). Changed: a directional light's spread is its
+// ../../LICENSE-wicked.txt). Changed: a directional light's spread is its
 // disc's radius at unit distance, the tangent of half its angular
 // diameter, where Wicked takes the light's radius in direction units;
 // SGL3D's lights have no capsule length; and a point or spot light's ray

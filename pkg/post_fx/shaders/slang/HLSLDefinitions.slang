@@ -3,9 +3,9 @@
 // (https://github.com/DiligentGraphics/DiligentCore, revision
 // 18bfa7b7563a0ef5b5fe074d37c2e8304100e965), which Diligent prepends to every
 // HLSL shader. Copyright Diligent Graphics LLC, licensed under the Apache
-// License, Version 2.0 (vendor/DiligentCore/License.txt).
+// License, Version 2.0 (../../LICENSE-diligentfx.txt).
 // Modified: translated from HLSL via WGSL to Slang, with the WGSL resource-access
-// section at the end; see crates/sgl-post-fx/README.md and PROVENANCE.md.
+// section at the end; see ../../PROVENANCE.md.
 // The relational and logical operator macros, BoolToFloat, the float4x4 and
 // float2x2 MatrixFromRows overloads and VK_IMAGE_FORMAT are unused by the
 // ported passes and omitted.

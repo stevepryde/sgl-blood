@@ -5,7 +5,7 @@
 // little-endian words and the texel's index in it, row by row.
 //
 // Ported from bcdec's bcdec_bc7 (bcdec.h, as Godot b130438 vendors it in
-// thirdparty/misc/bcdec.h: bcdec 3b29f8f), MIT (src/LICENSE-bcdec.txt).
+// thirdparty/misc/bcdec.h: bcdec 3b29f8f), MIT (../../LICENSE-bcdec.txt).
 // Changes: it decodes one texel, reading the bits that texel needs at their
 // place in the block instead of the whole block's bitstream in order: the
 // endpoints of its subset, and its indices after the fix-up texels before

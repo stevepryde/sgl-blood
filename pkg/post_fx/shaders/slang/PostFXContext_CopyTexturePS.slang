@@ -2,8 +2,8 @@
 // Slang port of the HLSL CopyTexturePS string in DiligentFX PostProcess/Common/src/PostFXContext.cpp
 // (https://github.com/DiligentGraphics/DiligentFX, revision
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
-// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
-// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// licensed under the Apache License, Version 2.0 (../../LICENSE-diligentfx.txt).
+// Modified: translated from HLSL via WGSL to Slang; see ../../PROVENANCE.md.
 // CopyTextureColor's: no effect copies a depth buffer (PROVENANCE.md DFX-72).
 
 #include "PostFXContext_ScreenTriangleVS.slang"

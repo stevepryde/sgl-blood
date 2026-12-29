@@ -2,8 +2,8 @@
 // Slang port of DiligentFX Shaders/PostProcess/ScreenSpaceReflection/private/SSR_ComputeTemporalAccumulation.fx
 // (https://github.com/DiligentGraphics/DiligentFX, revision
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
-// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
-// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// licensed under the Apache License, Version 2.0 (../../LICENSE-diligentfx.txt).
+// Modified: translated from HLSL via WGSL to Slang; see ../../PROVENANCE.md.
 // DFX-63 takes the surface's previous depth from its depth motion and orders
 // the fallback search from the reprojected position outwards, as AMD's
 // FFX_DNSR_Reflections_PickReprojection (FidelityFX-Denoiser d7dfecb, MIT) and Wicked Engine's

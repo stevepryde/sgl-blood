@@ -132,4 +132,4 @@ Runnable demos live in [`examples/`](examples/README.md) and are documented step
 
 ## License & Notices
 
-First-party SGL source code is dual-licensed under your choice of the **[MIT License](LICENSE-MIT)** or the **[Apache License, Version 2.0](LICENSE-APACHE)**. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) for third-party attributions and bundled notices.
+First-party SGL source code is dual-licensed under your choice of the **[MIT License](LICENSE-MIT)** or the **[Apache License, Version 2.0](LICENSE-APACHE)**. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) for third-party attributions and bundled notices. For a game release, [generate notices for your packages and target](docs/licensing.md). The [workspace snapshot](DISTRIBUTION_NOTICES.txt) uses the web target.

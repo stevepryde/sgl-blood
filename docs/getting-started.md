@@ -137,6 +137,9 @@ On Windows, use `python C:\path\to\sgl-blood\scripts\sgl build my_game.main --re
 in PowerShell with the [MSVC prerequisites](#3-native-gpu-builds). The launcher
 copies the Slang and DXC runtime DLLs beside the executable.
 
+For release builds, [generate and ship the notices for your target](licensing.md)
+with the game.
+
 The [launcher](../scripts/sgl) asks Blood for the locked `sgl.gpu` commit
 and exports its build tools, host sources and shaders into the checkout's
 `out/game-tools/<commit>/`. It uses the local SDK to build the selected backend.

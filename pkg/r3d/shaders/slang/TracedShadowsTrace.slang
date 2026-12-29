@@ -36,7 +36,7 @@
 //
 // Ports Wicked Engine 2ff1d9e's rtshadowCS.hlsl, which is
 // screenspaceshadowCS.hlsl under RTSHADOW and RTAPI (9–14, 45–46, 76–84,
-// 97–210, 215–257, 298–301, 309–319; MIT, src/LICENSE-wicked.txt): half
+// 97–210, 215–257, 298–301, 309–319; MIT, ../../LICENSE-wicked.txt): half
 // resolution (DOWNSAMPLE 2), a ray from the surface with TMin 0.01 toward a
 // point drawn on a point, spot or rectangle light or a direction within a
 // directional light's disc, to infinity for the latter (light_surface.wgsl),
@@ -168,7 +168,7 @@ static const float TRACED_FAR=3.402823466e+38;
 // ray met its own receiver from behind (scene_rays_predicate.wgsl's shadow
 // policy accepts back faces) and distant surfaces flickered. Ports Falcor
 // 759aad0's computeRayOrigin (Source/Falcor/Utils/Geometry/
-// GeometryHelpers.slang; BSD-3-Clause, src/LICENSE-falcor.txt), Wächter and
+// GeometryHelpers.slang; BSD-3-Clause, ../../LICENSE-falcor.txt), Wächter and
 // Binder's "A Fast and Robust Method for Avoiding Self-Intersection" (Ray
 // Tracing Gems, chapter 6). Changed: Falcor lifts along the face normal,
 // flipped to the ray's side; the G-buffer records no face normal, so the

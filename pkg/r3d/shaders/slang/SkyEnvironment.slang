@@ -19,7 +19,7 @@
 // sky-view table toward each texel's direction, as Bevy
 // 9d120361303727a66b62f31f0d053793af62417a
 // crates/bevy_pbr/src/atmosphere/environment.wesl (MIT OR Apache-2.0,
-// src/LICENSE-bevy.txt) fills its cube: no light's disc, whose reflection is
+// ../../LICENSE-bevy.txt) fills its cube: no light's disc, whose reflection is
 // each light's own highlight. The filter writes one step of the rest, Three's
 // GGX filter from the level before (shading/pmrem_filter.wgsl), into the
 // scratch atlas, which the stage copies back. Departures from Bevy: the

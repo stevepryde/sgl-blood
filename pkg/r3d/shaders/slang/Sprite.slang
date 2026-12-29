@@ -9,7 +9,7 @@
 // Facing in the view's image plane, the pivot, the rotation about it and
 // the size kept at one metre of view depth are three.js r187's sprite vertex
 // stage (src/renderers/shaders/ShaderLib/sprite.glsl.js, revision 7e89746,
-// MIT, see stages/post/smaa/LICENSE-three.txt), taken from the view's axes in
+// MIT, see ../../LICENSE-three.txt), taken from the view's axes in
 // the world instead of its model-view matrix. The axis-locked facing is
 // Godot b130438's BILLBOARD_FIXED_Y (scene/resources/material.cpp 1263-1271,
 // MIT, see LICENSE-godot.txt) about any axis: its right the cross product of

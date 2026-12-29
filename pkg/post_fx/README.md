@@ -76,5 +76,5 @@ and forwards the supplied macros to Slang. For `SSR_TileLists`, define
 `SSR_TILE_SIZE` and provide `g_TileList` and, when writing, `g_TileDispatch`.
 
 The two binary tables are byte literals in [blue_noise.blood](blue_noise.blood).
-The upstream DiligentFX licence is copied from `vendor/DiligentFX/License.txt`.
+See the [DiligentFX and DiligentCore licence](LICENSE-diligentfx.txt).
 Include the [notices](../../THIRD_PARTY_NOTICES.txt) when distributing the effects.

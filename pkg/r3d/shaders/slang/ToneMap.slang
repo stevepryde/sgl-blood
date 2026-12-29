@@ -255,8 +255,8 @@ float3 khronos_pbr_neutral(float3 input) {
 }
 // Three.js r185 (2431a09), ACESFilmicToneMapping / RRTAndODTFit,
 // src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js;
-// MIT, smaa/LICENSE-three.txt. Stephen Hill's ACES fit follows
-// selfshadow/ltc_code; LICENSE-ltc.txt. Translated to WGSL; exposure remains
+// MIT, ../../LICENSE-three.txt. Stephen Hill's ACES fit follows
+// selfshadow/ltc_code (../../LICENSE-ltc-code.txt). Translated to Slang, exposure remains
 // the frame's one multiplier. The intrinsic Three.js 1/0.6 scale is retained.
 float3 aces_filmic(float3 color) {
  let input_matrix=float3x3(

@@ -16,7 +16,7 @@
 // caster's front faces from the light, so a ray from the receiver meets
 // that caster's back), as Wicked Engine 2ff1d9e's RT shadows cull them
 // (screenspaceshadowCS.hlsl 227, RAY_FLAG_CULL_FRONT_FACING_TRIANGLES; MIT,
-// src/LICENSE-wicked.txt). A ray leaving a lit face whose origin lies a
+// ../../LICENSE-wicked.txt). A ray leaving a lit face whose origin lies a
 // rounding behind it meets that face from behind, which this policy
 // accepts: the ray's start past the surface (Wicked's TMin, from an origin
 // lifted off it, traced_ray_origin) keeps it from its own receiver.

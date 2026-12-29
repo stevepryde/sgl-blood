@@ -2,8 +2,8 @@
 // Slang port of DiligentFX Shaders/Common/public/ShaderDefinitions.fxh
 // (https://github.com/DiligentGraphics/DiligentFX, revision
 // f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b). Copyright Diligent Graphics LLC,
-// licensed under the Apache License, Version 2.0 (vendor/DiligentFX/License.txt).
-// Modified: translated from HLSL via WGSL to Slang; see crates/sgl-post-fx/README.md.
+// licensed under the Apache License, Version 2.0 (../../LICENSE-diligentfx.txt).
+// Modified: translated from HLSL via WGSL to Slang; see ../../PROVENANCE.md.
 //
 // The header's shader half defines BOOL as bool and DEFAULT_VALUE(x) as
 // nothing. WGSL: a BOOL member of a uniform structure is uint (HLSL bool is four
