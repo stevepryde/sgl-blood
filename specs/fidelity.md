@@ -1,6 +1,6 @@
 # FSR 3.1.4 integration contract
 
-The standalone [fidelity package](../pkg/fidelity/README.md) borrows the
+The standalone [`sgl.fidelity` package](../pkg/fidelity/README.md) borrows the
 host's device, queue, encoder and external views. The host owns submission,
 device error scopes, presentation and the fallback on unsupported hardware.
 Use one context per independent history. Allocate shared resources with the

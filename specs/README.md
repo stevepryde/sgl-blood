@@ -13,6 +13,11 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | [capture.md](capture.md) | [`sgl.capture`](../pkg/capture/README.md) | Frame layout, FFmpeg encoder lifecycle and audio muxing |
 | [r2d.md](r2d.md) | [`sgl.r2d`](../pkg/r2d/README.md), [`sgl.r2d.fs`](../pkg/r2d_fs/README.md) | 2D canvas rendering, textures, text, lighting, shadows, UI, disk helpers and capture |
 | [r3d.md](r3d.md) | [`sgl.r3d`](../pkg/r3d/README.md), [`sgl.r3d.asset`](../pkg/r3d_asset/README.md), [`sgl.r3d.fs`](../pkg/r3d_fs/README.md) | Retained 3D frame lifecycle, CPU asset import, `.Fs` loaders, multi-view ordering, probes, capture, readback and platform limits |
-| [post_fx.md](post_fx.md) | [`sgl.post_fx`](../pkg/post_fx/README.md) | Camera layout, frame continuity, SSR and TAA history inputs |
-| [fidelity.md](fidelity.md) | [`fidelity`](../pkg/fidelity/README.md) | FSR 3.1.4 upscaler inputs, temporal history, shared views and dispatch |
+| [post_fx.md](post_fx.md) | [`sgl.post_fx`](../pkg/post_fx/README.md) | Shared DiligentFX temporal middleware for SSR and TAA, camera layout, history and blue noise |
+| [fidelity.md](fidelity.md) | [`sgl.fidelity`](../pkg/fidelity/README.md) | Standalone AMD FSR 3.1.4 temporal upscaler inputs, history, shared views and dispatch |
 | [velox.md](velox.md) | [`sgl.velox`](../pkg/velox/README.md) | Velox renderer behavior, custom styles and ownership contract |
+
+For `.Crystal` SSR and `.Taa` in `sgl.r3d`, use the [shared frame contract](post_fx.md).
+For Velvet SSR, MetalFX, auto exposure, bloom, local exposure, tone mapping,
+SMAA, FSR 1, depth of field and motion blur, see the
+[renderer’s pipeline guide](../docs/r3d-pipeline.md).

@@ -114,8 +114,8 @@ native_tests() {
     xargs -0 -r blood test --all-reaching "$mode"
 }
 
-native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
-native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim fidelity
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
+native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.fidelity
 native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input
 native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font wgsl
 ```
@@ -203,8 +203,8 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.r3d.fs` | `pkg/r3d_fs` | [README](pkg/r3d_fs/README.md) | [r3d.md](specs/r3d.md) | `caps: [.Fs]` | Bounded glTF and image file loading, no GPU or FFI |
 | `sgl.r2d.fs` | `pkg/r2d_fs` | [README](pkg/r2d_fs/README.md) | [r2d.md](specs/r2d.md) | `caps: [.Fs]`, `allow_ffi: true` | Disk textures, sheets, fonts and PNG output via `sgl.r2d` |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom Slang styles |
-| `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared post context, blue noise, SSR and TAA |
-| `fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 upscaler (note package name is `fidelity`, not `sgl.fidelity`) |
+| `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared DiligentFX temporal middleware for SSR (`.Crystal` in `sgl.r3d`), TAA (`.Taa`) and blue noise |
+| `sgl.fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 temporal upscaler |
 | `gltf` | `pkg/gltf` | [README](pkg/gltf/README.md) | — | None | Pure Blood glTF 2.0 / GLB v2 reader |
 | `ktx2` | `pkg/ktx2` | [README](pkg/ktx2/README.md) | — | None | Pure Blood KTX2 reader + bounded Zstd |
 | `bcdec` | `pkg/bcdec` | [README](pkg/bcdec/README.md) | — | None | Pure Blood BC1–BC7 block decoder |
@@ -212,7 +212,9 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `mikktspace` | `pkg/mikktspace` | [README](pkg/mikktspace/README.md) | — | None | Pure Blood MikkTSpace tangent generator |
 | `wgsl` | `pkg/wgsl` | [README](pkg/wgsl/README.md) | — | None | Pure Blood headless WGSL diagnostics |
 
-Note the exact package names in `package.blood`: standalone libraries are named `fidelity`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`, and `wgsl` (without a `sgl.` prefix).
+Keep Velvet SSR, MetalFX integration and the camera and display stages in
+`sgl.r3d`. These stages handle auto exposure, bloom, local exposure, tone
+mapping, SMAA, FSR 1, depth of field and motion blur.
 
 ---
 

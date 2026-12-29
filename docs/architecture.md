@@ -16,7 +16,7 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
          │      Rendering         │  │ Gameplay  │  │     Audio & Capture    │
          │  sgl.r3d   sgl.r2d     │  │ sgl.core  │  │  sgl.audio             │
          │  sgl.velox sgl.post_fx │  │ sgl.net   │  │  sgl.capture           │
-         │  fidelity              │  │ sgl.input │  └────────────────────────┘
+         │  sgl.fidelity          │  │ sgl.input │  └────────────────────────┘
          └─────┬────────────┬─────┘  │ sgl.physics
                │            │        └───────────┘
      ┌─────────▼─────────┐  │
@@ -43,9 +43,9 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
 - **Zero-FFI pure Blood libraries:** `sgl.core`, `sgl.anim`, `sgl.physics`, `sgl.r3d.asset`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`.
 - **Capability-based pure Blood:** `sgl.net` (`.Net`, `.Random`, `.Clock`, `.Scheduler`), `sgl.capture` (`.Fs`, `.Process`).
 - **Platform-backed subsystems** include [`sgl.host`](../pkg/host/README.md) for native devices and windows, `sgl.input` for gamepads and `sgl.audio` for sound output.
-- **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `fidelity`.
+- **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `sgl.fidelity`.
   - `sgl.r2d` builds on `sgl.gpu`, `sgl.core`, and `font`.
-  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `fidelity` and `sgl.r3d.asset`.
+  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `sgl.fidelity` and `sgl.r3d.asset`.
   - [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) owns scene data and depends on `sgl.anim`, `gltf`, `ktx2`, `bcdec`, `mikktspace`, `image` and `math`. The renderer converts imported lights and samplers into GPU state.
 
 Both renderers and the CPU importer declare `caps: []`. File access is opt-in.
@@ -56,6 +56,18 @@ Neither renderer depends on a filesystem package.
 [`sgl.anim`](../pkg/anim/README.md) depends only on `math`. It can run on
 a headless server or consume the rig imported by `sgl.r3d.asset`. The game passes
 joint matrices and morph weights to `Scene.set_instance_deformation`.
+
+### Post-processing
+
+- [`sgl.post_fx`](../pkg/post_fx/README.md) provides shared DiligentFX temporal
+  middleware for screen-space reflections (SSR), temporal antialiasing (TAA)
+  and blue noise. In `sgl.r3d`, `.Crystal` SSR and `.Taa` share one context per view.
+- [`sgl.fidelity`](../pkg/fidelity/README.md) provides the standalone AMD
+  FSR 3.1.4 temporal upscaler used by `.Fsr3`. Both packages accept scene
+  buffers directly, so custom renderers can use either without `sgl.r3d`.
+- [`sgl.r3d`](r3d-pipeline.md) implements Velvet SSR, integrates MetalFX and
+  owns the camera and display stages for auto exposure, bloom, local exposure,
+  tone mapping, SMAA, FSR 1, depth of field and motion blur.
 
 ---
 
@@ -102,7 +114,7 @@ own the final pipelines and release them with their device resources.
 
 ## Headless GPU Testing (`sgl.gpu_mock`)
 
-Because Blood `0.0.26` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
+Because Blood `0.0.26` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
 
 For actual pixel and depth readback, use the [native GPU scenarios](examples.md#native-3d-examples)
 or [WebGPU examples](examples.md#browser-webgpu).

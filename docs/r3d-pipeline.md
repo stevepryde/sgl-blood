@@ -669,6 +669,13 @@ Water simulation and the waterline pass use separate grids. See [`LICENSE-webgl-
 
 ## Layer 5c · Camera effects, presentation and capture
 
+`sgl.r3d` shares one [`sgl.post_fx`](../pkg/post_fx/README.md) context per
+view between `.Crystal` SSR and `.Taa`. This DiligentFX temporal middleware
+also supplies blue noise. The `.Fsr3` path uses the standalone AMD FSR 3.1.4
+temporal upscaler in [`sgl.fidelity`](../pkg/fidelity/README.md).
+Velvet SSR and MetalFX integration belong to `sgl.r3d`, as do the exposure,
+depth of field, motion blur and presentation stages below.
+
 Keep these stages per view. Each encode returns a borrowed target for the
 next consumer. Settle each attempted stage and the view history with the
 same submission result. On failure, discard the encoder and call
@@ -709,7 +716,7 @@ Release the shared context separately with `PostFx.release(move fx)`.
 - Use `Presentation.resolve` with the completed AA mode and capture flag.
   Set `compact` only if RG11B10 float render attachments are available.
   `PostStage.encode` combines bloom, local exposure and tone mapping,
-  then applies SMAA, FSR1 upscaling and sharpening as selected. SMAA
+  then applies SMAA, FSR 1 upscaling and sharpening as selected. SMAA
   uploads the embedded PNG tables on first use and masks weights with
   Stencil8. See [`LICENSE-smaa.txt`](../pkg/r3d/LICENSE-smaa.txt), [`LICENSE-three.txt`](../pkg/r3d/LICENSE-three.txt) and
   [`LICENSE-khronos-tone-mapping.txt`](../pkg/r3d/LICENSE-khronos-tone-mapping.txt) for attribution.

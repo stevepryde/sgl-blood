@@ -118,9 +118,13 @@ for R3D's two GPU dependencies.
 ```blood
 grants: [
     Grant { via: ["sgl.r3d", "sgl.post_fx"], allow_ffi: true }
-    Grant { via: ["sgl.r3d", "fidelity"], allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.fidelity"], allow_ffi: true }
 ]
 ```
+
+When upgrading, use `sgl.fidelity` in dependency names, grant paths and
+qualified Blood symbols. The directory remains `pkg/fidelity` and the WebGPU
+archive remains `fidelity.shaders.gz`.
 
 Build with Blood from your game directory. Use the SGL checkout that supplies
 the game's packages for the native host, shader sources and WebGPU bridge.
@@ -222,7 +226,7 @@ Dep { name: "sgl.r2d.fs", caps: [.Fs], allow_ffi: true }
 
 ### GPU & Native FFI Packages
 
-Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, `fidelity`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
+Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, `sgl.fidelity`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
 
 ```blood
 Dep { name: "sgl.gpu", allow_ffi: true }

@@ -1,4 +1,4 @@
-# fidelity
+# sgl.fidelity
 
 AMD FidelityFX Super Resolution 3.1.4 temporal upscaling for Blood. The package
 uses FP32 compute shaders and the Core WebGPU resource set through
@@ -6,7 +6,7 @@ uses FP32 compute shaders and the Core WebGPU resource set through
 Metal loads precompiled libraries. WebGPU loads WGSL from the host shader pack.
 Frame generation is outside this package.
 
-Add `Dep { name: "fidelity", allow_ffi: true }` to the consumer. Request
+Add `Dep { name: "sgl.fidelity", allow_ffi: true }` to the consumer. Request
 `float32-filterable` and at least six storage textures per shader stage when
 creating the device. Keep the device and queue alive until release.
 
@@ -16,13 +16,13 @@ Create an upscaler and its caller-owned shared views once. This example
 uses SGL's linear HDR color, infinite reversed depth and unjittered UV motion.
 
 ```blood
-let desc = fidelity.ContextDesc {
+let desc = sgl.fidelity.ContextDesc {
     max_render_size: [1280,720], max_upscale_size: [1920,1080],
-    flags: fidelity.Flags { bits: fidelity.ENABLE_HIGH_DYNAMIC_RANGE |
-        fidelity.ENABLE_DEPTH_INVERTED | fidelity.ENABLE_DEPTH_INFINITE }
+    flags: sgl.fidelity.Flags { bits: sgl.fidelity.ENABLE_HIGH_DYNAMIC_RANGE |
+        sgl.fidelity.ENABLE_DEPTH_INVERTED | sgl.fidelity.ENABLE_DEPTH_INFINITE }
 }
-let fsr = fidelity.Upscaler.new(device,queue,desc)?
-let shared = fidelity.SharedResources.new(device,desc)
+let fsr = sgl.fidelity.Upscaler.new(device,queue,desc)?
+let shared = sgl.fidelity.SharedResources.new(device,desc)
 ```
 
 Before drawing, apply the pixel jitter to the projection. After drawing,
@@ -30,8 +30,8 @@ record the upscale into the same command encoder. Supply sampled **views**
 as inputs and a distinct RGBA16Float storage view as output.
 
 ```blood
-let (x,y) = fidelity.jitter_offset(index,fidelity.jitter_phase_count(1280,1920))
-let frame = fidelity.DispatchDesc {
+let (x,y) = sgl.fidelity.jitter_offset(index,sgl.fidelity.jitter_phase_count(1280,1920))
+let frame = sgl.fidelity.DispatchDesc {
     color, depth, motion_vectors:motion, exposure, output,
     render_size:[1280,720], jitter_offset:[x,y],
     motion_vector_scale:[-1280.0,-720.0],
@@ -48,7 +48,7 @@ After the last use, call `shared.release()` and `fsr.release()` exactly once,
 including on error paths. Both owners are linear values.
 
 See the [integration contract](../../specs/fidelity.md) for input formats,
-reactive masks, tuning, reset and dynamic resolution. Run `blood test fidelity`
+reactive masks, tuning, reset and dynamic resolution. Run `blood test sgl.fidelity`
 for host math and recording driver tests. The mock needs no shader pack. See
 [provenance](PROVENANCE.md) for source revisions and licensing.
 

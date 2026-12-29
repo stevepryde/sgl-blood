@@ -1,9 +1,17 @@
-# Post-processing frame contract
+# DiligentFX SSR, TAA and blue noise frame contract
 
-[sgl.post_fx](../pkg/post_fx/README.md) records passes into a caller-owned
-encoder. All operands belong to the same device. Prepare the context before
-the effects. Run the context once after scene rendering and before either
-effect. Submit each frame before uploading the next frame's uniforms.
+[`sgl.post_fx`](../pkg/post_fx/README.md) provides shared DiligentFX temporal
+middleware for screen-space reflections (SSR), temporal antialiasing (TAA)
+and blue noise. This contract applies to `.Crystal` SSR and `.Taa` in `sgl.r3d`.
+The [renderer](r3d.md) owns Velvet SSR, MetalFX integration, auto exposure,
+bloom, local exposure, tone mapping, SMAA, FSR 1, depth of field and motion
+blur. The standalone AMD FSR 3.1.4 temporal upscaler follows the
+[`sgl.fidelity` contract](fidelity.md).
+
+Record passes into a caller-owned encoder. All operands belong to the
+same device. Prepare the context before the effects. Run the context once
+after scene rendering and before either effect. Submit each frame before
+uploading the next frame's uniforms.
 
 ## Shared inputs
 

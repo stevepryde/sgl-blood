@@ -32,8 +32,13 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | `sgl.r3d` | [`pkg/r3d`](pkg/r3d/README.md) | Retained 3D PBR renderer: glTF scenes, skinning, morph targets, multi-view rendering, shadows, GI, reflections, water, fog, capture & readback | [`specs/r3d.md`](specs/r3d.md) |
 | `sgl.r2d` | [`pkg/r2d`](pkg/r2d/README.md) | 2D canvas renderer: sprites, Aseprite sheets, text, 2D lights & shadows, immediate-mode UI | [`specs/r2d.md`](specs/r2d.md) |
 | `sgl.velox` | [`pkg/velox`](pkg/velox/README.md) | Stylized forward renderer with customizable Slang styles, ocean water, weather and sky | [`specs/velox.md`](specs/velox.md) |
-| `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared post-processing context, blue noise, screen-space reflections (SSR) and temporal antialiasing (TAA) | [`specs/post_fx.md`](specs/post_fx.md) |
-| `fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaling on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
+| `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared DiligentFX temporal middleware for screen-space reflections (SSR), temporal antialiasing (TAA) and blue noise | [`specs/post_fx.md`](specs/post_fx.md) |
+| `sgl.fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaler on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
+
+`sgl.r3d` uses `sgl.post_fx` for `.Crystal` SSR and `.Taa`, and `sgl.fidelity`
+for `.Fsr3`. Its own [render stages](docs/r3d-pipeline.md) handle Velvet SSR,
+MetalFX, auto exposure, bloom, local exposure, tone mapping, SMAA, FSR 1,
+depth of field and motion blur.
 
 Both renderers use `caps: []`. For disk access, opt into
 [`sgl.r3d.fs`](pkg/r3d_fs/README.md) for scenes and images or

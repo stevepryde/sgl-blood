@@ -1,8 +1,16 @@
 # sgl.post_fx
 
-Screen-space reflections (SSR) and temporal antialiasing (TAA) for a game
-that supplies its own scene buffers. Either effect can run alone. The host
-owns the device, queue, encoder, submission and error reporting through
+`sgl.post_fx` is SGL’s shared DiligentFX temporal middleware. It provides
+screen-space reflections (SSR), temporal antialiasing (TAA) and blue noise.
+Supply your own scene buffers to run either effect independently.
+
+[`sgl.r3d`](../r3d/README.md) uses this package for `.Crystal` SSR and `.Taa`.
+The renderer implements Velvet SSR, integrates MetalFX and owns the camera
+and display passes for auto exposure, bloom, local exposure, tone mapping,
+SMAA, FSR 1, depth of field and motion blur. For standalone AMD FSR 3.1.4
+temporal upscaling, use [`sgl.fidelity`](../fidelity/README.md).
+
+The host owns the device, queue, encoder, submission and error reporting through
 [sgl.gpu](../gpu/README.md). Add `sgl.post_fx` with `allow_ffi: true`.
 
 Create the context and each effect once. The following calls run inside a
