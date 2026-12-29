@@ -7,6 +7,15 @@ the constructor. Submit each frame before preparing the next one, since queue
 writes update shared vertex and uniform buffers. Release the linear renderer
 once, before its device. Standalone sprite and light passes also own their handles.
 
+## Asset sources
+
+`sgl.r2d` declares `caps: []`. Decode images, fonts and sheets from bytes.
+A bundle reads only its own entries and resolves sibling PNGs relative to
+the sheet. Missing entries fail without falling back to disk.
+[`sgl.r2d.fs`](../pkg/r2d_fs/README.md) requires `.Fs` for file loading
+and saving. Both paths reuse cached texture handles and insert a texture
+only after decoding succeeds.
+
 ## Texture identity and updates
 
 Use one asset table per renderer. Handles identify stable slots in that table.
@@ -82,5 +91,5 @@ write directly to the scene view and use `encode_screen` for the HUD.
 Alternatively, `encode_overlay` loads a populated external surface in the
 constructor's surface format and blends only screen items at the supplied
 window size. It applies the UI scale without canvas downscaling or letterboxing.
-PNG helpers accept tightly packed RGBA8 after host readback and report encoder
-or filesystem errors. They do not submit work or wait for the GPU.
+`sgl.r2d.encode_scene_png` accepts tightly packed RGBA8 after host readback.
+`sgl.r2d.fs.save_scene_png` also reports file write errors. They do not submit work or wait for the GPU.

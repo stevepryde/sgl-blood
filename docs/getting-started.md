@@ -169,12 +169,14 @@ from the SGL root select those automatically. Games use the library packs.
 
 ### Pure Blood Packages (No FFI or Host Capabilities)
 
-Packages such as `sgl.core`, `sgl.anim`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` need no FFI permission or capabilities:
+Packages such as `sgl.core`, `sgl.anim`, `sgl.r3d.asset`, `sgl.physics`, `gltf`, `ktx2`, `bcdec`, `font`, and `mikktspace` need no FFI permission or capabilities:
 
 ```blood
 Package {
     name: "my_game"
+    caps: []
     deps: [
+        Dep { name: "sgl.r3d.asset" }
         Dep { name: "sgl.core" }
         Dep { name: "sgl.anim" }
         Dep { name: "sgl.physics" }
@@ -184,10 +186,19 @@ Package {
 
 ### Capability-Gated Packages
 
-Packages that use filesystem, networking, or process APIs declare capabilities in `package.blood` (for example `sgl.net`, `sgl.capture`, and file-loading helpers in `sgl.r2d`/`sgl.r3d`):
+Packages that use filesystem, networking, or process APIs declare capabilities in `package.blood` (for example `sgl.net`, `sgl.capture`, and file-loading helpers in `sgl.r2d.fs` and `sgl.r3d.fs`):
 
 ```blood
 Dep { name: "sgl.capture", caps: [.Fs, .Process] }
+```
+
+For file paths, add `.Fs` to the application's `caps` and grant it to the
+loader you use. A CPU tool can import scenes with `sgl.r3d.fs.load(path)?`
+without linking a GPU backend. The 2D loader depends on the 2D renderer.
+
+```blood
+Dep { name: "sgl.r3d.fs", caps: [.Fs] }
+Dep { name: "sgl.r2d.fs", caps: [.Fs], allow_ffi: true }
 ```
 
 ### GPU & Native FFI Packages
@@ -196,7 +207,8 @@ Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `s
 
 ```blood
 Dep { name: "sgl.gpu", allow_ffi: true }
-Dep { name: "sgl.r3d", caps: [.Fs], allow_ffi: true }
+Dep { name: "sgl.r3d", allow_ffi: true }
+Dep { name: "sgl.r3d.asset" }
 ```
 
 The host provides `sgl.gpu.Driver`. For a native executable, add

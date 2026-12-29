@@ -6,6 +6,23 @@ completion and mapping. Supply a matching device and queue throughout.
 Use physical pixels, a right-handed camera and reversed depth in [0, 1].
 The perspective helper puts the near plane at 1 and infinity at 0.
 
+## Asset import
+
+- `sgl.r3d` and [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) require no host capabilities.
+  CPU import requires no FFI. It produces meshes, materials, images, lights and
+  a rig. The renderer consumes that data through `Scene.add_asset`.
+- `load_slice` accepts embedded content and rejects required external URIs.
+  `load_with_reader` passes the original URI and a byte limit to the caller.
+  The caller owns resolution policy and must bound reads. Data URIs and GLB
+  chunks stay in the importer. Source charges include document bytes, resolved
+  buffers (including BIN padding) and external or data URI images. Decoded
+  content has a separate budget. A buffer must match its declared length.
+- [`sgl.r3d.fs`](../pkg/r3d_fs/README.md) requires `.Fs` and no FFI.
+  It resolves relative references under the document directory, rejects
+  traversal and symlink components, and bounds reads. See [platform limits](#platform-limits).
+- Convert punctual lights with `sgl.r3d.place_light(definition,transform)`.
+  Instance transforms use `math.Mat4`. Pass `transform.matrix()` for a rig transform.
+
 ## Ownership and inputs
 
 - A `Scene` owns content, GPU registries, binding layouts, samplers and

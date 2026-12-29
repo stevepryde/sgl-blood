@@ -8,15 +8,21 @@ See the [canvas contract](../../specs/r2d.md) for formats, limits and lifetime.
 
 ## Assets and animation
 
-Use `AssetServer.new()` for paths under `assets`, `with_root` for another directory,
-or `from_bundle` for in-memory files keyed by relative path. Loading functions
-require `std.sys.Fs`. Decoded textures hold straight RGBA8 pixels. Replacing an
-asset at the same path preserves its handle. `Assets.get` borrows a slot and
+The renderer declares `caps: []`. Use `Texture.decode(path, bytes)?`,
+`TextRenderer.new(bytes)?` and `AsepriteSheet.parse(json, texture)?` for memory
+inputs. For bundled files, keep an `AssetBundle` and a texture table.
+Call `bundle.load_texture(mut textures, rel)?` or
+`bundle.load_aseprite(mut textures, "hero.json")?`. The latter finds the
+sibling PNG in the bundle. Missing entries return `.Missing`.
+
+For disk assets use [`sgl.r2d.fs`](../r2d_fs/README.md). Decoded textures
+hold straight RGBA8 pixels. Replacing an asset at the same path preserves its
+handle. `Assets.get` borrows a slot and
 `assets.get_mut(handle) { mut value => ... }` edits it in place.
 
-`AsepriteSheet.load(mut server, "hero.json")?` loads the sibling PNG. Array order
-is preserved. Hash keys must number frames from zero without gaps, except for
-single-frame exports. `SequenceTags.play_tag` and `play_tags` use inclusive ranges
+Aseprite arrays retain their order. Hash keys must number frames from zero
+without gaps, except for single-frame exports.
+`SequenceTags.play_tag` and `play_tags` use inclusive ranges
 and a fixed duration in seconds. Pass `tag.frame_order()` to the core builder's
 `play_frames` for directional playback. Individual frame durations are in milliseconds.
 
@@ -69,7 +75,7 @@ pub fn frame(mut renderer: sgl.r2d.Renderer, queue: u64, encoder: u64, target: u
   using the renderer's surface format and UI scale at window resolution.
   Submit before preparing another list on this renderer.
 - For a PNG, copy `scene_texture()` to a readback buffer on the host. Strip row
-  padding, swap red and blue for BGRA scenes, and call `encode_scene_png(w,h,rgba)?` or `save_scene_png(path,w,h,rgba)?`.
+  padding, swap red and blue for BGRA scenes, and call `encode_scene_png(w,h,rgba)?` or `sgl.r2d.fs.save_scene_png(path,w,h,rgba)?`.
 - Release the renderer once with `sgl.r2d.Renderer.release(move renderer)` before
   releasing the device.
 

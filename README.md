@@ -35,6 +35,10 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared post-processing context, blue noise, screen-space reflections (SSR) and temporal antialiasing (TAA) | [`specs/post_fx.md`](specs/post_fx.md) |
 | `fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaling on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
 
+Both renderers use `caps: []`. For disk access, opt into
+[`sgl.r3d.fs`](pkg/r3d_fs/README.md) for scenes and images or
+[`sgl.r2d.fs`](pkg/r2d_fs/README.md) for textures, fonts, sheets and PNG output.
+
 ### Simulation & Gameplay
 
 | Package | Directory | Overview | Spec |
@@ -58,6 +62,7 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 
 | Package | Directory | Overview |
 | --- | --- | --- |
+| `sgl.r3d.asset` | [`pkg/r3d_asset`](pkg/r3d_asset/README.md) | Import glTF scenes, rigs and images from bytes or a caller-provided URI reader |
 | `gltf` | [`pkg/gltf`](pkg/gltf/README.md) | glTF 2.0 and GLB v2 parser and typed accessor readers |
 | `ktx2` | [`pkg/ktx2`](pkg/ktx2/README.md) | KTX2 container reader, mip levels and bounded Zstandard decoding |
 | `bcdec` | [`pkg/bcdec`](pkg/bcdec/README.md) | BC1–BC7 texture block decoder and cropped image output |

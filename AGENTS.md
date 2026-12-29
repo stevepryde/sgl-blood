@@ -63,7 +63,7 @@ roles when multi-model delegation is available:
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 21 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 24 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
@@ -105,10 +105,10 @@ native_tests() {
     xargs -0 -r blood test --all-reaching "$mode"
 }
 
-native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r3d fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
-native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.anim fidelity
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
+native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim fidelity
 native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input
-native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r3d sgl.anim sgl.net gltf ktx2 bcdec font wgsl
+native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font wgsl
 ```
 
 Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
@@ -187,8 +187,11 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.gpu` | `pkg/gpu` | [README](pkg/gpu/README.md) | — | `allow_ffi: true` | `sgl.gpu.Driver` extern service; Direct Metal (`tools/metal`), Direct Vulkan 1.3 (`tools/vulkan`), Direct D3D12 (`tools/d3d12`) & browser WebGPU (`web.mjs`) backends |
 | `sgl.gpu_mock` | `pkg/gpu_mock` | [README](pkg/gpu_mock/README.md) | — | `allow_ffi: true` (`test_deps` only) | Self-contained, dynamically sized headless recording mock for GPU tests |
 | `sgl.host` | `pkg/host` | [README](pkg/host/README.md) | — | `allow_ffi: true` (app binaries only) | Pull-based macOS/Linux/Windows native window + headless GPU (`tools/metal` on macOS, `tools/vulkan` on Linux & Windows, `tools/d3d12` on Windows), MetalFX, capture & 4-slot timing host |
-| `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
-| `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: [.Fs]` (for file loading) | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
+| `sgl.r2d` | `pkg/r2d` | [README](pkg/r2d/README.md) | [r2d.md](specs/r2d.md) | `allow_ffi: true`, `caps: []` | 2D canvas, sprites, Aseprite, text, lights, shadows, immediate-mode UI |
+| `sgl.r3d` | `pkg/r3d` | [README](pkg/r3d/README.md) | [r3d.md](specs/r3d.md) | `allow_ffi: true`, `caps: []` | Full retained 3D renderer; see [docs/r3d-pipeline.md](docs/r3d-pipeline.md) for Layers 2a–5c |
+| `sgl.r3d.asset` | `pkg/r3d_asset` | [README](pkg/r3d_asset/README.md) | [r3d.md](specs/r3d.md) | None | CPU scene import, material and mesh data, images, mips, rigs and external URI readers |
+| `sgl.r3d.fs` | `pkg/r3d_fs` | [README](pkg/r3d_fs/README.md) | [r3d.md](specs/r3d.md) | `caps: [.Fs]` | Bounded glTF and image file loading, no GPU or FFI |
+| `sgl.r2d.fs` | `pkg/r2d_fs` | [README](pkg/r2d_fs/README.md) | [r2d.md](specs/r2d.md) | `caps: [.Fs]`, `allow_ffi: true` | Disk textures, sheets, fonts and PNG output via `sgl.r2d` |
 | `sgl.velox` | `pkg/velox` | [README](pkg/velox/README.md) | [velox.md](specs/velox.md) | `allow_ffi: true` | Stylized forward renderer with custom Slang styles |
 | `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared post context, blue noise, SSR and TAA |
 | `fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 upscaler (note package name is `fidelity`, not `sgl.fidelity`) |
@@ -231,7 +234,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 
 - **Linux & Windows native gamepads (#4):** Implemented via Linux `evdev` + `FF_RUMBLE` (`pkg/input/linux.c`) and Windows XInput (`pkg/input/win32.c`).
 - **Linux & Windows native audio output (#5):** Implemented via Linux PulseAudio/PipeWire with ALSA fallback (`pkg/audio/linux.c`) and Windows WASAPI (`pkg/audio/win32.c`).
-- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.26` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `load_slice` or protected directories.
+- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.26` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `sgl.r3d.asset.load_slice`, a caller-controlled `load_with_reader`, or protected directories.
 - **Hardware ray queries / BLAS+TLAS (#7)** depend on native adapter support. The [portable BVH](specs/r3d.md#platform-limits) covers rigid geometry outside the TLAS, including on WebGPU.
 
 ---

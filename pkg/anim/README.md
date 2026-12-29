@@ -6,7 +6,7 @@ supplies the rig, elapsed time, terrain and compiled motion bytes. See the
 [animation contract](../../specs/anim.md) for layout and timing rules.
 
 Character types formerly in `sgl.r3d` now live in `sgl.anim` and
-`sgl.anim.biped`. The [glTF importer](../r3d/README.md#character-rigs)
+`sgl.anim.biped`. The [glTF importer](../r3d_asset/README.md#character-rigs)
 returns a ready-to-use rig in `Asset.rig`. Headless tools can construct
 `Rig.default()` and populate it directly, as in the
 [playback example](../../examples/motion_playback/main.blood).

@@ -66,7 +66,7 @@ layout. `MAP_BINDINGS` preserves the 19-map order used by material records.
 `Samplers.new(device)` creates the shared shadow, environment, linear,
 trilinear and nearest samplers. Release both owners exactly once with
 `Samplers.release(move samplers)` and `BindLayouts.release(move layouts)`.
-Standalone layout constructors and `Sampler.key(anisotropy).create(device)`
+Standalone layout constructors and `SamplerKey.new(sampler, anisotropy).create(device)`
 return handles the caller releases separately.
 
 Compile [game callbacks](r3d-examples.md#author-a-game-shader) offline.
@@ -139,7 +139,7 @@ rebases both current and submitted poses.
 - Pass the device and queue as `UploadContext`. Create `Textures.new(gpu)`
   inside `MaterialSources`. Add images in asset order and give `Materials.add`
   their IDs alongside the authored maps and `SurfaceMaterial` values.
-  For KTX2 use `Image.Compressed(CompressedImage.from_ktx2(bytes)?)`.
+  For KTX2 use `sgl.r3d.asset.Image.Compressed(sgl.r3d.asset.CompressedImage.from_ktx2(bytes)?)`.
   BC7 uses two views. ETC2 and ASTC colour sampling uses the decoded
   companion when the driver only exposes a linear compressed format.
 - `MaterialSources` also owns `RenderTextures` and `Shaders`. Register

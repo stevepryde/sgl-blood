@@ -1,13 +1,12 @@
 # sgl.r3d
 
-Retained 3D PBR renderer and glTF scene importer in Blood.
+Retained 3D PBR renderer in Blood.
 
 Content, shader assembly and record packing use pure Blood.
 Compile [game callbacks](../../docs/r3d-examples.md#author-a-game-shader)
 and [custom ray passes](../../docs/r3d-trace.md) from Slang into Blood assets.
 GPU resource and pipeline creation use [`sgl.gpu.Driver`](../gpu/README.md).
-File entry points use `std.sys.Fs`; applications that already have bytes can
-import assets without providing a filesystem.
+Add `Dep { name: "sgl.r3d", allow_ffi: true }`. The renderer declares `caps: []`.
 
 - **Contract:** [`specs/r3d.md`](../../specs/r3d.md)
 - **Pipeline & layer internals (Layers 2a–5c):** [`docs/r3d-pipeline.md`](../../docs/r3d-pipeline.md)
@@ -206,49 +205,23 @@ For ring slots, pass padded bytes, target size and reusable vectors to
 
 ## Loading a scene
 
+Add [`sgl.r3d.asset`](../r3d_asset/README.md) for CPU scene types and import
+from bytes. To load files, add [`sgl.r3d.fs`](../r3d_fs/README.md) and grant
+it `.Fs`. Both paths produce the same `sgl.r3d.asset.Asset`.
+
 ```blood
-fn read_model(bytes: [u8]) -> sgl.r3d.Asset fails { sgl.r3d.Error } {
-    let limits = sgl.r3d.LoadBudget.new(67108864, 268435456)?
-    sgl.r3d.load_slice_with_options(bytes, sgl.r3d.LoadOptions { budget: limits })?
-}
+let asset = sgl.r3d.asset.load_slice(bytes)?
+let ids = scene.add_asset(asset)?
 ```
 
-- `load_slice` reads GLB or glTF JSON with embedded buffers and images.
-  `load` and `load_with_options` also resolve relative files under the
-  document directory. Parent segments, schemes and symlink components in
-  external references are rejected. The loader checks each component with
-  `lstat`, checks the resolved path against the canonical directory, then
-  opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.26
-  lacks descriptor-relative `openat` traversal in `std.sys.Fs`. A concurrent
-  writer can swap a parent directory for a symlink between the checks and
-  open ([#6](https://github.com/stevepryde/sgl-blood/issues/6)). Use a directory protected against concurrent changes or
-  load self-contained bytes with `load_slice`.
-- `LoadBudget` tracks source bytes and decoded bytes separately. Each cap
-  defaults to 4 GiB natively and 1 GiB on WebAssembly. These limits cover
-  inputs and decoded content. Temporary decoder storage and allocator
-  capacity can increase peak memory. Image sides are limited to 16,384.
-- `LoadOptions.images` replaces images by document index. An absent entry
-  or `.Decode` uses the authored image. `nodes` optionally selects mesh
-  nodes by name. For dynamic selection, `load_adapted` and
-  `load_slice_adapted` accept inline callbacks for image sources and mesh
-  inclusion. Blood closures must be passed at the call site. Unused images
-  retain their indices and appear in `Asset.ignored`.
-- The default scene, or the first scene, supplies the mesh and light
-  placements. Rigid geometry is baked into world space, including reflected
-  winding. Skinned vertices stay in bind space. Compatible primitives batch
-  by material, skin use, morph bindings and UV span. Instanced meshes stay
-  local with a world transform per placement. Use `PunctualLight.place` on
-  each light definition with its placement transform.
-- Triangle strips and fans become triangle lists. Missing normals are
-  generated from area-weighted faces. Missing tangents for normal maps,
-  clearcoat normals and anisotropy use MikkTSpace by default, with mirrored
-  seams split across all vertex and deformation streams. A welded fan above
-  1,024 corners cannot be framed. Anisotropy requires a usable frame.
-- The importer handles core metallic-roughness materials, texture transforms,
-  unlit, emissive strength, IOR, specular, clearcoat, iridescence, sheen,
-  transmission, volume, dispersion, anisotropy, diffuse transmission and
-  bump maps. Unknown required extensions fail. Unsupported optional
-  extensions are reported in `Asset.ignored`.
+The CPU types now live under `sgl.r3d.asset`, including `MeshData`, `Vertex`,
+`Image` and `Rgba8MipChain`. Use `sgl.r3d.asset.Material` (formerly `AssetMaterial`) for authored
+material data and `sgl.r3d.SurfaceMaterial` for editable renderer state.
+The former `AssetLights` is now `sgl.r3d.asset.Lights`. Convert a punctual
+light with `sgl.r3d.place_light(definition, placement.transform)`.
+Use `sgl.r3d.SamplerKey.new(sampler, anisotropy)` for GPU sampler state.
+`Instances.set_transform` accepts a `math.Mat4`. Pass `transform.matrix()`
+when using an animation transform.
 
 ### Streaming and live edits
 
@@ -265,22 +238,12 @@ instance ID and reapplies compatible skin and morph poses.
 Material parameters survive a same-size edit and reset to zero on resize.
 Both operations leave existing content intact on failure.
 
-## Other CPU APIs
+## Camera and quality settings
 
 `Settings.default()` and the per-option resolution methods select quality
 tiers. `FrameInput.new` takes a camera. `perspective` uses a right-handed,
 infinite reversed-Z projection. Pass scene descriptions and typed IDs to the
 retained scene APIs below.
-
-`Image.load` reads PNG, JPEG or KTX2. `Rgba8MipChain.new` builds separate
-linear-light colour and raw data chains using area weighting, with linear
-alpha in both. `Rgba8MipChain.fit(src, srgb, max_side)` returns just the first
-level that fits a positive side limit, filtering only the requested chain.
-`CompressedImage.from_ktx2` validates block-aligned BC7,
-ETC2 RGBA8 and ASTC 4×4 chains, including Zstandard storage.
-`decode_level_0` decodes BC7 or returns a supplied ETC2/ASTC companion.
-Meshopt vertex, triangle and sequence streams and attribute filters support
-both EXT and KHR compressed views. See [the meshoptimizer notice](LICENSE-meshoptimizer.txt).
 
 ## Character rigs
 
@@ -293,12 +256,6 @@ the resulting joint palette and morph weights to the scene before rendering.
 pose.joint_matrices(asset.rig,mut palette)?
 scene.set_instance_deformation(id,palette.matrices(),pose.morph_weights)?
 ```
-
-`VRMC_springBone` 1.0 imports into `asset.rig.springs`, including unskinned
-joints, centers, collider groups, spheres and capsules. The extended collider
-extension supports shape overrides and planes. Optional unsupported versions
-are reported once in `Asset.ignored`. Optional inside colliders retain their
-base shape. Required unsupported versions or inside colliders fail to load.
 
 ## Scene content, custom shaders, and lower-level layers
 

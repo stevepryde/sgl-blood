@@ -5,6 +5,14 @@ Outputs go into the git-ignored `out/` directory.
 
 ---
 
+The [browser scene](../examples/r3d_web/package.blood) and
+[feature lab](../examples/feature_lab/package.blood) declare `caps: []`.
+The native smoke test constructs geometry in memory, and the
+[glTF scenarios](../examples/gpu_scenarios/assets/assets_gltf.blood)
+use `sgl.r3d.asset.load_slice_with_options`. Native examples that write
+captures grant their own filesystem access. See [package setup](getting-started.md#capability-gated-packages)
+to load assets from disk.
+
 ## Native 3D examples
 
 Start with [host_smoke](../examples/host_smoke/main.blood) to render a scene, read back pixels

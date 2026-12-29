@@ -1,62 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.asset
 
-fn hex_digit(b: u8) -> u8 fails { Error } {
-    if b >= 48 && b <= 57 { return b-48 }
-    if b >= 65 && b <= 70 { return b-55 }
-    if b >= 97 && b <= 102 { return b-87 }
-    fail .InvalidSource
-}
-fn external_path(base: str, uri: str) -> str needs { std.sys.Fs } fails { Error } {
-    let bytes: Vec<u8> = []
-    let i = 0u64
-    while i < uri.len {
-        let b = uri.byte(i)
-        if b == 37 {
-            if i+2 >= uri.len { fail .InvalidSource }
-            b = hex_digit(uri.byte(i+1))?*16 + hex_digit(uri.byte(i+2))?
-            i += 2
-        }
-        if b == 0 || b == 58 || b == 92 { fail .InvalidSource }
-        bytes.push(b)
-        i += 1
-    }
-    let path = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .InvalidSource }
-    let root = try { std.sys.Fs.resolve(base)? } catch { _ => fail .Io }
-    let relative_root = root.len == 0 || root == "."
-    let full = if relative_root { "" } else { root.clone() }
-    let has_segment = false
-    for segment in std.text.split(path,"/") {
-        if segment.len == 0 || segment == ".." { fail .InvalidSource }
-        if segment == "." { continue }
-        has_segment = true
-        full = if full.len == 0 { segment.clone() } else { std.path.join(full,segment) }
-        let stat = try { std.sys.Fs.lstat(full)? } catch { _ => fail .Io }
-        if stat.kind == .Symlink { fail .InvalidSource }
-    }
-    if !has_segment { fail .InvalidSource }
-    let resolved = try { std.sys.Fs.resolve(full)? } catch { _ => fail .Io }
-    if relative_root {
-        if resolved.len == 0 || resolved == "." || resolved == ".." ||
-            std.text.starts_with(resolved,"/") || std.text.starts_with(resolved,"../") { fail .InvalidSource }
-    } else {
-        let prefix = root.clone()
-        if !std.text.ends_with(prefix,"/") { prefix.push("/") }
-        if resolved == root || !std.text.starts_with(resolved,prefix) { fail .InvalidSource }
-    }
-    move resolved
-}
-fn read_bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let data = try { std.sys.Fs.read_regular_bounded_nofollow(path,limit)? } catch { _ => fail .Io }
-    std.bytes.Bytes.into_vec(move data)
-}
-fn read_uri(uri: str, base: Option<str>, limit: u64, mut budget: Budget) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+fn read_uri(uri: str, read: (str, u64) -> Result<Vec<u8>, Error> from {}, limit: u64, mut budget: Budget) -> Vec<u8> fails { Error } {
     let decoded = try { gltf.decode_data_uri(uri,limit)? } catch {
         gltf.Error.LimitExceeded => fail .SourceBudget, _ => fail .InvalidSource
     }
     if decoded is .Some(bytes) { budget.charge(bytes.len())?; return move bytes }
-    let .Some(dir) = base else { fail .InvalidSource }
-    let result = read_bounded(external_path(dir,uri)?,limit)?
+    let result = match read(uri,limit) {
+        .Ok(data) => move data,
+        .Err(e) => fail e
+    }
+    if result.len() > limit { fail .SourceBudget }
     budget.charge(result.len())?
     move result
 }
@@ -142,8 +96,8 @@ fn meshopt_view(v: gltf.BufferView, desc: std.json.Value, buffers: [Vec<u8>], mu
 }
 
 // Decode into independent views. Never overwrite a stream another view reads.
-fn resolve_buffers(mut doc: gltf.Document, bytes: [u8], blob: Option<(u64,u64)>, base: Option<str>,
-    mut source: Budget, mut decoded: Budget) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+fn resolve_buffers(mut doc: gltf.Document, bytes: [u8], blob: Option<(u64,u64)>, read: (str, u64) -> Result<Vec<u8>, Error> from {},
+    mut source: Budget, mut decoded: Budget) -> Vec<Vec<u8>> fails { Error } {
     let needed = Vec.filled(doc.buffers.len(),false)
     for v in doc.buffer_views {
         if meshopt_descriptor(v)? is .Some(desc) {
@@ -162,7 +116,7 @@ fn resolve_buffers(mut doc: gltf.Document, bytes: [u8], blob: Option<(u64,u64)>,
         }
         source.check(b.byte_length)?
         if b.uri is .Some(uri) {
-            let data = read_uri(uri,base,b.byte_length,mut source)?
+            let data = read_uri(uri,read,b.byte_length,mut source)?
             if data.len() != b.byte_length { fail .InvalidSource }
             buffers.push(move data)
         } else {
@@ -205,15 +159,16 @@ fn decode_image(bytes: [u8], mime: Option<str>, mut budget: Budget) -> Image fai
     .Rgba8(move rgba)
 }
 
-pub fn Image.load(path: str, limits: LoadBudget) -> Image needs { std.sys.Fs } fails { Error } {
-    let bytes = read_bounded(path,limits.source_bytes())?
+pub fn Image.decode(bytes: [u8], limits: LoadBudget) -> Image fails { Error } {
+    Budget.source(limits).check(bytes.len)?
     let budget = Budget.decoded(limits)
     decode_image(bytes,.None,mut budget)?
 }
-fn import_image(src: gltf.Image, buffers: [Vec<u8>], doc: gltf.Document, base: Option<str>,
-    mut source: Budget, mut decoded: Budget) -> Image needs { std.sys.Fs } fails { Error } {
+
+fn import_image(src: gltf.Image, buffers: [Vec<u8>], doc: gltf.Document, read: (str, u64) -> Result<Vec<u8>, Error> from {},
+    mut source: Budget, mut decoded: Budget) -> Image fails { Error } {
     if src.uri is .Some(uri) {
-        let bytes = read_uri(uri,base,source.remaining(),mut source)?
+        let bytes = read_uri(uri,read,source.remaining(),mut source)?
         let mime: Option<str> = src.mime_type.clone()
         if mime.is_none() && std.text.starts_with(uri,"data:") && (try std.text.find(uri,";")) is .Ok(end) {
             mime = .Some(uri[5..end].clone())
