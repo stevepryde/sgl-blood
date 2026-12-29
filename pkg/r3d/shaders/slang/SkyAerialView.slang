@@ -41,8 +41,8 @@
 //    camera's height rather than reaching farther through the atmosphere.
 // 5. The rays are the fog's froxel columns' (shading/fog.wgsl
 //    fog_froxel_view_position), from the unjittered projection, so the
-//    integration reads each column's own ray; the camera stands at
-//    SkyUniform.camera_radius straight above the planet's centre.
+//    integration reads each column's own ray. The signed eye altitude
+//    belongs to this camera, even when it borrows another sky view.
 // 6. The step count is the named cap AERIAL_SLICE_SAMPLES and the light
 //    loops FRAME_DIRECTIONAL_LIGHTS (AR-12).
 
@@ -57,6 +57,7 @@ struct SkyAerial {
  float4x4 world_from_view;
  float4 projection;
  float strength;
+ float eye_height;
 };
 [[vk::binding(9, 0)]] ConstantBuffer<SkyAerial> aerial;
 [[vk::binding(10, 0)]] [format("rgba16f")] WTexture3D<float4> aerial_view_lut_out;
@@ -73,7 +74,6 @@ void aerial_view_lut_main(uint3 group : SV_GroupID, uint slice_i : SV_GroupIndex
  let uv=(float2(column)+.5)/float(AERIAL_SIDE);
  let view_ray=fog_froxel_view_position(aerial.projection,fog_froxel_ndc(uv),1.);
  let ray_dir=normalize((mul(float4(view_ray,0.), aerial.world_from_view)).xyz);
- let world_pos=float3(0.,sky.camera_radius,0.);
  let start=aerial_slice_distance(float(slice_i)-1.);
  let end=aerial_slice_distance(float(slice_i));
  // Continue the reference march from the preceding slice's last sample.
@@ -86,7 +86,11 @@ void aerial_view_lut_main(uint3 group : SV_GroupID, uint slice_i : SV_GroupIndex
   let t_i=lerp(start,end,(float(step_i)+SKY_MIDPOINT_RATIO)/float(AERIAL_SLICE_SAMPLES))*aerial.strength;
   let dt=t_i-prev_t;
   prev_t=t_i;
-  let sample_pos=world_pos+ray_dir*t_i;
+  // A reflected eye can start underground. Clamp only the sample, so
+  // removing the virtual segment in fog leaves the correct altitude.
+  let offset=ray_dir*t_i;
+  let height=max(0.,aerial.eye_height+offset.y);
+  let sample_pos=float3(offset.x,SKY_GROUND_RADIUS+height,offset.z);
   let local_r=length(sample_pos);
   let medium=sample_medium(density_scales(),local_r);
   let sample_optical_depth=medium.extinction*dt;

@@ -13,38 +13,40 @@ fn ProbeDraw.release(mut p: ProbeDraw) needs { sgl.gpu.Driver } {
     p.views.release()
 }
 struct ProbeWork {
-    sky: SkyStage, layer: Option<SkyBindings>, backdrop: u64,
+    layer: Option<SkyLayerGroup> = .None, backdrop: u64 = 0,
     frame: Mirror = Mirror {}, packed: BytePacker = BytePacker {}, cascades: Cascades = Cascades {},
     draws: Vec<ProbeDraw> = []
 }
 fn ProbeWork.release(mut p: ProbeWork) needs { sgl.gpu.Driver } {
     for draw in mut p.draws { draw.release() }
-    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.backdrop)
-    p.sky.release()
-    if p.layer.take() is .Some(b) { b.release() }
+    p.release_backdrop()
     p.frame.release()
 }
-fn ProbeWork.new(s: Scene, layer: Option<SkyLayerId>) -> ProbeWork needs { sgl.gpu.Driver } fails { SceneError } {
-    let gpu = s.gpu
-    let d = gpu.device
-    let sky = SkyStage.new(gpu)?
-    errdefer sky.release()
-    let custom: Option<SkyBindings> = .None
-    errdefer { if custom.take() is .Some(b) { b.release() } }
+fn ProbeWork.release_backdrop(p: ProbeWork) needs { sgl.gpu.Driver } {
+    if p.backdrop != 0 { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.backdrop) }
+    if p.layer is .Some(b) { sgl.gpu.Driver.release(sgl.gpu.LAYOUT,b.layout) }
+}
+fn ProbeWork.prepare_backdrop(mut p: ProbeWork, s: Scene, layer: Option<SkyLayerGroup>) needs { sgl.gpu.Driver } fails { SceneError } {
+    if p.backdrop != 0 {
+        if layer.is_none() && p.layer.is_none() { return }
+        if layer is .Some(b) && p.layer is .Some(old) && b.id == old.id && b.layout == old.layout { return }
+    }
+    let d = s.gpu.device
     let layouts = [s.layouts.unlit,0u64]
     let shader = 0u64
-    if layer is .Some(id) {
-        let b = SkyBindings.new(s,id)?
+    if layer is .Some(b) {
         layouts[1] = b.layout
-        shader = sgl.gpu.Driver.shader(d,b.backdrop)
-        custom = .Some(move b)
+        shader = sgl.gpu.Driver.shader(d,sky_layer_source(d,.Backdrop,s.sky.get_view(b.id)?.validated.source))
     } else { shader = sgl.gpu.Driver.shader(d,builtin_source(d,.Backdrop,"backdrop_vs","backdrop_fs",false)) }
     if shader == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
     let backdrop = sgl.gpu.Driver.pipeline_3d(d,shader,layouts[..if layer.is_some() {2u64} else {1u64}],"backdrop_vs","backdrop_fs",
         [5,0,15],[1,0,0,0,6,0,6,0,0,0],"",[])
     if backdrop == 0 { fail .GpuAllocation }
-    ProbeWork {sky:move sky,layer:move custom,backdrop}
+    p.release_backdrop()
+    if layer is .Some(b) { sgl.gpu.Driver.retain(sgl.gpu.LAYOUT,b.layout) }
+    p.layer = layer
+    p.backdrop = backdrop
 }
 fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
     probe: LiveSpecularProbe, target: CaptureTargets, live: bool, first: u32, end: u32, mut work: Option<ProbeWork>) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -59,21 +61,12 @@ fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, se
     // marks. Fit texels to its actual size, independently of local depth.
     let local_edge = cascade*2
     cascade = std.num.max(cascade,r.capture_shadows.maps.size)
-    let layer_id: Option<SkyLayerId> = .None
-    if input.environment is .Sky(env) && env.layer is .Some(l) { layer_id = .Some(l.id) }
-    if work is .Some(old) {
-        let id: Option<SkyLayerId> = if old.layer is .Some(b) { .Some(b.id) } else { Option.None }
-        if id != layer_id {
-            if work.take() is .Some(retired) { retired.release() }
-        }
-    }
     let p = match work.take() {
         .Some(existing) => move existing
-        .None => ProbeWork.new(s,layer_id)?
+        .None => ProbeWork {}
     }
     defer work = .Some(move p)
     errdefer {
-        p.sky.settle(false)
         // A partially drawn array may still be submitted with the camera.
         // Leave ownership of any replacement to frame settlement.
         r.capture_shadows.invalidate_cascades()
@@ -81,7 +74,7 @@ fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, se
     let shadow = FrameShadow.capture_into(input,probe.center,cascade,s.render_origin(),std.mem.replace(mut p.cascades,Cascades {}))
     defer p.cascades = move shadow.cascades
     let gi = r.capture_light()
-    let uniform = frame_uniform(input,probe.center,shadow,.None,s.light_grid(),gi.uniform)
+    let uniform = frame_uniform(input,probe.center,shadow,.None,s.light_grid(),gi.uniform,.Some(input.camera.eye))
     p.packed.reset()
     uniform.write_bytes(mut p.packed.buf)
     // GPU copies patch diffuse_sky outside the CPU mirror. Always restore
@@ -110,20 +103,21 @@ fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, se
         directional:r.capture_shadows.sampled(r.local_shadows.shared.fallback),gi:gi.atlas,neutral_grid:r.neutral}
     let layer: Option<SkyLayerGroup> = .None
     if input.environment is .Sky(env) {
-        if env.layer is .Some(l) && p.layer.take() is .Some(b) {
-            defer p.layer = .Some(move b)
-            b.upload(gpu.queue,l,uniform)?
-            layer = .Some(b.bindings())
-        }
-        // Probe captures require a complete atlas on each update.
-        p.sky.cycle = .None
-        p.sky.encode(s,encoder,env,input,layer)?
-        sgl.gpu.Driver.copy_buffer(encoder,p.sky.axes,0,frame,752,96)
-        lighting.sky = .Some((p.sky.sky_view,p.sky.environment))
+        // At sunset the probe and camera can see different suns. Custom
+        // layers take the camera's sun direction, like the borrowed atlas.
+        let index = if env.layer.is_some() && camera_radius(env,probe.center) != uniform.sky_camera_radius {
+            let parent = frame_uniform(input,input.camera.eye,FrameShadow {},.None,.None,VoxelGiUniform {})
+            r.sky.prepare(s,encoder,env,input,parent,.Probe)?
+        } else { r.sky.prepare(s,encoder,env,input,uniform,.Probe)? }
+        let slot = r.sky.slots[index]
+        layer = slot.bindings()
+        sgl.gpu.Driver.copy_buffer(encoder,slot.axes,0,frame,752,96)
+        lighting.sky = .Some((slot.sky_view,slot.environment))
     } else if gi.uniform.count > 0 && input.environment is .Map(id) {
-        p.sky.map_axes(s,encoder,id,input.diffuse_environment.yaw)?
-        sgl.gpu.Driver.copy_buffer(encoder,p.sky.axes,0,frame,752,96)
+        let axes = r.sky.map_axes(s,encoder,id,input.diffuse_environment.yaw)?
+        sgl.gpu.Driver.copy_buffer(encoder,axes,0,frame,752,96)
     }
+    p.prepare_backdrop(s,layer)?
     for i in first.to_u64()..end.to_u64() {
         let view = ViewData.probe_face(probe.center,i.to_u32())
         let slot = n+i-first.to_u64()
@@ -209,13 +203,6 @@ struct RefreshFlight {
     id: LiveSpecularProbeId, origin: [f64;3], probe: LiveSpecularProbe, capture: CaptureTargets,
     filter: ProbePrefilterStage, faces: u32 = 0, pending: Option<u32> = .None
 }
-fn RefreshFlight.settle_work(mut f: RefreshFlight, submitted: bool) needs { sgl.gpu.Driver } {
-    if f.faces == 6 { return }
-    if f.work.take() is .Some(p) {
-        p.sky.settle(submitted)
-        f.work = .Some(move p)
-    }
-}
 fn RefreshFlight.release(mut flight: RefreshFlight) needs { sgl.gpu.Driver } {
     if flight.work.take() is .Some(p) { p.release() }
     flight.capture.release()
@@ -261,7 +248,7 @@ pub fn Renderer.refresh_specular_probe(mut r: Renderer, s: Scene, encoder: u64, 
     let end = if pace == .FacePerCall {std.num.min(6u32,f.faces+1)} else {6u32}
     r.faces(s,encoder,input,settings,f.probe,f.capture,true,f.faces,end,mut f.work)?
     if pace != .Whole && f.faces != 6 { f.pending = .Some(end); return .InFlight }
-    errdefer { f.settle_work(false); f.filter.settle(false) }
+    errdefer { f.filter.settle(false) }
     f.filter.encode(s.gpu.device,encoder,f.capture,s.samplers.trilinear)?
     let n = s.probes.baked.len()
     f.array_generation = s.probes.array_generation
@@ -294,7 +281,6 @@ pub fn Renderer.refresh_next_dirty_probe(mut r: Renderer, s: Scene, encoder: u64
 fn Renderer.settle_refresh(mut r: Renderer, mut s: Scene, submitted: bool) needs { sgl.gpu.Driver } {
     let .Some(f) = r.refresh.take() else { return }
     if f.pending.is_none() { r.refresh = .Some(move f); return }
-    f.settle_work(submitted)
     f.filter.settle(submitted)
     if f.pending.take() is .Some(next) && submitted {
         if next == 7 {

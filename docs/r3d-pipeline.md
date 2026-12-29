@@ -499,12 +499,27 @@ bindings. No stage calls another stage.
   after depth reduction, [XeGTAO](../pkg/r3d/LICENSE-xegtao.txt) and temporal
   denoising. `project_water` returns the receiving material when caustics
   are active. Use `lighting` to bind masks and the optional water volume.
-- `SkyStage.encode` updates Bruneton transmittance, multiscattering and
-  sky-view tables as inputs change, projects aerial perspective, and
-  captures and filters the six sky faces into the environment atlas.
-  Upload a custom layer once through `SkyBindings` and share its bindings
-  between capture and backdrop. Use `map_axes` for an environment map.
-  Call `copy_axes` before diffuse lighting reads the frame uniform.
+- The renderer's `SceneSkyPool` allocates Bruneton tables on the first
+  procedural sky. Cameras with the same atmosphere share transmittance and
+  multiscattering. Each distinct sky uniform and custom layer input in one
+  recording gets its own sky view, uniform buffers, diffuse axes and GGX
+  atlas. Queue writes precede submission, so only the filter scratch and
+  constant step buffers are shared across different skies. Environment
+  maps project axes separately by map, filtered view and yaw.
+- A new sky or camera cut records all 16 atlas steps. Later edits capture
+  the sharp faces and advance one filter step per frame. A probe borrows
+  the input camera's sky, finishing any outstanding filtering in place.
+  Planning and discarded frames never advance the cycle. Switching scenes
+  saves the submitted pool until the new scene commits.
+- Mirrors use the parent camera's sky radius for the horizon and sun
+  discs. Direct sunlight and shadow selection use the actual camera,
+  reflected eye or probe centre.
+  Each perspective camera with atmosphere enabled and a positive aerial
+  strength uses a lazy `AerialSkyStage` for its own unjittered rays. A
+  mirror uses its reflected view, cropped projection and signed eye height
+  above the atmosphere's ground. The march clamps individual samples at
+  ground level so a virtual eye below ground preserves the altitude of
+  the air beyond the mirror. Probes have no aerial volume.
 - `ProbePrefilterStage.encode` builds the source mip chain for a completed
   cube capture and filters seven roughness levels with GGX. `copy_to`
   takes the destination cube index and array capacity in cubes. It writes

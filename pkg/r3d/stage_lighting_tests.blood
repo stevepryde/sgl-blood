@@ -10,7 +10,7 @@ test "stage lighting constructors roll back allocations before a failed view" {
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+3)
         assert (try LightCullingStage.new(gpu)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+8)
-        assert (try SkyStage.new(gpu)) is .Err(.GpuAllocation)
+        assert (try SkyScratch.new(gpu)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+7)
         assert (try LocalShadowPool.new(gpu)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+5)
@@ -18,7 +18,7 @@ test "stage lighting constructors roll back allocations before a failed view" {
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+15)
         assert (try DynamicGiStage.new(1,.Medium)) is .Err(.GpuAllocation)
         sgl.gpu_mock.Record.limit(13,16)
-        assert (try SkyStage.new(gpu)) is .Err(.DeviceLimit)
+        assert (try AerialSkyStage.new(gpu)) is .Err(.DeviceLimit)
         sgl.gpu_mock.Record.limit(1,64)
         assert (try OpaqueStage.new(gpu)) is .Err(.DeviceLimit)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -33,12 +33,12 @@ test "sky map axes reuse only submitted projections and bind only the map, sampl
         let map = EnvironmentMap {panorama:image.Image {w:1,h:1,pixels:Vec.filled(4,255u8)},
             filtered:PmremAtlas {width:1,height:1,rgba16:Vec.filled(8,0u8)}}
         let first = s.add_environment(map)?
-        let stage = SkyStage.new(gpu)?
+        let stage = SceneSkyPool {}
         errdefer stage.release()
         let start = sgl.gpu_mock.Record.dispatches()
-        stage.map_axes(s,1,first,0.25)?
+        let _ = stage.map_axes(s,1,first,0.25)?
         let d = stage_dispatch(start)
-        assert d.group1 == 0 && sgl.gpu_mock.Record.bound(d.group,3) == stage.axes
+        assert d.group1 == 0 && sgl.gpu_mock.Record.bound(d.group,3) == stage.maps[0].axes
         assert sgl.gpu_mock.Record.bound(d.group,0) == s.environments.get_view(first)?.pmrem
         assert sgl.gpu_mock.Record.bound(d.group,1) == s.samplers.environment
         let yaw = sgl.gpu_mock.Record.bound(d.group,2)
@@ -47,37 +47,38 @@ test "sky map axes reuse only submitted projections and bind only the map, sampl
         let resources = sgl.gpu_mock.Record.resources()
         let heap = std.perf.heap_allocs()
         // GI and the camera can request the same axes in one encoder.
-        stage.map_axes(s,1,first,0.25)?
-        stage.settle(true)
-        stage.map_axes(s,2,first,0.25)?
-        stage.settle(true)
+        let _ = stage.map_axes(s,1,first,0.25)?
+        stage.settle(.Commit)
+        let _ = stage.map_axes(s,2,first,0.25)?
+        stage.settle(.Commit)
         assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
         assert sgl.gpu_mock.Record.dispatches() == start+1 && sgl.gpu_mock.Record.buffer_writes(yaw) == writes
-        stage.map_axes(s,3,first,0.5)?
+        let _ = stage.map_axes(s,3,first,0.5)?
         assert stage_dispatch(start+1).group == d.group && sgl.gpu_mock.Record.word(yaw,0) == 0.5f32.to_bits()
-        stage.settle(false)
-        stage.map_axes(s,4,first,0.5)?
-        stage.settle(true)
+        stage.settle(.Discard)
+        let _ = stage.map_axes(s,4,first,0.5)?
+        stage.settle(.Commit)
         assert sgl.gpu_mock.Record.dispatches() == start+3
         s.set_environment_prefilter(first,map.filtered)?
-        stage.map_axes(s,5,first,0.5)?
-        stage.settle(true)
+        let _ = stage.map_axes(s,5,first,0.5)?
+        stage.settle(.Commit)
         assert sgl.gpu_mock.Record.bound(stage_dispatch(start+3).group,0) == s.environments.get_view(first)?.pmrem
         s.remove_environment(first)?
         let second = s.add_environment(map)?
-        stage.map_axes(s,6,second,0.5)?
-        stage.settle(true)
+        let _ = stage.map_axes(s,6,second,0.5)?
+        stage.settle(.Commit)
         assert sgl.gpu_mock.Record.bound(stage_dispatch(start+4).group,0) == s.environments.get_view(second)?.pmrem
-        stage.forget_scene()
-        stage.map_axes(s,7,second,0.5)?
-        stage.settle(true)
+        stage.release()
+        stage = SceneSkyPool {}
+        let _ = stage.map_axes(s,7,second,0.5)?
+        stage.settle(.Commit)
         assert sgl.gpu_mock.Record.dispatches() == start+6
-        stage.encode(s,8,Sky.default(),FrameInput.new(test_camera(math.Vec3.ZERO)),.None)?
-        stage.settle(true)
+        let _ = stage.prepare(s,8,Sky.default(),FrameInput.new(test_camera(math.Vec3.ZERO)),FrameUniform {})?
+        stage.settle(.Commit)
         let procedural = sgl.gpu_mock.Record.dispatches()
-        stage.map_axes(s,9,second,0.5)?
-        stage.settle(true)
-        assert sgl.gpu_mock.Record.dispatches() == procedural+1
+        let _ = stage.map_axes(s,9,second,0.5)?
+        stage.settle(.Commit)
+        assert sgl.gpu_mock.Record.dispatches() == procedural
         stage.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -90,57 +91,55 @@ test "stage lighting sky submission controls LUT and layer reuse" {
         let gpu = UploadContext {device:1,queue:2}
         let s = Scene.new(gpu,SceneOptions {})?
         errdefer Scene.release(move s)
-        let stage = SkyStage.new(gpu)?
+        let stage = SceneSkyPool {}
         let sky = Sky.default()
         sky.aerial_perspective = 0.0
         let input = FrameInput.new(test_camera(math.Vec3.ZERO))
-        stage.encode(s,1,sky,input,.None)?
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
         let n = sgl.gpu_mock.Record.dispatches()
         assert stage_dispatch(0).x == 16 && stage_dispatch(1).x == 32 && stage_dispatch(2).x == 25
         assert stage_dispatch(4).z == 6 && sgl.gpu_mock.Record.copies() == 9
-        stage.settle(false)
-        stage.encode(s,1,sky,input,.None)?
+        stage.settle(.Discard)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
         assert sgl.gpu_mock.Record.dispatches() == n*2
-        stage.settle(true)
-        stage.encode(s,1,sky,input,.None)?
+        stage.settle(.Commit)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
         assert sgl.gpu_mock.Record.dispatches() == n*2
-        stage.settle(true)
+        stage.settle(.Commit)
         sky.mie = 2.0
-        stage.encode(s,1,sky,input,.None)?
-        stage.settle(false)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
+        stage.settle(.Discard)
         sky.mie = 1.0
         let retry = sgl.gpu_mock.Record.dispatches()
-        stage.encode(s,1,sky,input,.None)?
-        // Incremental atlas cycle: non-cut change re-captures step 0 (5 dispatches)
-        // instead of re-filtering all 15 filter steps in one frame.
-        assert sgl.gpu_mock.Record.dispatches() == retry+5 && stage_dispatch(retry+4).z == 6
-        stage.settle(true)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
+        // Rebuild the table pair and capture. The discarded encoder never
+        // overwrote the submitted sky view, but its queue write must be undone.
+        assert sgl.gpu_mock.Record.word(stage.slots[0].uniform,4) == 1.0f32.to_bits()
+        assert sgl.gpu_mock.Record.dispatches() == retry+4 && stage_dispatch(retry+3).z == 6
+        stage.settle(.Commit)
         // Next frame advances to step 1 (level 1, first face = 1 filter dispatch).
         let step1 = sgl.gpu_mock.Record.dispatches()
-        stage.encode(s,1,sky,input,.None)?
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
         assert sgl.gpu_mock.Record.dispatches() == step1+1 && stage_dispatch(step1).z == 1
-        stage.settle(true)
+        stage.settle(.Commit)
         let aerial = sgl.gpu_mock.Record.dispatches()
         sky.aerial_perspective = 1.0
         input.directional_lights[0] = .Some(DirectionalLight.default())
-        stage.encode(s,1,sky,input,.None)?
-        assert stage_dispatch(aerial).x == 25 && sgl.gpu_mock.Record.bound(stage_dispatch(aerial+1).group,10) == stage.aerial
-        stage.settle(true)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
+        assert stage_dispatch(aerial).x == 25
+        stage.settle(.Commit)
         let layer = SkyLayer {id:s.add_sky_layer(mock_shader(.Sky))?,parameters:[5;96]}
-        let bindings = SkyBindings.new(s,layer.id)?
-        bindings.upload(gpu.queue,layer,FrameUniform {})?
         sky.layer = .Some(layer)
         let start = sgl.gpu_mock.Record.dispatches()
-        stage.encode(s,1,sky,input,.Some(bindings.bindings()))?
-        assert stage_dispatch(start).group1 == bindings.group
-        stage.settle(false)
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
+        assert stage.slots[0].bindings() is .Some(b) && stage_dispatch(start).group1 == b.group
+        stage.settle(.Discard)
         sky.layer = .None
         input.camera_cut = true
         let restore = sgl.gpu_mock.Record.dispatches()
-        stage.encode(s,1,sky,input,.None)?
-        assert stage_dispatch(restore+5).z == 6 && sgl.gpu_mock.Record.dispatches() == restore+n+1
-        stage.settle(true)
-        bindings.release()
+        let _ = stage.prepare(s,1,sky,input,FrameUniform {})?
+        assert stage_dispatch(restore+1).z == 6 && sgl.gpu_mock.Record.dispatches() == restore+17
+        stage.settle(.Commit)
         stage.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -152,58 +151,79 @@ test "aerial volume follows camera rays and never trusts a discarded rotation" {
         let gpu = UploadContext {device:1,queue:2}
         let scene = Scene.new(gpu,SceneOptions {})?
         defer Scene.release(move scene)
-        let stage = SkyStage.new(gpu)?
+        let stage = SceneSkyPool {}
         defer stage.release()
+        let aerial = AerialSkyStage {}
+        defer aerial.release()
         let sky = Sky.default()
         sky.aerial_perspective = 1.0
         let input = FrameInput.new(test_camera(math.Vec3.ZERO))
-        stage.encode(scene,1,sky,input,.None)?
-        stage.settle(true)
+        let _ = stage.prepare(scene,1,sky,input,FrameUniform {})?
+        let _ = aerial.encode(scene,1,stage,0,input.camera,sky)?
+        stage.settle(.Commit)
+        aerial.settle(true)
         let warm = sgl.gpu_mock.Record.dispatches()
-        stage.encode(scene,1,sky,input,.None)?
-        stage.settle(true)
+        let _ = stage.prepare(scene,1,sky,input,FrameUniform {})?
+        let _ = aerial.encode(scene,1,stage,0,input.camera,sky)?
+        stage.settle(.Commit)
+        aerial.settle(true)
         assert sgl.gpu_mock.Record.dispatches() == warm
         // Same eye and atmosphere, different rays through the volume.
         input.camera.view = math.Mat4.look_to_rh(math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y)
-        stage.encode(scene,1,sky,input,.None)?
-        assert sgl.gpu_mock.Record.bound(stage_dispatch(warm).group,10) == stage.aerial
-        stage.settle(false)
+        let _ = stage.prepare(scene,1,sky,input,FrameUniform {})?
+        let _ = aerial.encode(scene,1,stage,0,input.camera,sky)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(warm).group,10) == aerial.aerial
+        stage.settle(.Discard)
+        aerial.settle(false)
         let retry = sgl.gpu_mock.Record.dispatches()
         input.camera.view = math.Mat4.IDENTITY
-        stage.encode(scene,1,sky,input,.None)?
-        assert sgl.gpu_mock.Record.bound(stage_dispatch(retry).group,10) == stage.aerial
-        stage.settle(true)
+        let _ = stage.prepare(scene,1,sky,input,FrameUniform {})?
+        let _ = aerial.encode(scene,1,stage,0,input.camera,sky)?
+        assert sgl.gpu_mock.Record.bound(stage_dispatch(retry).group,10) == aerial.aerial
+        stage.settle(.Commit)
+        aerial.settle(true)
     }
 }
-test "custom sky keeps its per-view bindings while refreshing time and parameters" {
+priv fn test_sky_layer(mut raster: RasterStages, mut pool: SceneSkyPool, s: Scene, input: FrameInput, frame: FrameUniform)
+    -> Option<SkyLayerGroup> needs { sgl.gpu.Driver } fails { SceneError } {
+    let .Sky(sky) = input.environment else { fail .InvalidFrame }
+    let index = pool.prepare(s,1,sky,input,frame)?
+    let layer = pool.slots[index].bindings()
+    raster.backdrop(s,layer)
+    layer
+}
+test "custom sky keeps its shared bindings while refreshing time and parameters" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let gpu = UploadContext {device:1,queue:2}
         let s = Scene.new(gpu,SceneOptions {})?
         errdefer Scene.release(move s)
         let raster = RasterStages.new(gpu)?
+        let pool = SceneSkyPool {}
+        errdefer pool.release()
         let id = s.add_sky_layer(mock_shader(.Sky))?
         let input = FrameInput.new(test_camera(math.Vec3.ZERO))
         let sky = Sky.default()
         sky.layer = .Some(SkyLayer {id,parameters:[5;96]})
         input.environment = .Sky(sky.clone())
-        let .Some(first) = raster.prepare_sky(s,1,input,FrameUniform {})? else { fail SceneError.InvalidFrame }
-        raster.settle(true)
+        let .Some(first) = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})? else { fail SceneError.InvalidFrame }
+        pool.settle(.Commit)
         let group = first.group
         // Warm the second sky uniform buffer exchanged at settlement.
-        let _ = raster.prepare_sky(s,1,input,FrameUniform {})?
-        raster.settle(true)
+        let _ = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
+        pool.settle(.Commit)
         sky.layer = .Some(SkyLayer {id,parameters:[7;96]})
         input.environment = .Sky(move sky)
         let heap = std.perf.heap_allocs()
-        let binding = raster.prepare_sky(s,1,input,FrameUniform {elapsed_seconds:2.0})?
+        let binding = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {elapsed_seconds:2.0})?
         assert std.perf.heap_allocs() == heap
         assert binding is .Some(next) && next.group == group
         assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,0),3) == 2.0f32.to_bits()
         assert sgl.gpu_mock.Record.word(sgl.gpu_mock.Record.bound(group,1),0) == 0x07070707
-        raster.settle(true)
+        pool.settle(.Commit)
         input.environment = .Sky(Sky.default())
-        assert raster.prepare_sky(s,1,input,FrameUniform {})?.is_none()
+        assert test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?.is_none()
+        pool.release()
         raster.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -216,15 +236,17 @@ test "sky layer edits retire capture and backdrop pipelines without evicting the
         let s = Scene.new(gpu,SceneOptions {})?
         errdefer Scene.release(move s)
         let raster = RasterStages.new(gpu)?
+        let pool = SceneSkyPool {}
+        errdefer pool.release()
         errdefer raster.release()
         let input = FrameInput.new(test_camera(math.Vec3.ZERO))
         let key = PipelineKey {pass:.Lighting,tier:s.layouts.tier}
         let sky = Sky.default()
         sky.aerial_perspective = 0.0
         input.environment = .Sky(sky.clone())
-        let initial = raster.prepare_sky(s,1,input,FrameUniform {})?
+        let initial = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
         let plain = raster.opaque.background(s,key,initial)?
-        raster.settle(true)
+        pool.settle(.Commit)
         let idle = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
         let active = 0u32
         let previous = plain
@@ -235,42 +257,43 @@ test "sky layer edits retire capture and backdrop pipelines without evicting the
             sky.layer = .Some(SkyLayer {id,parameters:[i.to_u8();96]})
             input.environment = .Sky(sky.clone())
             let start = sgl.gpu_mock.Record.dispatches()
-            let binding = raster.prepare_sky(s,1,input,FrameUniform {})?
+            let binding = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
             assert binding is .Some(b) && stage_dispatch(start).group1 == b.group
             let pipeline = raster.opaque.background(s,key,binding)?
             assert pipeline != previous
             previous = pipeline
-            raster.settle(true)
+            pool.settle(.Commit)
             let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
             if i == 0 { active = live } else { assert live == active }
             let resources = sgl.gpu_mock.Record.resources()
             let heap = std.perf.heap_allocs()
-            let same = raster.prepare_sky(s,1,input,FrameUniform {})?
+            let same = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
             assert raster.opaque.background(s,key,same)? == pipeline
-            raster.settle(true)
+            pool.settle(.Commit)
             assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
             sky.layer = .None
             input.environment = .Sky(sky.clone())
-            let disabled = raster.prepare_sky(s,1,input,FrameUniform {})?
+            let disabled = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
             assert raster.opaque.background(s,key,disabled)? == plain
-            raster.settle(true)
+            pool.settle(.Commit)
             sky.layer = .Some(SkyLayer {id,parameters:[i.to_u8();96]})
             input.environment = .Sky(sky.clone())
-            let resumed = raster.prepare_sky(s,1,input,FrameUniform {})?
+            let resumed = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
             let next = raster.opaque.background(s,key,resumed)?
-            raster.settle(true)
+            pool.settle(.Commit)
             assert std.perf.heap_allocs()-heap == 0
             assert sgl.gpu_mock.Record.resources() == resources && next == pipeline
             s.remove_sky_layer(id)?
             if i%3 == 2 {
                 sky.layer = .None
                 input.environment = .Sky(sky.clone())
-                let removed = raster.prepare_sky(s,1,input,FrameUniform {})?
+                let removed = test_sky_layer(mut raster,mut pool,s,input,FrameUniform {})?
                 assert raster.opaque.background(s,key,removed)? == plain
-                raster.settle(true)
+                pool.settle(.Commit)
                 assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == idle
             }
         }
+        pool.release()
         raster.release()
         Scene.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
