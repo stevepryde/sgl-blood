@@ -13,7 +13,7 @@ fn ProbeDraw.release(mut p: ProbeDraw) needs { sgl.gpu.Driver } {
     p.views.release()
 }
 struct ProbeWork {
-    shadows: ShadowsStage, sky: SkyStage, layer: Option<SkyBindings>, backdrop: u64,
+    sky: SkyStage, layer: Option<SkyBindings>, backdrop: u64,
     frame: Mirror = Mirror {}, packed: BytePacker = BytePacker {}, cascades: Cascades = Cascades {},
     draws: Vec<ProbeDraw> = []
 }
@@ -22,14 +22,11 @@ fn ProbeWork.release(mut p: ProbeWork) needs { sgl.gpu.Driver } {
     sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.backdrop)
     p.sky.release()
     if p.layer.take() is .Some(b) { b.release() }
-    p.shadows.release()
     p.frame.release()
 }
-fn ProbeWork.new(s: Scene, cascade: u32, layer: Option<SkyLayerId>) -> ProbeWork needs { sgl.gpu.Driver } fails { SceneError } {
+fn ProbeWork.new(s: Scene, layer: Option<SkyLayerId>) -> ProbeWork needs { sgl.gpu.Driver } fails { SceneError } {
     let gpu = s.gpu
     let d = gpu.device
-    let shadows = ShadowsStage.new(gpu,cascade,cascade*2)?
-    errdefer shadows.release()
     let sky = SkyStage.new(gpu)?
     errdefer sky.release()
     let custom: Option<SkyBindings> = .None
@@ -47,7 +44,7 @@ fn ProbeWork.new(s: Scene, cascade: u32, layer: Option<SkyLayerId>) -> ProbeWork
     let backdrop = sgl.gpu.Driver.pipeline_3d(d,shader,layouts[..if layer.is_some() {2u64} else {1u64}],"backdrop_vs","backdrop_fs",
         [5,0,15],[1,0,0,0,6,0,6,0,0,0],"",[])
     if backdrop == 0 { fail .GpuAllocation }
-    ProbeWork {shadows:move shadows,sky:move sky,layer:move custom,backdrop}
+    ProbeWork {sky:move sky,layer:move custom,backdrop}
 }
 fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
     probe: LiveSpecularProbe, target: CaptureTargets, live: bool, first: u32, end: u32, mut work: Option<ProbeWork>) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -58,20 +55,29 @@ fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, se
     let face_mask = if live { mask & (std.u32.MAX ^ probe.hidden_groups) } else { mask }
     let casters = if live { Casters.All } else { Casters.Static }
     let cascade = std.num.min(settings.shadow_quality.resolve(settings.preset).cascade_size(),r.capabilities.max_texture/2)
+    // Keep both dimensions of the shared array at their high water
+    // marks. Fit texels to its actual size, independently of local depth.
+    let local_edge = cascade*2
+    cascade = std.num.max(cascade,r.capture_shadows.maps.size)
     let layer_id: Option<SkyLayerId> = .None
     if input.environment is .Sky(env) && env.layer is .Some(l) { layer_id = .Some(l.id) }
     if work is .Some(old) {
         let id: Option<SkyLayerId> = if old.layer is .Some(b) { .Some(b.id) } else { Option.None }
-        if old.shadows.edge != cascade*2 || id != layer_id {
+        if id != layer_id {
             if work.take() is .Some(retired) { retired.release() }
         }
     }
     let p = match work.take() {
         .Some(existing) => move existing
-        .None => ProbeWork.new(s,cascade,layer_id)?
+        .None => ProbeWork.new(s,layer_id)?
     }
     defer work = .Some(move p)
-    errdefer { p.shadows.settle(false); p.sky.settle(false) }
+    errdefer {
+        p.sky.settle(false)
+        // A partially drawn array may still be submitted with the camera.
+        // Leave ownership of any replacement to frame settlement.
+        r.capture_shadows.invalidate_cascades()
+    }
     let shadow = FrameShadow.capture_into(input,probe.center,cascade,s.render_origin(),std.mem.replace(mut p.cascades,Cascades {}))
     defer p.cascades = move shadow.cascades
     let gi = r.capture_light()
@@ -83,19 +89,25 @@ fn Renderer.faces(mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, se
     p.frame.replace_transient(gpu,p.packed.bytes(),64,FrameUniform.BYTE_SIZE)?
     let frame = p.frame.buffer
     let n = shadow.cascades.list.len()
+    let layers = if n == 0 { 0u64 } else { std.num.max(n,r.capture_shadows.maps.count) }
+    let retired = r.capture_shadows.ensure(gpu,cascade,layers)?
+    forget_probe_shadow(mut r.refresh,retired)
+    let redraw = r.capture_shadows.plan_cascades(s,input,shadow,uniform.primary_sun,settings.diagnostics.disable,if live { .Live } else { .Static })?
     while p.draws.len() < n + (end-first).to_u64() { p.draws.push(ProbeDraw {}) }
     for i in 0..n {
+        if !redraw[i] { continue }
         let view = ViewData.shadow_cascade(view_matrix(shadow.cascades.list[i].clip_from_world))
         p.draws[i].views.camera.set(gpu,view)?
         let camera = p.draws[i].views.camera.uniform.buffer
         let group = p.draws[i].groups.shadow_group(d,s.layouts,camera,frame,0,0)?
-        let pass = shadow_pass(encoder,p.shadows.layers[i])?
+        let pass = shadow_pass(encoder,r.capture_shadows.maps.layers[i])?
         defer sgl.gpu.Driver.end(pass)
         r.draw_capture(s,pass,view,mask,casters,.CaptureShadow,.CaptureShadow,group,mut p.draws[i])?
     }
-    p.shadows.local_casters(s,encoder,frame,mut r.pipelines,mask,probe.center,live,local_shadow_inputs(input,uniform.primary_sun,settings.diagnostics.disable))?
-    let lighting = ViewLighting {fog:r.neutral,atlas:p.shadows.atlas,local_shadows:p.shadows.records.buffer,
-        directional:p.shadows.directional,gi:gi.atlas,neutral_grid:r.neutral}
+    let local = r.local_shadows.capture(s,encoder,frame,mut r.pipelines,input,uniform.primary_sun,settings.diagnostics.disable,
+        probe.center,first,end,live,local_edge)?
+    let lighting = ViewLighting {fog:r.neutral,atlas:local.atlas,local_shadows:local.records,
+        directional:r.capture_shadows.sampled(r.local_shadows.shared.fallback),gi:gi.atlas,neutral_grid:r.neutral}
     let layer: Option<SkyLayerGroup> = .None
     if input.environment is .Sky(env) {
         if env.layer is .Some(l) && p.layer.take() is .Some(b) {
@@ -200,7 +212,6 @@ struct RefreshFlight {
 fn RefreshFlight.settle_work(mut f: RefreshFlight, submitted: bool) needs { sgl.gpu.Driver } {
     if f.faces == 6 { return }
     if f.work.take() is .Some(p) {
-        p.shadows.settle(submitted)
         p.sky.settle(submitted)
         f.work = .Some(move p)
     }
@@ -264,17 +275,13 @@ pub fn Renderer.refresh_next_dirty_probe(mut r: Renderer, s: Scene, encoder: u64
     r.check_capture(s,encoder)?
     let n = s.probes.live.len()
     let start = 0u64
-    if r.refresh is .Some(f) {
-        let idle = f.faces == 0 && f.pending.is_none()
-        if s.probes.live.find(f.id.index,f.id.generation) is .Some(i) && (idle || f.origin == s.render_origin()) {
-            if !idle {
-                let id = f.id
-                return .Some((id,r.refresh_specular_probe(s,encoder,input,settings,id,pace)?))
-            }
-            // The idle flight retains the last published id as our round-robin cursor.
-            start = i+1
+    if r.refresh is .Some(f) && (f.faces != 0 || f.pending.is_some()) {
+        if s.probes.live.find(f.id.index,f.id.generation).is_some() && f.origin == s.render_origin() {
+            let id = f.id
+            return .Some((id,r.refresh_specular_probe(s,encoder,input,settings,id,pace)?))
         } else if r.refresh.take() is .Some(stale) { stale.release() }
     }
+    if r.probe_cursor is .Some(last) && s.probes.live.find(last.index,last.generation) is .Some(i) { start = i+1 }
     for offset in 0..n {
         let key = s.probes.live.keys[(start+offset)%n]
         let id = LiveSpecularProbeId {index:key.index,generation:key.generation}
@@ -302,6 +309,7 @@ fn Renderer.settle_refresh(mut r: Renderer, mut s: Scene, submitted: bool) needs
                     s.probes.live.values[i].dirty_epoch = s.probes.epoch
                 }
             }
+            r.probe_cursor = .Some(f.id)
             f.faces = 0
             r.refresh = .Some(move f)
             return

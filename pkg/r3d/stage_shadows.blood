@@ -19,7 +19,7 @@ struct CachedLayer { key: FaceCacheKey = FaceCacheKey {}, population: u64 = 0 }
 struct LightStamp { valid: bool = false, px: u32 = 0, py: u32 = 0, pz: u32 = 0, range_bits: u32 = 0 }
 @derive(Eq)
 struct CascadeCacheKey {
-    valid: bool = false, scene: u64 = 0, origin_rev: u64 = 0, static_rev: u64 = 0,
+    moving: bool = false, valid: bool = false, scene: u64 = 0, origin_rev: u64 = 0, static_rev: u64 = 0,
     models_rev: u64 = 0, materials_rev: u64 = 0, mask: u32 = 0, map_flags: u32 = 0,
     projection: [u32;16] = [0;16],
     reads_time: bool = false, time_bits: u64 = 0,
@@ -27,7 +27,7 @@ struct CascadeCacheKey {
     params_rev: u64 = 0
 }
 
-pub struct ShadowsStage {
+struct LocalShadowSlot {
     priv cluster_keys: Vec<u64> = [],
     priv static_lists: Vec<DrawList> = [], priv frame_lists: Vec<DrawList> = [],
     priv static_casters: Vec<LocalCaster> = [], priv moving_casters: Vec<LocalCaster> = [], priv all_casters: Vec<LocalCaster> = [],
@@ -37,7 +37,6 @@ pub struct ShadowsStage {
     priv masks: Vec<u32> = [], priv base_slots: Vec<u32> = [], priv kept: Vec<bool> = [],
     priv needs_alloc: Vec<(u64,u64,u64)> = [], priv faces: Vec<ShadowFace> = [], priv light_reaches: Vec<Vec<u64>> = [],
     priv records_packer: BytePacker = BytePacker {}, priv cam_packer: BytePacker = BytePacker {},
-    priv params_packer: BytePacker = BytePacker {}, static_atlas: u64,
     priv cached_grid: u32 = 0, priv next_grid: u32 = 0,
     priv slot_owners: Vec<u64> = [], priv next_slot_owners: Vec<u64> = [],
     priv cached_static: Vec<CachedLayer> = [], priv next_static_faces: Vec<CachedLayer> = [],
@@ -46,37 +45,39 @@ pub struct ShadowsStage {
     priv light_stamps: Vec<LightStamp> = [], priv next_light_stamps: Vec<LightStamp> = [],
     priv local_pending: bool = false, priv atlas_written: bool = false, priv refresh_atlas: bool = false,
     priv face_camera_buf: u64 = 0, priv face_camera_cap: u64 = 0, priv face_groups: Vec<CachedGroup> = [],
-    priv cascade_groups: [CachedGroup;4] = [CachedGroup {},CachedGroup {},CachedGroup {},CachedGroup {}],
-    priv cascade_frustums: Vec<Frustum> = [],
-    priv cascade_cached: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
-    priv cascade_pending: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
-    priv cascade_pending_valid: bool = false,
     priv local_static_drawn: DrawInstances = DrawInstances {}, priv local_frame_drawn: DrawInstances = DrawInstances {},
-    priv previous: ShadowOwners = ShadowOwners {}, priv pending: ShadowOwners = ShadowOwners {},
-    priv paths: Option<TracePaths> = .None, priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv bindings: ViewBindings = ViewBindings {},
-    directional: u64, priv layers: [u64;4], atlas: u64, priv attachment: u64, priv static_view: u64, priv edge: u32,
-    priv copy_pipeline: u64, priv copy_group: u64, priv clear_pipeline: u64, records: Mirror = Mirror {},
-    priv previous_contact: Option<ViewTarget> = .None, priv params: u64, contact_mask: ViewTarget = ViewTarget {},
-    contact_timestamp: TimestampPair = TimestampPair {},
-    slots: u64, priv trace_params: u64, priv trace: TracedTargets = TracedTargets {},
-    history: StageHistory = StageHistory {}
+    priv owned: Handles = Handles {}, records: Mirror = Mirror {},
+    priv target: LocalAtlas = LocalAtlas {}, priv previous: Option<LocalAtlas> = .None,
+    priv shared: ShadowPrograms, priv edge: u32, priv active: bool = false,
+    priv frustums: Vec<Frustum> = [], priv key: LocalShadowGroupKey = LocalShadowGroupKey {}
 }
-pub fn ShadowsStage.new(gpu: UploadContext, cascade: u32, atlas_size: u32) -> ShadowsStage needs { sgl.gpu.Driver } fails { SceneError } {
+@derive(Copy)
+struct ShadowPrograms { layout: u64, copy_pipeline: u64, clear_pipeline: u64, fallback: u64 }
+struct LocalAtlas {
+    owned: Handles = Handles {}, edge: u32 = 0, atlas: u64 = 0,
+    attachment: u64 = 0, static_view: u64 = 0, copy_group: u64 = 0
+}
+fn LocalAtlas.new(gpu: UploadContext, edge: u32, moving: bool, layout: u64) -> LocalAtlas needs { sgl.gpu.Driver } fails { SceneError } {
+    let h = Handles {}
+    errdefer h.release()
+    let target = h.image(gpu,edge,edge,1,1,6,20)?
+    let atlas = h.sampled(target,2,1,1,0)?
+    let attachment = h.sampled(target,1,1,1,0)?
+    let static_view = attachment
+    let copy_group = 0u64
+    if moving {
+        let cache = h.image(gpu,edge,edge,1,1,6,20)?
+        static_view = h.sampled(cache,1,1,1,0)?
+        copy_group = h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(gpu.device,layout,[0,3,static_view,0,0]))?
+    }
+    LocalAtlas {owned:move h,edge,atlas,attachment,static_view,copy_group}
+}
+fn LocalShadowPool.new(gpu: UploadContext) -> LocalShadowPool needs { sgl.gpu.Driver } fails { SceneError } {
     let d = gpu.device
     let h = Handles {}
     errdefer h.release()
-    let tex = h.image(gpu,cascade,cascade,4,1,6,20)?
-    let directional = h.sampled(tex,2,4,1,0)?
-    let layers = [0u64;4]
-    for i in 0..4 { layers[i] = h.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view(tex,i.to_u32(),1))? }
-    let target = h.image(gpu,atlas_size,atlas_size,1,1,6,20)?
-    let atlas = h.sampled(target,2,1,1,0)?
-    let attachment = h.sampled(target,1,1,1,0)?
-    let cache = h.image(gpu,atlas_size,atlas_size,1,1,6,20)?
-    let static_view = h.sampled(cache,1,1,1,0)?
-    let static_atlas = h.sampled(cache,2,1,1,0)?
+    let fallback = h.sampled(h.image(gpu,1,1,1,1,6,20)?,2,1,1,0)?
     let layout = h.keep(sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(d,[0,2,11,0]))?
-    let copy_group = h.keep(sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,layout,[0,3,static_view,0,0]))?
     let shader = sgl.gpu.Driver.shader(d,builtin_source(d,.LocalShadowCopy,"fullscreen_vs","copy_fs",false))
     if shader == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
@@ -85,23 +86,75 @@ pub fn ShadowsStage.new(gpu: UploadContext, cascade: u32, atlas_size: u32) -> Sh
     if clear_shader == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,clear_shader)
     let clear_pipeline = h.keep(sgl.gpu.PIPELINE,sgl.gpu.Driver.pipeline_3d(d,clear_shader,[],"clear_vs","",[],[1,0,0,0,6,1,5,0,0,0],"",[]))?
+    LocalShadowPool {owned:move h,shared:ShadowPrograms {layout,copy_pipeline,clear_pipeline,fallback}}
+}
+
+struct CascadeMaps {
+    owned: Handles = Handles {}, size: u32 = 0, count: u64 = 0,
+    directional: u64 = 0, layers: [u64;4] = [0;4]
+}
+pub struct DirectionalShadowsStage {
+    priv indexed_cache: LocalBindingCache = LocalBindingCache {}, priv raster: RasterScratch = RasterScratch {},
+    priv params_packer: BytePacker = BytePacker {},
+    priv cascade_groups: [CachedGroup;4] = [CachedGroup {},CachedGroup {},CachedGroup {},CachedGroup {}],
+    priv cascade_frustums: Vec<Frustum> = [],
+    priv cascade_cached: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
+    priv cascade_pending: [CascadeCacheKey;4] = [CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {},CascadeCacheKey {}],
+    priv cascade_pending_valid: bool = false,
+    priv previous: ShadowOwners = ShadowOwners {}, priv pending: ShadowOwners = ShadowOwners {},
+    priv paths: Option<TracePaths> = .None, priv programs: StagePrograms = StagePrograms {}, priv owned: Handles = Handles {}, priv bindings: ViewBindings = ViewBindings {},
+    priv maps: CascadeMaps = CascadeMaps {}, priv previous_shadows: Option<CascadeMaps> = .None,
+    priv previous_contact: Option<ViewTarget> = .None, priv params: u64 = 0, contact_mask: ViewTarget = ViewTarget {},
+    contact_timestamp: TimestampPair = TimestampPair {},
+    slots: u64 = 0, priv trace_params: u64 = 0, priv trace: TracedTargets = TracedTargets {},
+    history: StageHistory = StageHistory {}
+}
+pub fn DirectionalShadowsStage.new(gpu: UploadContext) -> DirectionalShadowsStage needs { sgl.gpu.Driver } fails { SceneError } {
+    let d = gpu.device
+    let h = Handles {}
+    errdefer h.release()
     let params = h.stage_buffer(d,32,72)?
     let slots = h.stage_buffer(d,ShadowMaskSlots.BYTE_SIZE,72)?
     let trace_params = h.stage_buffer(d,304,72)?
-    ShadowsStage {owned:move h,directional,layers,atlas,attachment,static_view,static_atlas,edge:atlas_size,copy_group,copy_pipeline,clear_pipeline,params,slots,trace_params}
+    DirectionalShadowsStage {owned:move h,params,slots,trace_params}
 }
-pub fn ShadowsStage.encode(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, mut pipelines: GeometryPipelines) needs { sgl.gpu.Driver } fails { SceneError } {
+fn DirectionalShadowsStage.ensure(mut s: DirectionalShadowsStage, gpu: UploadContext, size: u32, count: u64) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    if count == 0 || (s.maps.size == size && s.maps.count >= count) { return 0 }
+    let h = Handles {}
+    errdefer h.release()
+    let tex = h.image(gpu,size,size,count.to_u32(),1,6,20)?
+    let directional = h.sampled(tex,2,count.to_u32(),1,0)?
+    let layers = [0u64;4]
+    for i in 0..count { layers[i] = h.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view(tex,i.to_u32(),1))? }
+    let old = std.mem.replace(mut s.maps,CascadeMaps {owned:move h,size,count,directional,layers})
+    s.cascade_pending_valid = false
+    if s.previous_shadows.is_none() { s.previous_shadows = .Some(move old); return 0 }
+    // A second capture on this encoder can grow an already tentative array.
+    old.owned.release()
+    old.directional
+}
+fn DirectionalShadowsStage.sampled(s: DirectionalShadowsStage, fallback: u64) -> u64 {
+    if s.maps.directional == 0 { fallback } else { s.maps.directional }
+}
+pub fn DirectionalShadowsStage.encode(mut s: DirectionalShadowsStage, scene: Scene, encoder: u64, views: FrameViews, size: u32, mut pipelines: GeometryPipelines) needs { sgl.gpu.Driver } fails { SceneError } {
     let unused = GpuTiming {}
+    let _ = s.ensure(scene.gpu,size,views.cascades.len())?
     s.encode_timed(scene,encoder,views,[true;4],mut pipelines,mut unused)?
 }
 priv fn cascade_timing_name(i: u64) -> str {
     match i { 0 => "Directional shadow 0", 1 => "Directional shadow 1", 2 => "Directional shadow 2", _ => "Directional shadow 3" }
 }
-fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInput, frame: FrameContext,
-    disable: DisabledLayers, planning: bool) -> [bool;4] fails { SceneError } {
-    let count = frame.shadow.cascades.list.len()
-    if planning { return [true;4] }
-    for i in 0..4 { s.cascade_pending[i] = CascadeCacheKey {} }
+@derive(Copy,Eq)
+enum CascadePlanMode { Compile, Live, Static }
+fn DirectionalShadowsStage.plan_cascades(mut s: DirectionalShadowsStage, scene: Scene, input: FrameInput, shadow: FrameShadow, sun: PrimarySunUniform,
+    disable: DisabledLayers, mode: CascadePlanMode) -> [bool;4] fails { SceneError } {
+    let count = shadow.cascades.list.len()
+    if mode == .Compile { return [true;4] }
+    let moving = mode == .Live
+    // Multiple captures may use this array in encoder order. Compare against
+    // the last recorded image, while leaving the submitted keys intact.
+    let prior = s.cascade_pending_valid
+    for i in count..4 { s.cascade_pending[i] = CascadeCacheKey {} }
     s.cascade_pending_valid = true
     if count == 0 { return [false;4] }
     let mask = input.visibility_mask
@@ -109,7 +162,7 @@ fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInp
     let valid = [true;4]
     let proj_bits = [[0u32;16];4]
     for i in 0..count {
-        let cols = frame.shadow.cascades.list[i].clip_from_world
+        let cols = shadow.cascades.list[i].clip_from_world
         let finite_mat = true
         for c in 0..4 {
             for r in 0..4 {
@@ -130,6 +183,7 @@ fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInp
     let has_shaders = scene.sources.shaders.surfaces.len() > 0
     for item in scene.instances.slots.values {
         if !item.placement.capture_visible || !item.placement.casts_shadows { continue }
+        if !moving && item.mobility != .Static { continue }
         let model = scene.models.get_view(item.model)?
         if item.mobility != .Static || model.deforms() {
             let casts = for mesh in model.meshes {
@@ -168,14 +222,13 @@ fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInp
     }
     let map_flags = flag(!disable.normal_maps,1) | flag(!disable.bump_maps,2)
     let time_bits = input.elapsed_seconds.to_bits()
-    let sun = frame.uniform.primary_sun
     let sun_bits = [sun.sun_dir[0].to_bits(),sun.sun_dir[1].to_bits(),sun.sun_dir[2].to_bits(),
         sun.sun_color[0].to_bits(),sun.sun_color[1].to_bits(),sun.sun_color[2].to_bits()]
     let draw = [false;4]
     for i in 0..count {
         let key = if valid[i] {
             CascadeCacheKey {
-                valid:true,scene:scene.identity,origin_rev:scene.instances.origin.revision,
+                valid:true,moving,scene:scene.identity,origin_rev:scene.instances.origin.revision,
                 static_rev:scene.instances.static_edits.revision,models_rev:scene.models.revision,
                 materials_rev:scene.materials.revision,mask,map_flags,projection:proj_bits[i],
                 reads_time:reads_time[i],time_bits:if reads_time[i] { time_bits } else { 0 },
@@ -183,18 +236,14 @@ fn ShadowsStage.plan_cascades(mut s: ShadowsStage, scene: Scene, input: FrameInp
                 params_rev:params_rev[i]
             }
         } else { CascadeCacheKey {} }
-        if key.valid && s.cascade_cached[i] == key {
-            draw[i] = false
-            s.cascade_pending[i] = move key
-        } else {
-            draw[i] = true
-            s.cascade_cached[i] = CascadeCacheKey {}
-            s.cascade_pending[i] = move key
-        }
+        let hit = if prior { s.cascade_pending[i] == key }
+            else { s.previous_shadows.is_none() && s.cascade_cached[i] == key }
+        draw[i] = !key.valid || !hit
+        s.cascade_pending[i] = move key
     }
     draw
 }
-fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, views: FrameViews, cascade_draw: [bool;4], mut pipelines: GeometryPipelines, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
+fn DirectionalShadowsStage.encode_timed(mut s: DirectionalShadowsStage, scene: Scene, encoder: u64, views: FrameViews, cascade_draw: [bool;4], mut pipelines: GeometryPipelines, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
     let d = scene.gpu.device
     let positions = s.bindings.caster_group(d,scene.layouts,scene.models.geometry.positions.mirror.buffer)?
     let unclipped = sgl.gpu.Driver.limit(d,16) != 0
@@ -203,7 +252,7 @@ fn ShadowsStage.encode_timed(mut s: ShadowsStage, scene: Scene, encoder: u64, vi
         if !cascade_draw[i] { continue }
         let slot = views.cascades[i]
         let frame = s.cascade_groups[i].get(d,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,slot.uniform.buffer,0,0,GROUP0_FRAME.to_u64(),1,views.frame.buffer,0,0])?
-        let pass = shadow_pass_timed(encoder,s.layers[i],false,timing.reserve(cascade_timing_name(i)))?
+        let pass = shadow_pass_timed(encoder,s.maps.layers[i],false,timing.reserve(cascade_timing_name(i)))?
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
         let draws = RasterDraws {pass:.DirectionalShadow,frame,positions,unclipped}
@@ -308,7 +357,7 @@ fn shadow_faces(light: Light) -> u32 {
 }
 // Static clusters already include the mesh, its posed displacement bounds
 // and visibility. Gather the changing inputs once, before testing light reach.
-fn ShadowsStage.static_keys(mut s: ShadowsStage, scene: Scene, mask: u32, moving: bool, inputs: LocalShadowInputs) -> u64 fails { SceneError } {
+fn LocalShadowSlot.static_keys(mut s: LocalShadowSlot, scene: Scene, mask: u32, moving: bool, inputs: LocalShadowInputs) -> u64 fails { SceneError } {
     gather_local_casters(mut s.static_casters,mut s.moving_casters,scene,mask,moving,inputs)?
     s.cluster_keys.clear()
     let population = mix_caster(scene.shadows.revision,scene.models.revision)
@@ -338,46 +387,47 @@ fn scatter_key(scene: Scene, mask: u32, inputs: LocalShadowInputs, eye: math.Vec
             if !mat.casts_shadow || (mask & group) != group || mesh.indices.len() == 0 { continue }
             h = mix_caster(h,scene.scatter.slots.keys[i].generation)
             h = inputs.material(scene,mat,mix_caster(h,p.edit))?
-            for v in array3(eye) { h = mix_caster(h,v.to_bits().to_u64()) }
+            if p.fade[1] > 0.0 { for v in array3(eye) { h = mix_caster(h,v.to_bits().to_u64()) } }
         }
     }
     h
 }
-pub fn ShadowsStage.local(mut s: ShadowsStage, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines, mask: u32, eye: math.Vec3) needs { sgl.gpu.Driver } fails { SceneError } {
+fn LocalShadowSlot.local(mut s: LocalShadowSlot, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines, mask: u32, eye: math.Vec3) needs { sgl.gpu.Driver } fails { SceneError } {
     let unused = GpuTiming {}
     let attempt = std.sync.next_unique_id()
     let inputs = LocalShadowInputs {time:attempt,sun:attempt,maps:attempt,attempt}
-    s.local_casters_impl(scene,encoder,frame_buffer,mut pipelines,mask,eye,true,.None,inputs,mut unused)?
+    s.local_casters_impl(scene,encoder,frame_buffer,mut pipelines,mask,eye,true,inputs,mut unused)?
 }
-fn ShadowsStage.local_casters(mut s: ShadowsStage, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
+fn LocalShadowSlot.local_casters(mut s: LocalShadowSlot, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
     mask: u32, eye: math.Vec3, moving: bool, inputs: LocalShadowInputs) needs { sgl.gpu.Driver } fails { SceneError } {
     let unused = GpuTiming {}
-    s.local_casters_impl(scene,encoder,frame_buffer,mut pipelines,mask,eye,moving,.None,inputs,mut unused)?
+    s.local_casters_impl(scene,encoder,frame_buffer,mut pipelines,mask,eye,moving,inputs,mut unused)?
 }
-fn ShadowsStage.local_for_view(mut s: ShadowsStage, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
-    mask: u32, eye: math.Vec3, camera: Frustum, inputs: LocalShadowInputs, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
-    s.local_casters_impl(scene,encoder,frame_buffer,mut pipelines,mask,eye,true,.Some(camera.clone()),inputs,mut timing)?
-}
-fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
-    mask: u32, eye: math.Vec3, moving: bool, camera: Option<Frustum>, inputs: LocalShadowInputs, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
+fn LocalShadowSlot.local_casters_impl(mut s: LocalShadowSlot, scene: Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
+    mask: u32, eye: math.Vec3, moving: bool, inputs: LocalShadowInputs, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { SceneError } {
     let gpu = scene.gpu
     let lights = scene.lights.slots
     let count = 0u32
     s.masks.clear()
     for light in lights.values {
         let faces = shadow_faces(light)
-        if faces != 0 && camera is .Some(frustum) && !frustum.sphere(light.position,light.range) { faces = 0 }
+        if faces != 0 && !s.frustums.is_empty() && !reaches_light(s.frustums,light) { faces = 0 }
         s.masks.push(faces)
         if faces == 0 { continue }
         count += if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u32} else {6u32}
+    }
+    s.active = count != 0
+    if s.active && s.target.edge != s.edge {
+        let next = LocalAtlas.new(gpu,s.edge,moving,s.shared.layout)?
+        s.previous = .Some(std.mem.replace(mut s.target,move next))
     }
     let min_across = 1u32
     while min_across*min_across < count { min_across += 1 }
     let record_count = lights.record_count()
     s.base_slots.clear()
     for _ in 0..record_count { s.base_slots.push(std.u32.MAX) }
-    let across = if camera.is_some() && min_across > 1 && s.cached_grid >= min_across && s.cached_grid <= min_across+2 { s.cached_grid } else { min_across }
-    let grid_changed = s.cached_grid != across
+    let across = if !s.frustums.is_empty() && min_across > 1 && s.cached_grid >= min_across && s.cached_grid <= min_across+2 { s.cached_grid } else { min_across }
+    let grid_changed = s.previous.is_some() || s.cached_grid != across
     let total_tiles = (across*across).to_u64()
     s.next_slot_owners.clear()
     s.kept.clear()
@@ -636,7 +686,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
         s.atlas_written = true
         if !s.local_static_drawn.entries.is_empty() { s.local_static_drawn.upload(gpu)? }
         let load_static = !s.refresh_atlas && !grid_changed && !s.cached_static.is_empty()
-        let pass = shadow_pass_timed(encoder,s.static_view,load_static,timing.reserve("Local shadow layers"))?
+        let pass = shadow_pass_timed(encoder,s.target.static_view,load_static,timing.reserve("Local shadow layers"))?
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
         for fi in 0..s.faces.len() {
@@ -645,7 +695,7 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             if load_static {
                 sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
                 sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
-                if binder.bind(DrawBinding {pipeline:s.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
+                if binder.bind(DrawBinding {pipeline:s.shared.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
             }
             if s.static_lists[fi].batches.is_empty() && !scatter_enabled { continue }
             sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
@@ -665,11 +715,11 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
                 mut s.local_raster,mut s.scatter_params,mut s.owned,mut scatter_slot)? }
         }
     }
-    {
+    if moving {
         s.atlas_written = true
         if !s.local_frame_drawn.entries.is_empty() { s.local_frame_drawn.upload(gpu)? }
         let load_frame = !s.refresh_atlas && !grid_changed && !s.cached_frame.is_empty()
-        let pass = shadow_pass_timed(encoder,s.attachment,load_frame,timing.reserve("Local shadows"))?
+        let pass = shadow_pass_timed(encoder,s.target.attachment,load_frame,timing.reserve("Local shadows"))?
         defer sgl.gpu.Driver.end(pass)
         let binder = Binder.new(pass)
         for fi in 0..s.faces.len() {
@@ -677,13 +727,13 @@ fn ShadowsStage.local_casters_impl(mut s: ShadowsStage, scene: Scene, encoder: u
             if !s.faces[fi].direct_all {
                 sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
                 sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
-                if binder.bind(DrawBinding {pipeline:s.copy_pipeline,groups:[s.copy_group,0,0,0]}) {
+                if binder.bind(DrawBinding {pipeline:s.shared.copy_pipeline,groups:[s.target.copy_group,0,0,0]}) {
                     sgl.gpu.Driver.draw_vertices(pass,0,3)
                 }
             } else if load_frame {
                 sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
                 sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
-                if binder.bind(DrawBinding {pipeline:s.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
+                if binder.bind(DrawBinding {pipeline:s.shared.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
             }
             let scatter = s.faces[fi].direct_all && scatter_enabled
             if s.frame_lists[fi].batches.is_empty() && !scatter { continue }
@@ -742,7 +792,7 @@ fn local_scatter(scene: Scene, face: ShadowFace, draws: RasterDraws, mut pipelin
         }
     }
 }
-pub fn ShadowsStage.contact(mut s: ShadowsStage, gpu: UploadContext, encoder: u64, depth: ViewTarget, projected: math.Vec4,
+pub fn DirectionalShadowsStage.contact(mut s: DirectionalShadowsStage, gpu: UploadContext, encoder: u64, depth: ViewTarget, projected: math.Vec4,
     quality: ContactShadows) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let time = std.mem.replace(mut s.contact_timestamp,TimestampPair {})
     if quality == .Off { return 0 }
@@ -787,7 +837,7 @@ pub fn ShadowsStage.contact(mut s: ShadowsStage, gpu: UploadContext, encoder: u6
 }
 // Preserve lane identity across changes in priority. Reusing the same
 // scene index after deletion still restarts that lane's temporal filter.
-pub fn ShadowsStage.assign(mut s: ShadowsStage, sun: Option<u64>, ranked: [LightId]) -> ShadowMaskSlots {
+pub fn DirectionalShadowsStage.assign(mut s: DirectionalShadowsStage, sun: Option<u64>, ranked: [LightId]) -> ShadowMaskSlots {
     let next = ShadowOwners {sun}
     let keys = [SHADOW_MASK_EMPTY;16]
     let restart = 0u32
@@ -818,10 +868,11 @@ pub fn ShadowsStage.assign(mut s: ShadowsStage, sun: Option<u64>, ranked: [Light
     s.pending = move next
     ShadowMaskSlots.new(keys,restart)
 }
-pub fn ShadowsStage.settle(mut s: ShadowsStage, finished: bool) needs { sgl.gpu.Driver } {
-    s.settle_sample(if finished { .Commit } else { .Discard })
+pub fn DirectionalShadowsStage.settle(mut s: DirectionalShadowsStage, finished: bool) needs { sgl.gpu.Driver } {
+    let _ = s.settle_sample(if finished { .Commit } else { .Discard })
 }
-fn ShadowsStage.settle_sample(mut s: ShadowsStage, outcome: FrameSettlement) needs { sgl.gpu.Driver } {
+fn DirectionalShadowsStage.settle_sample(mut s: DirectionalShadowsStage, outcome: FrameSettlement) -> u64 needs { sgl.gpu.Driver } {
+    let retired = 0u64
     let submitted = outcome != .Discard
     let commit = outcome == .Commit
     if s.previous_contact.take() is .Some(old) {
@@ -849,6 +900,27 @@ fn ShadowsStage.settle_sample(mut s: ShadowsStage, outcome: FrameSettlement) nee
     s.history.settle(commit)
     let next = std.mem.replace(mut s.pending,ShadowOwners {})
     if commit { s.previous = move next }
+    if s.previous_shadows.take() is .Some(old) {
+        retired = if submitted { old.directional } else { s.maps.directional }
+        if submitted { old.owned.release() }
+        else { s.maps.owned.release(); s.maps = move old }
+    }
+    // Intermediate capture samples also submit their unjittered maps.
+    if submitted && s.cascade_pending_valid { std.mem.swap(mut s.cascade_cached,mut s.cascade_pending) }
+    s.cascade_pending_valid = false
+    retired
+}
+fn LocalShadowSlot.settle(mut s: LocalShadowSlot, finished: bool) needs { sgl.gpu.Driver } {
+    let _ = s.settle_sample(if finished { .Commit } else { .Discard })
+}
+fn LocalShadowSlot.settle_sample(mut s: LocalShadowSlot, outcome: FrameSettlement) -> u64 needs { sgl.gpu.Driver } {
+    let retired = 0u64
+    let commit = outcome == .Commit
+    if s.previous.take() is .Some(old) {
+        retired = if outcome != .Discard { old.atlas } else { s.target.atlas }
+        if outcome != .Discard { old.owned.release() }
+        else { s.target.owned.release(); s.target = move old }
+    }
     // Keep the submitted owners and face keys through cancellation. As before,
     // a dropped atlas write requires a full refresh before trusting the pixels.
     if !commit && s.atlas_written { s.refresh_atlas = true }
@@ -863,28 +935,36 @@ fn ShadowsStage.settle_sample(mut s: ShadowsStage, outcome: FrameSettlement) nee
     }
     s.atlas_written = false
     s.local_pending = false
-    if commit && s.cascade_pending_valid { std.mem.swap(mut s.cascade_cached,mut s.cascade_pending) }
-    s.cascade_pending_valid = false
+    retired
 }
-fn ShadowsStage.forget_scene(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
+fn DirectionalShadowsStage.forget_scene(mut s: DirectionalShadowsStage) needs { sgl.gpu.Driver } {
     for g in mut s.cascade_groups { g.release() }
-    for g in mut s.face_groups { g.release() }
-    s.face_groups.clear()
     s.raster.release()
-    s.local_raster.release()
     s.bindings.release()
     s.programs.release()
     if s.paths.take() is .Some(paths) { TracePaths.release(move paths) }
-    s.refresh_atlas = true
-    for i in 0..4 { s.cascade_cached[i] = CascadeCacheKey {} }
+    s.invalidate_cascades()
+}
+fn DirectionalShadowsStage.invalidate_cascades(mut s: DirectionalShadowsStage) {
+    for key in mut s.cascade_cached { key = CascadeCacheKey {} }
     s.cascade_pending_valid = false
 }
-pub fn ShadowsStage.release(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
-    s.forget_scene()
+fn LocalShadowSlot.release(mut s: LocalShadowSlot) needs { sgl.gpu.Driver } {
+    for g in mut s.face_groups { g.release() }
+    s.raster.release()
+    s.local_raster.release()
+    s.target.owned.release()
+    if s.previous.take() is .Some(old) { old.owned.release() }
+    s.owned.release()
     if s.face_camera_buf != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.face_camera_buf); s.face_camera_buf = 0; s.face_camera_cap = 0 }
     s.local_static_drawn.release()
     s.local_frame_drawn.release()
     s.records.release()
+}
+pub fn DirectionalShadowsStage.release(mut s: DirectionalShadowsStage) needs { sgl.gpu.Driver } {
+    s.forget_scene()
+    s.maps.owned.release()
+    if s.previous_shadows.take() is .Some(old) { old.owned.release() }
     s.trace.release()
     if s.previous_contact.take() is .Some(old) { old.release() }
     s.contact_mask.release()
@@ -906,7 +986,7 @@ fn TracedTargets.release(mut t: TracedTargets) needs { sgl.gpu.Driver } {
     for word in mut t.words { word.owned.release() }
     t.owned.release()
 }
-fn ShadowsStage.drop_trace(mut s: ShadowsStage) needs { sgl.gpu.Driver } {
+fn DirectionalShadowsStage.drop_trace(mut s: DirectionalShadowsStage) needs { sgl.gpu.Driver } {
     s.programs.forget()
     if s.paths.take() is .Some(paths) { paths.forget_inputs(); s.paths = .Some(move paths) }
     s.trace.release()
@@ -967,7 +1047,7 @@ fn trace_uniform(mut data: Vec<u8>, frame: FrameContext, full: [u32;2], reduced:
     for u in sobol2(seed) { data.push_u32_le(u) }
     for u in [active,words,frame.shadow.light.unwrap_or(2).to_u32(),0] { data.push_u32_le(u) }
 }
-pub fn ShadowsStage.traced(mut s: ShadowsStage, scene: Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
+pub fn DirectionalShadowsStage.traced(mut s: DirectionalShadowsStage, scene: Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
     lit: u64, table: ShadowMaskSlots, quality: RayTracedShadowQuality) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let time = std.mem.replace(mut s.contact_timestamp,TimestampPair {})
     let gpu = scene.gpu

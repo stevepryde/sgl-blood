@@ -28,8 +28,8 @@ priv fn fit_center(center: f32, origin: f64, texel: f32, step: f32, lo: f32, hi:
 }
 // Standalone coarse fits reserve a whole snap step, as the outer maps do.
 priv const FIRST_OUTER_CASCADE: u32 = 2
-fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f32, size: u32,
-    origin: [f64;3], coarse: bool, cascade: u32 = FIRST_OUTER_CASCADE, disc: Option<f32> = .None) -> ShadowCascadeUniform {
+priv fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f32, size: u32,
+    origin: [f64;3], coarse: bool, cascade: u32 = FIRST_OUTER_CASCADE, disc: Option<f32> = .None, reflected: bool = false) -> ShadowCascadeUniform {
     let center = math.Vec3.ZERO
     for p in corners { center = center.add(p.scale(0.125)) }
     let radius = 0.0f32
@@ -45,18 +45,29 @@ fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f
     let c = basis.transform_point3(center)
     let side = std.num.max(size,2).to_f32()
     let stride = if coarse { std.num.max(1,size/32).to_f32() } else { 1.0f32 }
-    // Keep the existing resolution. Only the outer fixed-filter maps
-    // already reserve an entire coarse increment across the diameter.
-    let reserve = if cascade >= FIRST_OUTER_CASCADE && disc.is_none() { stride } else { 1.0f32 }
-    let diameter = std.f32.ceil(2.0*radius*side/(side-reserve))
-    let texel = diameter/side
-    let step = texel*stride
-    let axes = light.transpose()
     let near = upper.z+SHADOW_PANCAKE_SIZE
     let hi = near
     let lo = lower.z
-    // Normal bias, fixed PCF footprint and the largest possible blocker search.
-    let extent = 0.5*diameter-8.0*texel-disc.unwrap_or(0.0)*(near-lo)
+    let search = disc.unwrap_or(0.0)*(near-lo)
+    let reserve = if cascade >= FIRST_OUTER_CASCADE && disc.is_none() { stride } else { 1.0f32 }
+    let span = 2.0*radius
+    if reflected && span > 0.0 && span.is_finite() {
+        // Quantize the receiver span before adding map-dependent padding.
+        // A shifted off-axis crop can otherwise change the texel lattice.
+        if coarse && side > stride+17.0 {
+            // Allow half a snap step, eight filter texels and the blocker
+            // search on each side, plus one texel for rounding.
+            reserve = stride+17.0
+            span += 2.0*search
+        }
+        let unit = std.num.max(1.0f32,std.f32.from_bits(span.to_bits() & 0x7f800000)/32.0)
+        span = std.f32.ceil(span/unit)*unit
+    }
+    let diameter = std.f32.ceil(span*side/(side-reserve))
+    let texel = diameter/side
+    let step = texel*stride
+    let axes = light.transpose()
+    let extent = 0.5*diameter-8.0*texel-search
     let x = fit_center(c.x,light_offset(axes.x_axis,origin),texel,step,lower.x,upper.x,extent)
     let y = fit_center(c.y,light_offset(axes.y_axis,origin),texel,step,lower.y,upper.y,extent)
     if coarse {
@@ -70,6 +81,27 @@ fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f
     clip.w_axis.z = 1.0
     ShadowCascadeUniform {clip_from_world:matrix_columns(clip.mul(m)),texel_size:texel,far_bound:far,padding:[hi-near,0.0]}
 }
+// Reverse-Z clips at w-z >= 0. In view space the oblique plane is
+// row(w)-row(z). For a perspective ray normalized to z=-1 its signed
+// slope is affine over the crop, so the maximum lies at a corner.
+priv fn mirror_near(camera: Camera, inv: math.Mat4, near: f32) -> f32 {
+    let rows = camera.projection.transpose()
+    let plane = rows.w_axis.sub(rows.z_axis)
+    if plane.w >= 0.0 || !plane.is_finite() { return near }
+    let steepest = 0.0f32
+    for x in [-1.0f32,1.0] {
+        for y in [-1.0f32,1.0] {
+            let p = inv.mul_vec4(math.Vec4.new(x,y,1.0,1.0))
+            if p.z >= 0.0 { return near }
+            let slope = plane.truncate().dot(p.truncate())/(-p.z)
+            if !slope.is_finite() { return near }
+            steepest = std.num.max(steepest,slope)
+        }
+    }
+    // Parallel and backward rays never reach the visible half-space.
+    if steepest <= 0.0 { return std.f32.INFINITY }
+    std.num.max(near,-plane.w/steepest)
+}
 priv fn shadow_slices(camera: Camera, capture: bool, direction: math.Vec3, shadow: DirectionalShadow, size: u32,
     origin: [f64;3], stabilize: bool, disc: Option<f32>, move result: Cascades) -> Cascades {
     result.list.clear()
@@ -81,6 +113,11 @@ priv fn shadow_slices(camera: Camera, capture: bool, direction: math.Vec3, shado
     let near = if capture { 0.0f32 } else { -front.z/front.w }
     let requested = if shadow.distance.is_nan() { 0.0f32 } else { shadow.distance }
     let distance = std.num.max(near+0.001,std.num.min(requested,8192.0))
+    let reflected = camera.unclipped.is_some() && is_perspective(projection)
+    if reflected {
+        near = mirror_near(camera,inv,near)
+        if near >= distance { return move result }
+    }
     let count = std.num.clamp(shadow.cascades,1,MAX_SHADOW_CASCADES)
     let dir = direction.normalize_or_zero()
     let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.X } else { math.Vec3.Y }
@@ -98,8 +135,8 @@ priv fn shadow_slices(camera: Camera, capture: bool, direction: math.Vec3, shado
             let p = inv.mul_vec4(math.Vec4.new(x,y,clip.z/clip.w,1.0))
             corners[j] = p.truncate().scale(1.0/p.w)
         }
-        result.list.push(fit_shadow(corners,light,world,far,size,origin,stabilize,i,disc))
-        start = next_near_bound(far)
+        result.list.push(fit_shadow(corners,light,world,far,size,origin,stabilize,i,disc,reflected))
+        start = std.num.max(near,next_near_bound(far))
     }
     move result
 }
@@ -108,5 +145,5 @@ pub fn Cascades.camera(c: Camera, direction: math.Vec3, shadow: DirectionalShado
 }
 pub fn Cascades.capture(center: math.Vec3, direction: math.Vec3, shadow: DirectionalShadow, size: u32, origin: [f64;3]) -> Cascades {
     shadow_slices(Camera {view:math.Mat4.from_translation(center.scale(-1.0)),projection:math.Mat4.IDENTITY,eye:center},
-        true,direction,shadow,size,origin,false,.None,Cascades {})
+        true,direction,shadow,size,origin,true,.None,Cascades {})
 }

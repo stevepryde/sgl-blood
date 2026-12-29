@@ -345,6 +345,13 @@ with the submission result, including `false` for abandoned attempts.
   and fit overlapping, texel-snapped directional shadows. Each split
   uses 10%, 20% or 50% of the range from the camera near plane to the
   shadow distance, in order. The final cascade ends at that distance.
+  For mirrors the near bound advances to the shallowest intersection
+  between the cropped rays and the oblique clip plane. Parallel and
+  backward rays never reach the visible side, so a crop crossing the
+  horizon uses the steepest forward ray. Mirrors with no intersection
+  in shadow range draw no cascades. Half and quarter resolutions use
+  at most two. The fit rounds the receiver span outward and leaves
+  room for coarse snapping and filtering even on the first split.
 - `view_clusters` supports camera tile candidates, one culled list,
   cubic world cells and logarithmic frustum slices. Slang passes read the
   grid kind directly. For browser module composition with sliced grids,
@@ -456,14 +463,33 @@ bindings. No stage calls another stage.
   draw early depth, call `build_depth` to reduce reverse-Z depth into
   Hi-Z, then cull and draw the late list. `LightCullingStage.encode`
   refines the camera cluster lists with tile depth or a sky fallback.
-- `ShadowsStage.encode` draws directional cascades with indirect and
-  indexed casters. `local` packs equally sized faces, caches static
-  depth, then copies it before adding moving casters. Bind `atlas` for
-  the camera and `static_atlas` for captures. `contact` takes a projected
+- Each camera and mirror owns a `DirectionalShadowsStage`. Its depth
+  array grows on demand for one to four cascades at the selected
+  resolution. Submitted samples reuse unjittered cascades. The renderer
+  keeps a separate stage for probes at the largest capture resolution
+  and layer count requested. It fits each split to the allocated size.
+  All six faces share one stabilized projection per split. Cache keys
+  distinguish static bakes from live captures. An interrupted capture
+  invalidates partial depth. `encode` draws indirect and indexed casters.
+  `contact` takes a projected
   light and a short, medium or long reach. For portable ray shadows,
   pass the shadowed sun index and eligible local light IDs in priority
   order to `assign`. Pass its table to `traced` for tracing, tile
   classification, temporal filtering and full-resolution upsampling.
+- The renderer owns a `LocalShadowPool` for the current scene. Reachable
+  cameras with matching visibility, time and map inputs share the
+  largest requested atlas across their frustums and visible mirrors.
+  Sun inputs must also match when a custom surface reads the sun.
+  The first camera supplies the eye for distance-faded scatter. Empty
+  groups bind a one-pixel depth array. Active groups cache static depth
+  and copy changed tiles before adding moving casters.
+  A live probe reads a matching camera slot when it meets the requested
+  resolution and covers every light reaching the requested faces.
+  Otherwise it records into a separate
+  slot. Static bakes use a single depth texture per slot. Each writer
+  has its own upload buffers because queue writes precede submission.
+  Only committed recordings publish local cache keys. Planning or discarding
+  another scene restores the previous pool and capture stage.
 - `OpaqueStage.encode` records reverse-Z depth, G-buffer, lighting or
   fused MRT passes. Request `.Depth` for each culling phase and `.Fused`
   once for lighting. When the device attachment budget requires a split,

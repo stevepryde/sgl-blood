@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d
+
+priv fn shadow_settings() -> Settings {
+    let settings = Settings.default()
+    settings.preset = .Low
+    settings.antialiasing = .Off
+    settings
+}
+priv fn shadow_pass_count(start: u32) -> u32 needs { sgl.gpu_mock.Record } {
+    let count = 0u32
+    for i in start..sgl.gpu_mock.Record.passes() {
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(i,mut pass)
+        if pass.targets == 0 { count += 1 }
+    }
+    count
+}
+priv fn shadow_lamp(position: math.Vec3) -> Light {
+    let light = Light.default()
+    light.position = position
+    light.range = 2.0
+    light.casts_shadow = true
+    light
+}
+test "shadow ownership allocates only requested sun layers and no local depth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        let sun = views[0].input.directional_lights[0]
+        views[0].input.directional_lights[0] = .None
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert sgl.gpu_mock.Record.textures(1024,1024,6) == 0
+        views[0].input.directional_lights[0] = sun
+        r.render(mut s,2,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let group = views[0].view.raster.bindings.lit.group
+        assert sgl.gpu_mock.Record.view_layers(sgl.gpu_mock.Record.bound(group,GROUP0_DIRECTIONAL_SHADOW_MAP)) == 2
+        assert sgl.gpu_mock.Record.textures(2048,2048,6) == 0
+    }
+}
+test "shadow ownership shares across cameras and mirrors but isolates visibility masks" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        // Only the reflected frustum sees the lamp in record zero.
+        let _ = s.add_light(shadow_lamp(math.Vec3.Z.scale(4.0)))?
+        let _ = s.add_light(shadow_lamp(math.Vec3.NEG_Z.scale(2.0)))?
+        for i in 0..2 { views.push(test_frame(r,shadow_settings(),51+i)?) }
+        for i in 0..6 {
+            if i == 1 { views[1].input.visibility_mask = 1 }
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            if i == 5 {
+                assert std.perf.heap_allocs() == heap
+                assert sgl.gpu_mock.Record.resources() == resources
+            }
+            if i == 0 {
+                let targets = r.local_shadows.cameras[0].target
+                let layers = 0u32
+                let overlays = 0u32
+                for j in 0..sgl.gpu_mock.Record.passes() {
+                    let pass = sgl.gpu_mock.Pass3D {}
+                    sgl.gpu_mock.Record.pass_3d(j,mut pass)
+                    if pass.depth == targets.static_view { layers += 1 }
+                    if pass.depth == targets.attachment { overlays += 1 }
+                }
+                assert layers == 1 && overlays == 1
+            }
+            let atlas = [0u64;2]
+            for j in 0..2 {
+                let v = views[j].view
+                let group = v.raster.bindings.lit.group
+                atlas[j] = sgl.gpu_mock.Record.bound(group,GROUP0_LOCAL_SHADOW_ATLAS)
+                let mirror = v.mirrors[0].picture.raster.bindings.lit.group
+                assert sgl.gpu_mock.Record.bound(mirror,GROUP0_LOCAL_SHADOW_ATLAS) == atlas[j]
+                let records = sgl.gpu_mock.Record.bound(group,GROUP0_LOCAL_SHADOWS)
+                assert sgl.gpu_mock.Record.word(records,33) == 63
+            }
+            assert (atlas[0] == atlas[1]) == (i == 0)
+            assert sgl.gpu_mock.Record.textures(2048,2048,6) == (if i == 0 {2} else {4})
+        }
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "shadow ownership probe faces reuse camera lights and isolate offscreen lights and bakes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let cfg = shadow_settings()
+        views.push(test_frame(r,cfg,51)?)
+        views[0].input.directional_lights[0] = .None
+        let id = s.add_live_specular_probe(scene_probe())?
+        // Record zero belongs to the off-camera lamp on the second probe face.
+        let _ = s.add_light(shadow_lamp(math.Vec3.NEG_X.scale(20.0)))?
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-1.0)?
+        for face in 0..2 {
+            r.render(mut s,1,mut views)?
+            let group = views[0].view.raster.bindings.lit.group
+            let records = sgl.gpu_mock.Record.bound(group,GROUP0_LOCAL_SHADOWS)
+            let cameras = r.local_shadows.cameras[0].face_camera_buf
+            let instances = r.local_shadows.cameras[0].local_static_drawn.records.buffer
+            assert cameras != 0 && instances != 0
+            let writes = sgl.gpu_mock.Record.buffer_writes(records)
+            let camera_writes = sgl.gpu_mock.Record.buffer_writes(cameras)
+            let instance_writes = sgl.gpu_mock.Record.buffer_writes(instances)
+            let start = sgl.gpu_mock.Record.passes()
+            assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.FacePerCall)? == .InFlight
+            assert shadow_pass_count(start) == (if face == 0 {0} else {2})
+            assert sgl.gpu_mock.Record.textures(2048,2048,6) == (if face == 0 {2} else {4})
+            if face == 1 {
+                let before = sgl.gpu_mock.Record.passes()
+                let baked = r.bake_probe(s,1,views[0].input,cfg,scene_probe())?
+                baked.release()
+                assert shadow_pass_count(before) == 1
+                assert sgl.gpu_mock.Record.textures(2048,2048,6) == 5
+            }
+            assert sgl.gpu_mock.Record.buffer_writes(records) == writes
+            assert sgl.gpu_mock.Record.buffer_writes(cameras) == camera_writes
+            assert sgl.gpu_mock.Record.buffer_writes(instances) == instance_writes
+            assert sgl.gpu_mock.Record.word(records,33) == 0
+            assert r.finish_frame(mut s,mut views)
+        }
+    }
+}
+test "shadow ownership paced probe reuses submitted capture cascades through planning and cancellation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let other = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move other)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let cfg = shadow_settings()
+        views.push(test_frame(r,cfg,51)?)
+        let id = s.add_live_specular_probe(scene_probe())?
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        let model = view_model(mut s,false)?
+        let _ = view_place(mut s,model,-1.0)?
+        let atlas = 0u64
+        for face in 0..6 {
+            if face == 1 {
+                let _ = r.compile(mut other,2,mut views)?
+                r.render(mut other,3,mut views)?
+                assert r.discard_frame(mut other,mut views)
+            }
+            r.render(mut s,1,mut views)?
+            let current = sgl.gpu_mock.Record.bound(views[0].view.raster.bindings.lit.group,GROUP0_LOCAL_SHADOW_ATLAS)
+            if face == 0 { atlas = current } else { assert current == atlas }
+            let start = sgl.gpu_mock.Record.passes()
+            assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.FacePerCall)? == .InFlight
+            assert shadow_pass_count(start) == (if face == 0 {2} else {0})
+            assert r.finish_frame(mut s,mut views)
+        }
+    }
+}
+test "shadow ownership skips mirror depth past the shadow range" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        views.push(test_frame(r,shadow_settings(),51)?)
+        let sun = DirectionalLight.default()
+        sun.shadow = .Some(DirectionalShadow {distance:2.0,cascades:4})
+        views[0].input.directional_lights[0] = .Some(sun)
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.planar_reflections()[0].cascades == 0
+        assert sgl.gpu_mock.Record.textures(1024,1024,6) == 1
+    }
+}
+test "shadow ownership scatter follows the eye only for distance fade" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        views[0].input.directional_lights[0] = .None
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        let model = view_model(mut s,false)?
+        let placements = [ScatterInstance.new(math.Mat4.from_translation(math.Vec3.NEG_Z))]
+        let id = s.add_scatter(model,placements,[0.0;2],true)?
+        for i in 0..4 {
+            if i == 2 { s.set_scatter(id,placements,[0.5,3.0],true)? }
+            views[0].input.camera = test_camera(math.Vec3.X.scale(i.to_f32()*0.01))
+            let start = sgl.gpu_mock.Record.passes()
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            let copies = 0u32
+            for j in start..sgl.gpu_mock.Record.passes() {
+                let pass = sgl.gpu_mock.Pass {}
+                sgl.gpu_mock.Record.pass(j,mut pass)
+                if pass.targets == 0 && pass.draws > 0 && pass.viewport[2] > 64.0 { copies += 1 }
+            }
+            assert (copies > 0) == (i != 1)
+        }
+    }
+}
+
+test "shadow ownership one pixel mirror crop shift retains the cached projection" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let stage = DirectionalShadowsStage.new(gpu)?
+        defer stage.release()
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        sun.shadow = .Some(DirectionalShadow {distance:200.0,cascades:1})
+        // Same 256px crop in a 1024px image. The off-axis fit crosses
+        // a whole-metre diameter boundary between these adjacent origins.
+        for i in 87..89 {
+            let left = i.to_f32()/512.0
+            let rect = ReflectionRect {min:math.Vec2.new(left,-0.25),max:math.Vec2.new(left+0.5,0.25)}
+            let .Some(m) = reflected_camera(test_camera(math.Vec3.ZERO),math.Vec4.new(0.0,0.0,1.0,3.0),rect) else { fail SceneError.InvalidFrame }
+            let input = FrameInput.new(m.camera)
+            input.directional_lights[0] = .Some(sun)
+            let e = EffectiveConfig.for_scene(shadow_settings(),input,s,ViewCapabilities {})
+            let history = ViewHistory {}
+            let frame = FrameContext.prepare(mut history,input,move e,[256;2],[256;2],s.render_origin(),Jitter {},0.0,.None,VoxelGiUniform {})
+            let draw = stage.plan_cascades(s,input,frame.shadow,frame.uniform.primary_sun,DisabledLayers.default(),.Live)?
+            assert draw[0] == (i == 87)
+            stage.settle(true)
+        }
+    }
+}
+
+// Inspect every retained variant, including groups from earlier submissions.
+// The latest group alone cannot reveal a retired texture pinned by the cache.
+priv fn holds_shadow(groups: CachedGroup, binding: u32, view: u64) -> bool needs { sgl.gpu_mock.Record } {
+    for entry in groups.entries {
+        if sgl.gpu_mock.Record.bound(entry.group,binding) == view { return true }
+    }
+    false
+}
+test "shadow retirement unpins discarded and superseded maps from cameras mirrors and live probes" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(0,4096)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let cfg = shadow_settings()
+        views.push(test_frame(r,cfg,51)?)
+        let _ = renderer_mirror(mut s,math.Vec3.NEG_Z.scale(3.0))?
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        let id = s.add_live_specular_probe(scene_probe())?
+        r.render(mut s,1,mut views)?
+        assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.FacePerCall)? == .InFlight
+        assert r.finish_frame(mut s,mut views)
+        let group = views[0].view.raster.bindings.lit.group
+        let atlas = sgl.gpu_mock.Record.bound(group,GROUP0_LOCAL_SHADOW_ATLAS)
+        let directional = sgl.gpu_mock.Record.bound(group,GROUP0_DIRECTIONAL_SHADOW_MAP)
+        let capture = r.capture_shadows.maps.directional
+        views[0].settings.shadow_quality = .High
+        for commit in [false,true] {
+            r.render(mut s,2,mut views)?
+            let high = views[0].view.raster.bindings.lit.group
+            let next = sgl.gpu_mock.Record.bound(high,GROUP0_LOCAL_SHADOW_ATLAS)
+            let sun = sgl.gpu_mock.Record.bound(high,GROUP0_DIRECTIONAL_SHADOW_MAP)
+            assert next != atlas && sun != directional
+            assert r.refresh_specular_probe(s,2,views[0].input,views[0].settings,id,.FacePerCall)? == .InFlight
+            let probe = r.capture_shadows.maps.directional
+            assert probe != capture
+            if commit { assert r.finish_frame(mut s,mut views) } else { assert r.discard_frame(mut s,mut views) }
+            let old_atlas = if commit { atlas } else { next }
+            let old_sun = if commit { directional } else { sun }
+            let old_probe = if commit { capture } else { probe }
+            let v = views[0].view
+            assert !holds_shadow(v.raster.bindings.lit,GROUP0_DIRECTIONAL_SHADOW_MAP,old_sun)
+            assert !holds_shadow(v.raster.bindings.lit,GROUP0_LOCAL_SHADOW_ATLAS,old_atlas)
+            assert !holds_shadow(v.raster.transparent.bindings.lit,GROUP0_LOCAL_SHADOW_ATLAS,old_atlas)
+            assert !holds_shadow(v.mirrors[0].picture.raster.bindings.lit,GROUP0_LOCAL_SHADOW_ATLAS,old_atlas)
+            let .Some(flight) = r.refresh else { fail SceneError.InvalidFrame }
+            let .Some(work) = flight.work else { fail SceneError.InvalidFrame }
+            for draw in work.draws {
+                assert !holds_shadow(draw.groups.lit,GROUP0_DIRECTIONAL_SHADOW_MAP,old_probe)
+                assert !holds_shadow(draw.groups.lit,GROUP0_LOCAL_SHADOW_ATLAS,old_atlas)
+            }
+        }
+    }
+}
+
+test "shadow review sky altitude does not partition ordinary casters" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        let cfg = shadow_settings()
+        let light = shadow_lamp(math.Vec3.ZERO)
+        light.range = 5000.0
+        let _ = s.add_light(light)?
+        let id = s.add_live_specular_probe(scene_probe())?
+        let sun = DirectionalLight.default()
+        sun.direction = math.Vec3.NEG_Y
+        sun.shadow = .None
+        for i in 0..2 {
+            views.push(test_frame(r,cfg,51+i)?)
+            views[i].input.environment = .Sky(Sky.default())
+            views[i].input.camera = test_camera(math.Vec3.Y.scale(1000.0+i.to_f32()*1000.0))
+            views[i].input.directional_lights[0] = .Some(sun)
+        }
+        r.render(mut s,1,mut views)?
+        let start = sgl.gpu_mock.Record.passes()
+        assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.FacePerCall)? == .InFlight
+        assert r.finish_frame(mut s,mut views)
+        assert sgl.gpu_mock.Record.textures(2048,2048,6) == 2
+        assert shadow_pass_count(start) == 0
+    }
+}
+test "shadow review high quality live probe requires full resolution local depth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(0,4096)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        views[0].input.directional_lights[0] = .None
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        let id = s.add_live_specular_probe(scene_probe())?
+        let high = shadow_settings()
+        high.shadow_quality = .High
+        r.render(mut s,1,mut views)?
+        assert r.refresh_specular_probe(s,1,views[0].input,high,id,.FacePerCall)? == .InFlight
+        assert r.finish_frame(mut s,mut views)
+        assert sgl.gpu_mock.Record.textures(4096,4096,6) == 2
+    }
+}
+test "shadow review camera downgrade releases larger directional depth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(0,4096)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        views[0].settings.shadow_quality = .High
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let high = sgl.gpu_mock.Record.bound(views[0].view.raster.bindings.lit.group,GROUP0_DIRECTIONAL_SHADOW_MAP)
+        views[0].settings = shadow_settings()
+        r.render(mut s,2,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert sgl.gpu_mock.Record.textures(1024,1024,6) == 1
+        assert !holds_shadow(views[0].view.raster.bindings.lit,GROUP0_DIRECTIONAL_SHADOW_MAP,high)
+    }
+}
+test "shadow review capture array keeps maximum side and layers" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(0,4096)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        let id = s.add_live_specular_probe(scene_probe())?
+        let grown = 0u64
+        for i in 0..4 {
+            let cfg = shadow_settings()
+            if i%2 == 0 { cfg.shadow_quality = .High }
+            let sun = DirectionalLight.default()
+            sun.shadow = .Some(DirectionalShadow {distance:20.0,cascades:if i%2 == 0 {2} else {4}})
+            views[0].input.directional_lights[0] = .Some(sun)
+            r.render(mut s,1,mut views)?
+            assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.FacePerCall)? == .InFlight
+            assert r.finish_frame(mut s,mut views)
+            let map = r.capture_shadows.maps.directional
+            if i == 1 { grown = map }
+            if i >= 1 { assert map == grown && sgl.gpu_mock.Record.view_layers(map) == 4 }
+        }
+    }
+}
+test "shadow review returning camera evicts an atlas retired during its absence" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        sgl.gpu_mock.Record.limit(0,4096)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        for i in 0..2 { views.push(test_frame(r,shadow_settings(),51+i)?) }
+        let _ = s.add_light(shadow_lamp(math.Vec3.ZERO))?
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        let atlas = sgl.gpu_mock.Record.bound(views[1].view.raster.bindings.lit.group,GROUP0_LOCAL_SHADOW_ATLAS)
+        views[0].settings.shadow_quality = .High
+        r.render(mut s,2,mut views[..1])?
+        assert r.finish_frame(mut s,mut views[..1])
+        r.render(mut s,3,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert !holds_shadow(views[1].view.raster.bindings.lit,GROUP0_LOCAL_SHADOW_ATLAS,atlas)
+    }
+}
+test "shadow review submitted capture samples reuse unjittered depth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(test_frame(r,shadow_settings(),51)?)
+        for i in 0..2 {
+            views[0].sample = .Some(CaptureSample {index:i.to_u32(),count:2,seconds:0.0,seed:0})
+            let start = sgl.gpu_mock.Record.passes()
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            let layers = views[0].view.raster.shadows.maps.layers
+            let drawn = 0u32
+            for j in start..sgl.gpu_mock.Record.passes() {
+                let pass = sgl.gpu_mock.Pass3D {}
+                sgl.gpu_mock.Record.pass_3d(j,mut pass)
+                if pass.depth == layers[0] || pass.depth == layers[1] { drawn += 1 }
+            }
+            assert drawn == (if i == 0 {2} else {0})
+        }
+    }
+}
+test "shadow review horizon crossing water crop starts at its nearest reachable depth" {
+    let camera = test_camera(math.Vec3.Y.scale(30.0))
+    let .Some(m) = reflected_camera(camera,math.Vec4.new(0.0,1.0,0.0,0.0),ReflectionRect {}) else { fail SceneError.InvalidFrame }
+    let shadow = DirectionalShadow {distance:20.0,cascades:2}
+    let far = Cascades.camera(m.camera,math.Vec3.NEG_Y,shadow,1024,[0.0;3],true)
+    assert far.list.is_empty()
+    shadow.distance = 50.0
+    let visible = Cascades.camera(m.camera,math.Vec3.NEG_Y,shadow,1024,[0.0;3],true)
+    assert visible.list.len() == 2 && visible.list[0].far_bound > 30.0
+}
+test "shadow review long mirror slice reserves a full coarse increment" {
+    // The crop is almost 200m across but only 1m deep. The light X
+    // axis sees almost the full diameter, leaving no incidental slack.
+    let projections = [math.Mat4.IDENTITY;2]
+    for i in 0..2 {
+        let shift = i.to_f32()/512.0
+        let rect = ReflectionRect {min:math.Vec2.new(-0.99+shift,-0.01),max:math.Vec2.new(0.99+shift,0.01)}
+        let .Some(m) = reflected_camera(test_camera(math.Vec3.ZERO),math.Vec4.new(0.0,0.0,1.0,99.0),rect) else { fail SceneError.InvalidFrame }
+        let shadow = DirectionalShadow {distance:100.0,cascades:1}
+        let fit = Cascades.camera(m.camera,math.Vec3.NEG_Z,shadow,1024,[0.0;3],true)
+        projections[i] = view_matrix(fit.list[0].clip_from_world)
+    }
+    assert projections[0] == projections[1]
+}
+
+// Warm the capture with empty maps, then introduce a caster. The first
+// new allocation is the cascade instance stream or local face camera.
+// The host still submits the camera, so retry must redraw the missing depth.
+priv fn failed_capture_retry(local: bool) needs { sgl.gpu.Driver, sgl.gpu_mock.Record } fails { SceneError } {
+    sgl.gpu_mock.Record.reset(67108864)
+    let gpu = UploadContext {device:1,queue:2}
+    let s = Scene.new(gpu,SceneOptions {})?
+    defer Scene.release(move s)
+    let r = Renderer.new(gpu)?
+    defer Renderer.release(move r)
+    let views = Vec.new<ViewFrame>()
+    defer release_views(move views)
+    let cfg = shadow_settings()
+    views.push(test_frame(r,cfg,51)?)
+    let id = s.add_live_specular_probe(scene_probe())?
+    if local {
+        views[0].input.directional_lights[0] = .None
+        let _ = s.add_light(shadow_lamp(math.Vec3.Z.scale(20.0)))?
+    }
+    r.render(mut s,1,mut views)?
+    assert r.refresh_specular_probe(s,1,views[0].input,cfg,id,.Whole)? == .Published
+    assert r.finish_frame(mut s,mut views)
+    let model = view_model(mut s,false)?
+    let _ = view_place(mut s,model,if local {19.0} else {-1.0})?
+    // Empty instance streams already reserve space for one record.
+    if !local { let _ = view_place(mut s,model,-1.5)? }
+    r.render(mut s,2,mut views)?
+    let before = sgl.gpu_mock.Record.passes()
+    // The mock also numbers the open cascade pass before its upload.
+    sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+(if local {1} else {2}))
+    assert (try r.refresh_specular_probe(s,2,views[0].input,cfg,id,.Whole)) is .Err(.GpuAllocation)
+    assert shadow_pass_count(before) == (if local {0} else {1})
+    assert r.finish_frame(mut s,mut views)
+    r.render(mut s,3,mut views)?
+    let start = sgl.gpu_mock.Record.passes()
+    assert r.refresh_specular_probe(s,3,views[0].input,cfg,id,.Whole)? == .Published
+    assert r.finish_frame(mut s,mut views)
+    assert shadow_pass_count(start) == 2
+}
+test "shadow review failed local capture retries after camera submission" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { failed_capture_retry(true)? }
+}
+test "shadow review failed cascade capture retries after camera submission" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } { failed_capture_retry(false)? }
+}
