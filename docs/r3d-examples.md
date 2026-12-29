@@ -81,7 +81,7 @@ directory for your game. Pass `--slangc` to select a compiler outside
 | `sky` | `sky_layer` | `SkyLayerParams` | `scene.add_sky_layer(asset)` |
 | `hdr` | `hdr_effect` | `EffectParams` | `scene.add_hdr_effect(asset, inputs)` |
 | `emission` | `ray_emission` | `RayEmissionParams` | `scene.add_ray_emission_shader(asset, size)` |
-| `displacement` | `material_vertex` | `ShaderParams` | `validate_displacement(gpu, asset)` for standalone validation |
+| `displacement` | `material_vertex` | `ShaderParams` | `sgl.r3d.low_level.validate_displacement(gpu, asset)` for standalone validation |
 
 For ray displacement in a scene, use a material with a positive displacement
 bound and no external inputs. See [ray producers](r3d-pipeline.md) and

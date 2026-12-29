@@ -6,24 +6,24 @@ namespace sgl.r3d
 // A new bone transform and sun intensity require new work every frame.
 test "renderer multiview shares pose, GI and acceleration builds with a secondary tracer" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
-        ray_device(1,8)
+        sgl.r3d.low_level.ray_device(1,8)
         let gpu = UploadContext {device:1,queue:2}
         let s = Scene.new(gpu,SceneOptions {})?
         defer Scene.release(move s)
         let r = Renderer.new(gpu)?
         defer Renderer.release(move r)
-        let rigid = view_model(mut s,false)?
-        let _ = view_place(mut s,rigid,-4.0)?
+        let rigid = sgl.r3d.low_level.view_model(mut s,false)?
+        let _ = sgl.r3d.low_level.view_place(mut s,rigid,-4.0)?
         let mat = s.add_material(sgl.r3d.asset.Material.default(),SurfaceMaterial.default(),[])?
-        let model = s.add_model(regression_triangle(mat,1.0,true)?)?
+        let model = s.add_model(sgl.r3d.low_level.regression_triangle(mat,1.0,true)?)?
         let id = s.add_instance(InstanceState.new(model),.Moving)?
         let views = Vec.new<ViewFrame>()
         defer release_views(move views)
-        views.push(test_frame(r,ray_settings(),51)?)
+        views.push(sgl.r3d.low_level.test_frame(r,sgl.r3d.low_level.ray_settings(),51)?)
         let solo_gi = 0u32
         // Solo hardware, both hardware, only B hardware, both portable.
         for frame in 0..4 {
-            if frame == 1 { views.push(test_frame(r,ray_settings(),52)?) }
+            if frame == 1 { views.push(sgl.r3d.low_level.test_frame(r,sgl.r3d.low_level.ray_settings(),52)?) }
             if frame == 2 { views[0].settings.hardware_ray_tracing = false }
             if frame == 3 { views[1].settings.hardware_ray_tracing = false }
             let sun = DirectionalLight.default()
@@ -38,7 +38,7 @@ test "renderer multiview shares pose, GI and acceleration builds with a secondar
             let skins = 0u32
             let lights = 0u32
             for i in before.to_u64()..sgl.gpu_mock.Record.dispatches().to_u64() {
-                let d = stage_dispatch(i.to_u32())
+                let d = sgl.r3d.low_level.stage_dispatch(i.to_u32())
                 if sgl.gpu_mock.Record.recorded_binding(d.group,1) == s.instances.work.dispatches.buffer { skins += 1 }
                 if d.indirect == gi.indirect { lights += 1 }
             }
@@ -64,7 +64,7 @@ test "renderer multiview only redraws the local atlas whose visible lamp moved" 
         let cfg = Settings.default()
         cfg.preset = .Low
         cfg.antialiasing = .Off
-        let model = view_model(mut s,false)?
+        let model = sgl.r3d.low_level.view_model(mut s,false)?
         let lamp = Light.default()
         lamp.casts_shadow = true
         lamp.range = 2.0
@@ -72,8 +72,8 @@ test "renderer multiview only redraws the local atlas whose visible lamp moved" 
         // Each 90-degree frustum intersects only its own light sphere.
         for i in 0..2 {
             let eye = math.Vec3.X.scale(12.0*i.to_f32())
-            views.push(test_frame(r,cfg,51+i)?)
-            views[i].input.camera = test_camera(eye)
+            views.push(sgl.r3d.low_level.test_frame(r,cfg,51+i)?)
+            views[i].input.camera = sgl.r3d.low_level.test_camera(eye)
             views[i].input.visibility_mask = 1u32 << i.to_u32()
             lamp.position = eye.add(math.Vec3.NEG_Z)
             ids.push(s.add_light(lamp)?)
@@ -96,6 +96,253 @@ test "renderer multiview only redraws the local atlas whose visible lamp moved" 
                 assert written == (frame == 0 || (i == 1 && frame == 2))
             }
             assert r.finish_frame(mut s,mut views)
+        }
+    }
+}
+
+test "sparse mirror order starts with hidden tiles and keeps the one pixel guard" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.planar_reflections = .Full
+        let frame = sgl.r3d.low_level.test_frame(r,settings,51)?
+        defer ViewFrame.release(move frame)
+        let a = s.add_planar_reflector(PlanarReflector.new(math.Vec3.NEG_Z.scale(3.0),math.Vec3.Z))?
+        let surface = SurfaceMaterial.default()
+        surface.planar_reflector = .Some(a)
+        let mat = s.add_material(sgl.r3d.asset.Material.default(),surface,[])?
+        let model = s.add_model(sgl.r3d.low_level.prepare_triangle(mat,false)?)?
+        let _ = s.add_world_instance(model,.Static,WorldPlacement {world:[30.0,0.0,-3.0]})?
+        let b = sgl.r3d.low_level.renderer_mirror(mut s,math.Vec3.NEG_Z.scale(4.0))?
+        // The right edge is x=3 and a pixel spans 6/64 world units.
+        let tile = s.add_world_instance(model,.Static,WorldPlacement {world:[3.045,0.0,-3.0]})?
+        let shown = Vec.new<ShownPlane>()
+        let coverage = Map.new<PlanarReflectorId,PlaneCoverage>()
+        for i in 0..2 {
+            if i == 1 { s.set_world_instance(tile,WorldPlacement {world:[3.2,0.0,-3.0]})? }
+            let attempt = s.begin_frame()
+            s.prepare_frame()?
+            shown_planes(s,frame,4096,mut shown,mut coverage)?
+            if i == 0 { assert shown.len() == 2 && shown[0].id == a && shown[1].id == b }
+            else { assert shown.len() == 1 && shown[0].id == b }
+            assert s.discard_frame(attempt)
+        }
+    }
+}
+
+test "renderer feedback orders a separate dependency before the cycle" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        for i in 0..3 {
+            let screen = s.add_render_texture(RenderTexture.new([64;2]))?
+            let surface = SurfaceMaterial.default()
+            surface.emission_render_texture = .Some(screen)
+            surface.visibility_group = 1u32<<i.to_u32()
+            let mat = s.add_material(sgl.r3d.asset.Material.default(),surface,[])?
+            let model = s.add_model(sgl.r3d.low_level.prepare_triangle(mat,false)?)?
+            let _ = sgl.r3d.low_level.view_place(mut s,model,-2.0)?
+            let f = sgl.r3d.low_level.test_frame(r,settings,51)?
+            f.output = .RenderTexture(screen)
+            f.input.visibility_mask = [2u32,5,0][i]
+            views.push(move f)
+        }
+        let attempt = s.begin_frame()
+        s.prepare_frame()?
+        let order = Vec.new<u64>()
+        let remaining = Vec.new<bool>()
+        let edges = Vec.new<bool>()
+        view_order(s,views,mut order,mut remaining,mut edges)?
+        assert order == [2u64,0,1].to_vec()
+        assert s.discard_frame(attempt)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer compiling another scene leaves GI and the submitted probe face intact" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(134217728)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(sgl.r3d.low_level.test_frame(r,settings,51)?)
+        let id = s.add_live_specular_probe(sgl.r3d.low_level.scene_probe())?
+        views[0].settings.dynamic_gi = .Low
+        let model = sgl.r3d.low_level.view_model(mut s,false)?
+        let _ = sgl.r3d.low_level.view_place(mut s,model,-2.0)?
+        r.render(mut s,1,mut views)?
+        assert r.refresh_specular_probe(s,1,views[0].input,settings,id,.FacePerCall)? == .InFlight
+        assert r.finish_frame(mut s,mut views)
+        let atlas = sgl.r3d.low_level.recorded_gi_atlas(views[0].view.raster.bindings.lit.group)
+        assert atlas != r.neutral
+        let other = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move other)
+        let _ = other.add_live_specular_probe(sgl.r3d.low_level.scene_probe())?
+        let other_model = sgl.r3d.low_level.view_model(mut other,false)?
+        let _ = sgl.r3d.low_level.view_place(mut other,other_model,-2.0)?
+        let plan = r.compile(mut other,2,mut views)?
+        assert plan.pipelines > 0
+        assert other.last_finished().is_none()
+        for key in r.pipelines.cache.keys_view() { assert key.pass != .ProbeCapture }
+        assert r.refresh is .Some(f) && f.id == id && f.faces == 1
+        assert renderer_capture_light(r).atlas == atlas
+        r.render(mut s,3,mut views)?
+        assert views[0].view.stats().history_valid
+        assert r.gi is .Some(g) && g.dirty_bricks == 0
+        assert r.refresh_specular_probe(s,3,views[0].input,settings,id,.FacePerCall)? == .InFlight
+        assert r.finish_frame(mut s,mut views)
+        assert r.refresh is .Some(next) && next.faces == 2
+        Scene.release(move other)
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "renderer warmed camera effects reuse targets and read the submitted focus image after cancellation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        errdefer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        errdefer Renderer.release(move r)
+        let model = sgl.r3d.low_level.view_model(mut s,false)?
+        let id = sgl.r3d.low_level.view_place(mut s,model,-2.0)?
+        let behind = sgl.r3d.low_level.view_place(mut s,model,3.0)?
+        let visible = Outline.new(s.add_selection([id])?)
+        let hidden = Outline.new(s.add_selection([behind])?)
+        let settings = Settings.default()
+        settings.preset = .Low
+        settings.antialiasing = .Off
+        let views = Vec.new<ViewFrame>()
+        errdefer release_views(move views)
+        views.push(sgl.r3d.low_level.test_frame(r,settings,51)?)
+        let auto = AutoExposure.default()
+        auto.compensation = CompensationCurve.new([[-1.0f32,0.5],[1.0,-0.5]])?
+        views[0].input.exposure.automatic = .Some(move auto)
+        let observed = ViewTarget {}
+        let mask = 0u64
+        let resolved = 0u64
+        for i in 0..13 {
+            let active = i%4 == 0 || i%4 == 3
+            views[0].input.outline = if active { .Some(visible) } else if i%4 == 1 { .None } else { .Some(hidden) }
+            views[0].settings.depth_of_field = if active { .Low } else { .Off }
+            views[0].sample = if i%2 == 0 { .Some(CaptureSample {index:0,count:1,seconds:0.0,seed:0}) } else { .None }
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            r.render(mut s,1,mut views)?
+            let image = views[0].view.diagnostic_target(.DepthOfField)
+            assert image.is_some() == active
+            assert views[0].view.raster.views.selection.batches.is_empty() != active
+            if image is .Some(t) {
+                if i == 0 { observed = t; mask = views[0].view.outline.mask.texture }
+                assert t.texture == observed.texture && mask != 0 && views[0].view.outline.mask.texture == mask
+            }
+            if i == 0 { resolved = views[0].view.accumulation.active.resolved.texture }
+            assert resolved != 0 && views[0].view.accumulation.active.resolved.texture == resolved
+            assert r.finish_frame(mut s,mut views)
+            assert views[0].view.diagnostic_target(.DepthOfField).is_some() == active
+            if i >= 8 {
+                assert std.perf.heap_allocs()-heap == 0
+                assert sgl.gpu_mock.Record.resources()-resources == 0
+            }
+        }
+        views[0].sample = .None
+        views[0].input.outline = .None
+        views[0].settings.depth_of_field = .Off
+        let heap = std.perf.heap_allocs()
+        let resources = sgl.gpu_mock.Record.resources()
+        r.render(mut s,1,mut views)?
+        assert views[0].view.diagnostic_target(.DepthOfField).is_none()
+        assert r.discard_frame(mut s,mut views)
+        assert std.perf.heap_allocs()-heap == 0 && sgl.gpu_mock.Record.resources() == resources
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(old) && old.texture == observed.texture
+        let _ = r.compile(mut s,1,mut views)?
+        let .Some(saved) = views[0].view.diagnostic_target(.DepthOfField) else { fail SceneError.InvalidFrame }
+        let read = Readback.encode(gpu.device,1,saved)?
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(sgl.gpu_mock.Record.copies()-1,mut copy)
+        assert copy.src == observed.texture && copy.dst == read.buffer
+        Readback.release(move read)
+        // The attempted image can also have a different extent to the submitted one.
+        views[0].settings.depth_of_field = .Low
+        views[0].settings.scene_resolution = .Half
+        r.render(mut s,1,mut views)?
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(small) && small.size != observed.size
+        assert r.discard_frame(mut s,mut views)
+        assert views[0].view.diagnostic_target(.DepthOfField) is .Some(restored) && restored.texture == observed.texture
+        views[0].settings.scene_resolution = settings.scene_resolution
+        views[0].settings.depth_of_field = .Off
+        for _ in 0..119 {
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+        }
+        assert views[0].view.diagnostic_target(.DepthOfField).is_none()
+        r.render(mut s,1,mut views)?
+        assert r.discard_frame(mut s,mut views)
+        assert views[0].view.outline.mask.texture == mask
+        assert views[0].view.dof.targets.images[6].texture == observed.texture
+        assert views[0].view.accumulation.active.resolved.texture == resolved
+        r.render(mut s,1,mut views)?
+        assert r.finish_frame(mut s,mut views)
+        assert views[0].view.outline.mask.texture == 0
+        assert views[0].view.dof.targets.images[6].texture == 0
+        assert views[0].view.accumulation.active.resolved.texture == 0
+        release_views(move views)
+        Renderer.release(move r)
+        Scene.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "shadow review submitted capture samples reuse unjittered depth" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:2}
+        let s = Scene.new(gpu,SceneOptions {})?
+        defer Scene.release(move s)
+        let r = Renderer.new(gpu)?
+        defer Renderer.release(move r)
+        let views = Vec.new<ViewFrame>()
+        defer release_views(move views)
+        views.push(sgl.r3d.low_level.test_frame(r,sgl.r3d.low_level.shadow_settings(),51)?)
+        for i in 0..2 {
+            views[0].sample = .Some(CaptureSample {index:i.to_u32(),count:2,seconds:0.0,seed:0})
+            let start = sgl.gpu_mock.Record.passes()
+            r.render(mut s,1,mut views)?
+            assert r.finish_frame(mut s,mut views)
+            let layers = views[0].view.raster.shadows.maps.layers
+            let drawn = 0u32
+            for j in start..sgl.gpu_mock.Record.passes() {
+                let pass = sgl.gpu_mock.Pass3D {}
+                sgl.gpu_mock.Record.pass_3d(j,mut pass)
+                if pass.depth == layers[0] || pass.depth == layers[1] { drawn += 1 }
+            }
+            assert drawn == (if i == 0 {2} else {0})
         }
     }
 }

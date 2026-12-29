@@ -1,70 +1,59 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.low_level
 
-@derive(Copy)
-pub struct PostOutput { target: ViewTarget, encodes_srgb: bool }
-pub fn PostOutput.texture(target: ViewTarget) -> PostOutput {
-    let linear = target.format is .Rgba16Float | .Rgba32Float | .Rg11b10Ufloat
-    PostOutput {target,encodes_srgb:!linear && !(target.format is .Bgra8UnormSrgb | .Rgba8UnormSrgb)}
-}
-pub fn PostOutput.surface(target: ViewTarget, linear: bool) -> PostOutput fails { SceneError } {
-    let srgb = target.format is .Bgra8UnormSrgb | .Rgba8UnormSrgb
-    if srgb && linear { fail .InvalidFrame }
-    PostOutput {target,encodes_srgb:!srgb && !linear}
-}
-fn PostOutput.transfer(output: PostOutput) -> str {
+priv fn post_output_transfer(output: sgl.r3d.PostOutput) -> str {
     if output.encodes_srgb {"OUTPUT_ENCODES_SRGB=1\n"} else {"OUTPUT_ENCODES_SRGB=0\n"}
 }
 @derive(Copy)
 pub struct Presentation {
     bloom: bool = false, compact: bool = false, capture: bool = false, spatial: bool = false,
-    smaa: Option<SmaaQuality> = .None, sharpness: Option<f32> = .None, tone_mapping: ToneMapping = .KhronosPbrNeutral
+    smaa: Option<sgl.r3d.SmaaQuality> = .None, sharpness: Option<f32> = .None, tone_mapping: sgl.r3d.ToneMapping = .KhronosPbrNeutral
 }
-pub fn Presentation.resolve(e: EffectiveConfig, sizes: ViewSizes, completed: Antialiasing, capture: bool) -> Presentation {
-    let spatial = e.upscaling == .On && (sizes.render == sizes.scene || completed.upscales()) && sizes.scene != sizes.output &&
+pub fn Presentation.resolve(e: EffectiveConfig, sizes: ViewSizes, completed: sgl.r3d.Antialiasing, capture: bool) -> Presentation {
+    let spatial = e.upscaling == .On && (sizes.render == sizes.scene || antialiasing_upscales(completed)) && sizes.scene != sizes.output &&
         sizes.scene[0] <= sizes.output[0] && sizes.scene[1] <= sizes.output[1]
     let smaa = e.smaa && sizes.render == sizes.scene && match e.antialiasing {
         .Smaa => true
         .Taa => !e.taa && completed != .Taa
-        .Fsr3 | .MetalFx => (e.fsr || e.metalfx) && !completed.upscales()
+        .Fsr3 | .MetalFx => (e.fsr || e.metalfx) && !antialiasing_upscales(completed)
         _ => false
     }
     Presentation {bloom:e.bloom,capture,spatial,smaa:if smaa {.Some(e.smaa_quality)} else {.None},sharpness:e.sharpness,tone_mapping:e.tone_mapping}
 }
 @derive(Copy, Eq)
-struct PostKey {
+priv struct PostKey {
     scene: [u32;2] = [0;2], output: [u32;2] = [0;2], bloom: bool = false, compact: bool = false,
     local: bool = false, aa: bool = false, spatial: bool = false, sharpen: bool = false, capture: bool = false
 }
-fn PostKey.last_smaa(k: PostKey) -> bool { k.aa && k.scene == k.output && !k.sharpen && !k.capture }
-struct PostTargets {
+priv fn PostKey.last_smaa(k: PostKey) -> bool { k.aa && k.scene == k.output && !k.sharpen && !k.capture }
+priv struct PostTargets {
     submitted: bool = false,
-    key: PostKey = PostKey {}, owned: Handles = Handles {}, mips: Vec<ViewTarget> = [],
+    key: PostKey = PostKey {}, owned: Handles = Handles {}, mips: Vec<sgl.r3d.ViewTarget> = [],
     lookup: LocalLookup = LocalLookup {}, aa: SmaaTargets = SmaaTargets {},
-    mapped: ViewTarget = ViewTarget {}, resolved: ViewTarget = ViewTarget {}, encoded: ViewTarget = ViewTarget {},
-    capture: ViewTarget = ViewTarget {}, linear: u64 = 0, settings: u64 = 0, local_settings: u64 = 0, grading: u64 = 0, sharpening: u64 = 0
+    mapped: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {}, resolved: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {}, encoded: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {},
+    capture: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {}, linear: u64 = 0, settings: u64 = 0, local_settings: u64 = 0, grading: u64 = 0, sharpening: u64 = 0
 }
-fn PostTargets.new(gpu: UploadContext, key: PostKey) -> PostTargets needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn PostTargets.new(gpu: sgl.r3d.UploadContext, key: PostKey) -> PostTargets needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     frame_extent(gpu.device,key.scene)?
     frame_extent(gpu.device,key.output)?
     if key.local && sgl.gpu.Driver.limit(gpu.device,4) < 2 { fail .DeviceLimit }
     let t = PostTargets {key}
-    errdefer t.owned.release()
-    t.grading = t.owned.stage_buffer(gpu.device,160,72)?
-    t.settings = t.owned.stage_buffer(gpu.device,4,72)?
-    t.local_settings = t.owned.stage_buffer(gpu.device,16,72)?
-    t.linear = t.owned.keep(sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_filter(gpu.device,1,0,0,1))?
-    t.bloom_chain(gpu)?
+    errdefer handles_release(mut t.owned)
+    t.grading = handles_stage_buffer(mut t.owned,gpu.device,160,72)?
+    t.settings = handles_stage_buffer(mut t.owned,gpu.device,4,72)?
+    t.local_settings = handles_stage_buffer(mut t.owned,gpu.device,16,72)?
+    t.linear = handles_keep(mut t.owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_filter(gpu.device,1,0,0,1))?
+    post_targets_bloom_chain(mut t,gpu)?
     t.lookup = local_lookup(mut t.owned,gpu,key.scene,key.local)?
-    if key.capture { t.capture = t.owned.frame_target(gpu,key.output,.Rgba16Float,21)? }
-    if key.spatial || key.aa { t.mapped = t.owned.frame_target(gpu,key.scene,.Rgba16Float,20)? }
+    if key.capture { t.capture = handles_frame_target(mut t.owned,gpu,key.output,.Rgba16Float,21)? }
+    if key.spatial || key.aa { t.mapped = handles_frame_target(mut t.owned,gpu,key.scene,.Rgba16Float,20)? }
     if key.aa {
         t.aa = smaa_targets(mut t.owned,gpu,key.scene)?
-        if !key.last_smaa() { t.resolved = t.owned.frame_target(gpu,key.scene,.Rgba16Float,20)? }
+        if !key.last_smaa() { t.resolved = handles_frame_target(mut t.owned,gpu,key.scene,.Rgba16Float,20)? }
     }
     if key.sharpen {
-        t.sharpening = t.owned.stage_buffer(gpu.device,16,72)?
-        if key.spatial || !key.aa { t.encoded = t.owned.frame_target(gpu,key.output,.Rgb10a2Unorm,20)? }
+        t.sharpening = handles_stage_buffer(mut t.owned,gpu.device,16,72)?
+        if key.spatial || !key.aa { t.encoded = handles_frame_target(mut t.owned,gpu,key.output,.Rgb10a2Unorm,20)? }
     }
     move t
 }
@@ -75,49 +64,49 @@ pub struct PostStage {
 }
 pub fn PostStage.new() -> PostStage { PostStage {} }
 pub fn PostStage.settle(mut s: PostStage, submitted: bool) needs { sgl.gpu.Driver } {
-    if !submitted { s.screen.forget(); s.compute.forget() }
+    if !submitted { fullscreen_forget(mut s.screen); stage_programs_forget(mut s.compute) }
 }
 pub fn PostStage.release(mut s: PostStage) needs { sgl.gpu.Driver } {
-    s.screen.release(); s.compute.release(); s.targets.owned.release(); s.tables.owned.release()
+    fullscreen_release(mut s.screen); stage_programs_release(mut s.compute); handles_release(mut s.targets.owned); handles_release(mut s.tables.owned)
     s = PostStage {}
 }
 // Returns the linear capture when requested, otherwise the presentation view.
-pub fn PostStage.encode(mut s: PostStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, exposure: u64,
-    input: FrameInput, p: Presentation, output: PostOutput) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
-    let unused = GpuTiming {}
-    s.encode_timed(gpu,encoder,frame,exposure,input,p,output,mut unused)?
+pub fn PostStage.encode(mut s: PostStage, gpu: sgl.r3d.UploadContext, encoder: u64, frame: sgl.r3d.ViewTarget, exposure: u64,
+    input: sgl.r3d.FrameInput, p: Presentation, output: sgl.r3d.PostOutput) -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let unused = sgl.r3d.GpuTiming.default()
+    PostStage.encode_timed(mut s,gpu,encoder,frame,exposure,input,p,output,mut unused)?
 }
-fn PostStage.encode_timed(mut s: PostStage, gpu: UploadContext, encoder: u64, frame: ViewTarget, exposure: u64,
-    input: FrameInput, p: Presentation, output: PostOutput, mut timing: GpuTiming) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn PostStage.encode_timed(mut s: PostStage, gpu: sgl.r3d.UploadContext, encoder: u64, frame: sgl.r3d.ViewTarget, exposure: u64,
+    input: sgl.r3d.FrameInput, p: Presentation, output: sgl.r3d.PostOutput, mut timing: sgl.r3d.GpuTiming) -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let contrasts = input.local_exposure.contrasts()
     let key = PostKey {scene:frame.size,output:output.target.size,bloom:p.bloom,compact:p.compact,local:contrasts.is_some(),
         aa:p.smaa.is_some(),spatial:p.spatial,sharpen:p.sharpness.is_some(),capture:p.capture}
     if key != s.targets.key {
         let next = PostTargets.new(gpu,key)?
-        errdefer next.owned.release()
-        if key.aa { s.tables.load(gpu)? }
+        errdefer handles_release(mut next.owned)
+        if key.aa { smaa_tables_load(mut s.tables,gpu)? }
         s.settle(false)
-        s.targets.owned.release()
+        handles_release(mut s.targets.owned)
         s.targets = move next
     }
     errdefer s.settle(false)
     let t = s.targets
     let d = gpu.device
     let color = frame.view_id
-    t.bloom(mut s.screen,gpu,encoder,color,exposure,if p.bloom {input.bloom.intensity} else {0.0},mut timing)?
-    t.local_exposure(mut s.compute,gpu,encoder,color,exposure,contrasts)?
+    post_targets_bloom(t,mut s.screen,gpu,encoder,color,exposure,if p.bloom {input.bloom.intensity} else {0.0},mut timing)?
+    post_targets_local_exposure(t,mut s.compute,gpu,encoder,color,exposure,contrasts)?
     grading_bytes(mut s.grading.buf,input.color_grading,p.tone_mapping)
-    s.grading.upload(gpu.queue,t.grading)
+    byte_packer_upload(s.grading,gpu.queue,t.grading)
     let target = if p.capture {t.capture} else {output.target}
-    let constants = if p.capture {""} else {output.transfer()}
+    let constants = if p.capture {""} else {post_output_transfer(output)}
     let scene = color
     let entry = if p.capture {"present"} else {"present_direct"}
     if key.aa || key.spatial {
-        t.tone(mut s.screen,d,encoder,color,exposure,t.mapped,"present","",timing.reserve("Tone map"))?
+        post_targets_tone(t,mut s.screen,d,encoder,color,exposure,t.mapped,"present","",timing.reserve("Tone map"))?
         scene = t.mapped.view_id
         if p.smaa is .Some(quality) {
             let last = key.last_smaa()
-            t.smaa(mut s.screen,d,encoder,s.tables,quality,if last {target} else {t.resolved},if last {.Some(output.encodes_srgb)} else {.None},mut timing)?
+            post_targets_smaa(t,mut s.screen,d,encoder,s.tables,quality,if last {target} else {t.resolved},if last {.Some(output.encodes_srgb)} else {.None},mut timing)?
             if last { return target }
             scene = t.resolved.view_id
         }
@@ -130,13 +119,20 @@ fn PostStage.encode_timed(mut s: PostStage, gpu: UploadContext, encoder: u64, fr
         for i in 0..2 { std.bytes.store_u32_le_slice(mut bytes,8+4*i,key.output[i]) }
         sgl.gpu.Driver.write(gpu.queue,t.sharpening,bytes)
         if key.spatial || !key.aa {
-            t.tone(mut s.screen,d,encoder,scene,exposure,t.encoded,if key.spatial {"fsr1_easu"} else {"present_encoded"},"",timing.reserve("Tone map"))?
+            post_targets_tone(t,mut s.screen,d,encoder,scene,exposure,t.encoded,if key.spatial {"fsr1_easu"} else {"present_encoded"},"",timing.reserve("Tone map"))?
             scene = t.encoded.view_id
             entry = if p.capture {"sharpen_encoded"} else {"sharpen_encoded_direct"}
         } else if key.scene == key.output { entry = if p.capture {"sharpen"} else {"sharpen_direct"} }
         else { entry = if p.capture {"sharpen_resampled_linear"} else {"sharpen_resampled_direct"} }
     }
-    t.tone(mut s.screen,d,encoder,scene,exposure,target,move entry,move constants,timing.reserve("Tone map"))?
-    if p.capture { t.tone(mut s.screen,d,encoder,target.view_id,exposure,output.target,"copy_pixel",output.transfer(),TimestampPair {})? }
+    post_targets_tone(t,mut s.screen,d,encoder,scene,exposure,target,move entry,move constants,timing.reserve("Tone map"))?
+    if p.capture { post_targets_tone(t,mut s.screen,d,encoder,target.view_id,exposure,output.target,"copy_pixel",post_output_transfer(output),sgl.r3d.TimestampPair {})? }
     target
 }
+
+pub fn PostStage.forget_view(mut s: PostStage, id: u64) needs { sgl.gpu.Driver } {
+    stage_layouts_forget_view(mut s.screen.layouts,id)
+    stage_layouts_forget_view(mut s.compute.layouts,id)
+}
+
+pub fn PostStage.mark_submitted(mut s: PostStage) { s.targets.submitted = true }

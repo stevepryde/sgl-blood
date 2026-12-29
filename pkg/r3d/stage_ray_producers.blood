@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.low_level
 
 // The scene keeps the baked texture with its shader. A token identifies
 // which scene and preparation produced it for the subsequent mip refresh.
-struct RayDispatch {
+priv struct RayDispatch {
     uniform: Mirror = Mirror {}, displace: CachedGroup = CachedGroup {}, leaves: CachedGroup = CachedGroup {}
 }
 pub struct RayProducersStage { priv jobs: Vec<RayDispatch> = [], priv packed: BytePacker = BytePacker {} }
@@ -13,74 +13,79 @@ pub fn RayProducersStage.new() -> RayProducersStage { RayProducersStage {} }
 pub fn RayProducersStage.release(mut p: RayProducersStage) needs { sgl.gpu.Driver } {
     p.trim(0)
 }
-fn RayProducersStage.trim(mut p: RayProducersStage, count: u64) needs { sgl.gpu.Driver } {
+priv fn RayProducersStage.trim(mut p: RayProducersStage, count: u64) needs { sgl.gpu.Driver } {
     for i in count..p.jobs.len() {
         p.jobs[i].displace.release()
         p.jobs[i].leaves.release()
-        p.jobs[i].uniform.release()
+        mirror_release(mut p.jobs[i].uniform)
     }
     p.jobs.truncate(count)
 }
-pub fn RayProducersStage.encode(mut p: RayProducersStage, mut s: Scene, encoder: u64) -> RayBakeViews needs { sgl.gpu.Driver } fails { SceneError } {
-    if !s.frame.prepared || encoder == 0 { fail .InvalidFrame }
-    let baked = RayBakeViews {scene:s.identity,count:s.ray_emission.images.len(),attempt:s.frame.open}
-    if s.ray_data() == .Disabled { p.trim(0); return baked }
-    let gpu = s.gpu
-    let source = s.models.geometry.source.mirror.buffer
-    let trees = s.models.geometry.rays.instances.mirror.buffer
+pub fn RayProducersStage.encode_dispatches(mut p: RayProducersStage, gpu: sgl.r3d.UploadContext,
+    ray_data: sgl.r3d.RayData, scene_id: u64, attempt: Option<u64>, instances: Instances, materials: Materials,
+    mut models: Models, mut sources: MaterialSources, mut emission: RayEmission,
+    encoder: u64) -> RayBakeViews needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let baked = RayBakeViews {scene:scene_id,count:emission.images.len(),attempt:attempt}
+    if ray_data == .Disabled { p.trim(0); return baked }
+    let source = models.geometry.source.mirror.buffer
+    let trees = models.geometry.rays.instances.mirror.buffer
     let pass = 0u64
     defer { if pass != 0 { sgl.gpu.Driver.end_compute(pass) } }
-    for img in s.ray_emission.images {
-        if img.chain.len() != 0 && (img.dirty || img.buffer_revision != s.models.geometry.source.mirror.revision) && img.source is .Managed(id) {
-            let slot = s.ray_emission.resolve(id)?
+    for img in emission.images {
+        if upload_span_len(img.chain) != 0 && (img.dirty || img.buffer_revision != models.geometry.source.mirror.revision) && img.source is .Managed(id) {
+            let slot = ray_emission_resolve(emission,id)?
             if pass == 0 {
                 pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
                 if pass == 0 { fail .GpuAllocation }
             }
-            let _ = s.ray_emission.bakes.values[slot].encode_pass(gpu,pass,s.ray_emission.clock)?
+            let _ = ray_bake_encode_pass(mut emission.bakes.values[slot],gpu,pass,emission.clock)?
         }
     }
     let index = 0u64
-    for dense in s.instances.displaced_ids {
-        let item = s.instances.slots.values[dense]
+    for dense in instances.displaced_ids {
+        let item = instances.slots.values[dense]
         let .Some(d) = item.displaced else { continue }
         if d.selection != .Active || d.materials.is_empty() { continue }
-        let model = s.models.resolve(item.model)?
+        let model = models_resolve(models,item.model)?
         for binding in d.materials {
-            let mesh = s.models.slots.values[model].meshes[binding.mesh]
-            let mat = s.materials.get_view(mesh.material)?
+            let mesh = models.slots.values[model].meshes[binding.mesh]
+            let mat = materials.get_view(mesh.material)?
             let params = mat.this_frame
             let count = mesh.vertex_count
-            let triangles = (mesh.indices.len()/3).to_u32()
-            let clock = s.ray_emission.clock
+            let triangles = (upload_span_len(mesh.indices)/3).to_u32()
+            let clock = emission.clock
             let job = RayJob {model:matrix_columns(item.pose),instance:item.placement.shader_data,time:clock.time,phase:clock.phase,
                 mesh:mesh.address,vertices:d.vertices+mesh.first*PACKED_VERTEX_WORDS,count,triangles,
-                table:d.table+binding.triangle,bound:mat.values.displacement()}
+                table:d.table+binding.triangle,bound:surface_material_displacement(mat.values)}
             if index == p.jobs.len() { p.jobs.push(RayDispatch {}) }
-            p.packed.reset()
-            job.write_bytes(mut p.packed.buf)
-            p.jobs[index].uniform.replace_slice(gpu,p.packed.bytes(),64,16)?
+            byte_packer_reset(mut p.packed)
+            write_ray_job(job,mut p.packed.buf)
+            mirror_replace_slice(mut p.jobs[index].uniform,gpu,byte_packer_bytes(p.packed),64,16)?
             let uniform = p.jobs[index].uniform.buffer
-            let k = s.sources.shaders.resolve(binding.shader)?
-            if s.sources.shaders.surfaces.values[k].displace.pipeline == 0 {
+            let k = shaders_resolve(sources.shaders,binding.shader)?
+            if sources.shaders.surfaces.values[k].displace.pipeline == 0 {
                 let target = sgl.gpu.Driver.limit(gpu.device,30)
-                let shader = s.sources.shaders.surfaces.values[k]
+                let shader = sources.shaders.surfaces.values[k]
                 let code = shader_program(target,"DisplaceVertex",shader.validated.source)
-                s.sources.shaders.surfaces.values[k].displace = RayProgram.compile(gpu.device,code,"sgl_displace",[1,8,1])?
+                sources.shaders.surfaces.values[k].displace = ray_program_compile(gpu.device,code,"sgl_displace",[1,8,1])?
             }
-            if s.models.geometry.rays.leaves.pipeline == 0 {
+            if models.geometry.rays.leaves.pipeline == 0 {
                 let code = sgl.gpu.shader_asset("r3d_Leaves_sgl_leaves")
-                s.models.geometry.rays.leaves = RayProgram.compile(gpu.device,code,"sgl_leaves",[1,8,8])?
+                models.geometry.rays.leaves = ray_program_compile(gpu.device,code,"sgl_leaves",[1,8,8])?
             }
             if pass == 0 {
                 pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
                 if pass == 0 { fail .GpuAllocation }
             }
-            s.sources.shaders.surfaces.values[k].displace.dispatch(gpu.device,pass,[uniform,source,params],ray_grid(count),mut p.jobs[index].displace)?
-            s.models.geometry.rays.leaves.dispatch(gpu.device,pass,[uniform,source,trees],ray_grid(triangles),mut p.jobs[index].leaves)?
+            ray_program_dispatch(sources.shaders.surfaces.values[k].displace,gpu.device,pass,[uniform,source,params],ray_grid(count),mut p.jobs[index].displace)?
+            ray_program_dispatch(models.geometry.rays.leaves,gpu.device,pass,[uniform,source,trees],ray_grid(triangles),mut p.jobs[index].leaves)?
             index += 1
         }
     }
     p.trim(index)
     baked
+}
+pub fn RayProducersStage.encode(mut p: RayProducersStage, mut s: sgl.r3d.Scene, encoder: u64)
+    -> RayBakeViews needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    s.encode_ray_producers(mut p, encoder)?
 }

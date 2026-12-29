@@ -11,8 +11,80 @@ pub struct FrameStats {
 // visible instances. Use StatisticsReadback for post-cull triangle totals.
 @derive(Copy)
 pub struct Counters { opaque_draws: u64 = 0, cull_dispatches: u64 = 0, uniform_bytes: u64 = 0 }
-fn RasterStages.counters(a: RasterStages) -> Counters {
+priv fn raster_stages_counters(a: sgl.r3d.low_level.RasterStages) -> Counters {
     let bytes = a.views.frame.uploaded+a.views.camera.uniform.uploaded
     for slot in a.views.cascades { bytes += slot.uniform.uploaded }
     Counters {opaque_draws:a.opaque.draws,cull_dispatches:a.cull.dispatches,uniform_bytes:bytes}
+}
+
+priv fn empty_stats() -> (u64,u64) { (0,0) }
+@derive(Copy)
+pub struct GeometryStats { static_instances: (u64,u64) = empty_stats(), moving_instances: (u64,u64) = empty_stats() }
+pub fn GeometryStats.total(s: GeometryStats) -> (u64,u64) {
+    (s.static_instances.0+s.moving_instances.0,s.static_instances.1+s.moving_instances.1)
+}
+pub fn GeometryStats.add(mut s: GeometryStats, mobility: Mobility, count: u64, triangles: u64) {
+    if mobility == .Static { s.static_instances = (s.static_instances.0+count,s.static_instances.1+triangles) }
+    else { s.moving_instances = (s.moving_instances.0+count,s.moving_instances.1+triangles) }
+}
+
+// Four u32 counters precede the scatter commands in a mapped copy.
+priv const CULL_HEADER_BYTES: u64 = 16
+
+// The driver exposes GPU copies but no host mapping. The submitting host
+// supplies mapped bytes after completion. Never consume a discarded attempt.
+@derive(Copy)
+priv struct StagingBuffer { buffer: u64 = 0, capacity: u64 = 0 }
+pub struct StatisticsReadback {
+    priv scatter_bytes: u64 = 0
+    priv staging: StagingBuffer = StagingBuffer {}
+    priv pending: Option<GeometryStats> = .None
+    latest: Option<GeometryStats> = .None
+}
+pub fn StatisticsReadback.new() -> StatisticsReadback { StatisticsReadback {} }
+pub fn StatisticsReadback.buffer(r: StatisticsReadback) -> u64 { r.staging.buffer }
+pub fn StatisticsReadback.copy_bytes(r: StatisticsReadback) -> u64 {
+    if r.pending.is_some() { CULL_HEADER_BYTES+r.scatter_bytes } else { 0 }
+}
+pub fn StatisticsReadback.encode_copy(mut r: StatisticsReadback, gpu: UploadContext, encoder: u64, list: sgl.r3d.low_level.GpuDrawList, cpu: GeometryStats) needs { sgl.gpu.Driver } fails { SceneError } {
+    if r.pending.is_some() || list.buffers.len() < 6 || list.buffers[5].handle == 0 { fail .InvalidFrame }
+    let bytes = CULL_HEADER_BYTES
+    for run in list.scatter { bytes += run.command_bytes() }
+    let limit = sgl.gpu.Driver.limit(gpu.device,1)
+    if bytes > limit { fail .DeviceLimit }
+    if bytes > r.staging.capacity {
+        let capacity = std.num.max(bytes,std.num.min(r.staging.capacity,limit/2)*2)
+        let buffer = sgl.gpu.Driver.buffer(gpu.device,capacity,9)
+        if buffer == 0 { fail .GpuAllocation }
+        if r.staging.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,r.staging.buffer) }
+        r.staging = StagingBuffer {buffer,capacity}
+    }
+    r.scatter_bytes = bytes-CULL_HEADER_BYTES
+    sgl.gpu.Driver.copy_buffer(encoder,list.bindings().draws,0,r.staging.buffer,0,CULL_HEADER_BYTES)
+    let at = CULL_HEADER_BYTES
+    for run in list.scatter {
+        sgl.gpu.Driver.copy_buffer(encoder,run.arguments(),0,r.staging.buffer,at,run.command_bytes())
+        at += run.command_bytes()
+    }
+    r.pending = .Some(cpu)
+}
+pub fn StatisticsReadback.finish(mut r: StatisticsReadback, bytes: [u8], submitted: bool) fails { SceneError } {
+    let expected = r.copy_bytes()
+    let .Some(stats) = r.pending.take() else { fail .InvalidFrame }
+    if !submitted { return }
+    if bytes.len() < expected { fail .InvalidFrame }
+    for i in 0..r.scatter_bytes/16 {
+        let at = CULL_HEADER_BYTES+16*i
+        let vertices = std.bytes.load_u32_le(bytes,at)
+        let count = std.bytes.load_u32_le(bytes,at+4).to_u64()
+        stats.add(.Static,count,(vertices/3).to_u64()*count)
+    }
+    stats.add(.Static,std.bytes.load_u32_le(bytes,0).to_u64(),std.bytes.load_u32_le(bytes,4).to_u64())
+    stats.add(.Moving,std.bytes.load_u32_le(bytes,8).to_u64(),std.bytes.load_u32_le(bytes,12).to_u64())
+    r.latest = .Some(stats)
+}
+pub fn StatisticsReadback.release(mut r: StatisticsReadback) needs { sgl.gpu.Driver } {
+    if r.staging.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,r.staging.buffer) }
+    r.staging = StagingBuffer {}
+    r.pending = .None
 }

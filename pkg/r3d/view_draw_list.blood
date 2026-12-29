@@ -1,61 +1,51 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.low_level
 
-fn empty_stats() -> (u64,u64) { (0,0) }
-@derive(Copy)
-pub struct GeometryStats { static_instances: (u64,u64) = empty_stats(), moving_instances: (u64,u64) = empty_stats() }
-pub fn GeometryStats.total(s: GeometryStats) -> (u64,u64) {
-    (s.static_instances.0+s.moving_instances.0,s.static_instances.1+s.moving_instances.1)
-}
-pub fn GeometryStats.add(mut s: GeometryStats, mobility: Mobility, count: u64, triangles: u64) {
-    if mobility == .Static { s.static_instances = (s.static_instances.0+count,s.static_instances.1+triangles) }
-    else { s.moving_instances = (s.moving_instances.0+count,s.moving_instances.1+triangles) }
-}
 pub struct DrawInstances {
-    entries: Vec<DrawInstance> = [], records: Mirror = Mirror {}, priv packer: BytePacker = BytePacker {}
+    priv entries: Vec<DrawInstance> = [], priv records: Mirror = Mirror {}, priv packer: BytePacker = BytePacker {}
 }
 pub fn DrawInstances.clear(mut d: DrawInstances) { d.entries.clear() }
-pub fn DrawInstances.upload(mut d: DrawInstances, gpu: UploadContext) needs { sgl.gpu.Driver } fails { SceneError } {
-    let _ = checked_count(d.entries.len(),DrawInstance.BYTE_SIZE,sgl.gpu.Driver.limit(gpu.device,1))?
-    d.packer.reset()
-    for entry in d.entries { entry.write_bytes(mut d.packer.buf) }
-    d.records.replace_slice(gpu,d.packer.bytes(),32,DrawInstance.BYTE_SIZE)?
+pub fn DrawInstances.upload(mut d: DrawInstances, gpu: sgl.r3d.UploadContext) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let _ = checked_count(d.entries.len(),DRAW_INSTANCE_BYTES,sgl.gpu.Driver.limit(gpu.device,1))?
+    byte_packer_reset(mut d.packer)
+    for entry in d.entries { write_draw_instance(entry,mut d.packer.buf) }
+    mirror_replace_slice(mut d.records,gpu,byte_packer_bytes(d.packer),32,DRAW_INSTANCE_BYTES)?
 }
-pub fn DrawInstances.release(mut d: DrawInstances) needs { sgl.gpu.Driver } { d.records.release() }
+pub fn DrawInstances.release(mut d: DrawInstances) needs { sgl.gpu.Driver } { mirror_release(mut d.records) }
 @derive(Copy, Eq)
-struct IndexedGeometry {
+priv struct IndexedGeometry {
     positions: u64, offset: u64, bytes: u64, indices: u64, index_offset: u64,
     direct: bool = false, index_bytes: u64 = 0, base_vertex: i32 = 0
 }
 pub struct DrawBatch {
     priv geometry: Option<IndexedGeometry> = .None
-    key: DrawKey, mobility: Mobility, mesh: u32, first_index: u32, count: u32, depth: f32, first_instance: u32, instances: u32 = 1
+    key: DrawKey, mobility: sgl.r3d.Mobility, mesh: u32, first_index: u32, count: u32, depth: f32, first_instance: u32, instances: u32 = 1
 }
-struct ListedDraw { order: u64, geometry: Option<IndexedGeometry>, key: DrawKey, mobility: Mobility, entry: DrawInstance, depth: f32 }
+priv struct ListedDraw { order: u64, geometry: Option<IndexedGeometry>, key: DrawKey, mobility: sgl.r3d.Mobility, entry: DrawInstance, depth: f32 }
 pub struct DrawList {
-    batches: Vec<DrawBatch> = [], stats: GeometryStats = GeometryStats {},
-    priv selected: Set<InstanceId> = Set.new<InstanceId>()
+    batches: Vec<DrawBatch> = [], stats: sgl.r3d.GeometryStats = sgl.r3d.GeometryStats {},
+    priv selected: Set<sgl.r3d.InstanceId> = Set.new<sgl.r3d.InstanceId>()
     priv transmission_candidate: bool = false, priv draws: Vec<ListedDraw> = [], priv ranges: Vec<UploadSpan> = []
 }
-fn DrawList.clear(mut list: DrawList) {
+priv fn draw_list_clear(mut list: DrawList) {
     list.batches.clear()
     list.draws.clear()
     list.ranges.clear()
-    list.stats = GeometryStats {}
+    list.stats = sgl.r3d.GeometryStats {}
     list.transmission_candidate = false
 }
-fn collect_mesh(mut list: DrawList, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
+priv fn collect_mesh(mut list: DrawList, mesh: LiveMesh, item: Instance, index: u64, object: u32, key: DrawKey,
     view: ViewData, frustum: Frustum, clip: bool, options: DrawOptions, grow: f32, pool: GeometryPool, references: u64) {
     if mesh.ranges.nodes.is_empty() { return }
     let bounds = if key.deforming { item.deformation.bounds[index] } else { mesh.ranges.nodes[0].bounds }
     let expanded = grown(bounds,grow)
     if options.population == .LocalShadow && !within_light(posed_bounds(expanded,item.pose),options.position,options.range) { return }
-    if clip && !frustum.reaches(expanded) { return }
+    if clip && !frustum_reaches(frustum,expanded) { return }
     let depth = view_matrix(view.uniform.view).mul(item.pose).transform_point3(bounds[0].add(bounds[1]).scale(0.5)).z
     // Shared transparent geometry needs the same index range to batch.
     let clip_sections = options.population != .Blended || references == 1
     if clip && !key.deforming && clip_sections {
-        mesh.ranges.visible_in(frustum,grow,mut list.ranges)
+        mesh_ranges_visible_in(mesh.ranges,frustum,grow,mut list.ranges)
         // Preserve one contiguous primitive stream for transparency.
         // Clip its ends without splitting a sorted draw at every gap.
         if options.population == .Blended && list.ranges.len() > 1 {
@@ -75,19 +65,19 @@ fn collect_mesh(mut list: DrawList, mesh: LiveMesh, item: Instance, index: u64, 
             geometry = .Some(IndexedGeometry {positions,offset,bytes:12*mesh.vertex_count.to_u64(),
                 indices:pool.indices.mirror.buffer,index_offset:4*(mesh.indices.start+span.start)})
         }
-        let entry = DrawInstance {object,mesh:mesh.address,first_index:span.start.to_u32(),triangles:(span.len()/3).to_u32(),
+        let entry = DrawInstance {object,mesh:mesh.address,first_index:span.start.to_u32(),triangles:(upload_span_len(span)/3).to_u32(),
             first_vertex:if indexed || key.deforming { 0 } else { mesh.positions.start.to_u32() }}
         list.draws.push(ListedDraw {order:list.draws.len(),geometry,key,mobility:item.mobility,entry,depth})
     }
 }
-pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData, options: DrawOptions) fails { SceneError } {
+pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: sgl.r3d.Scene, view: ViewData, options: DrawOptions) fails { sgl.r3d.SceneError } {
     list.draws.clear()
     list.transmission_candidate = false
     let slots = scene.instances.slots
     let c = scene.instances.candidates
-    let world = view.frustum(math.Mat4.IDENTITY)
+    let world = view_data_frustum(view,math.Mat4.IDENTITY)
     let blended = options.population == .Blended
-    let indexed = blended && c.current(scene.models,scene.materials)
+    let indexed = blended && candidates_current(c,scene.models,scene.materials)
     let selection = options.population == .Selection
     if selection { list.selected.clear() }
     let count = if indexed { c.blended.len() } else if selection { options.selection.len() } else { slots.locations.len() }
@@ -98,17 +88,17 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
         let object = if indexed { c.blended[start].object } else if selection { options.selection[start].index } else { start.to_u32() }
         if selection {
             let id = options.selection[start]
-            if slots.find(object,id.generation).is_none() || !list.selected.insert(id) { continue }
+            if slots_find(slots,object,id.generation).is_none() || !list.selected.insert(id) { continue }
         }
         let slot = slots.locations[object.to_u64()]
         if slot.generation == 0 { continue }
         // The candidate rebuild emits each object's meshes consecutively.
         if indexed { while next < count && c.blended[next].object == object { next += 1 } }
         let item = slots.values[slot.dense]
-        if !options.shows(item) { continue }
+        if !draw_options_shows(options,item) { continue }
         let model = scene.models.get_view(item.model)?
         let p = item.placement
-        let relation = if options.cull { world.classify(item.bounds) } else { Relation.Inside }
+        let relation = if options.cull { frustum_classify(world,item.bounds) } else { Relation.Inside }
         let custom_frustum: Option<Frustum> = .None
         let mirrored = item.pose.determinant() < 0.0
         let meshes = if indexed { next-start } else { model.meshes.len() }
@@ -121,14 +111,14 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
             let reach = relation
             if options.lod.is_some() && !m.lods.is_empty() && m.lod_union_bounds is .Some(levels) {
                 bounds = posed_bounds(grown(levels,item.displacement),item.pose)
-                if options.cull { reach = world.classify(bounds) }
+                if options.cull { reach = frustum_classify(world,bounds) }
             }
             if reach == .Outside && !blended { continue }
             if options.population == .LocalShadow && !within_light(bounds,options.position,options.range) { continue }
             let mat = scene.materials.get_view(m.material)?
-            let blended_mesh = p.blends(mat.values)
-            if !options.accepts(mat,blended_mesh) { continue }
-            let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended_mesh { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+            let blended_mesh = world_placement_blends(p,mat.values)
+            if !draw_options_accepts(options,mat,blended_mesh) { continue }
+            let class: sgl.r3d.DrawClass = if mat.values.transmissive() { .Transmission } else if blended_mesh { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
             // Preserve eligibility across camera culling and LOD changes.
             if class == .Transmission && blended &&
                 !m.ranges.nodes.is_empty() && options.water_surface != .Some(m.material) {
@@ -137,7 +127,7 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
             if reach == .Outside { continue }
             let clip = reach == .Crossing
             if clip && custom_frustum.is_none() && item.pose != math.Mat4.IDENTITY {
-                custom_frustum = .Some(view.frustum(item.pose))
+                custom_frustum = .Some(view_data_frustum(view,item.pose))
             }
             let key = DrawKey {material:m.material,class,mirrored,deforming:model.deforms(),
                 stationary:item.mobility == .Static,visibility_group:p.visibility_group|mat.values.visibility_group,
@@ -145,27 +135,27 @@ pub fn DrawList.build(mut list: DrawList, mut drawn: DrawInstances, scene: Scene
             if !key.deforming && options.lod is .Some(selector) {
                 let lod = selector.clone()
                 lod.bias *= p.lod_bias
-                if lod.select(m,scene.models,item.pose) is .Some(alt) {
+                if lod_selector_select(lod,m,scene.models,item.pose) is .Some(alt) {
                     let other = scene.models.get_view(alt.model)?
                     let references = std.num.max(model.references,other.references)
                     if custom_frustum is .Some(f) {
-                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,f,clip,options,mat.values.displacement(),scene.models.geometry,references)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,f,clip,options,surface_material_displacement(mat.values),scene.models.geometry,references)
                     } else {
-                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,world,clip,options,mat.values.displacement(),scene.models.geometry,references)
+                        collect_mesh(mut list,other.meshes[alt.mesh],item,i,object,key,view,world,clip,options,surface_material_displacement(mat.values),scene.models.geometry,references)
                     }
                     continue
                 }
             }
             if custom_frustum is .Some(f) {
-                collect_mesh(mut list,m,item,i,object,key,view,f,clip,options,mat.values.displacement(),scene.models.geometry,model.references)
+                collect_mesh(mut list,m,item,i,object,key,view,f,clip,options,surface_material_displacement(mat.values),scene.models.geometry,model.references)
             } else {
-                collect_mesh(mut list,m,item,i,object,key,view,world,clip,options,mat.values.displacement(),scene.models.geometry,model.references)
+                collect_mesh(mut list,m,item,i,object,key,view,world,clip,options,surface_material_displacement(mat.values),scene.models.geometry,model.references)
             }
         }
     }
     finish_draw_list(mut list,mut drawn,blended,options.barriers)?
 }
-fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool, barriers: [f32]) fails { SceneError } {
+priv fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool, barriers: [f32]) fails { sgl.r3d.SceneError } {
     // The stable sort allocates for large lists. Preserve its ties explicitly.
     list.draws.sort_unstable_by { a,b =>
         if blended && a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } }
@@ -179,7 +169,7 @@ fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool,
     }
     if drawn.entries.len()+list.draws.len() > std.u32.MAX.to_u64() { fail .DeviceLimit }
     list.batches.clear()
-    list.stats = GeometryStats {}
+    list.stats = sgl.r3d.GeometryStats {}
     let previous = -std.f32.MAX
     for draw in list.draws {
         let n = list.batches.len()
@@ -202,16 +192,16 @@ fn finish_draw_list(mut list: DrawList, mut drawn: DrawInstances, blended: bool,
     for batch in list.batches { list.stats.add(batch.mobility,1,(batch.count/3).to_u64()*batch.instances.to_u64()) }
 }
 @derive(Copy)
-struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64, mesh_index: u64 = 0 }
+priv struct LocalCaster { dense: u64, object: u32, mirrored: bool, bounds: [math.Vec3;2], pose_hash: u64, mesh_index: u64 = 0 }
 priv fn mix_caster(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211) }
 // Raw stage callers supply only a GPU frame buffer. Without the CPU
 // uniforms, conservatively refresh only faces that read those inputs.
 @derive(Copy)
-struct LocalShadowInputs { time: u64, sun: u64, maps: u64, attempt: u64 }
-fn local_shadow_map_flags(disable: DisabledLayers) -> u64 {
+priv struct LocalShadowInputs { time: u64, sun: u64, maps: u64, attempt: u64 }
+priv fn local_shadow_map_flags(disable: sgl.r3d.DisabledLayers) -> u64 {
     (flag(disable.normal_maps,1) | flag(disable.bump_maps,2)).to_u64()
 }
-fn local_shadow_inputs(input: FrameInput, sun: PrimarySunUniform, disable: DisabledLayers) -> LocalShadowInputs {
+priv fn local_shadow_inputs(input: sgl.r3d.FrameInput, sun: PrimarySunUniform, disable: sgl.r3d.DisabledLayers) -> LocalShadowInputs {
     let h = 0u64
     for i in 0..3 {
         h = mix_caster(h,sun.sun_dir[i].to_bits().to_u64())
@@ -219,31 +209,31 @@ fn local_shadow_inputs(input: FrameInput, sun: PrimarySunUniform, disable: Disab
     }
     LocalShadowInputs {time:input.elapsed_seconds.to_bits(),sun:h,maps:local_shadow_map_flags(disable),attempt:std.sync.next_unique_id()}
 }
-fn LocalShadowInputs.material(inputs: LocalShadowInputs, scene: Scene, mat: Material, seed: u64) -> u64 fails { SceneError } {
+priv fn local_shadow_inputs_material(inputs: LocalShadowInputs, scene: sgl.r3d.Scene, mat: Material, seed: u64) -> u64 fails { sgl.r3d.SceneError } {
     let h = mix_caster(seed,mat.revision)
     let masked = mat.values.alpha is .Mask {..}
     if masked && mat.coverage_moves { h = mix_caster(h,inputs.time) }
     if masked && mat.values.emission_render_texture.is_some() { h = mix_caster(h,inputs.attempt) }
     let .Some(binding) = mat.values.shader else { return h }
     if !masked && binding.displacement_bound == 0.0 { return h }
-    let shader = scene.sources.shaders.get_view(binding.shader)?
+    let shader = shaders_get_view(scene.sources.shaders,binding.shader)?
     h = mix_caster(h,mat.params_revision)
     h = mix_caster(h,shader.source_revision)
     h = mix_caster(h,shader.input_revision)
     if shader.validated.reads_time || shader.validated.vertex_reads_time { h = mix_caster(h,inputs.time) }
     if masked {
         h = mix_caster(h,inputs.maps)
-        h = mix_caster(h,mat.binding_flags().to_u64())
+        h = mix_caster(h,material_binding_flags(mat).to_u64())
         if shader.validated.reads_sun { h = mix_caster(h,inputs.sun) }
     }
     for id in shader.current {
         let field = scene.resources.get_view(id)?
-        h = mix_caster(h,if field.simulated() { inputs.attempt } else { field.revision })
+        h = mix_caster(h,if shader_field_simulated(field) { inputs.attempt } else { field.revision })
     }
     h
 }
-fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>, scene: Scene,
-    mask: u32, moving: bool, inputs: LocalShadowInputs) fails { SceneError } {
+priv fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>, scene: sgl.r3d.Scene,
+    mask: u32, moving: bool, inputs: LocalShadowInputs) fails { sgl.r3d.SceneError } {
     layer.clear()
     live.clear()
     let clustered = !scene.shadows.casters.is_empty()
@@ -253,15 +243,15 @@ fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>,
     // A standalone stage can be called between slot edits and preparation.
     // Only the current candidate snapshot owns valid dense mover indices.
     let candidates = scene.instances.candidates
-    let sparse = clustered && candidates.current(scene.models,scene.materials)
-    let count = if sparse { candidates.moving_shadow_casters.len() } else { slots.len() }
+    let sparse = clustered && candidates_current(candidates,scene.models,scene.materials)
+    let count = if sparse { candidates.moving_shadow_casters.len() } else { slots_len(slots) }
     for j in 0..count {
         let dense = if sparse { candidates.moving_shadow_casters[j] } else { j }
         let slot = slots.keys[dense]
         let object = slot.index
         let item = slots.values[dense]
-        let id = InstanceId {index:object,generation:slot.generation}
-        if !options.shows(item) { continue }
+        let id = sgl.r3d.InstanceId.from_slot(slot_key(object,slot.generation))
+        if !draw_options_shows(options,item) { continue }
         let model = scene.models.get_view(item.model)?
         let deforming = model.deforms()
         // A movable prop can rest for many frames beside an animated actor.
@@ -278,10 +268,10 @@ fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>,
             let m = model.meshes[i]
             if m.ranges.nodes.is_empty() { continue }
             let mat = scene.materials.get_view(m.material)?
-            if !options.accepts(mat,item.placement.blends(mat.values)) { continue }
+            if !draw_options_accepts(options,mat,world_placement_blends(item.placement,mat.values)) { continue }
             let b = if deforming { item.deformation.bounds[i] } else { m.ranges.nodes[0].bounds }
-            let bounds = posed_bounds(grown(b,mat.values.displacement()),item.pose)
-            let key = inputs.material(scene,mat,mix_caster(h,i))?
+            let bounds = posed_bounds(grown(b,surface_material_displacement(mat.values)),item.pose)
+            let key = local_shadow_inputs_material(inputs,scene,mat,mix_caster(h,i))?
             let caster = LocalCaster {dense,object,mirrored:item.pose.determinant() < 0.0,bounds,pose_hash:key,mesh_index:i}
             if item.mobility == .Static || (settled && mat.values.shader.is_none() && !mat.coverage_moves && mat.values.emission_render_texture.is_none()) {
                 layer.push(caster)
@@ -289,10 +279,10 @@ fn gather_local_casters(mut layer: Vec<LocalCaster>, mut live: Vec<LocalCaster>,
         }
     }
 }
-fn face_caster_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
+priv fn face_caster_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, range: f32) -> u64 {
     let h = 0u64
     for c in casters {
-        if !within_light(c.bounds,pos,range) || !frustum.reaches(c.bounds) { continue }
+        if !within_light(c.bounds,pos,range) || !frustum_reaches(frustum,c.bounds) { continue }
         h = mix_caster(h,c.pose_hash)
         if h == 0 { h = 1 }
     }
@@ -301,15 +291,15 @@ fn face_caster_hash(casters: [LocalCaster], frustum: Frustum, pos: math.Vec3, ra
 // The world box of a rotated prop can cross a cube seam even when the
 // prop stays entirely on one side. Resolve those crossings in model space.
 // Keep precisely the meshes whose revisions enter the face key.
-fn select_face_movers(mut selected: Vec<LocalCaster>, nearby: [LocalCaster], instances: Instances,
+priv fn select_face_movers(mut selected: Vec<LocalCaster>, nearby: [LocalCaster], instances: Instances,
     view: ViewData, frustum: Frustum) -> u64 {
     let h = 0u64
     for c in nearby {
-        let relation = frustum.classify(c.bounds)
+        let relation = frustum_classify(frustum,c.bounds)
         if relation == .Outside { continue }
         if relation == .Crossing {
             let item = instances.slots.values[c.dense]
-            if !view.frustum(item.pose).reaches(grown(item.local_bounds,item.displacement)) { continue }
+            if !frustum_reaches(view_data_frustum(view,item.pose),grown(item.local_bounds,item.displacement)) { continue }
         }
         selected.push(c)
         h = mix_caster(h,c.pose_hash)
@@ -317,8 +307,8 @@ fn select_face_movers(mut selected: Vec<LocalCaster>, nearby: [LocalCaster], ins
     }
     h
 }
-fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Scene, view: ViewData,
-    face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster], cluster_indices: [u64]) fails { SceneError } {
+priv fn draw_list_build_local(mut list: DrawList, mut drawn: DrawInstances, scene: sgl.r3d.Scene, view: ViewData,
+    face_frustum: Frustum, options: DrawOptions, casters: [LocalCaster], cluster_indices: [u64]) fails { sgl.r3d.SceneError } {
     list.draws.clear()
     let slots = scene.instances.slots
     let pool = scene.models.geometry
@@ -333,7 +323,7 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
         let s_idx_cap = t.indices.capacity
         for ci in cluster_indices {
             let caster = t.casters[ci]
-            let c_rel = face_frustum.classify(caster.bounds)
+            let c_rel = frustum_classify(face_frustum,caster.bounds)
             if c_rel == .Outside { continue }
             let c_inside = c_rel == .Inside
             let key = DrawKey {material:caster.material,class:if caster.masked {.Masked} else {.Opaque},mirrored:caster.mirrored,
@@ -346,21 +336,21 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
                 if !within_light(g.bounds,options.position,options.range) { continue }
                 let inside = c_inside
                 if !inside {
-                    let rel = face_frustum.classify(g.bounds)
+                    let rel = frustum_classify(face_frustum,g.bounds)
                     if rel == .Outside { continue }
                     inside = rel == .Inside
                 }
                 for j in g.indices.start..g.indices.end {
                     let cell = t.cells[j]
                     if !within_light(cell.bounds,options.position,options.range) { continue }
-                    if !inside && !face_frustum.reaches(cell.bounds) { continue }
+                    if !inside && !frustum_reaches(face_frustum,cell.bounds) { continue }
                     let n = list.draws.len()
                     if n > start && list.draws[n-1].entry.first_index+3*list.draws[n-1].entry.triangles == cell.indices.start.to_u32() {
-                        list.draws[n-1].entry.triangles += (cell.indices.len()/3).to_u32()
+                        list.draws[n-1].entry.triangles += (upload_span_len(cell.indices)/3).to_u32()
                         continue
                     }
                     let entry = DrawInstance {object:caster.object,mesh:caster.mesh,first_index:cell.indices.start.to_u32(),
-                        triangles:(cell.indices.len()/3).to_u32(),first_vertex:caster.first_vertex}
+                        triangles:(upload_span_len(cell.indices)/3).to_u32(),first_vertex:caster.first_vertex}
                     list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:.Static,entry,depth:0.0})
                 }
             }
@@ -368,7 +358,7 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
     }
     for c in casters {
         // Moving-only draws receive the exact list from select_face_movers.
-        if options.casters != .Moving && (!within_light(c.bounds,options.position,options.range) || !face_frustum.reaches(c.bounds)) { continue }
+        if options.casters != .Moving && (!within_light(c.bounds,options.position,options.range) || !frustum_reaches(face_frustum,c.bounds)) { continue }
         let item = slots.values[c.dense]
         let model = scene.models.get_view(item.model)?
         let p = item.placement
@@ -379,9 +369,9 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
         let m = model.meshes[i]
         if m.ranges.nodes.is_empty() { continue }
         let mat = scene.materials.get_view(m.material)?
-        let blended = p.blends(mat.values)
-        if !options.accepts(mat,blended) { continue }
-        let class: DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
+        let blended = world_placement_blends(p,mat.values)
+        if !draw_options_accepts(options,mat,blended) { continue }
+        let class: sgl.r3d.DrawClass = if mat.values.transmissive() { .Transmission } else if blended { .Blended } else if mat.values.alpha is .Mask {..} { .Masked } else { .Opaque }
         let key = DrawKey {material:m.material,class,mirrored:c.mirrored,deforming,
             stationary:is_static,visibility_group:p.visibility_group|mat.values.visibility_group,
             shadows:p.casts_shadows && mat.casts_shadow,visible:p.visible,capture:p.capture_visible}
@@ -394,7 +384,7 @@ fn DrawList.build_local(mut list: DrawList, mut drawn: DrawInstances, scene: Sce
                 direct:true,index_bytes:idx_cap,base_vertex:m.positions.start.to_i32()}
         }
         let first_idx = if deforming { span.start.to_u32() } else { (m.indices.start+span.start).to_u32() }
-        let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(span.len()/3).to_u32(),
+        let entry = DrawInstance {object:c.object,mesh:m.address,first_index:first_idx,triangles:(upload_span_len(span)/3).to_u32(),
             first_vertex:geom.base_vertex.to_u32()}
         list.draws.push(ListedDraw {order:list.draws.len(),geometry:.Some(geom),key,mobility:item.mobility,entry,depth:0.0})
     }
@@ -436,10 +426,10 @@ pub fn Binder.index(mut b: Binder, handle: u64, offset: u64, bytes: u64) needs {
     sgl.gpu.Driver.index_ex(b.pass,handle,offset,bytes,1)
     b.indices = slice
 }
-pub fn DrawList.draw(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding]) needs { sgl.gpu.Driver } fails { SceneError } {
-    list.draw_batches(mut binder,drawn,bindings,UploadSpan {end:list.batches.len()})?
+pub fn DrawList.draw(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    draw_list_draw_batches(list,mut binder,drawn,bindings,UploadSpan {end:list.batches.len()})?
 }
-pub fn DrawList.draw_batches(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding], batches: UploadSpan) needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn draw_list_draw_batches(list: DrawList, mut binder: Binder, drawn: DrawInstances, bindings: [DrawBinding], batches: UploadSpan) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if bindings.len() != list.batches.len() || batches.start > batches.end || batches.end > list.batches.len() { fail .InvalidFrame }
     if batches.start == batches.end { return }
     binder.vertex(DRAW_INSTANCE_SLOT,drawn.records.buffer,0,drawn.records.capacity)
@@ -458,3 +448,7 @@ pub fn DrawList.draw_batches(list: DrawList, mut binder: Binder, drawn: DrawInst
         sgl.gpu.Driver.draw(binder.pass,flag(batch.geometry.is_some(),1),batch.count,batch.instances,batch.first_instance)
     }
 }
+
+pub fn DrawInstances.new() -> DrawInstances { DrawInstances {} }
+
+pub fn DrawList.new() -> DrawList { DrawList {} }

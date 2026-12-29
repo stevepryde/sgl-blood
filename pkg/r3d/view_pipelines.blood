@@ -1,101 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.low_level
 
-@derive(Copy, Eq, Hash)
-pub enum GeometryPass {
-    Depth, Opaque, GBuffer, Anisotropy, Lighting, Fused, Blended, Transmissive,
-    DirectionalShadow, PairedShadow, CaptureShadow, LocalShadow, ProbeCapture, PlanarReflection,
-    Outline, OutlineFused, OutlineAnisotropy, OutlineColor, Receivers, WaterReceiver,
-    TemporalComposition, PlanarCoverage, VolumeEntry, VolumeExit, VolumeSecondExit
-}
-@derive(Copy, Eq, Hash)
-pub enum Cull { None, Front, Back }
-pub fn Cull.mirrored(c: Cull) -> Cull { match c { .None => .None, .Front => .Back, .Back => .Front } }
-
-@derive(Copy, Eq, Hash)
-pub struct PipelineFeatures {
-    normal_maps: bool = true, bump_maps: bool = true, instance_emission: bool = true,
-    local_lights: bool = true, clearcoat: bool = true, anisotropy: bool = true, rect_lights: bool = true,
-    spot_lights: bool = true, decals: bool = true, films: bool = true, sheens: bool = true,
-    diffuse_transmission: bool = true, light_cookies: bool = true, soft_shadows: bool = true
-}
-pub fn PipelineFeatures.for_scene(scene: Scene, config: EffectiveConfig, disable: DisabledLayers) -> PipelineFeatures {
-    let c = scene.materials.counts
-    let rect = false
-    let spot = false
-    let cookies = false
-    for l in scene.lights.slots.values {
-        if l.shape is .Rect {..} { rect = true }
-        if l.shape is .Spot {..} { spot = true }
-        if l.cookie.is_some() { cookies = true }
-    }
-    PipelineFeatures {
-        normal_maps:!disable.normal_maps, bump_maps:!disable.bump_maps,
-        instance_emission:!disable.instance_emission,
-        local_lights:config.local_lights && scene.lights.slots.len() > 0,
-        clearcoat:c.coated > 0, anisotropy:c.anisotropic > 0,
-        rect_lights:rect, spot_lights:spot,
-        decals:scene.decals.slots.len() > 0,
-        films:c.films > 0, sheens:c.sheens > 0,
-        diffuse_transmission:c.diffuse_transmission > 0,
-        light_cookies:cookies, soft_shadows:config.shadow_filter == .Soft
-    }
-}
-// The pass fixes the depth comparison, write mask and blending. ShaderId
-// includes the slot generation, revision distinguishes edits in a live slot.
-@derive(Eq, Hash)
-pub struct PipelineKey {
-    pass: GeometryPass, tier: BindingTier, source: GeometrySource = .Instance, class: DrawClass = .Opaque,
-    cull: Cull = .Back, clockwise: bool = false, samples: u32 = 1, deformed: bool = false,
-    modifiers: Modifiers = Modifiers {}, shader: Option<ShaderId> = .None, revision: u64 = 0, source_revision: u64 = 0,
-    untextured: bool = false, single_lobe: bool = false, shader_sampled: u32 = 0, uv1: bool = false, transformed: bool = false, occlusion_specular: bool = false, toon: bool = false,
-    targets: GBufferTargets = GBufferTargets {coated:false,anisotropy:false,source_id:false},
-    compact: bool = false, unclipped: bool = false, shadows: CameraShadows = .Maps, deferred_gi: bool = false,
-    water_fog: bool = false, masks: bool = false, planar: bool = false, footprint: bool = false,
-    features: PipelineFeatures = PipelineFeatures {}
-}
-pub fn PipelineKey.for_draw(pass: GeometryPass, tier: BindingTier, draw: DrawKey, material: Material, shaders: Shaders) -> PipelineKey fails { SceneError } {
-    let m = material.values
-    let coverage = pass.outline() || pass.caster() || pass == .Depth
-    let sampled = if coverage && draw.class == .Opaque || pass.caster() && draw.class != .Masked { 0u32 }
-        else if coverage && m.shader.is_none() { 1u32 } else { std.u32.MAX }
-    let volume = pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit
-    let extra = sampled == std.u32.MAX && !volume &&
-        (m.shader.is_some() || !(pass is .Receivers | .WaterReceiver | .Depth | .TemporalComposition | .PlanarCoverage | .Anisotropy))
-    if !extra { sampled &= 0xffff }
-    // Render targets bypass the material's retained texture list. Only split
-    // pipelines whose fragments can sample the material.
-    let samples_maps = sampled != 0 && !volume && (draw.class == .Masked || !(pass is .PlanarCoverage | .TemporalComposition))
-    let cull = if pass.outline() { Cull.Front } else if pass == .ProbeCapture || m.two_sided() { Cull.None } else { Cull.Back }
-    let lit = pass.blend() || pass is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection
-    let key = PipelineKey {pass,tier,class:draw.class,deformed:draw.deforming && !(pass is .CaptureShadow | .LocalShadow),
-        cull:if draw.mirrored { cull.mirrored() } else { cull },
-        modifiers:Modifiers.of(m),shader_sampled:material.shader_sampled & sampled,
-        untextured:samples_maps && material.textures.is_empty() && m.emission_render_texture.is_none(),
-        uv1:(material.uv1 & sampled) != 0,transformed:(material.transformed & sampled) != 0,
-        occlusion_specular:extra && material.extra_maps,planar:pass.blend() && m.planar_reflector.is_some(),
-        // Keep the shared G-buffer layout, but avoid compiling every
-        // optical layer into every draw in a mixed-material scene.
-        single_lobe:lit && !material.coated && m.anisotropy_strength == 0.0 && m.environment_scale == 1.0 &&
-            m.iridescence == 0.0 && m.sheen_color == [0.0;3] && m.diffuse_transmission == 0.0,
-        toon:m.toon.is_some() && lit}
-    if m.shader is .Some(s) {
-        key.shader = .Some(s.shader)
-        let program = shaders.get_view(s.shader)?
-        key.revision = program.input_revision
-        key.source_revision = program.source_revision
-    }
-    key
-}
-fn GeometryPass.caster(p: GeometryPass) -> bool { p is .DirectionalShadow | .PairedShadow | .CaptureShadow | .LocalShadow }
-fn GeometryPass.outline(p: GeometryPass) -> bool { p is .Outline | .OutlineFused | .OutlineColor | .OutlineAnisotropy }
-fn GeometryPass.blend(p: GeometryPass) -> bool { p is .Blended | .Transmissive }
-fn PipelineKey.pulled_depth(k: PipelineKey) -> bool { k.pass == .Depth && k.class == .Opaque }
-fn PipelineKey.entries(k: PipelineKey) -> (str,str) {
+priv fn geometry_pass_caster(p: sgl.r3d.GeometryPass) -> bool { p is .DirectionalShadow | .PairedShadow | .CaptureShadow | .LocalShadow }
+priv fn geometry_pass_outline(p: sgl.r3d.GeometryPass) -> bool { p is .Outline | .OutlineFused | .OutlineColor | .OutlineAnisotropy }
+priv fn geometry_pass_blend(p: sgl.r3d.GeometryPass) -> bool { p is .Blended | .Transmissive }
+priv fn pipeline_key_pulled_depth(k: sgl.r3d.PipelineKey) -> bool { k.pass == .Depth && k.class == .Opaque }
+priv fn pipeline_key_entries(k: sgl.r3d.PipelineKey) -> (str,str) {
     let masked = k.class == .Masked
     let custom = k.shader.is_some()
     let p = k.pass
-    if p.caster() {
+    if geometry_pass_caster(p) {
         let emulate = p != .LocalShadow && !k.unclipped
         let fs = if masked && custom { if emulate { SHADOW_SHADED_MASKED_UNCLIPPED_FS_ENTRY } else { SHADOW_SHADED_MASKED_FS_ENTRY } }
             else if masked { if emulate { SHADOW_MASKED_UNCLIPPED_FS_ENTRY } else { SHADOW_MASKED_FS_ENTRY } }
@@ -118,7 +32,7 @@ fn PipelineKey.entries(k: PipelineKey) -> (str,str) {
         }
         return (move vs,move fs)
     }
-    if k.pulled_depth() { return (DEPTH_VS_ENTRY,"") }
+    if pipeline_key_pulled_depth(k) { return (DEPTH_VS_ENTRY,"") }
     let fs = match p {
         .Depth => if masked { DEPTH_MASKED_FS_ENTRY } else { BLENDED_DEPTH_FS_ENTRY }
         .GBuffer => if k.targets.anisotropy { STABLE_FS_ENTRY } else { STABLE_LEGACY_FS_ENTRY }
@@ -138,12 +52,12 @@ fn PipelineKey.entries(k: PipelineKey) -> (str,str) {
         .VolumeSecondExit => VOLUME_SECOND_EXIT_FS_ENTRY
         _ => FS_ENTRY
     }
-    (if p.outline() { "ink_vs" } else { SOURCE_VS_ENTRY },move fs)
+    (if geometry_pass_outline(p) { "ink_vs" } else { SOURCE_VS_ENTRY },move fs)
 }
-fn PipelineKey.state(k: PipelineKey) -> [u32;10] {
+priv fn pipeline_key_state(k: sgl.r3d.PipelineKey) -> [u32;10] {
     let c = match k.pass {
         .VolumeExit | .VolumeSecondExit => k.cull.mirrored()
-        .DirectionalShadow | .PairedShadow | .CaptureShadow | .WaterReceiver => Cull.None
+        .DirectionalShadow | .PairedShadow | .CaptureShadow | .WaterReceiver => sgl.r3d.Cull.None
         _ => k.cull
     }
     let cull = match c { .None => 0u32, .Front => 1, .Back => 2 }
@@ -154,7 +68,7 @@ fn PipelineKey.state(k: PipelineKey) -> [u32;10] {
         .Blended | .Transmissive => (0u32,2u32)
         _ => (1u32,3u32)
     }
-    let prim_flags = flag(k.clockwise,1) | flag(k.pass.caster() && k.pass != .LocalShadow && k.unclipped,2)
+    let prim_flags = flag(k.clockwise,1) | flag(geometry_pass_caster(k.pass) && k.pass != .LocalShadow && k.unclipped,2)
     [k.samples,0,cull,prim_flags,6,write,compare,0,0,0]
 }
 priv fn color_target(mut t: Vec<u32>, format: u32, blend: u32, mask: u32) {
@@ -163,18 +77,14 @@ priv fn color_target(mut t: Vec<u32>, format: u32, blend: u32, mask: u32) {
     t.push(mask)
 }
 @derive(Eq)
-struct ColorTargets { words: [u32;24] = [0;24], len: u64 = 0 }
-fn ColorTargets.add(mut t: ColorTargets, format: u32, blend: u32, mask: u32) {
+priv struct ColorTargets { words: [u32;24] = [0;24], len: u64 = 0 }
+priv fn ColorTargets.add(mut t: ColorTargets, format: u32, blend: u32, mask: u32) {
     t.words[t.len] = format
     t.words[t.len+1] = blend
     t.words[t.len+2] = mask
     t.len += 3
 }
-pub fn PipelineKey.color_targets(k: PipelineKey) -> Vec<u32> {
-    let t = k.target_words()
-    t.words[0..t.len].to_vec()
-}
-fn PipelineKey.target_words(k: PipelineKey) -> ColorTargets {
+priv fn pipeline_key_target_words(k: sgl.r3d.PipelineKey) -> ColorTargets {
     let t = ColorTargets {}
     let p = k.pass
     let fused = p is .Fused | .OutlineFused
@@ -197,7 +107,7 @@ fn PipelineKey.target_words(k: PipelineKey) -> ColorTargets {
     }
     if p is .Opaque | .ProbeCapture | .PlanarReflection | .Anisotropy | .OutlineAnisotropy { t.add(5,0,15) }
     if p is .Receivers | .WaterReceiver { for _ in 0..2 { t.add(5,0,15) } }
-    if p.blend() {
+    if geometry_pass_blend(p) {
         t.add(5,3,15)
         if k.masks { t.add(7,6,1); t.add(7,7,1) }
     }
@@ -206,14 +116,14 @@ fn PipelineKey.target_words(k: PipelineKey) -> ColorTargets {
     move t
 }
 
-fn PipelineKey.constants(k: PipelineKey) -> str {
+priv fn pipeline_key_constants(k: sgl.r3d.PipelineKey) -> str {
     let p = k.pass
     let values = ""
     let custom = flag(k.shader.is_some(),1)
-    if p.caster() { values.push("caster_has_shader=$custom\n") }
-    if k.pulled_depth() { values.push("depth_has_shader=$custom\n") }
+    if geometry_pass_caster(p) { values.push("caster_has_shader=$custom\n") }
+    if pipeline_key_pulled_depth(k) { values.push("depth_has_shader=$custom\n") }
     if !(p is .CaptureShadow | .LocalShadow) && k.deformed { values.push("deformed_vertices=1\n") }
-    if k.class == .Masked || (!p.caster() && !k.pulled_depth()) {
+    if k.class == .Masked || (!geometry_pass_caster(p) && !pipeline_key_pulled_depth(k)) {
         if k.class == .Masked && !(p == .TemporalComposition && k.footprint) { values.push("alpha_mask=1\n") }
         let sampled = k.shader_sampled
         values.push("material_shader_sampled_maps=$sampled\n")
@@ -222,18 +132,18 @@ fn PipelineKey.constants(k: PipelineKey) -> str {
         if k.transformed { values.push("material_transforms_enabled=1\n") }
     }
     let f = k.features
-    if !p.caster() || (k.class == .Masked && k.shader.is_some()) {
+    if !geometry_pass_caster(p) || (k.class == .Masked && k.shader.is_some()) {
         if k.untextured || !f.normal_maps { values.push("normal_maps_enabled=0\n") }
         if k.untextured || !f.bump_maps { values.push("bump_maps_enabled=0\n") }
     }
-    if !p.caster() && !k.pulled_depth() {
+    if !geometry_pass_caster(p) && !pipeline_key_pulled_depth(k) {
         if !f.instance_emission { values.push("instance_emission_enabled=0\n") }
         if !f.soft_shadows { values.push("soft_shadows_enabled=0\n") }
         if p is .Opaque | .ProbeCapture | .PlanarReflection | .Lighting | .Anisotropy | .OutlineAnisotropy |
             .Blended | .Transmissive | .Depth | .TemporalComposition | .PlanarCoverage | .VolumeEntry | .VolumeExit | .VolumeSecondExit {
             values.push("motion_vertices=0\n")
         }
-        if !p.outline() && !(p is .Depth | .VolumeEntry | .VolumeExit | .VolumeSecondExit) {
+        if !geometry_pass_outline(p) && !(p is .Depth | .VolumeEntry | .VolumeExit | .VolumeSecondExit) {
             if !f.local_lights { values.push("local_lights_enabled=0\n") }
             if k.single_lobe || !f.clearcoat { values.push("clearcoat_enabled=0\n") }
             if k.single_lobe || !f.anisotropy { values.push("anisotropy_enabled=0\n") }
@@ -246,11 +156,11 @@ fn PipelineKey.constants(k: PipelineKey) -> str {
             if !f.light_cookies { values.push("light_cookies_enabled=0\n") }
             if !k.occlusion_specular { values.push("occlusion_specular_maps_enabled=0\n") }
         }
-        if k.toon && (p.blend() || p is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection) { values.push("raster_toon_enabled=1\n") }
+        if k.toon && (geometry_pass_blend(p) || p is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection) { values.push("raster_toon_enabled=1\n") }
     }
     if (p is .Fused | .Lighting) && k.deferred_gi { values.push("deferred_gi_enabled=1\n") }
     if p == .WaterReceiver { values.push("water_receiver=1\n") }
-    if p.blend() {
+    if geometry_pass_blend(p) {
         if k.planar { values.push("planar_receiver=1\n") }
         if p != .Transmissive { values.push("transmission_enabled=0\n") }
     }
@@ -260,10 +170,10 @@ fn PipelineKey.constants(k: PipelineKey) -> str {
 pub struct GeometryPipelines {
     priv surface: Vec<DrawBinding> = []
     priv epoch: u64 = 0
-    priv cache: Map<PipelineKey,u64> = Map.new<PipelineKey,u64>()
-    priv active: Vec<PipelineFeatures> = [], priv previous: Vec<PipelineFeatures> = []
-    priv recorded: Vec<PipelineFeatures> = [], priv sampled: Vec<PipelineFeatures> = []
-    priv warmed: Vec<PipelineFeatures> = [], priv prepared: Vec<PipelineFeatures> = []
+    priv cache: Map<sgl.r3d.PipelineKey,u64> = Map.new<sgl.r3d.PipelineKey,u64>()
+    priv active: Vec<sgl.r3d.PipelineFeatures> = [], priv previous: Vec<sgl.r3d.PipelineFeatures> = []
+    priv recorded: Vec<sgl.r3d.PipelineFeatures> = [], priv sampled: Vec<sgl.r3d.PipelineFeatures> = []
+    priv warmed: Vec<sgl.r3d.PipelineFeatures> = [], priv prepared: Vec<sgl.r3d.PipelineFeatures> = []
     priv recording: bool = false
 }
 pub fn GeometryPipelines.new() -> GeometryPipelines { GeometryPipelines {} }
@@ -274,7 +184,7 @@ pub fn GeometryPipelines.release(mut g: GeometryPipelines) needs { sgl.gpu.Drive
 }
 
 // A standalone caller supplies one specialization per update.
-pub fn GeometryPipelines.retain(mut g: GeometryPipelines, shaders: Shaders, features: PipelineFeatures) needs { sgl.gpu.Driver } {
+pub fn GeometryPipelines.retain(mut g: GeometryPipelines, shaders: Shaders, features: sgl.r3d.PipelineFeatures) needs { sgl.gpu.Driver } {
     g.recorded.push(features)
     g.retain_recorded(shaders)
     g.recorded.clear()
@@ -282,11 +192,11 @@ pub fn GeometryPipelines.retain(mut g: GeometryPipelines, shaders: Shaders, feat
 
 // Both lists are deduplicated. Reordering cameras or repeating a frame
 // without an optional pass must not age the preceding specialization.
-priv fn features_contained(a: Vec<PipelineFeatures>, b: Vec<PipelineFeatures>) -> bool {
+priv fn features_contained(a: Vec<sgl.r3d.PipelineFeatures>, b: Vec<sgl.r3d.PipelineFeatures>) -> bool {
     for features in a { if !b.contains(features) { return false } }
     true
 }
-fn GeometryPipelines.retain_recorded(mut g: GeometryPipelines, shaders: Shaders) needs { sgl.gpu.Driver } {
+priv fn GeometryPipelines.retain_recorded(mut g: GeometryPipelines, shaders: Shaders) needs { sgl.gpu.Driver } {
     let advanced = !g.recorded.is_empty() && !features_contained(g.recorded,g.active)
     if advanced {
         std.mem.swap(mut g.previous,mut g.active)
@@ -308,7 +218,7 @@ fn GeometryPipelines.retain_recorded(mut g: GeometryPipelines, shaders: Shaders)
 
 // A capture can retry after discarding a restart at sample zero. Keep
 // submitted samples separate until the next submission selects the shot.
-fn GeometryPipelines.settle(mut g: GeometryPipelines, shaders: Shaders, outcome: FrameSettlement,
+pub fn GeometryPipelines.settle(mut g: GeometryPipelines, shaders: Shaders, outcome: FrameSettlement,
     continuation: bool) needs { sgl.gpu.Driver } {
     g.recording = false
     if outcome != .Discard {
@@ -323,20 +233,20 @@ fn GeometryPipelines.settle(mut g: GeometryPipelines, shaders: Shaders, outcome:
     }
     g.recorded.clear()
 }
-fn PipelineKey.shader_current(k: PipelineKey, shaders: Shaders) -> bool {
+priv fn pipeline_key_shader_current(k: sgl.r3d.PipelineKey, shaders: Shaders) -> bool {
     let .Some(id) = k.shader else { return true }
-    let .Some(i) = shaders.surfaces.find(id.index,id.generation) else { return false }
+    let .Some(i) = slots_find(shaders.surfaces,id.index,id.generation) else { return false }
     let shader = shaders.surfaces.values[i]
     shader.input_revision == k.revision && shader.source_revision == k.source_revision
 }
-fn GeometryPipelines.prune(mut g: GeometryPipelines, shaders: Shaders, age_features: bool) needs { sgl.gpu.Driver } {
+priv fn GeometryPipelines.prune(mut g: GeometryPipelines, shaders: Shaders, age_features: bool) needs { sgl.gpu.Driver } {
     // Map.remove fills a hole with the last entry, already visited here.
     let i = g.cache.len()
     while i > 0 {
         i -= 1
         let k = g.cache.keys_view()[i]
         let keep = !age_features || g.active.contains(k.features) || g.previous.contains(k.features) || g.prepared.contains(k.features)
-        if keep && k.shader_current(shaders) { continue }
+        if keep && pipeline_key_shader_current(k,shaders) { continue }
         let retired = k.clone()
         if g.cache.remove(retired) is .Some(id) {
             g.epoch = 0
@@ -345,38 +255,38 @@ fn GeometryPipelines.prune(mut g: GeometryPipelines, shaders: Shaders, age_featu
     }
 }
 
-pub fn outline_layout(device: u64) -> u64 needs { sgl.gpu.Driver } {
+priv fn outline_layout(device: u64) -> u64 needs { sgl.gpu.Driver } {
     sgl.gpu.Driver.layout_ex(device,[20,1,2,0,21,3,1,0])
 }
 pub fn GeometryPipelines.get(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
-    k: PipelineKey) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    k: sgl.r3d.PipelineKey) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     // Include hits from every camera, mirror, shadow and probe face.
-    let pipeline = g.lookup(device,layouts,shaders,k,!g.recording)?
+    let pipeline = geometry_pipelines_lookup(mut g,device,layouts,shaders,k,!g.recording)?
     if g.recording && !g.recorded.contains(k.features) { g.recorded.push(k.features) }
     pipeline
 }
-fn GeometryPipelines.lookup(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
-    k: PipelineKey, standalone: bool) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn geometry_pipelines_lookup(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
+    k: sgl.r3d.PipelineKey, standalone: bool) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if k.tier != layouts.tier { fail .InvalidFrame }
     let scene = layouts.scene
     if k.shader is .Some(id) {
-        let s = shaders.get_view(id)?
+        let s = shaders_get_view(shaders,id)?
         if s.input_revision != k.revision || s.source_revision != k.source_revision { fail .UnknownShader }
         if s.layout != 0 { scene = s.layout }
     }
     if g.cache.lookup(k) is .Some(hit) { return hit }
     // Direct cache users may have no frame settlement.
     if standalone && k.shader.is_some() && k.source_revision != 0 { g.prune(shaders,false) }
-    let (vs,fs) = k.entries()
+    let (vs,fs) = pipeline_key_entries(k)
     let shader = match k.shader {
         .Some(id) => {
-            let program = shaders.get_view(id)?.validated
+            let program = shaders_get_view(shaders,id)?.validated
             // Instance fades can blend opaque materials. On Basic, caustics
             // plus a shadow mask also use both extra texture slots.
             let masked_water = k.tier == .Basic && (k.pass is .Lighting | .Fused) &&
                 (k.shadows is .WaterShadowMask | .WaterContactMask)
-            if k.modifiers.detail && (k.pass.blend() || k.pass == .VolumeSecondExit || masked_water) {
-                program.check_detail_layout(device,k.tier)?
+            if k.modifiers.detail && (geometry_pass_blend(k.pass) || k.pass == .VolumeSecondExit || masked_water) {
+                validated_shader_check_detail_layout(program,device,k.tier)?
             }
             program.source.clone()
         }
@@ -386,19 +296,19 @@ fn GeometryPipelines.lookup(mut g: GeometryPipelines, device: u64, layouts: Bind
     let target = sgl.gpu.Driver.limit(device,30)
     let source = raster_pipeline_source(target,k,shader,vs,fs)
     let temp = Handles {}
-    defer temp.release()
-    let module = temp.keep(sgl.gpu.SHADER,sgl.gpu.Driver.shader(device,source))?
-    let frame = if p.caster() { layouts.shadow } else { layouts.lit }
-    if p.blend() && k.water_fog { frame = temp.keep(sgl.gpu.LAYOUT,water_frame_layout(device,true))? }
+    defer handles_release(mut temp)
+    let module = handles_keep(mut temp,sgl.gpu.SHADER,sgl.gpu.Driver.shader(device,source))?
+    let frame = if geometry_pass_caster(p) { layouts.shadow } else { layouts.lit }
+    if geometry_pass_blend(p) && k.water_fog { frame = handles_keep(mut temp,sgl.gpu.LAYOUT,water_frame_layout(device,true))? }
     let groups = Vec.new<u64>()
     groups.push(frame)
     groups.push(scene)
     groups.push(layouts.for_material(k.modifiers))
-    if k.pulled_depth() || p is .DirectionalShadow | .PairedShadow { groups.push(layouts.caster_positions) }
-    else if p.blend() || p == .VolumeSecondExit { groups.push(layouts.blended) }
-    else if p.outline() { groups.push(temp.keep(sgl.gpu.LAYOUT,outline_layout(device))?) }
+    if pipeline_key_pulled_depth(k) || p is .DirectionalShadow | .PairedShadow { groups.push(layouts.caster_positions) }
+    else if geometry_pass_blend(p) || p == .VolumeSecondExit { groups.push(layouts.blended) }
+    else if geometry_pass_outline(p) { groups.push(handles_keep(mut temp,sgl.gpu.LAYOUT,outline_layout(device))?) }
     else if (p is .Lighting | .Fused) && k.shadows != .Maps {
-        groups.push(temp.keep(sgl.gpu.LAYOUT,lighting_layout(device,k.shadows))?)
+        groups.push(handles_keep(mut temp,sgl.gpu.LAYOUT,lighting_layout(device,k.shadows))?)
     }
     let attributes = Vec.new<u32>()
     if p == .LocalShadow && k.source == .Scatter { caster_layout().append_attributes(0,mut attributes) }
@@ -406,24 +316,24 @@ fn GeometryPipelines.lookup(mut g: GeometryPipelines, device: u64, layouts: Bind
         draw_instance_layout().append_attributes(0,mut attributes)
         if p is .LocalShadow | .CaptureShadow { caster_layout().append_attributes(1,mut attributes) }
     }
-    let constants = k.constants()
-    k.raster_settings(mut constants)
-    let pipeline = sgl.gpu.Driver.pipeline_3d(device,module,groups,vs,fs,k.color_targets(),k.state(),constants,attributes)
+    let constants = pipeline_key_constants(k)
+    pipeline_key_raster_settings(k,mut constants)
+    let pipeline = sgl.gpu.Driver.pipeline_3d(device,module,groups,vs,fs,k.color_targets(),pipeline_key_state(k),constants,attributes)
     if pipeline == 0 { fail .GpuAllocation }
     g.cache.insert(k.clone(),pipeline)
     pipeline
 }
 
-priv fn raster_pipeline_source(target: u64, k: PipelineKey, shader: str, vs: str, fs: str) -> str needs { sgl.gpu.Driver } {
-    if target == 1 && k.shader.is_none() { return k.raster_library(vs,fs) }
-    if target != 0 { return shader_program(target,"Raster",shader,k.raster_defines(vs)) }
+priv fn raster_pipeline_source(target: u64, k: sgl.r3d.PipelineKey, shader: str, vs: str, fs: str) -> str needs { sgl.gpu.Driver } {
+    if target == 1 && k.shader.is_none() { return pipeline_key_raster_library(k,vs,fs) }
+    if target != 0 { return shader_program(target,"Raster",shader,pipeline_key_raster_defines(k,vs)) }
     // Only statically used bindings participate in WebGPU layout matching.
     // Select the same optional providers as the layouts passed to pipeline_3d.
     let name = "Raster"
     if k.source == .Scatter { name.push("_scatter") }
     if k.tier == .Extended && (vs == SOURCE_VS_ENTRY || k.shader.is_some()) { name.push("_extended") }
-    if k.pass.caster() || k.pulled_depth() { name.push("_pull") }
-    if k.pass.blend() {
+    if geometry_pass_caster(k.pass) || pipeline_key_pulled_depth(k) { name.push("_pull") }
+    if geometry_pass_blend(k.pass) {
         if k.tier == .Extended && k.shader.is_some() { name.push("_scene_depth") }
         if k.water_fog { name.push("_fog") }
     }
@@ -438,7 +348,7 @@ priv fn raster_pipeline_source(target: u64, k: PipelineKey, shader: str, vs: str
     sgl.gpu.shader_asset("r3d_$name")
 }
 
-priv fn PipelineKey.raster_settings(k: PipelineKey, mut values: str) {
+priv fn pipeline_key_raster_settings(k: sgl.r3d.PipelineKey, mut values: str) {
     let camera = k.pass is .Lighting | .Fused
     let shadow_mask = camera && (k.shadows is .ShadowMask | .WaterShadowMask)
     let contact = camera && (k.shadows is .ContactMask | .WaterContactMask)
@@ -447,21 +357,21 @@ priv fn PipelineKey.raster_settings(k: PipelineKey, mut values: str) {
     values.push("SGL_SHADOW_MASK=${flag(shadow_mask,1)}\n")
     values.push("SGL_CONTACT=${flag(contact,1)}\n")
     values.push("SGL_CAUSTICS=${flag(camera && k.shadows.has_water(),1)}\n")
-    values.push("SGL_WATER_FOG=${flag(k.pass.blend() && k.water_fog,1)}\n")
+    values.push("SGL_WATER_FOG=${flag(geometry_pass_blend(k.pass) && k.water_fog,1)}\n")
 }
 
-priv fn PipelineKey.raster_defines(k: PipelineKey, vs: str) -> str {
+priv fn pipeline_key_raster_defines(k: sgl.r3d.PipelineKey, vs: str) -> str {
     let source = ""
     if k.source == .Scatter { source.push("#define SGL_SCATTER 1\n") }
     if k.tier == .Extended && (vs == SOURCE_VS_ENTRY || k.shader.is_some()) {
         source.push("#define SGL_EXTENDED 1\n")
-        if k.pass.blend() && k.shader.is_some() { source.push("#define SGL_SCENE_DEPTH 1\n") }
+        if geometry_pass_blend(k.pass) && k.shader.is_some() { source.push("#define SGL_SCENE_DEPTH 1\n") }
     }
-    if k.pass.caster() || k.pulled_depth() { source.push("#define SGL_PULL 1\n") }
+    if geometry_pass_caster(k.pass) || pipeline_key_pulled_depth(k) { source.push("#define SGL_PULL 1\n") }
     move source
 }
 
-priv fn PipelineKey.raster_library(k: PipelineKey, vs: str, fs: str) -> str {
+priv fn pipeline_key_raster_library(k: sgl.r3d.PipelineKey, vs: str, fs: str) -> str {
     let scatter = if k.source == .Scatter { "_scatter" } else { "" }
     let source = "//sgl:library r3d_Raster_${vs}$scatter"
     if fs.len() > 0 {
@@ -471,3 +381,28 @@ priv fn PipelineKey.raster_library(k: PipelineKey, vs: str, fs: str) -> str {
     source.push("\n")
     move source
 }
+
+pub fn GeometryPipelines.ensure_epoch(mut g: GeometryPipelines) -> u64 {
+    if g.epoch == 0 { g.epoch = std.sync.next_unique_id() }
+    g.epoch
+}
+pub fn GeometryPipelines.contains(g: GeometryPipelines, key: sgl.r3d.PipelineKey) -> bool { g.cache.contains(key) }
+pub fn GeometryPipelines.warm(mut g: GeometryPipelines, device: u64, layouts: BindLayouts, shaders: Shaders,
+    key: sgl.r3d.PipelineKey, standalone: bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let _ = geometry_pipelines_lookup(mut g,device,layouts,shaders,key,standalone)?
+}
+pub fn GeometryPipelines.mark_warmed(mut g: GeometryPipelines, features: sgl.r3d.PipelineFeatures) {
+    if !g.warmed.contains(features) { g.warmed.push(features) }
+}
+pub fn Shaders.key_current(s: Shaders, key: sgl.r3d.PipelineKey) -> bool { pipeline_key_shader_current(key,s) }
+
+pub fn GeometryPipelines.color_targets(k: sgl.r3d.PipelineKey) -> Vec<u32> {
+    let t = pipeline_key_target_words(k)
+    t.words[0..t.len].to_vec()
+}
+pub fn Shaders.revisions(s: Shaders, id: sgl.r3d.ShaderId) -> (u64,u64) fails { sgl.r3d.SceneError } {
+    let program = shaders_get_view(s,id)?
+    (program.input_revision,program.source_revision)
+}
+
+pub fn GeometryPipelines.set_recording(mut g: GeometryPipelines, recording: bool) { g.recording = recording }

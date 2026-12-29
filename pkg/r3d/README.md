@@ -66,6 +66,12 @@ absolute f64 positions.
   size and use `.Rgba8UnormSrgb`. The renderer orders visible producers
   before consumers and skips unreachable ones. Use `view.stats()` for
   order, history, active AA, cascades and camera geometry counters.
+  For post-cull totals, create `StatisticsReadback.new()` and call
+  `view.copy_geometry_stats(mut stats,encoder)?` before submission. After GPU
+  completion, read `stats.copy_bytes()` bytes from `stats.buffer()` and call
+  `stats.finish(bytes,true)?`. On discard call `stats.finish([],false)?`.
+  Read the last submitted totals from `stats.latest` and call `stats.release()`
+  when done.
 - `renderer.compile(mut scene,encoder,mut views)?` creates pipelines
   synchronously. Run it once during loading with the populated scene,
   camera, settings and output format you intend to draw. As in
@@ -136,8 +142,8 @@ supports ray queries (Metal, Vulkan or Direct3D 12).
 World reflections and direct GI visibility use the scene TLAS when available.
 Set `ray_traced_shadows` to `true` to trace the shadow mask as well.
 The renderer builds acceleration structures after deformation. If recording
-these stages yourself, call `PrepareStage.encode_acceleration_structures`
-after `DeformStage.encode` and before the first tracing pass.
+these stages yourself, call `scene.encode_acceleration_structures(encoder)`
+after `sgl.r3d.low_level.DeformStage.encode` and before the first tracing pass.
 
 `scene.ray_tracing_stats()` reports the last submitted frame. `hardware`
 counts TLAS instances and `portable` counts rigid instances covered by the
@@ -219,8 +225,8 @@ The CPU types now live under `sgl.r3d.asset`, including `MeshData`, `Vertex`,
 material data and `sgl.r3d.SurfaceMaterial` for editable renderer state.
 The former `AssetLights` is now `sgl.r3d.asset.Lights`. Convert a punctual
 light with `sgl.r3d.place_light(definition, placement.transform)`.
-Use `sgl.r3d.SamplerKey.new(sampler, anisotropy)` for GPU sampler state.
-`Instances.set_transform` accepts a `math.Mat4`. Pass `transform.matrix()`
+Use `sgl.r3d.low_level.SamplerKey.new(sampler, anisotropy)` for GPU sampler state.
+`sgl.r3d.low_level.Instances.set_transform` accepts a `math.Mat4`. Pass `transform.matrix()`
 when using an animation transform.
 
 ### Streaming and live edits
@@ -258,6 +264,12 @@ scene.set_instance_deformation(id,palette.matrices(),pose.morph_weights)?
 ```
 
 ## Scene content, custom shaders, and lower-level layers
+
+Keep game code in `sgl.r3d` for retained rendering, including `ShaderAsset`,
+`PipelineKey` and `CompilePlan`. Custom pipelines can use the same package's
+`sgl.r3d.low_level` namespace for bindings, registries, view resources and
+stages. Use `scene.layouts()`, `scene.samplers()` and `scene.shaders()` to
+borrow shared resources. The scene owns and releases them.
 
 For details on world content registries (lights, decals, light/probe grids,
 sprites, particles, specular probes, planar reflectors, water fields, ocean,

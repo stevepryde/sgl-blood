@@ -6,6 +6,12 @@ completion and mapping. Supply a matching device and queue throughout.
 Use physical pixels, a right-handed camera and reversed depth in [0, 1].
 The perspective helper puts the near plane at 1 and infinity at 0.
 
+The retained contract lives in `sgl.r3d`. The same package exposes standalone
+render stages, registries and GPU bindings under `sgl.r3d.low_level`.
+[Custom pipelines](../docs/r3d-pipeline.md) follow the same device,
+ownership and frame settlement rules. Scene registry storage, shader wire
+layouts and upload scratch remain private.
+
 ## Asset import
 
 - `sgl.r3d` and [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) require no host capabilities.

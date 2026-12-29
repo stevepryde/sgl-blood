@@ -1,6 +1,7 @@
 # Custom scene-ray passes
 
-Use `TracePaths.new` with a `TraceStage` compiled from trusted Slang.
+Use `sgl.r3d.low_level.TracePaths.new` with a
+`sgl.r3d.low_level.TraceStage` compiled from trusted Slang.
 The stage owns its compute entry points and group 3 resources. The renderer
 provides the [scene traversal functions](../pkg/r3d/shaders/slang/SceneRaysTrace.slang)
 and [observation counters](../pkg/r3d/shaders/slang/SceneRayCosts.slang).
@@ -55,11 +56,11 @@ translate a storage buffer's `GetDimensions` call to Metal.
 
 ## Dispatch
 
-Create the paths once per device and layout. Here `layouts` is a
-`BindLayouts` and binding 0 is a writable RGBA16F texture.
+Create the paths once per device and layout. Here `layouts` is a borrowed
+`sgl.r3d.low_level.BindLayouts` from `scene.layouts()` and binding 0 is a writable RGBA16F texture.
 
 ```blood
-let paths = sgl.r3d.TracePaths.new(device,layouts,shoot_stage(),[0,4,13,5])?
+let paths = sgl.r3d.low_level.TracePaths.new(device,layouts,shoot_stage(),[0,4,13,5])?
 ```
 
 After [preparing the scene and encoding ray updates](r3d-pipeline.md#layer-3c--portable-scene-rays),
@@ -67,8 +68,8 @@ record a dispatch into the host's open compute pass. This example needs
 a storage texture at least eight pixels wide.
 
 ```blood
-let request = sgl.r3d.TraceDispatch {
-    entry:"trace",lit,scene:scene_group,maps,
+let request = sgl.r3d.low_level.TraceDispatch {
+    entry:"trace",lit,scene:scene.scene_group(),maps,
     resources:[0,3,results_view,0,0],grid:[2,1]
 }
 paths.dispatch(pass,request)?
@@ -80,7 +81,8 @@ free for `TraceDispatch.tlas` and `TraceDispatch.costs`. A zero TLAS
 selects portable traversal. The path cache distinguishes the entry name,
 pipeline constants, observation and hardware traversal.
 
-For counters, call `RayObservation.begin()` once per frame. Set
+For counters, create `sgl.r3d.low_level.RayObservation.new()` once and
+call `observation.begin()` each frame. Set
 `request.entry = "observed"` and `request.costs = observation.prepare(device,request.grid)?`
 before dispatch. The renderer supplies the `ray_observation_enabled`
 override. Every lane must call `scene_store_costs` together, including
@@ -92,5 +94,5 @@ End the pass before `observation.reduce(device,encoder)?`. Use
 `observation.copy_totals(encoder,staging,0)` to stage `RAY_TOTAL_BYTES`
 and `RayWork.read` after GPU completion. The host owns submission.
 Call `paths.forget_inputs()` when retiring cached inputs and
-`sgl.r3d.TracePaths.release(move paths)` and `observation.release()`
+`sgl.r3d.low_level.TracePaths.release(move paths)` and `observation.release()`
 when done.

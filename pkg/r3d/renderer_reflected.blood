@@ -3,16 +3,16 @@ namespace sgl.r3d
 
 @derive(Copy)
 pub struct PlanarReflectionStats { reflector: PlanarReflectorId, size: [u32;2], cascades: u64 }
-struct ShownPlane {
-    id: PlanarReflectorId, plane: math.Vec4, clip: math.Vec4, camera: Camera, bounds: ReflectionRect,
-    crop: ReflectionCrop, full: [u32;2], transmitting: bool, opaque: bool
+priv struct ShownPlane {
+    id: PlanarReflectorId, plane: math.Vec4, clip: math.Vec4, camera: Camera, bounds: [math.Vec2;2],
+    crop_size: [u32;2], fade: math.Vec2, full: [u32;2], transmitting: bool, opaque: bool
 }
-struct PlaneCoverage {
+priv struct PlaneCoverage {
     id: PlanarReflectorId, plane: math.Vec4, allowance: f32, margin: Option<f32>
     transmitting: bool = false, opaque: bool = false, retreat: f32 = 0.0, held: Option<[u32;2]> = .None
-    bounds: ReflectionRect = ReflectionRect {min:math.Vec2.ONE,max:math.Vec2.splat(-1.0)}
+    bounds: [math.Vec2;2] = [math.Vec2.ONE,math.Vec2.splat(-1.0)]
 }
-fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPlane>, mut coverage: Map<PlanarReflectorId,PlaneCoverage>) fails { SceneError } {
+priv fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPlane>, mut coverage: Map<PlanarReflectorId,PlaneCoverage>) fails { SceneError } {
     shown.clear()
     let settings = f.settings
     let input = f.input
@@ -29,8 +29,7 @@ fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPl
     // Match projected_bounds' four padded side planes and near cap. It
     // deliberately has no far cap, including for finite projections.
     let scale = math.Vec3.new(1.0/(1.0+margin.x),1.0/(1.0+margin.y),1.0)
-    let frustum = Frustum.new(camera.view,math.Mat4.from_scale(scale).mul(camera.projection),math.Mat4.IDENTITY,[0.0;2])
-    frustum.planes[4] = math.Vec4.ZERO
+    let projection = math.Mat4.from_scale(scale).mul(camera.projection)
     for surface in s.surfaces.mirrors {
         let id = surface.name.reflector
         // Reserve first-seen order even when only a later tile is visible.
@@ -42,12 +41,11 @@ fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPl
             let allowance = plane.dot(camera.eye.extend(1.0))-0.00000762939453*std.num.max(1.0f32,std.num.max(std.num.max(camera.eye.abs().x,std.num.max(camera.eye.abs().y,camera.eye.abs().z)),std.f32.abs(plane.w)))
             coverage.insert(id,PlaneCoverage {id,plane,allowance,margin:d.clip_margin})
         }
-        if coverage.values_view()[index].allowance <= 0.0 || !surface.enabled(input.visibility_mask) { continue }
-        if !frustum.reaches(posed_bounds(surface.bounds,surface.pose)) { continue }
-        let .Some(b) = projected_bounds(vp.mul(surface.pose),surface.bounds,margin) else { continue }
+        if coverage.values_view()[index].allowance <= 0.0 || (surface.group & input.visibility_mask) != surface.group { continue }
+        let .Some(b) = sgl.r3d.low_level.NamedSurfaces.project_mirror(camera,projection,vp,surface.pose,surface.bounds,margin) else { continue }
         coverage.with_value_mut(index) { mut entry =>
-            entry.bounds.min = entry.bounds.min.min(b.rect.min)
-            entry.bounds.max = entry.bounds.max.max(b.rect.max)
+            entry.bounds[0] = entry.bounds[0].min(b[0])
+            entry.bounds[1] = entry.bounds[1].max(b[1])
             if surface.name.displacement is .Some(delta) {
                 entry.transmitting = true
                 let normal = entry.plane.truncate().extend(0.0)
@@ -68,18 +66,13 @@ fn shown_planes(s: Scene, f: ViewFrame, max_texture: u32, mut shown: Vec<ShownPl
         let id = entry.id
         let bounds = entry.bounds
         let plane = entry.plane
-        let needed = ReflectionRect {min:math.Vec2.new(-bounds.max.x,bounds.min.y),max:math.Vec2.new(-bounds.min.x,bounds.max.y)}
-        let crop = needed.picture_crop(full,entry.held,if transmitting { .Some(max_texture) } else { .None })
-        let .Some(reflected) = reflected_camera(camera,plane,crop.rect) else { continue }
         let clip = plane
         if !opaque { clip.w += std.num.min(entry.allowance,entry.margin.unwrap_or(entry.retreat)) }
-        let .Some(projection) = oblique(reflected.unclipped,reflected.camera.view,clip) else { continue }
-        let eye = reflected.camera.clone()
-        eye.projection = projection
-        shown.push(ShownPlane {id,plane,clip,camera:move eye,bounds,crop,full,transmitting,opaque})
+        let .Some((eye,crop_size,fade)) = sgl.r3d.low_level.PlanarPicture.reflect(camera,plane,clip,bounds,full,entry.held,if transmitting { .Some(max_texture) } else { .None }) else { continue }
+        shown.push(ShownPlane {id,plane,clip,camera:move eye,bounds,crop_size,fade,full,transmitting,opaque})
     }
 }
-fn auxiliary_settings(settings: Settings) -> Settings {
+priv fn auxiliary_settings(settings: Settings) -> Settings {
     let x = settings
     if x.planar_reflections != .Full { x.shadow_quality = .Low; x.fog_quality = .Low }
     x.scene_resolution = .Full
@@ -102,60 +95,60 @@ fn auxiliary_settings(settings: Settings) -> Settings {
 }
 // Separate camera buffers are essential even when every picture is
 // recorded on the same encoder. Queue writes precede the entire submission.
-struct AuxiliaryView {
-    raster: RasterStages, source: ReflectionsStage, exposure: ExposureStage
+priv struct AuxiliaryView {
+    raster: sgl.r3d.low_level.RasterStages, source: sgl.r3d.low_level.ReflectionsStage, exposure: sgl.r3d.low_level.ExposureStage
 }
-fn AuxiliaryView.new(gpu: UploadContext) -> AuxiliaryView needs { sgl.gpu.Driver } fails { SceneError } {
-    let raster = RasterStages.new(gpu)?
-    errdefer raster.release()
-    let source = ReflectionsStage.new(gpu)?
+priv fn AuxiliaryView.new(gpu: UploadContext) -> AuxiliaryView needs { sgl.gpu.Driver } fails { SceneError } {
+    let raster = sgl.r3d.low_level.RasterStages.new(gpu)?
+    errdefer sgl.r3d.low_level.RasterStages.release(mut raster)
+    let source = sgl.r3d.low_level.ReflectionsStage.new(gpu)?
     errdefer source.release()
-    let exposure = ExposureStage.new(gpu)?
+    let exposure = sgl.r3d.low_level.ExposureStage.new(gpu)?
     AuxiliaryView {raster:move raster,source:move source,exposure:move exposure}
 }
-fn AuxiliaryView.release(mut a: AuxiliaryView) needs { sgl.gpu.Driver } {
+priv fn auxiliary_view_release(mut a: AuxiliaryView) needs { sgl.gpu.Driver } {
     a.source.release()
-    a.raster.release()
+    sgl.r3d.low_level.RasterStages.release(mut a.raster)
     a.exposure.release()
 }
-fn AuxiliaryView.settle(mut a: AuxiliaryView, outcome: FrameSettlement) needs { sgl.gpu.Driver } {
-    a.raster.settle_sample(outcome)
-    a.source.settle_sample(outcome)
-    a.exposure.settle_sample(outcome)
+priv fn auxiliary_view_settle(mut a: AuxiliaryView, outcome: sgl.r3d.low_level.FrameSettlement) needs { sgl.gpu.Driver } {
+    sgl.r3d.low_level.RasterStages.settle_sample(mut a.raster,outcome)
+    sgl.r3d.low_level.ReflectionsStage.settle_sample(mut a.source,outcome)
+    sgl.r3d.low_level.ExposureStage.settle_sample(mut a.exposure,outcome)
 }
-fn AuxiliaryView.encode(mut a: AuxiliaryView, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput,
-    settings: Settings, plane: ShownPlane, sky_eye: math.Vec3, gi: SceneLight, local: LocalShadowBindings) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let size = plane.crop.size
+priv fn AuxiliaryView.encode(mut a: AuxiliaryView, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput,
+    settings: Settings, plane: ShownPlane, sky_eye: math.Vec3, gi: SceneLight, local: sgl.r3d.low_level.LocalShadowBindings) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
+    let size = plane.crop_size
     let clip = plane.clip
-    let history = ViewHistory {}
-    let e = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+    let history = sgl.r3d.low_level.ViewHistory.new()
+    let e = sgl.r3d.low_level.EffectiveConfig.for_scene(settings,input,s,sgl.r3d.low_level.ViewCapabilities {})
     // The virtual eye is below the reflecting plane. Exclude the same
     // water medium as the surface so its exit cannot hide the picture.
     if s.water.medium is .Some(m) && s.material(m.surface)?.values.planar_reflector == .Some(plane.id) {
         e.water = false
     }
-    let frame = FrameContext.prepare_into(mut history,input,move e,size,size,s.render_origin(),Jitter {},0.0,s.light_grid(),gi.uniform.clone(),std.mem.replace(mut a.raster.cascades,Cascades {}),.Some(sky_eye))
+    let frame = sgl.r3d.low_level.FrameContext.prepare(mut history,input,move e,size,size,s.render_origin(),sgl.r3d.low_level.Jitter {},0.0,s.light_grid(),gi.placement,std.mem.replace(mut a.raster.cascades,sgl.r3d.low_level.Cascades.new()),.Some(sky_eye))
     defer a.raster.cascades = move frame.shadow.cascades
-    let sizes = ViewSizes {render:size,scene:size,output:size}
+    let sizes = sgl.r3d.low_level.ViewSizes {render:size,scene:size,output:size}
     let timing = GpuTiming {}
-    a.raster.views.upload_frame(s.gpu,frame.uniform)?
-    let d = a.raster.draw(mut r,s,encoder,mut timing,input,frame,sizes,gi,local,settings.diagnostics,.Some(plane.id),[clip.x,clip.y,clip.z,clip.w],.Some(plane.full))?
+    sgl.r3d.low_level.FrameViews.upload_frame(mut a.raster.views,s.gpu,frame)?
+    let d = sgl.r3d.low_level.RasterStages.draw(mut a.raster,mut r.pipelines,mut r.sky,s,encoder,mut timing,input,frame,sizes,gi.atlas,r.local_shadows.fallback_atlas(),r.neutral,r.capabilities.attachment_bytes,r.planning,local,settings.diagnostics,.Some(plane.id),[clip.x,clip.y,clip.z,clip.w],.Some(plane.full))?
     let t = a.raster.targets
-    a.source.complete(s,encoder,frame,input,t,d.bindings,ReflectionOptions {receivers:d.receivers})?
+    a.source.complete(s,encoder,frame,input,t,d.bindings,sgl.r3d.low_level.ReflectionOptions {receivers:d.receivers})?
     let fixed = a.exposure.prepare_fixed(s.gpu,input.exposure)
-    let options = TransparentOptions {receivers:d.receivers,volumes:d.volumes,exposure:fixed.view_id,reflected_depth:plane.transmitting,features:d.features}
+    let options = sgl.r3d.low_level.TransparentOptions {receivers:d.receivers,volumes:d.volumes,exposure:fixed.view_id,reflected_depth:plane.transmitting,features:d.features}
     let _ = a.raster.transparent.encode(s,encoder,mut r.pipelines,frame,input,a.raster.views,t,d.bindings,options)?
     t.composite.view_id
 }
-struct MirrorView {
+priv struct MirrorView {
     scene: u64, id: PlanarReflectorId, picture: AuxiliaryView, idle: u32 = 0, used: bool = false,
     warmed: bool = false, submitted: Option<PlanarReflectionStats> = .None
 }
-fn MirrorView.stats(m: MirrorView) -> PlanarReflectionStats {
+priv fn mirror_view_stats(m: MirrorView) -> PlanarReflectionStats {
     PlanarReflectionStats {reflector:m.id,size:m.picture.raster.targets.sizes.render,cascades:m.picture.raster.views.cascades.len()}
 }
-fn View.pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
-    gi: SceneLight, local: LocalShadowBindings, mut pictures: Vec<PlanarPicture>) needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn view_pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: FrameInput, settings: Settings,
+    gi: SceneLight, local: sgl.r3d.low_level.LocalShadowBindings, mut pictures: Vec<sgl.r3d.low_level.PlanarPicture>) needs { sgl.gpu.Driver } fails { SceneError } {
     pictures.clear()
     let options = auxiliary_settings(settings)
     for p in v.shown {
@@ -180,9 +173,11 @@ fn View.pictures(mut v: View, mut r: Renderer, s: Scene, encoder: u64, input: Fr
         let color = v.mirrors[index].picture.encode(mut r,s,encoder,reflected,options,p,input.camera.eye,gi,local)?
         let t = v.mirrors[index].picture.raster.targets
         let .Some(inverse) = p.camera.projection.mul(p.camera.view).try_inverse() else { fail .InvalidFrame }
-        pictures.push(PlanarPicture {reflector:p.id,transmitting:p.transmitting,opaque:p.opaque,color,
-            depth:t.depth.view_id,picture_from_world:p.camera.lens().mul(p.camera.view),world_from_picture:inverse,
-            plane:p.plane,bounds:p.bounds,fade:p.crop.fade})
+        let picture = sgl.r3d.low_level.PlanarPicture.new(p.id,color,t.depth.view_id,
+            camera_lens(p.camera).mul(p.camera.view),inverse,p.plane,p.bounds,p.fade)
+        picture.transmitting = p.transmitting
+        picture.opaque = p.opaque
+        pictures.push(move picture)
     }
 }
 pub fn View.planar_reflections(v: View) -> Vec<PlanarReflectionStats> {

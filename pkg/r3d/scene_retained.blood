@@ -2,150 +2,31 @@
 namespace sgl.r3d
 
 pub fn Scene.set_world_instance_model(mut s: Scene, id: InstanceId, model: ModelId, move p: WorldPlacement) needs { sgl.gpu.Driver } fails { SceneError } {
-    s.change_instance_model(id,model,move p)?
+    s.instances.change_instance_model(s.gpu,mut s.materials,mut s.models,id,model,move p)?
 }
-fn Scene.change_instance_model(mut s: Scene, id: InstanceId, model: ModelId, move p: WorldPlacement) needs { sgl.gpu.Driver } fails { SceneError } {
-    let i = s.instances.resolve(id)?
-    let before = s.models.resolve(s.instances.slots.values[i].model)?
-    let after = s.models.resolve(model)?
-    let m = s.models.slots.values[after]
-    if before == after { return s.instances.set(id,s.models,s.materials,move p)? }
-    if m.deforms() && s.instances.slots.values[i].mobility == .Static { fail .DeformingModel }
-    let pose = p.relative(s.instances.origin)?
-    let limit = storage_limit(s.gpu.device)
-    let demand = s.instances.replacement_demand(s.models,s.materials,i,m,p,limit)?
-    let displacement = m.displacement(s.materials)
-    let local = m.bounds
-    if m.deforms() {
-        m.repose(s.models.slots.values[before],s.instances.slots.values[i].deformation,mut s.instances.posed)?
-        local = s.instances.posed.local_bounds(m)
-    }
-    let bounds = posed_bounds(grown(local,displacement),pose)
-    if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidPose }
-    // Reserve before retiring the old span. Nothing after allocation can fail.
-    let old = s.models.slots.values[before]
-    let reuse = m.deforms() && old.vertex_count == m.vertex_count && old.joints == m.joints && old.weights == m.weights
-    let deformation = Deformation {}
-    if m.deforms() && !reuse {
-        deformation.allocate(mut s.models.geometry.source,m.vertex_count,m.joints,m.weights,limit)?
-    }
-    s.instances.touch(i)
-    if reuse {
-        deformation = std.mem.replace(mut s.instances.slots.values[i].deformation,Deformation {})
-        deformation.motion = false
-    } else { s.models.geometry.source.retire(s.instances.slots.values[i].deformation.allocation,4) }
-    if m.deforms() { deformation.update(mut s.instances.posed) }
-    s.instances.clear_displaced(i,mut s.models.geometry)
-    s.instances.slots.values[i] = Instance {model,edit:s.instances.slots.values[i].edit,mobility:s.instances.slots.values[i].mobility,placement:move p,
-        pose,displacement,bounds,local_bounds:local,deformation:move deformation}
-    s.models.slots.values[before].references -= 1
-    s.models.slots.values[after].references += 1
-    s.instances.planned = .Some(move demand)
-    s.instances.candidates.dirty = true
-    s.instances.touch(i)
-}
-fn Scene.drop_model(mut s: Scene, id: ModelId) needs { sgl.gpu.Driver } {
+priv fn Scene.drop_model(mut s: Scene, id: ModelId) needs { sgl.gpu.Driver } {
     if (try s.remove_model(id)) is .Err(_) { return }
 }
-pub fn Scene.set_model(mut s: Scene, id: ModelId, move prepared: PreparedModel) needs { sgl.gpu.Driver } fails { SceneError } {
-    let slot = s.models.resolve(id)?
-    let users = Vec.new<u64>()
-    for i in 0..s.instances.slots.len() {
-        if s.instances.slots.values[i].model == id { users.push(i) }
-    }
-    if s.models.slots.values[slot].references != users.len() { fail .ModelInUse }
-    let revision = s.models.revision
-    let temp = s.add_model(move prepared)?
-    errdefer { s.drop_model(temp); s.models.revision = revision }
-    let replacement = s.models.resolve(temp)?
-    let next = s.models.slots.values[replacement]
-    let limit = storage_limit(s.gpu.device)
-    let poses = Vec.new<Deformation>()
-    let demand = DrawDemand {models_revision:s.models.revision,materials_revision:s.materials.draw_revision}
-    for instance in s.instances.slots.values {
-        if instance.model == id {
-            if instance.mobility == .Static && next.deforms() { fail .DeformingModel }
-            demand.include(s.models,s.materials,next,instance.placement)?
-        } else { demand.include(s.models,s.materials,s.models.get_view(instance.model)?,instance.placement)? }
-    }
-    demand.check(limit)?
-    let displacement = next.displacement(s.materials)
-    let local = next.bounds
-    errdefer {
-        for j in 0..poses.len() { s.models.geometry.source.retire(poses[j].allocation,4) }
-    }
-    let bounds = Vec.new<[math.Vec3;2]>()
-    for i in users {
-        let b = posed_bounds(grown(local,displacement),s.instances.slots.values[i].pose)
-        if !b[0].is_finite() || !b[1].is_finite() { fail .InvalidPose }
-        bounds.push(b)
-        let d = Deformation {}
-        if next.deforms() {
-            next.pose_into(Vec.filled(next.joints.to_u64(),math.Mat4.IDENTITY),Vec.filled(next.weights.to_u64(),0.0f32),mut s.instances.posed)?
-            d.allocate(mut s.models.geometry.source,next.vertex_count,next.joints,next.weights,limit)?
-            d.update(mut s.instances.posed)
-        }
-        poses.push(move d)
-    }
-    // Exchange the slot locations, retaining the external ID and its users.
-    s.models.slots.locations[id.index.to_u64()].dense = replacement
-    s.models.slots.locations[temp.index.to_u64()].dense = slot
-    s.models.slots.keys[replacement] = SlotKey {index:id.index,generation:id.generation}
-    s.models.slots.keys[slot] = SlotKey {index:temp.index,generation:temp.generation}
-    s.models.slots.values[slot].references = 0
-    s.models.slots.values[replacement].references = users.len()
-    for j in 0..users.len() {
-        let i = users[j]
-        s.instances.touch(i)
-        s.instances.clear_displaced(i,mut s.models.geometry)
-        s.models.geometry.source.retire(s.instances.slots.values[i].deformation.allocation,4)
-        // A submitted snapshot can only commit offsets in its own allocation.
-        s.instances.slots.values[i].frame = .None
-        s.instances.slots.values[i].frame_revision = 0
-        s.instances.slots.values[i].frame_positions = 0
-        s.instances.slots.values[i].deformation = std.mem.replace(mut poses[j],Deformation {})
-        s.instances.slots.values[i].displacement = displacement
-        s.instances.slots.values[i].local_bounds = local
-        s.instances.slots.values[i].bounds = bounds[j]
-        s.instances.touch(i)
-    }
-    s.drop_model(temp)
-    s.instances.candidates.dirty = true
-    demand.models_revision = s.models.revision
-    s.instances.planned = .Some(move demand)
-}
-fn Scene.collect_asset_images(mut s: Scene) needs { sgl.gpu.Driver } {
-    let i = s.sources.textures.slots.len()
-    while i > 0 {
-        i -= 1
-        let t = s.sources.textures.slots.values[i]
-        if t.automatic && t.references == 0 {
-            s.models.geometry.source.retire(t.ray,4)
-            s.sources.textures.drop_at(i)
-        }
-    }
-}
-fn Scene.undo_materials(mut s: Scene, ids: [MaterialId]) needs { sgl.gpu.Driver } {
+priv fn Scene.undo_materials(mut s: Scene, ids: [MaterialId]) needs { sgl.gpu.Driver } {
     for id in ids {
         if (try s.remove_material(id)) is .Err(_) { continue }
-        let _ = s.materials.edited.remove(id)
+        s.materials.forget_edit(id)
     }
 }
 pub fn Scene.add_materials(mut s: Scene, authored: [sgl.r3d.asset.Material], images: [sgl.r3d.asset.Image]) -> Vec<MaterialId> needs { sgl.gpu.Driver } fails { SceneError } {
     let ids = Vec.new<MaterialId>()
     let textures = Vec.new<TextureId>()
-    defer s.collect_asset_images()
+    defer s.sources.collect_asset_images(mut s.models)
     errdefer s.undo_materials(ids)
     for src in images {
         let id = s.add_texture(src)?
-        let i = s.sources.textures.resolve(id)?
-        s.sources.textures.slots.values[i].automatic = true
+        s.sources.mark_automatic(id)?
         textures.push(id)
     }
     for a in authored { ids.push(s.add_material(a,SurfaceMaterial.authored(a),textures)?) }
     move ids
 }
-fn Scene.asset_model(mut s: Scene, meshes: [sgl.r3d.asset.MeshData], ids: [MaterialId]) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn Scene.asset_model(mut s: Scene, meshes: [sgl.r3d.asset.MeshData], ids: [MaterialId]) -> ModelId needs { sgl.gpu.Driver } fails { SceneError } {
     let data = Vec.new<ModelMesh>()
     let outlines = false
     for m in meshes {
@@ -182,25 +63,6 @@ pub fn Scene.add_shader_resource(mut s: Scene, resource: ShaderResource) -> Shad
         .Texture3d {size,rgba} => s.add_shader_volume(size,rgba)?.id
     }
 }
-pub fn Scene.shader_resource_written(mut s: Scene, id: ShaderResourceId) fails { SceneError } {
-    let i = s.resources.resolve(id)?
-    if s.resources.fields.values[i].kind == .Ocean { fail .InvalidOcean }
-    s.resources.fields.values[i].pins = 0
-    s.resources.fields.values[i].revision = std.sync.next_unique_id()
-}
-pub fn Scene.update_fog_fields(mut s: Scene, fields: [FogField]) needs { sgl.gpu.Driver } fails { SceneError } {
-    if fields.len() > MAX_FIELDS.to_u64() { fail .DeviceLimit }
-    for field in fields { s.resources.validate_fog(field)? }
-    let old = std.mem.replace(mut s.resources.fog,Slots {})
-    s.resources.clear_fog_group()
-    for f in old.values { s.resources.reference(f.texture,false) }
-    s.resources.fog_boxes.clear()
-    for f in fields {
-        s.resources.fog_boxes.push(ClusterBox.new(f.volume.size,f.volume.rotation))
-        s.resources.reference(f.texture,true)
-        let _ = s.resources.fog.insert(f.clone())
-    }
-}
 pub fn Scene.set_environment_prefilter(mut s: Scene, id: EnvironmentId, atlas: PmremAtlas) needs { sgl.gpu.Driver } fails { SceneError } {
     s.environments.set_prefilter(id,s.gpu,atlas)?
     s.probes.invalidate()
@@ -225,19 +87,413 @@ pub fn Scene.water_shore(s: Scene, id: WaterBodyId) -> Option<u64> fails { Scene
     let b = s.water_body(id)?
     if b.shore != 0 { .Some(b.sampled) } else { .None }
 }
-pub fn Scene.scatter_batch(s: Scene, id: ScatterId) -> view ScatterObject fails { SceneError } {
-    let .Some(i) = s.scatter.slots.find(id.index,id.generation) else { fail .UnknownScatter }
-    s.scatter.slots.values[i]
+pub fn Scene.set_ray_acceleration(mut s: Scene, requested: bool) {
+    s.models.set_ray_acceleration(requested)
 }
+pub fn Scene.encode_acceleration_structures(mut s: Scene, encoder: u64) needs { sgl.gpu.Driver } {
+    if !s.frame.prepared || encoder == 0 { return }
+    s.models.encode_acceleration_structures(s.instances, encoder)
+}
+pub fn Scene.encode_water(mut s: Scene, mut stage: sgl.r3d.low_level.WaterStage, encoder: u64)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.frame.open.is_none() || s.frame.prepared { fail .InvalidFrame }
+    stage.encode_bodies(s.gpu, mut s.water, mut s.resources, encoder)?
+}
+pub fn Scene.encode_ocean(mut s: Scene, mut stage: sgl.r3d.low_level.OceanStage, encoder: u64,
+    camera: Camera, size: [u32; 2]) needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.frame.open.is_none() || s.frame.prepared { fail .InvalidFrame }
+    stage.encode_fields(s.gpu, s.options.ocean, s.instances.origin, s.resources, mut s.oceans, encoder, camera, size)?
+}
+pub fn Scene.encode_ray_producers(mut s: Scene, mut stage: sgl.r3d.low_level.RayProducersStage, encoder: u64)
+    -> sgl.r3d.low_level.RayBakeViews needs { sgl.gpu.Driver } fails { SceneError } {
+    if !s.frame.prepared || encoder == 0 { fail .InvalidFrame }
+    stage.encode_dispatches(s.gpu, s.ray_data(), s.identity, s.frame.open, s.instances, s.materials,
+        mut s.models, mut s.sources, mut s.ray_emission, encoder)?
+}
+pub fn Scene.refresh_ray_mips(mut s: Scene, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    if !s.frame.prepared { fail .InvalidFrame }
+    s.ray_emission.encode_mips(s.gpu, encoder, s.models, s.resources, false)?
+}
+pub fn Scene.refresh_ray_mips_from(mut s: Scene, encoder: u64, produced: sgl.r3d.low_level.RayBakeViews)
+    needs { sgl.gpu.Driver } fails { SceneError } {
+    if s.ray_data() == .Disabled { return }
+    if !s.frame.prepared || produced.attempt != s.frame.open || produced.scene != s.identity ||
+        produced.count != s.ray_emission.images.len() { fail .InvalidFrame }
+    s.ray_emission.encode_mips(s.gpu, encoder, s.models, s.resources, true)?
+}
+pub fn Scene.mark_render_texture_drawn(mut s: Scene, id: RenderTextureId) fails { SceneError } {
+    s.sources.targets.drawn(id)?
+}
+
+// Convenience path for scene users recording both operations together.
+pub fn Scene.encode_ray_updates(mut s: Scene, encoder: u64) needs { sgl.gpu.Driver } fails { SceneError } {
+    let producers = std.mem.replace(mut s.ray_producers,sgl.r3d.low_level.RayProducersStage.new())
+    defer s.ray_producers = move producers
+    let baked = producers.encode(mut s,encoder)?
+    sgl.r3d.low_level.MipChainsStage.refresh_from(mut s,encoder,baked)?
+}
+
+pub fn Scene.estimate_decal_image_upload_bytes(s: Scene, id: DecalImageId, data: bool) -> u64 fails { SceneError } {
+    s.atlas.estimate_decal_image_upload_bytes(id,data)?
+}
+
+pub fn Scene.add_decal_image(mut s: Scene, src: sgl.r3d.asset.Image) -> DecalImageId fails { SceneError } {
+    s.atlas.add_decal_image(src)?
+}
+
+pub fn Scene.remove_decal_image(mut s: Scene, id: DecalImageId) fails { SceneError } {
+    s.atlas.remove_decal_image(id)?
+}
+
+pub fn Scene.decal(s: Scene, id: DecalId) -> view Decal fails { SceneError } {
+    s.decals.decal(id)?
+}
+
+pub fn Scene.add_decal(mut s: Scene, value: Decal) -> DecalId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.decals.add_decal(mut s.atlas,s.gpu,mut s.instances,value)?
+}
+
+pub fn Scene.set_decal(mut s: Scene, id: DecalId, value: Decal) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.decals.set_decal(mut s.atlas,s.gpu,mut s.instances,id,value)?
+}
+
+pub fn Scene.remove_decal(mut s: Scene, id: DecalId) fails { SceneError } {
+    s.decals.remove_decal(mut s.atlas,mut s.instances,id)?
+}
+
+pub fn Scene.set_light_grid(mut s: Scene, grid: LightGrid, values: [LightCell]) -> LightGridId needs { sgl.gpu.Driver } fails { SceneError } {
+    sgl.r3d.low_level.IrradianceGrid.set_light_grid(mut s.light_volume,mut s.gi_lighting,s.gpu,mut s.probes,mut s.written,grid,values)?
+}
+
+pub fn Scene.light_grid(s: Scene) -> Option<LightGrid> {
+    sgl.r3d.low_level.IrradianceGrid.light_grid(s.light_volume)
+}
+
+pub fn Scene.write_light_cells(mut s: Scene, id: LightGridId, at: [u32;3], cells: [u32;3], values: [LightCell]) needs { sgl.gpu.Driver } fails { SceneError } {
+    sgl.r3d.low_level.IrradianceGrid.write_light_cells(mut s.light_volume,mut s.gi_lighting,s.gpu,mut s.probes,mut s.written,id,at,cells,values)?
+}
+
+pub fn Scene.remove_light_grid(mut s: Scene, id: LightGridId) needs { sgl.gpu.Driver } fails { SceneError } {
+    sgl.r3d.low_level.IrradianceGrid.remove_light_grid(mut s.light_volume,mut s.gi_lighting,mut s.probes,id)?
+}
+
+pub fn Scene.set_probe_grid(mut s: Scene, grid: LightGrid, values: [LightCell]) needs { sgl.gpu.Driver } fails { SceneError } {
+    sgl.r3d.low_level.ProbeGrid.set_probe_grid(mut s.probe_grid,s.gpu,mut s.written,grid,values)?
+}
+
+pub fn Scene.remove_probe_grid(mut s: Scene) needs { sgl.gpu.Driver } {
+    sgl.r3d.low_level.ProbeGrid.remove_probe_grid(mut s.probe_grid)
+}
+
+pub fn Scene.set_directional_lights(mut s: Scene, lights: [DirectionalLight]) fails { SceneError } {
+    s.lights.set_directional_lights(mut s.probes,lights)?
+}
+
+pub fn Scene.light(s: Scene, id: LightId) -> view Light fails { SceneError } {
+    s.lights.light(id)?
+}
+
+pub fn Scene.add_light(mut s: Scene, value: Light) -> LightId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.lights.add_light(mut s.atlas,s.gpu,mut s.instances,mut s.probes,value)?
+}
+
+pub fn Scene.add_world_light(mut s: Scene, light: Light, world: [f64;3]) -> LightId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.lights.add_world_light(mut s.atlas,s.gpu,mut s.instances,mut s.probes,light,world)?
+}
+
+pub fn Scene.set_light(mut s: Scene, id: LightId, value: Light) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.lights.set_light(mut s.atlas,s.gpu,mut s.instances,mut s.probes,id,value)?
+}
+
+pub fn Scene.set_world_light(mut s: Scene, id: LightId, light: Light, world: [f64;3]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.lights.set_world_light(mut s.atlas,s.gpu,mut s.instances,mut s.probes,id,light,world)?
+}
+
+pub fn Scene.remove_light(mut s: Scene, id: LightId) fails { SceneError } {
+    s.lights.remove_light(mut s.atlas,mut s.instances,mut s.probes,id)?
+}
+
+pub fn Scene.add_ocean(mut s: Scene, sea: Ocean) -> OceanId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.oceans.add_ocean(s.gpu,mut s.resources,sea)?
+}
+
+pub fn Scene.set_ocean(mut s: Scene, id: OceanId, sea: Ocean) fails { SceneError } {
+    s.oceans.set_ocean(mut s.materials,mut s.water,id,sea)?
+}
+
+pub fn Scene.remove_ocean(mut s: Scene, id: OceanId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.oceans.remove_ocean(mut s.resources,id)?
+}
+
+pub fn Scene.particle_pool(s: Scene, id: ParticlePoolId) -> view sgl.r3d.low_level.ParticleState fails { SceneError } {
+    s.particles.particle_pool(id)?
+}
+
+pub fn Scene.add_particle_pool(mut s: Scene, p: ParticlePool) -> ParticlePoolId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.particles.add_particle_pool(s.gpu,mut s.resources,mut s.sprites,mut s.written,p)?
+}
+
+pub fn Scene.step_particle_pool(mut s: Scene, id: ParticlePoolId, seconds: f32, bursts: [ParticleBurst]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.particles.step_particle_pool(s.gpu,mut s.written,id,seconds,bursts)?
+}
+
+pub fn Scene.remove_particle_pool(mut s: Scene, id: ParticlePoolId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.particles.remove_particle_pool(mut s.resources,mut s.sprites,id)?
+}
+
+pub fn Scene.add_planar_reflector(mut s: Scene, p: PlanarReflector) -> PlanarReflectorId fails { SceneError } {
+    s.sources.add_planar_reflector(p)?
+}
+
+pub fn Scene.planar_reflector(s: Scene, id: PlanarReflectorId) -> PlanarReflector fails { SceneError } {
+    s.sources.planar_reflector(id)?
+}
+
+pub fn Scene.set_planar_reflector(mut s: Scene, id: PlanarReflectorId, p: PlanarReflector) fails { SceneError } {
+    s.sources.set_planar_reflector(mut s.materials,id,p)?
+}
+
+pub fn Scene.remove_planar_reflector(mut s: Scene, id: PlanarReflectorId) fails { SceneError } {
+    s.sources.remove_planar_reflector(id)?
+}
+
+pub fn Scene.invalidate_live_probes(mut s: Scene) {
+    s.probes.invalidate_live_probes()
+}
+
+pub fn Scene.set_baked_specular_probes(mut s: Scene, probes: [BakedSpecularProbe]) -> Vec<BakedSpecularProbeId> needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.set_baked_specular_probes(s.gpu,mut s.instances,probes)?
+}
+
+pub fn Scene.add_live_specular_probe(mut s: Scene, p: LiveSpecularProbe) -> LiveSpecularProbeId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.add_live_specular_probe(s.gpu,mut s.instances,p)?
+}
+
+pub fn Scene.live_specular_probe(s: Scene, id: LiveSpecularProbeId) -> view LiveSpecularProbe fails { SceneError } {
+    s.probes.live_specular_probe(id)?
+}
+
+pub fn Scene.probe_needs_refresh(s: Scene, id: LiveSpecularProbeId) -> bool fails { SceneError } {
+    s.probes.probe_needs_refresh(s.instances,id)?
+}
+
+pub fn Scene.set_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId, p: LiveSpecularProbe) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.set_live_specular_probe(s.gpu,mut s.instances,id,p)?
+}
+
+pub fn Scene.publish_live_probe(mut s: Scene, id: LiveSpecularProbeId, r: SpecularProbeRadiance) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.publish_live_probe(s.gpu,mut s.instances,id,r)?
+}
+
+pub fn Scene.remove_live_specular_probe(mut s: Scene, id: LiveSpecularProbeId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.remove_live_specular_probe(s.gpu,id)?
+}
+
+pub fn Scene.remove_baked_specular_probe(mut s: Scene, id: BakedSpecularProbeId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.probes.remove_baked_specular_probe(s.gpu,id)?
+}
+
+pub fn Scene.ray_tracing_stats(s: Scene) -> RayTracingStats {
+    s.models.ray_tracing_stats()
+}
+
+pub fn Scene.ray_displacement(s: Scene, id: InstanceId) -> RayDisplacement fails { SceneError } {
+    s.instances.ray_displacement(id)?
+}
+
+pub fn Scene.set_instance_ray_positions(mut s: Scene, id: InstanceId, positions: Option<[[f32;3]]>) fails { SceneError } {
+    s.instances.set_instance_ray_positions(mut s.models,id,positions)?
+}
+
+pub fn Scene.use_material_ray_displacement(mut s: Scene, id: InstanceId) fails { SceneError } {
+    s.instances.use_material_ray_displacement(mut s.materials,mut s.models,mut s.sources,id)?
+}
+
+pub fn Scene.add_ray_emission_shader(mut s: Scene, asset: ShaderAsset, size: [u32;2]) -> RayEmissionId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.ray_emission.add_ray_emission_shader(s.gpu,asset,size)?
+}
+
+pub fn Scene.ray_emission_parameters_layout(s: Scene, id: RayEmissionId) -> ShaderParamsLayout fails { SceneError } {
+    s.ray_emission.ray_emission_parameters_layout(id)?
+}
+
+pub fn Scene.set_ray_emission_parameters(mut s: Scene, id: RayEmissionId, bytes: [u8]) fails { SceneError } {
+    s.ray_emission.set_ray_emission_parameters(id,bytes)?
+}
+
+pub fn Scene.remove_ray_emission_shader(mut s: Scene, id: RayEmissionId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.ray_emission.remove_ray_emission_shader(id)?
+}
+
+pub fn Scene.set_procedural_ray_emission(mut s: Scene, material: MaterialId, id: Option<RayEmissionId>) fails { SceneError } {
+    s.ray_emission.set_procedural_ray_emission(mut s.instances,mut s.materials,mut s.models,mut s.resources,material,id)?
+}
+
+pub fn Scene.set_ray_emission(mut s: Scene, material: MaterialId, id: Option<ShaderResourceId>) fails { SceneError } {
+    s.ray_emission.set_ray_emission(mut s.instances,mut s.materials,mut s.models,mut s.resources,material,id)?
+}
+
+pub fn Scene.set_ray_consumers(mut s: Scene, gi: bool, reflections: WorldSpaceReflections) {
+    s.ray_emission.set_ray_consumers(gi,reflections)
+}
+
+pub fn Scene.set_ray_time(mut s: Scene, seconds: f64) fails { SceneError } {
+    s.ray_emission.set_ray_time(mut s.instances,mut s.sources,seconds)?
+}
+
+// Borrowed for TraceDispatch after preparation. Zero on the packed path.
+pub fn Scene.ray_maps(s: Scene) -> u64 {
+    s.sources.ray_maps()
+}
+
+pub fn Scene.set_ray_visibility_mask(mut s: Scene, mask: u32) {
+    s.instances.set_ray_visibility_mask(mut s.materials,mut s.models,mut s.ray_emission,mask)
+}
+
+pub fn Scene.set_model(mut s: Scene, id: ModelId, move prepared: PreparedModel) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.models.set_model(s.gpu,mut s.instances,mut s.materials,id,move prepared)?
+}
+
+pub fn Scene.shader_resource_written(mut s: Scene, id: ShaderResourceId) fails { SceneError } {
+    s.resources.shader_resource_written(id)?
+}
+
+pub fn Scene.update_fog_fields(mut s: Scene, fields: [FogField]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.resources.update_fog_fields(fields)?
+}
+
+pub fn Scene.scatter_batch(s: Scene, id: ScatterId) -> view sgl.r3d.low_level.ScatterObject fails { SceneError } {
+    s.scatter.scatter_batch(id)?
+}
+
 pub fn Scene.shader_parameters_layout(s: Scene, id: ShaderId) -> ShaderParamsLayout fails { SceneError } {
-    s.sources.shaders.get_view(id)?.validated.layout.clone()
+    s.sources.shader_parameters_layout(id)?
 }
+
 pub fn Scene.glow_shader_parameters_layout(s: Scene, id: GlowShaderId) -> ShaderParamsLayout fails { SceneError } {
-    s.sources.shaders.get_glow_view(id)?.validated.layout.clone()
+    s.sources.glow_shader_parameters_layout(id)?
 }
+
 pub fn Scene.sky_layer_parameters_layout(s: Scene, id: SkyLayerId) -> ShaderParamsLayout fails { SceneError } {
-    s.sky.get_view(id)?.validated.layout.clone()
+    s.sky.sky_layer_parameters_layout(id)?
 }
+
 pub fn Scene.hdr_effect_parameters_layout(s: Scene, id: HdrEffectId) -> ShaderParamsLayout fails { SceneError } {
-    s.effects.get_view(id)?.validated.layout.clone()
+    s.effects.hdr_effect_parameters_layout(id)?
+}
+
+pub fn Scene.add_scatter(mut s: Scene, model: ModelId, values: [ScatterInstance], fade: [f32;2] = [0.0;2], casts_shadows: bool = false) -> ScatterId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.scatter.add_scatter(s.gpu,mut s.instances,mut s.materials,mut s.models,mut s.written,model,values,fade,casts_shadows)?
+}
+
+pub fn Scene.set_scatter(mut s: Scene, id: ScatterId, values: [ScatterInstance], fade: [f32;2] = [0.0;2], casts_shadows: bool = false) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.scatter.set_scatter(s.gpu,mut s.instances,mut s.materials,mut s.models,mut s.written,id,values,fade,casts_shadows)?
+}
+
+pub fn Scene.remove_scatter(mut s: Scene, id: ScatterId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.scatter.remove_scatter(mut s.instances,mut s.materials,mut s.models,id)?
+}
+
+pub fn Scene.replace_shader(mut s: Scene, id: ShaderId, asset: ShaderAsset) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.sources.replace_shader(s.gpu,mut s.instances,s.layouts,mut s.materials,mut s.probes,mut s.resources,id,asset)?
+}
+
+pub fn Scene.add_sprite_image(mut s: Scene, src: sgl.r3d.asset.Image) -> SpriteImageId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.sprites.add_sprite_image(s.gpu,mut s.written,src)?
+}
+
+pub fn Scene.remove_sprite_image(mut s: Scene, id: SpriteImageId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.sprites.remove_sprite_image(id)?
+}
+
+pub fn Scene.add_sprite_batch(mut s: Scene, batch: SpriteBatch) -> SpriteBatchId fails { SceneError } {
+    s.sprites.add_sprite_batch(batch)?
+}
+
+pub fn Scene.set_sprite_batch(mut s: Scene, id: SpriteBatchId, batch: SpriteBatch) fails { SceneError } {
+    s.sprites.set_sprite_batch(id,batch)?
+}
+
+pub fn Scene.set_sprites(mut s: Scene, id: SpriteBatchId, sprites: [Sprite]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.sprites.set_sprites(s.gpu,id,sprites)?
+}
+
+pub fn Scene.sprite_batch(s: Scene, id: SpriteBatchId) -> view sgl.r3d.low_level.SpriteList fails { SceneError } {
+    s.sprites.sprite_batch(id)?
+}
+
+pub fn Scene.remove_sprite_batch(mut s: Scene, id: SpriteBatchId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.sprites.remove_sprite_batch(id)?
+}
+
+pub fn Scene.add_lines(mut s: Scene, vertices: [DebugVertex]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.transient.add_lines(s.gpu,vertices)?
+}
+
+pub fn Scene.add_triangles(mut s: Scene, vertices: [DebugVertex]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.transient.add_triangles(s.gpu,vertices)?
+}
+
+pub fn Scene.update_effects(mut s: Scene, batches: [GlowBatch]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.transient.update_effects(s.gpu,mut s.sources,batches)?
+}
+
+pub fn Scene.update_heat_distortion(mut s: Scene, vertices: [HeatDistortion]) fails { SceneError } {
+    s.transient.update_heat_distortion(vertices)?
+}
+
+pub fn Scene.update_fog_volumes(mut s: Scene, volumes: [FogVolume]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.transient.update_fog_volumes(s.gpu,volumes)?
+}
+
+pub fn Scene.update_mist(mut s: Scene, positions: [math.Vec3]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.transient.update_mist(s.gpu,positions)?
+}
+
+pub fn Scene.water_body(s: Scene, id: WaterBodyId) -> view sgl.r3d.low_level.WaterBody fails { SceneError } {
+    s.water.water_body(id)?
+}
+
+pub fn Scene.add_water_field(mut s: Scene, basin: WaterBasin, obstacles: [bool]) -> WaterBodyId needs { sgl.gpu.Driver } fails { SceneError } {
+    s.water.add_water_field(s.gpu,mut s.resources,basin,obstacles)?
+}
+
+pub fn Scene.set_water_obstacles(mut s: Scene, id: WaterBodyId, mask: [bool]) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.water.set_water_obstacles(s.gpu,mut s.resources,id,mask)?
+}
+
+pub fn Scene.water_surface_input(s: Scene, id: WaterBodyId) -> ShaderResourceId fails { SceneError } {
+    s.water.water_surface_input(id)?
+}
+
+pub fn Scene.water_shore_input(s: Scene, id: WaterBodyId) -> Option<ShaderResourceId> fails { SceneError } {
+    s.water.water_shore_input(id)?
+}
+
+pub fn Scene.set_water_foam(mut s: Scene, id: WaterBodyId, enabled: bool) fails { SceneError } {
+    s.water.set_water_foam(id,enabled)?
+}
+
+pub fn Scene.reset_water(mut s: Scene, id: WaterBodyId) fails { SceneError } {
+    s.water.reset_water(id)?
+}
+
+pub fn Scene.advance_water(mut s: Scene, id: WaterBodyId, seconds: f32, impulses: [WaterImpulse]) -> f32 fails { SceneError } {
+    s.water.advance_water(id,seconds,impulses)?
+}
+
+pub fn Scene.sample_water(s: Scene, id: WaterBodyId, point: [f32;2]) -> WaterSample fails { SceneError } {
+    s.water.sample_water(id,point)?
+}
+
+pub fn Scene.remove_water_body(mut s: Scene, id: WaterBodyId) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.water.remove_water_body(mut s.resources,id)?
+}
+
+pub fn Scene.set_water_medium(mut s: Scene, medium: Option<WaterMedium>) fails { SceneError } {
+    s.water.set_water_medium(mut s.materials,mut s.oceans,mut s.resources,medium)?
+}
+
+pub fn Scene.set_water_caustics(mut s: Scene, config: Option<WaterCaustics>) needs { sgl.gpu.Driver } fails { SceneError } {
+    s.water.set_water_caustics(s.gpu,mut s.materials,config)?
 }

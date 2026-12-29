@@ -1,108 +1,68 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace sgl.r3d
+namespace sgl.r3d.low_level
 
 // Six independently renderable layers share one depth attachment. The
 // planar picture can resize without invalidating any of the cube views.
 pub struct CaptureTargets {
-    cube_texture: u64 = 0, cube: u64 = 0, faces: [u64;6] = [0;6], probe_depth: ViewTarget = ViewTarget {},
-    planar: ViewTarget = ViewTarget {}, planar_depth: ViewTarget = ViewTarget {},
+    priv lighting: FrameUniform = FrameUniform {},
+    cube_texture: u64 = 0, cube: u64 = 0, faces: [u64;6] = [0;6], probe_depth: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {},
+    planar: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {}, planar_depth: sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {},
     priv probe: Handles = Handles {}
 }
 pub fn CaptureTargets.new() -> CaptureTargets { CaptureTargets {} }
-pub fn CaptureTargets.resize(mut c: CaptureTargets, device: u64, edge: u32, planar: [u32;2]) needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn CaptureTargets.resize(mut c: CaptureTargets, device: u64, edge: u32, planar: [u32;2]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let size = [edge;2]
     let b = TargetBatch {device}
-    errdefer b.made.release()
+    errdefer handles_release(mut b.made)
     let enabled = planar[0] != 0 && planar[1] != 0
     let limit = sgl.gpu.Driver.limit(device,0)
     if edge.to_u64() > limit || (enabled && std.num.max(planar[0],planar[1]).to_u64() > limit) { fail .DeviceLimit }
-    let color = b.fit(c.planar,planar,.Rgba16Float,1,0,enabled)?
-    let depth = b.fit(c.planar_depth,planar,.Depth32Float,1,0,enabled)?
-    let probe_depth = b.fit(c.probe_depth,size,.Depth32Float,1,0,edge != 0)?
+    let color = target_batch_fit(mut b,c.planar,planar,.Rgba16Float,1,0,enabled)?
+    let depth = target_batch_fit(mut b,c.planar_depth,planar,.Depth32Float,1,0,enabled)?
+    let probe_depth = target_batch_fit(mut b,c.probe_depth,size,.Depth32Float,1,0,edge != 0)?
     if size != c.probe_depth.size {
         let probe = Handles {}
-        errdefer probe.release()
+        errdefer handles_release(mut probe)
         let faces = [0u64;6]
         let cube = 0u64
         let tex = 0u64
         if edge != 0 {
-            tex = probe.keep(sgl.gpu.TEXTURE,sgl.gpu.Driver.texture(device,edge,edge,6,5,1,23))?
-            cube = probe.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view_ex(tex,3,0,6,0,1,0,0))?
-            for i in 0..6 { faces[i] = probe.keep(sgl.gpu.VIEW,sgl.gpu.Driver.view(tex,i.to_u32(),1))? }
+            tex = handles_keep(mut probe,sgl.gpu.TEXTURE,sgl.gpu.Driver.texture(device,edge,edge,6,5,1,23))?
+            cube = handles_keep(mut probe,sgl.gpu.VIEW,sgl.gpu.Driver.view_ex(tex,3,0,6,0,1,0,0))?
+            for i in 0..6 { faces[i] = handles_keep(mut probe,sgl.gpu.VIEW,sgl.gpu.Driver.view(tex,i.to_u32(),1))? }
         }
-        c.probe.release()
+        handles_release(mut c.probe)
         c.probe = move probe
         c.faces = faces
         c.cube = cube
         c.cube_texture = tex
     }
-    b.finish()
+    target_batch_finish(b)
     c.planar = color
     c.planar_depth = depth
     c.probe_depth = probe_depth
 }
 pub fn CaptureTargets.release(mut c: CaptureTargets) needs { sgl.gpu.Driver } {
-    c.probe.release()
-    c.probe_depth.release()
-    c.planar.release()
-    c.planar_depth.release()
+    handles_release(mut c.probe)
+    view_target_release(c.probe_depth)
+    view_target_release(c.planar)
+    view_target_release(c.planar_depth)
     c = CaptureTargets {}
 }
 
-@derive(Copy)
-pub struct Aperture { radius: f32, focus_distance: f32 }
-@derive(Copy)
-pub struct CaptureRequest {
-    frame: u64, samples: u16, seconds: f64, shutter_seconds: f64 = 0.0, aperture: Option<Aperture> = .None
+pub fn CaptureTargets.upload_probe(mut target: CaptureTargets, s: sgl.r3d.Scene, input: sgl.r3d.FrameInput, center: math.Vec3, shadow: FrameShadow,
+    gi: VoxelPlacement, mut buffer: u64, mut capacity: u64, mut packed: Vec<u8>) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    target.lighting = frame_uniform(input,center,shadow,.None,s.light_grid(),gi.uniform,.Some(input.camera.eye))
+    packed.clear()
+    write_frame_uniform(target.lighting,mut packed)
+    // GPU copies patch the diffuse axes. Always upload the full snapshot.
+    let frame = Mirror {buffer,capacity}
+    mirror_replace_transient(mut frame,s.gpu,packed,64,FRAME_UNIFORM_BYTES)?
+    buffer = frame.buffer
+    capacity = frame.capacity
+    buffer
 }
-@derive(Copy)
-pub struct CaptureSample { index: u32, count: u32, seconds: f64, seed: u32 }
-pub fn CaptureRequest.settings(c: CaptureRequest, settings: Settings) -> Settings {
-    let s = settings
-    s.antialiasing = .Off
-    s.scene_resolution = .Full
-    s.occlusion_culling = false
-    s.motion_blur = .Off
-    if c.aperture is .Some(_) { s.depth_of_field = .Off }
-    move s
-}
-priv fn capture_mix(x: u32) -> u32 {
-    let a = ((x^(x>>16)).to_u64()*0x85ebca6b & 0xffffffff).to_u32()
-    let b = ((a^(a>>13)).to_u64()*0xc2b2ae35 & 0xffffffff).to_u32()
-    b^(b>>16)
-}
-priv fn lens_site(index: u32, base: u32, shift: u32) -> f32 {
-    let x = radical_inverse(index+1,base).to_f64()+shift.to_f64()/4294967296.0
-    (x-std.f64.floor(x)).to_f32()
-}
-pub fn CaptureRequest.prepare(c: CaptureRequest, index: u32, mut input: FrameInput, size: [u32;2]) -> CaptureSample fails { SceneError } {
-    let count = c.samples.to_u32()
-    if index >= count || size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
-    let scramble = capture_mix((c.frame & 0xffffffff).to_u32()^capture_mix((c.frame>>32).to_u32()))
-    let sites = 1u32
-    while sites < count { sites *= 2 }
-    let point = sobol2(index)
-    let shifts = [scramble,capture_mix(scramble)]
-    let shift = [0.0f32;2]
-    for i in 0..2 {
-        let cell = ((point[i]^shifts[i])>>8).to_u64()*sites.to_u64()>>24
-        shift[i] = ((cell.to_f32()+0.5)/sites.to_f32()-0.5)*2.0/size[i].to_f32()
-    }
-    if c.aperture is .Some(lens) {
-        if !lens.radius.is_finite() || lens.radius < 0.0 || positive_scale(lens.focus_distance) == 0.0 ||
-            !is_perspective(input.camera.projection) { fail .InvalidFrame }
-        let .Some(inv) = input.camera.view.try_inverse() else { fail .InvalidFrame }
-        let radius = std.f32.sqrt(lens_site(index,3,capture_mix(scramble^0xffffffff)))*lens.radius
-        let angle = 6.283185307f32*lens_site(index,5,capture_mix((scramble<<16)|(scramble>>16)))
-        let offset = math.Vec3.new(std.f32.cos(angle)*radius,std.f32.sin(angle)*radius,0.0)
-        input.camera.eye = input.camera.eye.add(inv.transform_vector3(offset))
-        input.camera.view = math.Mat4.from_translation(offset.scale(-1.0)).mul(input.camera.view)
-        let d = input.camera.projection.transform_vector3(offset)
-        shift[0] += d.x/lens.focus_distance
-        shift[1] += d.y/lens.focus_distance
-    }
-    input.camera.projection = math.Mat4.from_translation(math.Vec3.new(shift[0],shift[1],0.0)).mul(input.camera.projection)
-    input.camera_cut = true
-    input.elapsed_seconds = c.seconds+c.shutter_seconds*((index.to_f64()+0.5)/count.to_f64())
-    CaptureSample {index,count,seconds:input.elapsed_seconds,seed:((scramble.to_u64()+index.to_u64()) & 0xffffffff).to_u32()}
+pub fn CaptureTargets.plan_cascades(target: CaptureTargets, mut stage: DirectionalShadowsStage, s: sgl.r3d.Scene,
+    input: sgl.r3d.FrameInput, shadow: FrameShadow, disable: sgl.r3d.DisabledLayers, live: bool) -> [bool;4] fails { sgl.r3d.SceneError } {
+    directional_shadows_stage_plan_cascades(mut stage,s,input,shadow,target.lighting.primary_sun,disable,if live { .Live } else { .Static })?
 }

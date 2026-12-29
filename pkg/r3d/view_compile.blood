@@ -18,20 +18,20 @@ pub fn CompilePlan.add(mut plan: CompilePlan, key: PipelineKey) {
 }
 pub fn CompilePlan.slots(plan: CompilePlan) -> [CompileSlot] { plan.slots }
 pub fn CompilePlan.progress(plan: CompilePlan) -> (u64,u64) { (plan.completed,plan.slots.len()) }
-pub fn CompilePlan.step(mut plan: CompilePlan, mut pipelines: GeometryPipelines, device: u64, layouts: BindLayouts,
-    shaders: Shaders, budget: u64) -> Compiled needs { sgl.gpu.Driver } fails { SceneError } {
-    plan.advance(mut pipelines,device,layouts,shaders,budget,true)?
+pub fn CompilePlan.step(mut plan: CompilePlan, mut pipelines: sgl.r3d.low_level.GeometryPipelines, device: u64, layouts: sgl.r3d.low_level.BindLayouts,
+    shaders: sgl.r3d.low_level.Shaders, budget: u64) -> Compiled needs { sgl.gpu.Driver } fails { SceneError } {
+    compile_plan_advance(mut plan,mut pipelines,device,layouts,shaders,budget,true)?
 }
-fn CompilePlan.advance(mut plan: CompilePlan, mut pipelines: GeometryPipelines, device: u64, layouts: BindLayouts,
-    shaders: Shaders, budget: u64, standalone: bool) -> Compiled needs { sgl.gpu.Driver } fails { SceneError } {
+priv fn compile_plan_advance(mut plan: CompilePlan, mut pipelines: sgl.r3d.low_level.GeometryPipelines, device: u64, layouts: sgl.r3d.low_level.BindLayouts,
+    shaders: sgl.r3d.low_level.Shaders, budget: u64, standalone: bool) -> Compiled needs { sgl.gpu.Driver } fails { SceneError } {
     // Completed slots can outlive a shader edit or be offered to a second
     // renderer. A local release count cannot identify the owning cache.
     if plan.custom && plan.epoch == pipelines.epoch {
         for i in 0..plan.completed {
-            if !plan.slots[i].key.shader_current(shaders) { plan.epoch = 0; break }
+            if !shaders.key_current(plan.slots[i].key) { plan.epoch = 0; break }
         }
     }
-    if pipelines.epoch == 0 { pipelines.epoch = std.sync.next_unique_id() }
+    let _ = pipelines.ensure_epoch()
     if plan.epoch != pipelines.epoch {
         for i in 0..plan.completed { plan.slots[i].state = .Pending }
         plan.completed = 0
@@ -40,13 +40,240 @@ fn CompilePlan.advance(mut plan: CompilePlan, mut pipelines: GeometryPipelines, 
     let left = budget
     while plan.completed < plan.slots.len() {
         let key = plan.slots[plan.completed].key
-        if !pipelines.cache.contains(key) {
+        if !pipelines.contains(key) {
             if left == 0 { return .Pending }
             left -= 1
         }
-        let _ = pipelines.lookup(device,layouts,shaders,key,standalone)?
+        pipelines.warm(device,layouts,shaders,key,standalone)?
         plan.slots[plan.completed].state = .Ready
         plan.completed += 1
     }
     .Ready
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GeometrySource { Instance, Scatter }
+@derive(Copy, Eq, Hash)
+pub enum CameraShadows { Maps, ShadowMask, ContactMask, WaterMaps, WaterShadowMask, WaterContactMask }
+@derive(Copy, Eq, Hash)
+pub struct Modifiers { detail: bool = false, wet: bool = false }
+
+pub fn CameraShadows.water(s: CameraShadows) -> CameraShadows {
+    match s {
+        .Maps => .WaterMaps
+        .ShadowMask => .WaterShadowMask
+        .ContactMask => .WaterContactMask
+        _ => s
+    }
+}
+
+pub fn CameraShadows.has_water(s: CameraShadows) -> bool { s.water() == s }
+
+pub fn Modifiers.of(m: SurfaceMaterial) -> Modifiers {
+    Modifiers { detail: m.active_detail().is_some(), wet: m.active_wetness().is_some() }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GBufferTargets { coated: bool, anisotropy: bool, source_id: bool }
+pub fn GBufferTargets.slot(g: GBufferTargets) -> u32 { flag(g.coated,1) | flag(g.anisotropy,2) | flag(g.source_id,4) }
+pub fn GBufferTargets.from_slot(slot: u32) -> GBufferTargets {
+    GBufferTargets { coated: (slot & 1) != 0, anisotropy: (slot & 2) != 0, source_id: (slot & 4) != 0 }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum DrawClass { Opaque, Masked, Blended, Transmission }
+
+@derive(Copy)
+pub struct Aperture { radius: f32, focus_distance: f32 }
+@derive(Copy)
+pub struct CaptureRequest {
+    frame: u64, samples: u16, seconds: f64, shutter_seconds: f64 = 0.0, aperture: Option<Aperture> = .None
+}
+@derive(Copy)
+pub struct CaptureSample { index: u32, count: u32, seconds: f64, seed: u32 }
+pub fn CaptureRequest.settings(c: CaptureRequest, settings: Settings) -> Settings {
+    let s = settings
+    s.antialiasing = .Off
+    s.scene_resolution = .Full
+    s.occlusion_culling = false
+    s.motion_blur = .Off
+    if c.aperture is .Some(_) { s.depth_of_field = .Off }
+    move s
+}
+pub fn CaptureRequest.prepare(c: CaptureRequest, index: u32, mut input: FrameInput, size: [u32;2]) -> CaptureSample fails { SceneError } {
+    let count = c.samples.to_u32()
+    if index >= count || size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
+    let scramble = capture_mix((c.frame & 0xffffffff).to_u32()^capture_mix((c.frame>>32).to_u32()))
+    let sites = 1u32
+    while sites < count { sites *= 2 }
+    let point = sobol2(index)
+    let shifts = [scramble,capture_mix(scramble)]
+    let shift = [0.0f32;2]
+    for i in 0..2 {
+        let cell = ((point[i]^shifts[i])>>8).to_u64()*sites.to_u64()>>24
+        shift[i] = ((cell.to_f32()+0.5)/sites.to_f32()-0.5)*2.0/size[i].to_f32()
+    }
+    if c.aperture is .Some(lens) {
+        if !lens.radius.is_finite() || lens.radius < 0.0 || positive_scale(lens.focus_distance) == 0.0 ||
+            !is_perspective(input.camera.projection) { fail .InvalidFrame }
+        let .Some(inv) = input.camera.view.try_inverse() else { fail .InvalidFrame }
+        let radius = std.f32.sqrt(lens_site(index,3,capture_mix(scramble^0xffffffff)))*lens.radius
+        let angle = 6.283185307f32*lens_site(index,5,capture_mix((scramble<<16)|(scramble>>16)))
+        let offset = math.Vec3.new(std.f32.cos(angle)*radius,std.f32.sin(angle)*radius,0.0)
+        input.camera.eye = input.camera.eye.add(inv.transform_vector3(offset))
+        input.camera.view = math.Mat4.from_translation(offset.scale(-1.0)).mul(input.camera.view)
+        let d = input.camera.projection.transform_vector3(offset)
+        shift[0] += d.x/lens.focus_distance
+        shift[1] += d.y/lens.focus_distance
+    }
+    input.camera.projection = math.Mat4.from_translation(math.Vec3.new(shift[0],shift[1],0.0)).mul(input.camera.projection)
+    input.camera_cut = true
+    input.elapsed_seconds = c.seconds+c.shutter_seconds*((index.to_f64()+0.5)/count.to_f64())
+    CaptureSample {index,count,seconds:input.elapsed_seconds,seed:((scramble.to_u64()+index.to_u64()) & 0xffffffff).to_u32()}
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GeometryPass {
+    Depth, Opaque, GBuffer, Anisotropy, Lighting, Fused, Blended, Transmissive,
+    DirectionalShadow, PairedShadow, CaptureShadow, LocalShadow, ProbeCapture, PlanarReflection,
+    Outline, OutlineFused, OutlineAnisotropy, OutlineColor, Receivers, WaterReceiver,
+    TemporalComposition, PlanarCoverage, VolumeEntry, VolumeExit, VolumeSecondExit
+}
+@derive(Copy, Eq, Hash)
+pub enum Cull { None, Front, Back }
+pub fn Cull.mirrored(c: Cull) -> Cull { match c { .None => .None, .Front => .Back, .Back => .Front } }
+
+@derive(Copy, Eq, Hash)
+pub struct PipelineFeatures {
+    normal_maps: bool = true, bump_maps: bool = true, instance_emission: bool = true,
+    local_lights: bool = true, clearcoat: bool = true, anisotropy: bool = true, rect_lights: bool = true,
+    spot_lights: bool = true, decals: bool = true, films: bool = true, sheens: bool = true,
+    diffuse_transmission: bool = true, light_cookies: bool = true, soft_shadows: bool = true
+}
+pub fn PipelineFeatures.for_scene(scene: Scene, config: sgl.r3d.low_level.EffectiveConfig, disable: DisabledLayers) -> PipelineFeatures {
+    let c = scene.materials.counts
+    let rect = false
+    let spot = false
+    let cookies = false
+    for l in scene.lights.slots.values {
+        if l.shape is .Rect {..} { rect = true }
+        if l.shape is .Spot {..} { spot = true }
+        if l.cookie.is_some() { cookies = true }
+    }
+    PipelineFeatures {
+        normal_maps:!disable.normal_maps, bump_maps:!disable.bump_maps,
+        instance_emission:!disable.instance_emission,
+        local_lights:config.local_lights && scene.lights.slots.values.len() > 0,
+        clearcoat:c.coated > 0, anisotropy:c.anisotropic > 0,
+        rect_lights:rect, spot_lights:spot,
+        decals:scene.decals.slots.values.len() > 0,
+        films:c.films > 0, sheens:c.sheens > 0,
+        diffuse_transmission:c.diffuse_transmission > 0,
+        light_cookies:cookies, soft_shadows:config.shadow_filter == .Soft
+    }
+}
+// The pass fixes the depth comparison, write mask and blending. ShaderId
+// includes the slot generation, revision distinguishes edits in a live slot.
+@derive(Eq, Hash)
+pub struct PipelineKey {
+    pass: GeometryPass, tier: BindingTier, source: GeometrySource = .Instance, class: DrawClass = .Opaque,
+    cull: Cull = .Back, clockwise: bool = false, samples: u32 = 1, deformed: bool = false,
+    modifiers: Modifiers = Modifiers {}, shader: Option<ShaderId> = .None, revision: u64 = 0, source_revision: u64 = 0,
+    untextured: bool = false, single_lobe: bool = false, shader_sampled: u32 = 0, uv1: bool = false, transformed: bool = false, occlusion_specular: bool = false, toon: bool = false,
+    targets: GBufferTargets = GBufferTargets {coated:false,anisotropy:false,source_id:false},
+    compact: bool = false, unclipped: bool = false, shadows: CameraShadows = .Maps, deferred_gi: bool = false,
+    water_fog: bool = false, masks: bool = false, planar: bool = false, footprint: bool = false,
+    features: PipelineFeatures = PipelineFeatures {}
+}
+pub fn PipelineKey.for_draw(pass: GeometryPass, tier: BindingTier, draw: sgl.r3d.low_level.DrawKey, material: sgl.r3d.low_level.Material, shaders: sgl.r3d.low_level.Shaders) -> PipelineKey fails { SceneError } {
+    let m = material.values
+    let coverage = geometry_pass_outline(pass) || geometry_pass_caster(pass) || pass == .Depth
+    let sampled = if coverage && draw.class == .Opaque || geometry_pass_caster(pass) && draw.class != .Masked { 0u32 }
+        else if coverage && m.shader.is_none() { 1u32 } else { std.u32.MAX }
+    let volume = pass is .VolumeEntry | .VolumeExit | .VolumeSecondExit
+    let extra = sampled == std.u32.MAX && !volume &&
+        (m.shader.is_some() || !(pass is .Receivers | .WaterReceiver | .Depth | .TemporalComposition | .PlanarCoverage | .Anisotropy))
+    if !extra { sampled &= 0xffff }
+    // Render targets bypass the material's retained texture list. Only split
+    // pipelines whose fragments can sample the material.
+    let samples_maps = sampled != 0 && !volume && (draw.class == .Masked || !(pass is .PlanarCoverage | .TemporalComposition))
+    let cull = if geometry_pass_outline(pass) { Cull.Front } else if pass == .ProbeCapture || m.two_sided() { Cull.None } else { Cull.Back }
+    let lit = geometry_pass_blend(pass) || pass is .Opaque | .Lighting | .Fused | .ProbeCapture | .PlanarReflection
+    let key = PipelineKey {pass,tier,class:draw.class,deformed:draw.deforming && !(pass is .CaptureShadow | .LocalShadow),
+        cull:if draw.mirrored { cull.mirrored() } else { cull },
+        modifiers:Modifiers.of(m),shader_sampled:material.shader_sampled & sampled,
+        untextured:samples_maps && material.textures.is_empty() && m.emission_render_texture.is_none(),
+        uv1:(material.uv1 & sampled) != 0,transformed:(material.transformed & sampled) != 0,
+        occlusion_specular:extra && material.extra_maps,planar:geometry_pass_blend(pass) && m.planar_reflector.is_some(),
+        // Keep the shared G-buffer layout, but avoid compiling every
+        // optical layer into every draw in a mixed-material scene.
+        single_lobe:lit && !material.coated && m.anisotropy_strength == 0.0 && m.environment_scale == 1.0 &&
+            m.iridescence == 0.0 && m.sheen_color == [0.0;3] && m.diffuse_transmission == 0.0,
+        toon:m.toon.is_some() && lit}
+    if m.shader is .Some(s) {
+        key.shader = .Some(s.shader)
+        let (revision,source) = shaders.revisions(s.shader)?
+        key.revision = revision
+        key.source_revision = source
+    }
+    key
+}
+pub fn PipelineKey.color_targets(k: PipelineKey) -> Vec<u32> {
+    sgl.r3d.low_level.GeometryPipelines.color_targets(k)
+}
+
+priv fn capture_mix(x: u32) -> u32 {
+    let a = ((x^(x>>16)).to_u64()*0x85ebca6b & 0xffffffff).to_u32()
+    let b = ((a^(a>>13)).to_u64()*0xc2b2ae35 & 0xffffffff).to_u32()
+    b^(b>>16)
+}
+
+priv fn lens_site(index: u32, base: u32, shift: u32) -> f32 {
+    let x = radical_inverse(index+1,base).to_f64()+shift.to_f64()/4294967296.0
+    (x-std.f64.floor(x)).to_f32()
+}
+
+priv fn sobol2(seed: u32) -> [u32;2] {
+    let m = (seed & 0xfffffffc) | (((seed & 3)+((seed >> 2) & 3)) & 3)
+    let v = 0x80000000u32
+    let bit = v
+    let x = 0u32
+    let y = 0u32
+    while m != 0 {
+        if (m & 1) != 0 { x |= bit; y ^= v }
+        bit >>= 1
+        v ^= v >> 1
+        m >>= 1
+    }
+    [x,y]
+}
+
+priv fn geometry_pass_blend(p: GeometryPass) -> bool { p is .Blended | .Transmissive }
+
+priv fn geometry_pass_outline(p: GeometryPass) -> bool { p is .Outline | .OutlineFused | .OutlineColor | .OutlineAnisotropy }
+
+priv fn geometry_pass_caster(p: GeometryPass) -> bool { p is .DirectionalShadow | .PairedShadow | .CaptureShadow | .LocalShadow }
+
+priv fn frame_extent(device: u64, size: [u32;2], compute: bool = true) needs { sgl.gpu.Driver } fails { SceneError } {
+    if size[0] == 0 || size[1] == 0 { fail .InvalidFrame }
+    let side = std.num.max(size[0],size[1]).to_u64()
+    if side > sgl.gpu.Driver.limit(device,0) || (compute && (side+7)/8 > sgl.gpu.Driver.limit(device,8)) { fail .DeviceLimit }
+}
+
+priv fn view_matrix(a: [[f32;4];4]) -> math.Mat4 {
+    math.Mat4.from_cols(view_column(a[0]),view_column(a[1]),view_column(a[2]),view_column(a[3]))
+}
+
+priv fn view_column(a: [f32;4]) -> math.Vec4 { math.Vec4.new(a[0],a[1],a[2],a[3]) }
+
+priv fn radical_inverse(index: u32, base: u32) -> f32 {
+    let n = index
+    let scale = 1.0f32
+    let value = 0.0f32
+    while n > 0 {
+        scale /= base.to_f32()
+        value += (n%base).to_f32()*scale
+        n /= base
+    }
+    value
 }

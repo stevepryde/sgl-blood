@@ -2,6 +2,32 @@
 
 Low-level reference for the internal architecture and standalone building blocks of [`sgl.r3d`](../pkg/r3d/README.md) (Layers 2a through 5c). Most games interact only with the top-level `Scene`, `Renderer`, `View`, `ViewFrame`, and `CaptureSession` APIs documented in [`pkg/r3d/README.md`](../pkg/r3d/README.md) and [`specs/r3d.md`](../specs/r3d.md).
 
+## Choosing a namespace
+
+Both namespaces ship in the `sgl.r3d` package. The examples below use short
+names for types in the current namespace.
+
+- **`sgl.r3d`** owns retained scenes, views, rendering and capture. Use it for
+  frame inputs, settings, content descriptions, typed IDs, shader assets,
+  pipeline keys, compile plans, statistics and readback.
+- **`sgl.r3d.low_level`** provides the standalone registries, layouts, draw
+  lists, view resources and render stages described below. Use these when
+  recording a custom pipeline. Run `blood map 'sgl.r3d.low_level.*' --sig`
+  to inspect the available operations.
+
+A retained scene owns its registries. Borrow `scene.layouts()`,
+`scene.samplers()` and `scene.shaders()` for custom pipeline setup.
+Use `scene.scene_group()` and `scene.ray_maps()` for the current GPU
+bindings after preparation. Keep the scene alive while using these borrows
+and handles. Stages that change the scene delegate to its frame operations
+so the scene checks the active attempt before handing over mutable state.
+For a custom render target, call `scene.mark_render_texture_drawn(id)?`
+after recording a draw to it.
+
+Uniform and storage layouts, shader composition, slot tables, upload
+mirrors, byte packers and scratch buffers are private implementation
+details. The layer descriptions explain how those internals work.
+
 ## Contents
 
 - [Layer 2a · Shared shading library](#layer-2a--shared-shading-library)
@@ -38,6 +64,8 @@ already contain a complete portable WebGPU module.
 
 ### Uploads
 
+The public vertex records in `sgl.r3d.low_level` are `PackedVertex`,
+`UvRect`, `InfluenceRecord`, `MorphDeltaRecord` and `GlowVertex`.
 Use `record.pack_bytes()` for one record or `record.write_bytes(mut out)`
 to append to an existing byte vector. Each type's `BYTE_SIZE` is the
 serialized stride. The packers write little-endian words, explicit padding
@@ -112,7 +140,8 @@ render thread. Create the model registry with the same upload context as
 the materials so placement can check the device limits before allocating.
 
 ```blood
-let models = Models {gpu}
+let models = sgl.r3d.low_level.Models.new(gpu,.Enabled)
+let instances = sgl.r3d.low_level.Instances.new()
 let prepared = PreparedModel.with_options(move meshes,PreparedModelOptions {outlines:true})?
 let model = models.add(mut materials,move prepared)?
 let instance = instances.add(mut models,materials,InstanceState.new(model),.Moving)?
@@ -136,8 +165,8 @@ rebases both current and submitted poses.
 
 ### Uploads and frames
 
-- Pass the device and queue as `UploadContext`. Create `Textures.new(gpu)`
-  inside `MaterialSources`. Add images in asset order and give `Materials.add`
+- Pass the device and queue as `UploadContext`. Create `sgl.r3d.low_level.MaterialSources.new(gpu)`
+  to own the texture and shader registries. Add images in asset order and give `Materials.add`
   their IDs alongside the authored maps and `SurfaceMaterial` values.
   For KTX2 use `sgl.r3d.asset.Image.Compressed(sgl.r3d.asset.CompressedImage.from_ktx2(bytes)?)`.
   BC7 uses two views. ETC2 and ASTC colour sampling uses the decoded
@@ -146,12 +175,16 @@ rebases both current and submitted poses.
   buffers and textures with `ShaderResources` and pass the returned
   handles' `.id` values in shader input order. Material, glow, sky and HDR
   registration use the Layer 2b validators. Read parameter sizes and field
-  offsets from `get_view(id)?.validated.layout`.
+  offsets with `scene.shader_parameters_layout(id)?` or the corresponding
+  glow, sky-layer or HDR-effect query.
 - `Instances.prepare_frame(mut models,materials,gpu)` uploads dirty geometry,
   object and shader records, draw candidates, sets, chains and skinning
   dispatches. Scene source offsets are in u32 words. The separate shadow
   position and index ranges are in elements. Run the deform stage before
-  drawing. Bind the current buffers with `Objects.bind` or pass
+  drawing. After upload, borrow the current handles from `models.geometry`
+  with `source_buffer()`, `ray_instances_buffer()`, `positions_buffer()`,
+  `indices_buffer()` and `outlines_buffer()`. Growth can replace the buffers.
+  Bind the current buffers with `Objects.bind` or pass
   `Objects.buffers` to `Shaders.bind` for custom inputs.
 - Call `Materials.prepare_frame()` once per attempt and
   `Shaders.prepare_frame(id,mut resources)` for each drawn surface shader.
@@ -337,7 +370,9 @@ prepared view and the next prepare rebases both instance trees.
 Keep one `ViewHistory` and one `FrameViews` per camera. After
 `Scene.prepare_view`, resolve `EffectiveConfig.for_scene` and call
 `FrameContext.prepare` with the render and output sizes, render origin,
-jitter and teleport distance. A nonpositive distance disables automatic
+jitter, teleport distance, light grid, voxel placement and spare cascades.
+Use `VoxelPlacement.empty()` without GI and `Cascades.new()` for the
+first frame. A nonpositive distance disables automatic
 teleport resets. `camera_cut` always starts fresh. Use `ViewHistory.settle`
 with the submission result, including `false` for abandoned attempts.
 
@@ -453,7 +488,7 @@ Pass output views or buffers to the next operation through the frame
 bindings. No stage calls another stage.
 
 - Begin the scene frame and resolve `EffectiveConfig`. If using voxel GI,
-  pass the uniform from `DynamicGiStage.placement` to `FrameContext.prepare`.
+  pass the placement from `DynamicGiStage.placement` to `FrameContext.prepare`.
   `PrepareStage.frame` sets ray time, visibility and consumers, prepares
   the scene, dispatches particle emission and simulation, and fills
   `FrameViews`. Use `PrepareStage.encode` alone for scene preparation
@@ -463,7 +498,8 @@ bindings. No stage calls another stage.
   or singly. Use `refresh` for procedural emission alone. The broader
   `Scene.encode_ray_updates` already includes that refresh.
 - `CullStage.encode` writes indirect draws for instances, sections and
-  scatter. Cull each cascade before rendering it. For camera occlusion,
+  scatter using the prepared frame context. Use `encode_casters` for each
+  cascade before rendering it. For camera occlusion,
   draw early depth, call `build_depth` to reduce reverse-Z depth into
   Hi-Z, then cull and draw the late list. `LightCullingStage.encode`
   refines the camera cluster lists with tile depth or a sky fallback.
@@ -654,9 +690,9 @@ Release the shared context separately with `PostFx.release(move fx)`.
   selects scene-sized TAA immediately. If both upscalers fail during encoding,
   the frame uses the composite and later frames use scene-sized TAA. Supply
   its jitter to `FrameContext.prepare` with the same origin and teleport
-  distance. For TAA, call `responsive` with the prepared frame uniform and
-  the view's rigid motion flag. Pass the result and the same mutable
-  `Option<PostFx>` to `encode`. Off and SMAA pass the composite through unchanged.
+  distance. Pass the scene, frame input, prepared frame context and the same
+  mutable `Option<PostFx>` to `AntialiasingStage.encode`. It selects the TAA
+  response from the frame. Off and SMAA pass the composite through unchanged.
 - Call `ExposureStage.prepare_fixed(gpu, exposure)` before transparency and
   bind the returned view. Automatic exposure uses the last submitted value
   (initially 1.0). Call `encode` on the HDR composite with the same settings
@@ -666,8 +702,9 @@ Release the shared context separately with `PostFx.release(move fx)`.
   tile extrema before updating workgroup atomics.
 - Prepare `HdrEffectStage` with the scene and the frame's effect during
   scene preparation. It retains its own bindings and parameter snapshot
-  through registration changes. Encode it with the camera and primary sun.
-  `DepthOfFieldStage` takes the lens and depth. `MotionBlurStage` reduces
+  through registration changes. Pass the prepared frame
+  context to `encode` for its camera and primary sun. `DepthOfFieldStage`
+  takes the effective configuration, near plane and depth. `MotionBlurStage` reduces
   motion into tiles and skips frames without valid history.
 - Use `Presentation.resolve` with the completed AA mode and capture flag.
   Set `compact` only if RG11B10 float render attachments are available.

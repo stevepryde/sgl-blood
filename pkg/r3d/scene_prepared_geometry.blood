@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d.low_level
+
+@derive(Copy)
+priv struct MeshNode { bounds: [math.Vec3;2], indices: UploadSpan, end: u64 }
+priv struct MeshRanges { priv pairs: bool = true, priv shadow: MeshShadow = MeshShadow {}, nodes: Vec<MeshNode> = [], sections: u32 = 0 }
+priv fn union_bounds(a: [math.Vec3;2], b: [math.Vec3;2]) -> [math.Vec3;2] { [a[0].min(b[0]),a[1].max(b[1])] }
+priv fn MeshRanges.build(mut tree: MeshRanges, mesh: sgl.r3d.ModelMesh, start: u64, end: u64) {
+    let at = tree.nodes.len()
+    let point = vec3(mesh.vertices[mesh.indices[start].to_u64()].position)
+    let bounds = [point;2]
+    tree.nodes.push(MeshNode {bounds,indices:UploadSpan {start,end},end:at+1})
+    let width = SECTION_VERTICES.to_u64()
+    if end-start > width {
+        let mid = start+((end-start+width-1)/width/2)*width
+        tree.build(mesh,start,mid)
+        let right = tree.nodes.len()
+        tree.build(mesh,mid,end)
+        bounds = union_bounds(tree.nodes[at+1].bounds,tree.nodes[right].bounds)
+    } else {
+        for i in start..end {
+            let p = vec3(mesh.vertices[mesh.indices[i].to_u64()].position)
+            bounds = union_bounds(bounds,[p;2])
+        }
+        tree.sections += 1
+    }
+    tree.nodes[at].bounds = bounds
+    tree.nodes[at].end = tree.nodes.len()
+}
+priv struct PreparedMesh {
+    material: sgl.r3d.MaterialId, bounds: sgl.r3d.asset.Bounds, tangents: bool = true
+    ranges: MeshRanges = MeshRanges {}, rect: UvRect
+    vertices: Vec<u8> = [], indices: Vec<u8> = [], outline: Vec<u32> = []
+    uv1: Vec<u8> = [], shader_data: Vec<u8> = [], skin: Vec<u8> = [], morph: Vec<u8> = []
+    positions: Vec<math.Vec3> = [], deformation: sgl.r3d.asset.MeshDeformation
+}
+pub struct PreparedGeometry {
+    priv ray_displacement: bool = false, priv tree: RayTree = RayTree {}
+    priv meshes: Vec<PreparedMesh> = [], bounds: [math.Vec3;2] = [math.Vec3.ZERO;2]
+    joints: u32 = 0, weights: u32 = 0, vertex_count: u32 = 0, ray_data: sgl.r3d.RayData
+}
+priv fn normalized_influence(v: sgl.r3d.asset.Influence) -> sgl.r3d.asset.Influence fails { sgl.r3d.SceneError } {
+    if !nonnegative(v.weights) { fail .InvalidDeformation }
+    let out = sgl.r3d.asset.Influence {joints:[0;4],weights:[0.0;4]}
+    let sums = [0.0f64;4]
+    let total = 0.0f64
+    let count = 0u64
+    for i in 0..4 {
+        let joint = v.joints[i]
+        if joint > 65535 { fail .InvalidDeformation }
+        let w = v.weights[i].to_f64()
+        if w == 0.0 { continue }
+        let j = 0u64
+        while j < count && out.joints[j] < joint { j += 1 }
+        if j == count || out.joints[j] != joint {
+            let k = count
+            while k > j { out.joints[k] = out.joints[k-1]; sums[k] = sums[k-1]; k -= 1 }
+            out.joints[j] = joint
+            sums[j] = 0.0
+            count += 1
+        }
+        sums[j] += w
+        total += w
+    }
+    if total == 0.0 || !total.to_f32().is_finite() { fail .InvalidDeformation }
+    for i in 0..count { out.weights[i] = (sums[i]/total).to_f32() }
+    out
+}
+priv fn prepared_model_pack(mut p: PreparedGeometry, move mesh: sgl.r3d.ModelMesh, data: [[f32;4]], outlines: bool) fails { sgl.r3d.SceneError } {
+    let count = mesh.vertices.len()
+    let n = mesh.indices.len()/3*3
+    if n > SECTION_VERTICES.to_u64()*MAX_MESH_SECTIONS.to_u64() { fail .TooManySections }
+    if count+p.vertex_count.to_u64() > std.u32.MAX.to_u64() { fail .DeviceLimit }
+    if !data.is_empty() && data.len() != count { fail .ShaderDataLength {mesh:p.meshes.len()} }
+    for i in mesh.indices { if i.to_u64() >= count { fail .IndexOutOfRange } }
+    let uv = Vec.new<[f32;2]>()
+    let uv1 = Vec.new<[f32;2]>()
+    let second = false
+    let bounds = [math.Vec3.ZERO;2]
+    if count > 0 { bounds = [vec3(mesh.vertices[0].position);2] }
+    for v in mesh.vertices {
+        if !finite(v.position) || !finite(v.normal) || wide_unit(wide(vec3(v.normal))).is_none() ||
+            !finite(v.uv) || !finite(v.uv1) || !finite(v.tangent) || !finite(v.color) { fail .NonFiniteGeometry }
+        uv.push(v.uv)
+        uv1.push(v.uv1)
+        second = second || v.uv1 != [0.0;2]
+        bounds = union_bounds(bounds,[vec3(v.position);2])
+    }
+    let rect = UvRect.of(uv)
+    let other = UvRect.of(uv1)
+    if !finite(rect.extent) || !finite(other.extent) { fail .NonFiniteGeometry }
+    let center = bounds[0].scale(0.5).add(bounds[1].scale(0.5))
+    let ranges = MeshRanges {shadow:mesh_shadow(mesh)}
+    if n > 0 { ranges.build(mesh,0,n) }
+    let m = PreparedMesh {material:mesh.material,rect,ranges:move ranges,deformation:move mesh.deformation,
+        bounds:sgl.r3d.asset.Bounds {min:bounds[0],max:bounds[1],center,radius:0.0}}
+    if second { other.write_bytes(mut m.uv1) }
+    for v in mesh.vertices {
+        PackedVertex.new(v,rect).write_bytes(mut m.vertices)
+        m.tangents = m.tangents && v.has_tangent()
+        let pos = vec3(v.position)
+        m.positions.push(pos)
+        m.bounds.radius = std.num.max(m.bounds.radius,wide_length(wide_sub(wide(pos),wide(center))).to_f32())
+        if second { m.uv1.push_u32_le(pack_uv(v.uv1,other)) }
+    }
+    if !m.bounds.radius.is_finite() { fail .NonFiniteGeometry }
+    for i in mesh.indices { m.indices.push_u32_le(i) }
+    for row in data { write_floats(mut m.shader_data,row) }
+    let influences = m.deformation.influences.len()
+    if influences != 0 && influences != count { fail .InvalidDeformation }
+    for i in 0..influences {
+        let v = m.deformation.influences[i]
+        let normalized = normalized_influence(v)?
+        for joint in v.joints { p.joints = std.num.max(p.joints,joint+1) }
+        m.deformation.influences[i] = normalized
+        InfluenceRecord.of(normalized).write_bytes(mut m.skin)
+    }
+    if m.deformation.morph_targets.len() > DEFORM_MOST_MORPH_TARGETS.to_u64() { fail .InvalidDeformation }
+    for target in m.deformation.morph_targets {
+        if target.weight > 65535 || target.deltas.len() != count { fail .InvalidDeformation }
+        p.weights = std.num.max(p.weights,target.weight+1)
+        m.morph.push_u32_le(target.weight)
+    }
+    for target in m.deformation.morph_targets {
+        for d in target.deltas {
+            if !finite(d.position) || !finite(d.normal) || !finite(d.tangent) { fail .InvalidDeformation }
+            MorphDeltaRecord.of(d).write_bytes(mut m.morph)
+        }
+    }
+    if outlines { m.outline = outline_stream(m,mesh.indices) }
+    if count > 0 { p.bounds = if p.vertex_count == 0 { bounds } else { union_bounds(p.bounds,bounds) } }
+    p.vertex_count += count.to_u32()
+    p.meshes.push(move m)
+}
+pub fn PreparedGeometry.from_meshes(move meshes: Vec<sgl.r3d.ModelMesh>, options: sgl.r3d.PreparedModelOptions) -> PreparedGeometry fails { sgl.r3d.SceneError } {
+    let p = PreparedGeometry {ray_data:options.ray_data}
+    for m in move meshes { prepared_model_pack(mut p,move m,[],options.outlines)? }
+    p.tree = prepared_model_ray_tree(p)?
+    move p
+}
+pub fn PreparedGeometry.with_shader_data(move meshes: Vec<sgl.r3d.ModelMesh>, data: [Vec<[f32;4]>], options: sgl.r3d.PreparedModelOptions) -> PreparedGeometry fails { sgl.r3d.SceneError } {
+    if meshes.len() != data.len() { fail .ShaderDataLength {mesh:std.num.min(meshes.len(),data.len())} }
+    let p = PreparedGeometry {ray_data:options.ray_data}
+    for m in move meshes { let i = p.meshes.len(); prepared_model_pack(mut p,move m,data[i],options.outlines)? }
+    p.tree = prepared_model_ray_tree(p)?
+    move p
+}
