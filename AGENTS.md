@@ -8,8 +8,7 @@ This file is the primary entry point for AI coding agents working **with** or **
 ## Repository tooling
 
 Write all new repository tools and their tests in Blood. Use Blood when
-replacing existing tools. Keep the existing motion tooling for its separate
-migration. Tools may invoke external programs such as Git and native compilers
+replacing existing tools. Tools may invoke external programs such as Git and native compilers
 directly through `std.sys.Process`.
 
 ## Hard rule — never let experiments drive the design
@@ -129,6 +128,8 @@ tools/metal/build.sh && out/sgl-metal/shader_bridge_test && out/sgl-metal/metal_
 tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulkan_accel_test
 # Slang authoring and callback tests
 (cd tools/shader_tool && BLOOD_NO_VERDICT_CACHE=1 blood test)
+# Offline motion compiler and trainer tests
+(cd scripts/motion_compiler && blood test)
 ```
 
 For [`sgl.host`](pkg/host/README.md) on macOS (Metal) or Linux (Vulkan), use these commands.

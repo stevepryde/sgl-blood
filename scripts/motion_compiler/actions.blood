@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech 2373218 (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv struct ActionRecipe {
+    take: Take
+    slot: std.json.Value
+    grip: GlbTrack = GlbTrack { times: [], data: [], step: false }
+    detail: DetailTrack = DetailTrack {}
+}
+
+priv fn read_take(directory: str, key: str, outputs: std.json.Value) -> Take needs { std.sys.Fs } fails { Error } {
+    let data = checked_data(std.path.join(directory,key),req(outputs,key)?)?
+    let take = decode_action(data,22)?
+    // Pick the nearest quaternion representative before interpolating components.
+    for i in 22..take.rot.len() { take.rot[i] = action_sign(take.rot[i-22],take.rot[i]) }
+    move take
+}
+
+priv fn action_sign(previous: Q, q: Q) -> Q {
+    if previous.dot(q) < 0.0 { Q { x: -q.x, y: -q.y, z: -q.z, w: -q.w } } else { q }
+}
+
+// The runtime only integrates nonnegative Z speed with zero heading.
+// Keep even tiny backward steps, since they accumulate over a long action.
+priv fn forward_only(frames: [Frame]) -> bool {
+    for i in 0..frames.len {
+        let f = frames[i]
+        if f.root.x != frames[0].root.x || f.root.y != frames[0].root.y || f.yaw != 0.0 ||
+            (i > 0 && f.root.z < frames[i-1].root.z) { return false }
+    }
+    true
+}
+
+priv fn grip_track(spec: std.json.Value, frames: u64, mut slot: std.json.Value) -> GlbTrack fails { Error } {
+    let mode = text_field(spec,"mode")?
+    if mode != "relative" && mode != "absolute" { fail Error { message: "Expected relative or absolute grip" } }
+    put(mut slot,"grip",json(mode))
+    let track = GlbTrack { times: [], data: [], step: false }
+    let rows = arr(req(spec,"keys")?)?
+    if rows.is_empty() { fail Error { message: "Expected at least one grip key" } }
+    for i in 0..rows.len() {
+        let row = nums(rows[i])?
+        if row.len() != 5 || row[1] < 0.0 || row[1] > 1.0 || row[0] < 0.0 || row[0] >= frames.to_f64() ||
+            (i > 0 && row[0] <= track.times[i-1]) {
+            fail Error { message: "Expected grip keys [frame, weight, pitch, reach, height] in order" }
+        }
+        track.times.push(row[0])
+        for j in 1..5 { track.data.push(row[j]) }
+    }
+    move track
+}
+
+priv fn action_slot(name: str, take: Take, recipe: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let slot = obj()
+    put(mut slot,"name",json(name))
+    put(mut slot,"frames",json(take.len()))
+    put(mut slot,"warp",field(source,"warp"))
+    for key in ["exit","travel_end"] {
+        put(mut slot,key,if has(recipe,key) { field(recipe,key) } else { field(source,key) })
+    }
+    put(mut slot,"flight",if has(source,"airborne") { field(source,"airborne") } else { jarray([]) })
+    if !forward_only(take.frames) {
+        let root: Vec<Vec<f64>> = []
+        for f in take.frames { root.push([f.root.x,f.root.y,f.root.z,f.yaw]) }
+        put(mut slot,"root",json(root))
+    }
+    move slot
+}
+
+priv fn actions_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blas.Blas } fails { Error } {
+    let a = parse(args,["--library"],[],[])?
+    if a.positional.is_empty() || (a.positional.len() > 1) == a.options.contains("--library") {
+        fail Error { message: "Supply a directory and action names or --library FILE" }
+    }
+    let directory = a.positional[0]
+    let recipes: Vec<std.json.Value> = []
+    if a.options.contains("--library") {
+        recipes = arr(read_json(a.one("--library",""))?)?
+    } else {
+        for name in a.positional[1..] {
+            let r = obj()
+            put(mut r,"name",json(name))
+            recipes.push(move r)
+        }
+    }
+    let record = compiled(directory)?
+    let sources = req(record,"sources")?
+    let audited = audit(sources,true,"")?
+    let outputs = req(record,"outputs")?
+    let cfg = req(record,"recipe")?
+    let columns = texts(req(cfg,"joint_names")?)?
+    let inputs = obj()
+    let actions: Vec<ActionRecipe> = []
+    for recipe in recipes {
+        let name = text_field(recipe,"name")?
+        let label = if has(recipe,"take") { text_field(recipe,"take")? } else { name.clone() }
+        let key = "$label.sgmt"
+        let source = req(outputs,key)?
+        let take = read_take(directory,key,outputs)?
+        let slot = action_slot(name,take,recipe,source)
+        let item = ActionRecipe { take: move take, slot: move slot }
+        if has(recipe,"grip") {
+            item.grip = grip_track(field(recipe,"grip"),item.take.len(),mut item.slot)?
+        }
+        if has(recipe,"details") {
+            let target = text_field(cfg,"target")?
+            let .Some(src) = audited.get_view(target) else { fail Error { message: "Missing target $target" } }
+            let hero = verified(src,"path")?
+            item.detail = detail_track(hero,field(recipe,"details"),columns,mut item.slot)?
+        }
+        put(mut inputs,key,move source)
+        actions.push(move item)
+    }
+    let (weights,report) = train_actions(actions,action_performance,detail_targets)?
+    put(mut report,"sha256",json(digest(weights)))
+    put(mut report,"inputs",move inputs)
+    put(mut report,"recipes",jarray(move recipes))
+    put(mut report,"trainers",compiler_hashes()?)
+    put(mut report,"columns",json(columns))
+    put(mut report,"sources",move sources)
+    put(mut report,"processing",json("SGMT actions with conditional timing, yaw and hip offsets. Optional grip and target GLB detail tracks. Retain ATTRIBUTION.txt and provenance.json."))
+    write(std.path.join(directory,"actions.bin"),weights)?
+    write_json(std.path.join(directory,"actions.json"),report)?
+    print_json(field(report,"banks"))?
+}

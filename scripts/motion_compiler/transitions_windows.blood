@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// At ticks 0, 1, n-1, n the two residual functions vanish. The cubic
+// interpolates zero, outgoing velocity, penultimate pose and endpoint.
+priv struct GapBasis {
+    cubic: Vec<V> = [],
+    residual: Vec<V> = [],
+    sums: V = V {},
+}
+
+priv fn gap_basis(length: u64) -> GapBasis {
+    let result = GapBasis {}
+    let n = length.to_f64()
+    let norm = n*(n-2.0)*0.25
+    let denom = (n-1.0)*(n-2.0)
+    for i in 2..length-1 {
+        let t = i.to_f64()
+        let a = t-n+1.0
+        let b = t-n
+        let w = t*(t-1.0)*a*b/(norm*norm)
+        let z = w*(4.0*t/n-2.0)
+        result.cubic.push(vec3(t*a*b/denom, -t*(t-1.0)*b/denom, t*(t-1.0)*a/(n*(n-1.0))))
+        result.residual.push(V { x: w, y: z })
+        result.sums.x += w*w
+        result.sums.y += z*z
+    }
+    move result
+}
+
+priv struct Gap {
+    input: Vec<f32> = [],
+    features: Vec<f32> = [],
+    bend: Vec<V> = [],
+    amounts: Vec<f64> = [],
+    truth: Vec<V> = [],
+    base: Vec<V> = [],
+}
+
+priv fn push_xyz(mut values: Vec<f32>, v: V) {
+    values.push(v.x.to_f32())
+    values.push(v.y.to_f32())
+    values.push(v.z.to_f32())
+}
+
+priv fn gap_window(take: Take, start: u64, basis: GapBasis, legs: Vec<u64>) -> Option<Gap> {
+    let gap = Gap {}
+    let count = take.joints+1
+    let length = basis.residual.len()+3
+    let n = length.to_f64()
+    let origin = take.frames[start]
+    let end = take.frames[start+length]
+    push_xyz(mut gap.input, origin.hip)
+    for j in 0..take.joints {
+        let q = take.q(start,j)
+        push_xyz(mut gap.input, q.apply(V { x: 1.0 }))
+        push_xyz(mut gap.input, q.apply(V { y: 1.0 }))
+    }
+
+    // Independent principal-log charts anchored at the outgoing joints.
+    // Reject a winding through the branch cut, including at the endpoint.
+    let relative = Vec.with_capacity<V>((length+1)*count)
+    for tick in 0..=length {
+        let i = if tick == 0 { start-1 } else { start+tick }
+        relative.push(take.frames[i].hip.sub(origin.hip))
+        for j in 0..take.joints {
+            let v = take.q(i,j).mul(take.q(start,j).inv()).log()
+            if tick >= 2 && v.sub(relative[relative.len()-count]).norm() >= PI { return .None }
+            relative.push(v)
+        }
+    }
+
+    let endpoint = length*count
+    for field_id in 0..3 {
+        for j in 0..count {
+            let d = relative[endpoint+j]
+            let v = if field_id == 0 { relative[j].scale(-1.0) }
+                else if field_id == 1 { d } else { d.sub(relative[endpoint-count+j]) }
+            push_xyz(mut gap.input,v)
+        }
+    }
+    for v in [origin.left, origin.right, end.left, end.right, n] { gap.input.push(v.to_f32()) }
+
+    for j in 0..count {
+        let d = relative[endpoint+j]
+        let before = relative[endpoint-count+j]
+        let a = relative[j].scale(-n).sub(d)
+        let b = d.sub(before).scale(n).sub(d)
+        let amount = (a.dot(a)+b.dot(b)).sqrt().max(0.001)
+        gap.bend.push(a)
+        gap.bend.push(b)
+        gap.amounts.push(amount)
+        let u = a.scale(1.0/amount)
+        let v = b.scale(1.0/amount)
+        let delta = d.scale(1.0/amount)
+        let kind: f64 = if j == 0 { 1.0 } else if legs.contains(j-1) { -1.0 } else { 0.0 }
+        for x in [u.dot(u), u.dot(v), v.dot(v), delta.dot(u), delta.dot(v), delta.norm(),
+                  0.25*std.f64.ln(amount), kind, n/12.0] {
+            gap.features.push(x.clamp(-4.0,4.0).to_f32())
+        }
+    }
+    for tick in 0..basis.cubic.len() {
+        let c = basis.cubic[tick]
+        for j in 0..count {
+            gap.truth.push(relative[(tick+2)*count+j])
+            gap.base.push(relative[j].scale(-c.x).add(relative[endpoint-count+j].scale(c.y))
+                .add(relative[endpoint+j].scale(c.z)))
+        }
+    }
+    .Some(move gap)
+}
+
+struct TransitionRows {
+    inputs: Vec<f32> = [],
+    features: Vec<f32> = [],
+    bend: Vec<f32> = [],
+    targets: Vec<f32> = [],
+    supports: Vec<SupportLoss> = [],
+}
+
+fn TransitionRows.add(mut data: TransitionRows, gap: Gap, basis: GapBasis) {
+    for x in gap.input { data.inputs.push(x) }
+    for x in gap.features { data.features.push(x) }
+    let count = gap.amounts.len()
+    for j in 0..count {
+        // The two columns are even and odd about n/2, hence orthogonal.
+        // Their pseudoinverse is a pair of normalized dot products.
+        let a = V {}
+        let b = V {}
+        for tick in 0..basis.residual.len() {
+            let i = tick*count+j
+            let diff = gap.truth[i].sub(gap.base[i])
+            a = a.add(diff.scale(basis.residual[tick].x))
+            b = b.add(diff.scale(basis.residual[tick].y))
+        }
+        let scale = 1.0/gap.amounts[j]
+        push_xyz(mut data.bend,gap.bend[2*j].scale(scale))
+        push_xyz(mut data.bend,gap.bend[2*j+1].scale(scale))
+        for v in [a.scale(10.0*scale/basis.sums.x), b.scale(10.0*scale/basis.sums.y)] {
+            for x in [v.x,v.y,v.z] { data.targets.push(x.clamp(-2.5,2.5).to_f32()) }
+        }
+    }
+}
+
+fn TransitionRows.collect(mut data: TransitionRows, take: Take, legs: Vec<u64>, target: Option<Rig>) {
+    if take.len() < 14 { return }
+    // Identical lengths seed identical horizons for mirrored takes.
+    let random = rng(take.len())
+    let lengths: Vec<u64> = []
+    for i in 1..take.len()-12 {
+        let n = 5 + random.index(8)
+        lengths.push(if i%2 == 1 { 12 } else { n })
+    }
+    let points = if target is .Some(rig) { sole_points(rig,take) } else { [] }
+    for n in 5..=12 {
+        let basis = gap_basis(n)
+        for i in 1..take.len()-12 {
+            if lengths[i-1] != n { continue }
+            let .Some(gap) = gap_window(take,i,basis,legs) else { continue }
+            if target is .Some(rig) {
+                for support in mut data.supports {
+                    support.add(rig,take,points,i+2,gap.truth,gap.base,gap.bend,basis.residual)
+                }
+            }
+            data.add(gap,basis)
+        }
+    }
+}

@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from sgl-tech, Copyright (c) 2026 Steve Pryde (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// Each frame holds the world-space heel, ball and toe of the left then right foot.
+priv fn sole_points(rig: Rig, t: Take) -> Vec<V> {
+    let points = Vec.with_capacity<V>(6 * t.len())
+    for i in 0..t.len() {
+        let pose = rig.fk(t,i,true)
+        for side in 0..2 {
+            let foot = rig.feet[side]
+            for k in 0..3 {
+                points.push(pose.p[foot].add(pose.g[foot].apply(rig.sole[3*side+k])))
+            }
+        }
+    }
+    points
+}
+
+priv fn lowest_probe(points: [V], base: u64) -> u64 {
+    let k = base
+    for i in base+1..base+3 {
+        if points[i].y < points[k].y { k = i }
+    }
+    k
+}
+
+priv fn max_support(scores: [f64], base: u64) -> f64 {
+    scores[base].max(scores[base+1]).max(scores[base+2])
+}
+
+priv fn score(points: [V], locomotion: bool) -> Vec<f64> {
+    let n = points.len()/6
+    let heights: f64 = if locomotion { 0.025 } else { 0.045 }
+    let speeds: f64 = if locomotion { 0.55 } else { 0.85 }
+    let scores = Vec.filled<f64>(points.len(),0.0)
+    let channel = Vec.filled<f64>(n,0.0)
+    for k in 0..6 {
+        for i in 0..n {
+            let a = if i == 0 { 0 } else { i-1 }
+            let b = std.num.min(i+1,n-1)
+            let delta = points[6*b+k].sub(points[6*a+k])
+            // Vertical speed separates successive steps of a slow shuffle.
+            if !locomotion { delta.y = 0.0 }
+            let speed = delta.norm() * (60.0 / std.num.max(1,b-a).to_f64()) / speeds
+            let height = points[6*i+k].y.max(0.0) / heights
+            channel[i] = std.f64.exp(-0.5 * (height*height + speed*speed))
+        }
+        let filtered = smooth(channel,0.9,true)
+        for i in 0..n { scores[6*i+k] = filtered[i] }
+    }
+    scores
+}
+
+priv fn angular_rate(t: Take, i: u64, joint: u64) -> V {
+    t.q(i,joint).mul(t.q(i-1,joint).inv()).log().scale(60.0)
+}
+
+priv fn despike(t: Take) -> Take {
+    let out = t.clone()
+    for j in 0..t.joints {
+        let before = V {}
+        for i in 1..t.len() {
+            let after = angular_rate(t,i,j)
+            let change = after.sub(before).norm()
+            // Require an immediate reversal. Do not smooth genuine impacts.
+            if i >= 2 && change*60.0 > 1400.0 && after.add(before).norm() < 0.3*change {
+                out.rot[(i-1)*t.joints+j] = t.q(i-2,j).slerp(t.q(i,j),0.5)
+            }
+            before = after
+        }
+    }
+    out
+}
+
+priv fn span_end(mask: [bool], start: u64) -> u64 {
+    let end = start+1
+    while end < mask.len() && mask[end] == mask[start] { end += 1 }
+    end
+}
+
+priv fn rolling_lock(points: [V], scores: [f64], side: u64) -> Vec<V> {
+    let n = points.len()/6
+    let offset = Vec.filled<V>(n,V {})
+    let locked = Vec.filled<bool>(n,false)
+    for i in 0..n { locked[i] = max_support(scores,6*i+3*side) > 0.65 }
+    let start: u64 = 0
+    while start < n {
+        let end = span_end(locked,start)
+        if locked[start] && end-start >= 3 {
+            // Carry the correction across a heel-to-toe roll by differencing
+            // the same material point at both ends of each interval.
+            let sum = V {}
+            for i in start+1..end {
+                let k = lowest_probe(points,6*(i-1)+3*side)
+                offset[i] = offset[i-1].sub(points[k+6].sub(points[k]))
+                sum = sum.add(offset[i])
+            }
+            let mean = sum.scale(1.0/(end-start).to_f64())
+            for i in start..end { offset[i] = offset[i].sub(mean) }
+        } else {
+            for i in start..end { locked[i] = false }
+        }
+        start = end
+    }
+    start = 0
+    while start < n {
+        let end = span_end(locked,start)
+        if !locked[start] {
+            // Each stance gets at most half of the neighbouring gap.
+            let width = std.num.min(10,(end-start)/2)
+            for i in 0..width {
+                let u = (i+1).to_f64()/(width+1).to_f64()
+                let fade = 1.0 - u*u*(3.0 - 2.0*u)
+                if start > 0 { offset[start+i] = offset[start-1].scale(fade) }
+                if end < n { offset[end-1-i] = offset[end].scale(fade) }
+            }
+        }
+        start = end
+    }
+    let x = smooth(offset.map { v => v.x },0.65,true)
+    let z = smooth(offset.map { v => v.z },0.65,true)
+    for i in 0..n { offset[i] = vec3(x[i],0.0,z[i]) }
+    offset
+}
+
+priv fn perpendicular(v: V) -> V {
+    let basis = if v.x.abs() < 0.9 { V { x: 1.0 } } else { V { y: 1.0 } }
+    v.cross(basis).unit()
+}
+
+priv fn align(a: V, b: V) -> Q {
+    let u = a.unit()
+    let v = b.unit()
+    let axis = u.cross(v)
+    let length = axis.norm()
+    let dot = u.dot(v)
+    if length < 1e-7 && dot < 0.0 { return qexp(perpendicular(u).scale(PI)) }
+    qexp(axis.scale(length.atan2(dot)/length.max(1e-12)))
+}
+
+priv fn solve_leg(a: V, b: V, c: V, target: V, pole: V) -> (Q,Q) {
+    let upper = b.sub(a).norm()
+    let lower = c.sub(b).norm()
+    let length = target.sub(a).norm()
+    let axis = target.sub(a).scale(1.0/length.max(1e-9))
+    // Soften the last 4 mm of reach continuously, then apply the cosine rule.
+    let soft: f64 = 0.004
+    let limit = upper + lower - soft
+    let reach = length.min(limit) + soft*(1.0 - std.f64.exp(-(length-limit).max(0.0)/soft))
+    let distance = reach.max((upper-lower).abs()+1e-5)
+    let x = (upper*upper - lower*lower + distance*distance)/(2.0*distance)
+    // Transport the captured bend plane, using the animated pole at singularities.
+    let bend = align(c.sub(a),axis).apply(b.sub(a))
+    bend = bend.sub(axis.scale(bend.dot(axis)))
+    let fallback = pole.sub(axis.scale(pole.dot(axis)))
+    if fallback.norm() < 1e-6 { fallback = perpendicular(axis) }
+    if bend.norm() < 1e-6 || bend.dot(fallback) < 0.001 { bend = fallback }
+    let thigh = axis.scale(x).add(bend.unit().scale((upper*upper - x*x).max(0.0).sqrt()))
+    (align(b.sub(a),thigh),align(c.sub(b),axis.scale(distance).sub(thigh)))
+}
+
+priv fn flight_mask(t: Take, params: std.json.Value) -> Vec<bool> fails { Error } {
+    let n = t.len()
+    // Raw takes have no contact data. In a scored take, retain missing frames.
+    let scored = t.frames.any { f => f.grounded }
+    let flight = t.frames.map { f => scored && !f.grounded }
+    let airborne = field(params,"airborne")
+    if airborne is .Null { return flight }
+    for interval in arr(airborne)? {
+        let pair = indices(interval) ?? []
+        if pair.len() != 2 || pair[0] >= pair[1] || pair[1] > n {
+            fail Error { message: "Invalid airborne interval $interval for $n frames" }
+        }
+        for i in pair[0]..pair[1] { flight[i] = true }
+    }
+    flight
+}
+
+priv fn ballistic_flight(mut t: Take, flight: [bool]) {
+    let start: u64 = 0
+    while start < t.len() {
+        let end = span_end(flight,start)
+        if flight[start] && start > 0 && end < t.len() && end-start >= 2 {
+            let duration = (end-start+1).to_f64()/60.0
+            let y0 = t.frames[start-1].root.y + t.frames[start-1].hip.y
+            let y1 = t.frames[end].root.y + t.frames[end].hip.y
+            let v0 = (y1-y0 + 0.5*9.81*duration*duration)/duration
+            for i in start..end {
+                let time = (i-start+1).to_f64()/60.0
+                t.frames[i].hip.y = y0 + v0*time - 0.5*9.81*time*time - t.frames[i].root.y
+            }
+        }
+        start = end
+    }
+}
+
+priv fn sole_floor(points: [V], i: u64) -> f64 {
+    points[lowest_probe(points,6*i)].y.min(points[lowest_probe(points,6*i+3)].y)
+}
+
+priv fn correct_legs(rig: Rig, mut t: Take, points: [V], confidence: [f64], flight: [bool]) {
+    let left = rolling_lock(points,confidence,0)
+    let right = rolling_lock(points,confidence,1)
+    for i in 0..t.len() {
+        if flight[i] { continue }
+        let pose = rig.fk(t,i,true)
+        for side in 0..2 {
+            let base = 6*i+3*side
+            let y = points[lowest_probe(points,base)].y
+            let u = y/0.015
+            let support = max_support(confidence,base)
+            let shift = if side == 0 { left[i] } else { right[i] }
+            shift.y = (0.0002-y).max(-y*support*support*support*std.f64.exp(-u*u))
+            if shift.norm() <= 1e-7 { continue }
+            let foot = rig.feet[side]
+            let knee = rig.parents[foot]
+            let thigh = rig.parents[knee]
+            let a = pose.p[thigh]
+            let c = pose.p[foot]
+            let pole = c.sub(a).cross(pose.g[thigh].apply(rig.axes[side]))
+            let (upper_delta,lower_delta) = solve_leg(a,pose.p[knee],c,c.add(shift),pole)
+            let upper = upper_delta.mul(pose.g[thigh])
+            let lower = lower_delta.mul(pose.g[knee])
+            // Reconstruct local rotations while retaining world-space ankle roll.
+            t.rot[i*t.joints+thigh] = pose.g[rig.parents[thigh]].inv().mul(upper)
+            t.rot[i*t.joints+knee] = upper.inv().mul(lower)
+            t.rot[i*t.joints+foot] = lower.inv().mul(pose.g[foot])
+        }
+    }
+}
+
+priv fn clean(rig: Rig, t: Take, params: std.json.Value, locomotion: bool) -> Take fails { Error } {
+    let n = t.len()
+    if n < 2 { fail Error { message: "Expected at least two frames" } }
+    let flight = flight_mask(t,params)?
+    let out = despike(t)
+    for i in 0..n { out.frames[i].grounded = !flight[i] }
+    if !flight.contains(false) { return out }
+
+    // The pelvis absorbs sustained intersections and the legs absorb the residual.
+    let points = sole_points(rig,out)
+    let floor = Vec.with_capacity<f64>(n)
+    let lift = Vec.filled<f64>(n,0.0)
+    for i in 0..n {
+        floor.push(sole_floor(points,i))
+        if !flight[i] { lift[i] = (0.0002-floor[i]).max(0.0) }
+    }
+    let pelvis = smooth(lift,2.0,true)
+    for i in 0..n {
+        if flight[i] { continue }
+        out.frames[i].hip.y += pelvis[i]
+        for k in 0..6 { points[6*i+k].y += pelvis[i] }
+    }
+    let confidence = score(points,locomotion)
+    for i in 0..n {
+        if flight[i] {
+            for k in 0..6 { confidence[6*i+k] = 0.0 }
+        }
+    }
+    correct_legs(rig,mut out,points,confidence,flight)
+    points = sole_points(rig,out)
+    for i in 0..n {
+        let y = sole_floor(points,i)
+        if locomotion {
+            // Horizontal locking at full reach can lift a supporting foot.
+            out.frames[i].hip.y -= (y-floor[i].max(0.0002)).max(0.0)
+        }
+        if !flight[i] { lift[i] = (0.0002-y).max(0.0) }
+    }
+    for i in 0..n {
+        if flight[i] { continue }
+        let prev = if i == 0 { 0 } else { i-1 }
+        out.frames[i].hip.y += lift[prev].max(lift[i]).max(lift[std.num.min(i+1,n-1)])
+    }
+    if flag(params,"ballistic") { ballistic_flight(mut out,flight) }
+    let contacts = score(sole_points(rig,out),locomotion)
+    for i in 0..n {
+        if flight[i] { continue }
+        out.frames[i].left = max_support(contacts,6*i)
+        out.frames[i].right = max_support(contacts,6*i+3)
+    }
+    out
+}
+
+priv fn motion_histogram(values: [f64], edges: Vec<f64>) -> std.json.Value {
+    let counts = Vec.filled<u64>(edges.len()+1,0)
+    for x in values {
+        let i: u64 = 0
+        while i < edges.len() && x >= edges[i] { i += 1 }
+        counts[i] += 1
+    }
+    let result = obj()
+    put(mut result,"edges",json(edges))
+    put(mut result,"intervals",json(counts))
+    result
+}
+
+priv fn report(rig: Rig, takes: [Take], size: u64, sources: std.json.Value) -> std.json.Value fails { Error } {
+    let n: u64 = 0
+    let depth: f64 = 0.0
+    let velocity: f64 = 0.0
+    let acceleration: f64 = 0.0
+    let slips: Vec<f64> = []
+    let speeds: Vec<f64> = []
+    let turns: Vec<f64> = []
+    for t in takes {
+        let points = sole_points(rig,t)
+        n += t.len()
+        for p in points { depth = depth.max(-1000.0*p.y) }
+        let previous = Vec.filled<V>(t.joints,V {})
+        for i in 1..t.len() {
+            let a = t.frames[i-1]
+            let b = t.frames[i]
+            for side in 0..2 {
+                if a.support(side) > 0.65 && b.support(side) > 0.65 {
+                    let k = lowest_probe(points,6*(i-1)+3*side)
+                    let delta = points[k+6].sub(points[k])
+                    slips.push(1000.0*delta.x.hypot(delta.z))
+                }
+            }
+            for j in 0..t.joints {
+                let v = angular_rate(t,i,j)
+                velocity = velocity.max(v.norm())
+                if i > 1 { acceleration = acceleration.max(v.sub(previous[j]).norm()*60.0) }
+                previous[j] = v
+            }
+            speeds.push(b.root.sub(a.root).norm()*60.0)
+            turns.push((b.yaw-a.yaw)*60.0*180.0/PI)
+        }
+    }
+    let licenses = obj()
+    for source in arr(sources)? {
+        put(mut licenses,text_field(source,"name")?,req(source,"license")?)
+    }
+    let result = obj()
+    put(mut result,"frames",json(n))
+    put(mut result,"seconds",json((n-takes.len()).to_f64()/60.0))
+    put(mut result,"takes",json(takes.len()))
+    put(mut result,"bytes",json(size))
+    let stance: std.json.Value = .Null
+    if !slips.is_empty() {
+        let sum: f64 = 0.0
+        let peak: f64 = 0.0
+        for x in slips {
+            sum += x
+            peak = peak.max(x)
+        }
+        stance = obj()
+        put(mut stance,"mean",json(sum/slips.len().to_f64()))
+        put(mut stance,"p95",json(percentile(slips,95.0)))
+        put(mut stance,"max",json(peak))
+    }
+    put(mut result,"stance_slip_mm",move stance)
+    put(mut result,"stance_intervals",json(slips.len()))
+    put(mut result,"max_penetration_mm",json(depth))
+    put(mut result,"peak_rad_s",json(velocity))
+    put(mut result,"peak_rad_s2",json(acceleration))
+    put(mut result,"speed_m_s",motion_histogram(speeds,[0.1,1.0,2.0,4.0,6.0]))
+    put(mut result,"yaw_deg_s",motion_histogram(turns,[-90.0,-30.0,-1.0,1.0,30.0,90.0]))
+    put(mut result,"licenses",move licenses)
+    result
+}

@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech compiler (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// A custom pass declares its inputs before loading clips. Transformation
+// parameters travel with the compiled database, including built-in postures.
+priv struct Augmenter {
+    name: str
+    clip: str
+    sources: Vec<std.json.Value> = []
+    description: std.json.Value
+    augment: fn(Rig, Take, std.json.Value) -> Result<Take, Error>
+}
+
+priv fn apply_posture(rig: Rig, take: Take, description: std.json.Value) -> Result<Take, Error> {
+    try posture(rig, take, field(description, "posture_degrees"))
+}
+
+priv fn generators(cfg: std.json.Value, extra: [Augmenter]) -> Vec<Augmenter> fails { Error } {
+    let result = std.slice.to_vec(extra)
+    let postures = object_field(cfg, "postures")?
+    for name in keys(postures) {
+        let params = field(postures, name)
+        let description = obj()
+        put(mut description, "posture_degrees", req(params, "offsets")?)
+        result.push(Augmenter { name: name.clone(), clip: text_field(params, "clip")?,
+            description: move description, augment: apply_posture })
+    }
+    move result
+}
+
+priv fn declarations(cfg: std.json.Value, passes: [Augmenter]) -> std.json.Value fails { Error } {
+    let declared = arr(req(cfg, "sources")?)?
+    for pass in passes {
+        for source in pass.sources {
+            let required = source.clone()
+            put(mut required, "optional_cached", json(false))
+            declared.push(move required)
+        }
+    }
+    jarray(move declared)
+}
+
+priv fn variant(clips: Map<str, Take>, name: str) -> view Take from { clips } fails { Error } {
+    let .Some(take) = clips.get_view(name) else { fail Error { message: "Unknown clip $name" } }
+    take
+}
+
+// Other recipe operations refer to generated labels by name. Preserve the
+// original decimal convention, so 1.20 and 12e-1 both name the @1.2 clip.
+priv fn rate_label(value: std.json.Value, rate: f64) -> str {
+    if value.as_i64() is .Some(integer) { return "$integer" }
+    let label = ""
+    std.text.push_f64_shortest(mut label, rate)
+    let parts = label.split_once("e") ?? return label
+    let exponent = parts.after
+    if exponent.starts_with("-") {
+        if exponent.len() == 2 { return "${parts.before}e-0${exponent[1..2]}" }
+        return label
+    }
+    "${parts.before}e+$exponent"
+}
+
+priv fn variants(move clips: Map<str, Take>, cfg: std.json.Value) -> Map<str, Take> fails { Error } {
+    let cycles = object_field(cfg, "cycles")?
+    let stride = object_field(cfg, "stride")?
+    let periods: Map<str, u64> = Map.new()
+    let result: Map<str, Take> = Map.new()
+    for key in keys(stride) { let _ = variant(clips, key)? }
+    for key in keys(cycles) { let _ = variant(clips, key)? }
+    let cadences = object_field(cfg, "cadences")?
+    for key in keys(cadences) { let _ = variant(clips, key)? }
+    let loops: Map<str, Take> = Map.new()
+    for (name, sample) in Map.into_entries(move clips) {
+        let take = sample.clone()
+        if has(stride, name) {
+            let factor = num(field(stride, name))?
+            for frame in mut take.frames { frame.root.z *= factor }
+        }
+        if has(cycles, name) {
+            let repeated = cadence(take, 1.0, uint(field(cycles, name))?)?
+            periods.insert(name.clone(), take.len() - 1)
+            result.insert(name.clone(), move repeated)
+            if has(cadences, name) { loops.insert(name.clone(), move take) }
+        } else { result.insert(name.clone(), move take) }
+    }
+    for name in keys(cadences) {
+        let count = uint(req(cycles, name)?)?
+        let sample = variant(loops, name)?
+        for speed in arr(field(cadences, name))? {
+            let factor = num(speed)?
+            result.insert("$name@${rate_label(speed, factor)}", cadence(sample, factor, count)?)
+        }
+    }
+    let curves = object_field(cfg, "curves")?
+    for name in keys(curves) {
+        for rate in arr(field(curves, name))? {
+            let degrees = num(rate)?
+            let curved = curve(variant(result, name)?, degrees)
+            result.insert("$name/${rate_label(rate, degrees)}deg_s", move curved)
+        }
+    }
+    for transition in arr(req(cfg, "transitions")?)? {
+        let pair = texts(transition)?
+        if pair.len() != 2 { fail Error { message: "Expected two transition labels" } }
+        let a = pair[0]
+        let b = pair[1]
+        let merged = match_transition(variant(result, a)?, variant(result, b)?, periods.get(a) ?? 0, periods.get(b) ?? 0)?
+        result.insert("$a->$b", move merged)
+    }
+    move result
+}
+
+priv fn augment_variants(rig: Rig, mut samples: Map<str, Take>, passes: [Augmenter]) -> std.json.Value fails { Error } {
+    let info = obj()
+    for pass in passes {
+        if pass.description.len() == 0 || samples.contains(pass.name) {
+            fail Error { message: "Missing transformation or duplicate variant: ${pass.name}" }
+        }
+        let credits: Vec<str> = []
+        for source in pass.sources { credits.push(text_field(source, "name")?) }
+        let record = obj()
+        put(mut record, "clip", json(pass.clip))
+        put(mut record, "transformation", pass.description.clone())
+        put(mut record, "sources", json(credits))
+        put(mut info, pass.name, move record)
+        let apply = pass.augment
+        let take = match apply(rig, variant(samples, pass.clip)?, pass.description) {
+            .Ok(t) => t.clone(),
+            .Err(e) => fail e.clone(),
+        }
+        samples.insert(pass.name.clone(), move take)
+    }
+    move info
+}
+
+priv fn bake_locomotion(rig: Rig, move clips: Map<str, Take>, cfg: std.json.Value, passes: [Augmenter])
+    -> (Vec<u8>, std.json.Value) fails { Error } {
+    let samples = variants(move clips, cfg)?
+    let info = augment_variants(rig, mut samples, passes)?
+    let order: Vec<str> = []
+    let takes: Vec<Take> = []
+    let labels = samples.keys()
+    for idle in [true, false] {
+        for name in labels {
+            if (name == "idle") != idle { continue }
+            let take = samples.remove(name) ?? fail Error { message: "Missing $name" }
+            takes.push(clean(rig, take, .Null, true)?)
+            takes.push(clean(rig, rig.mirror(take), .Null, true)?)
+            order.push(name.clone())
+            order.push("$name/mirror")
+        }
+    }
+    let record = obj()
+    put(mut record, "takes", json(order))
+    put(mut record, "generators", move info)
+    (encode(rig, takes)?, move record)
+}
+
+priv fn compile_manifest(move cfg: std.json.Value, base: str, output: str, extra: [Augmenter]) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if has(cfg, "biped") { cfg = canonical(cfg)? }
+    let passes = generators(cfg, extra)?
+    let name = text_field(cfg, "target")?
+    let sources = active_sources(declarations(cfg, passes)?, name, base)?
+    let target = target_glb(sources, name, base)?
+    if has(cfg, "biped") { prepare(mut cfg, target)? }
+    let rig = make_rig(target, cfg)?
+    let clips = recipe_clips(rig, cfg, sources, base)?
+    let outputs = obj()
+    let binaries: Map<str, Vec<u8>> = Map.new()
+    let actions = object_field(cfg, "actions")?
+    for label in keys(actions) {
+        if label.is_empty() || label.contains("/") || label.contains("\\") || label == "." || label == ".." {
+            fail Error { message: "Expected a single action filename stem: $label" }
+        }
+        let file = "$label.sgmt"
+        let params = req(actions, label)?
+        if !params.is_object() { fail Error { message: "Expected action parameters for $label" } }
+        let sample = clips.shift_remove(label) ?? fail Error { message: "Missing action clip $label" }
+        let take = clean(rig, sample, params, false)?
+        let bytes = action(take, field(params, "warp"))?
+        put(mut params, "clip", json(label))
+        put(mut params, "frames", json(take.len()))
+        put(mut params, "sha256", json(digest(bytes)))
+        put(mut outputs, file, move params)
+        binaries.insert(file.clone(), move bytes)
+    }
+    let (db, entry) = bake_locomotion(rig, move clips, cfg, passes)?
+    let decoded = decode(db, rig.names.len())?
+    let qa = report(rig, decoded, db.len(), sources)?
+    put(mut entry, "sha256", json(digest(db)))
+    put(mut outputs, "locomotion.sgmm", move entry)
+    binaries.insert("locomotion.sgmm", move db)
+    let directory = if output.is_empty() { resolve(base, text_field(cfg, "output")?) } else { output.clone() }
+    remove_field(mut cfg, "sources")
+    remove_field(mut cfg, "output")
+    put(mut cfg, "compiler_sha256", compiler_hashes()?)
+    let steps: Vec<str> = ["60 Hz aligned FK"]
+    if field(cfg, "transitions").len() > 0 { steps.push("SO(3) inertialization") }
+    steps.append_cloned(["reflection", "angular spike repair", "rolling sole lock and leg IK", "SGMM v1 / SGMT v1"])
+    put(mut cfg, "processing", json(steps))
+    for (file, bytes) in Map.into_entries(move binaries) {
+        write(std.path.join(directory, file), bytes)?
+    }
+    emit(directory, sources, outputs, cfg)?
+    write_json(std.path.join(directory, "qa_report.json"), qa)?
+    move qa
+}
+
+priv fn compile_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let a = parse(args, ["--out", "--base-dir"], [], [])?
+    if a.positional.len() != 1 { fail Error { message: "Expected compile MANIFEST [--base-dir DIR] [--out DIR]" } }
+    let cfg = read_json(resolve("", a.positional[0]))?
+    print_json(compile_manifest(move cfg, resolve("", a.one("--base-dir", "")), resolve("", a.one("--out", "")), [])?)?
+}

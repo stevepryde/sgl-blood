@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from sgl-tech 2373218, Steve Pryde (MIT). See ../../pkg/anim/LICENSE-sgl-tech.txt.
+namespace motion
+
+// A whole movement is one PCA row. Keep the held-out controls separate
+// so neither the normalisation nor the basis sees the reserved clips.
+priv struct FlowRows {
+    data: Vec<f64> = [],
+    goals: Vec<f64> = [],
+    held: Vec<f64> = [],
+    active: Vec<u64> = [], // Visible gestures or sustained turns
+    flights: Vec<u64> = [],
+}
+
+priv fn flow_rig(cfg: std.json.Value, sources: Map<str, std.json.Value>) -> Rig
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let target = text_field(cfg, "target")?
+    let .Some(source) = sources.get_view(target) else {
+        fail Error { message: "Missing target source $target" }
+    }
+    make_rig(verified(source, "path")?, cfg)?
+}
+
+priv fn save_flow(directory: str, name: str, weights: Vec<u8>, mut report: std.json.Value,
+    record: std.json.Value, rig: Rig) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    put(mut report, "sha256", json(digest(weights)))
+    put(mut report, "trainers", compiler_hashes()?)
+    put(mut report, "sources", req(record, "sources")?)
+    put(mut report, "columns", json(rig.names))
+    write(std.path.join(directory, "$name.bin"), weights)?
+    write_json(std.path.join(directory, "$name.json"), report)?
+}
+
+priv fn flow_vector(mut row: Vec<f64>, v: V) {
+    row.push(v.x)
+    row.push(v.y)
+    row.push(v.z)
+}
+
+priv fn smooth_flow(mut data: Vec<f64>, width: u64, sigma: f64, nearest: bool) {
+    let column = Vec.filled(data.len() / width, 0.0f64)
+    for j in 0..width {
+        for i in 0..column.len() { column[i] = data[i * width + j] }
+        let filtered = smooth(column, sigma, nearest)
+        for i in 0..column.len() { data[i * width + j] = filtered[i] }
+    }
+}
+
+priv fn sample_flow(mut row: Vec<f64>, data: [f64], width: u64, t: f64) {
+    let i = std.num.min(t.to_u64(), data.len() / width - 2)
+    let u = t - i.to_f64()
+    for k in i * width..(i + 1) * width {
+        row.push(data[k] + (data[k + width] - data[k]) * u)
+    }
+}
+
+// Bounding-box diagonal of the shoulder-relative wrist track.
+priv fn reach_span(row: [f64], width: u64, start: u64, end: u64) -> f64 {
+    let squared = 0.0f64
+    for j in 0..3 {
+        let lo = row[start * width + j]
+        let hi = lo
+        for i in start + 1..end {
+            let value = row[i * width + j]
+            lo = lo.min(value)
+            hi = hi.max(value)
+        }
+        squared += (hi - lo) * (hi - lo)
+    }
+    squared.sqrt()
+}
+
+// Pool variance across knot times per channel. The four optional timing
+// channels occur once per event and receive independent, tighter scales.
+priv fn flow_scale(data: [f64], knots: u64, width: u64, floor: f64, timing: u64) -> Vec<f64> {
+    let cols = knots * width + timing
+    let mean = Vec.filled(width + timing, 0.0f64)
+    let m2 = Vec.filled(width + timing, 0.0f64)
+    let count = Vec.filled(width + timing, 0.0f64)
+    for i in 0..data.len() {
+        let col = i % cols
+        let j = if col < knots * width { col % width } else { col - knots * width + width }
+        let delta = data[i] - mean[j]
+        count[j] += 1.0
+        mean[j] += delta / count[j]
+        m2[j] += delta * (data[i] - mean[j])
+    }
+    let scale = Vec.with_capacity<f64>(cols)
+    for i in 0..knots * width {
+        let j = i % width
+        scale.push((m2[j] / count[j]).sqrt().max(floor))
+    }
+    for j in width..width + timing { scale.push((m2[j] / count[j]).sqrt() * 0.30) }
+    scale
+}
+
+priv struct FlowFit { weights: Vec<u8>, output: Vec<f64> }
+
+priv fn fit_flow(rows: FlowRows, mut r: Rng, gestures: bool) -> FlowFit
+    needs { blas.Blas } fails { Error } {
+    if rows.data.is_empty() || rows.held.is_empty() {
+        fail Error { message: "Need both training and held-out movements" }
+    }
+    if gestures && rows.active.is_empty() {
+        fail Error { message: "No visible movements for unprompted gestures" }
+    }
+    if !gestures && (rows.active.is_empty() || rows.flights.is_empty()) {
+        fail Error { message: "Footwork needs sustained turns and two-foot flights" }
+    }
+    let scale = if gestures { flow_scale(rows.data, 17, 15, 0.06, 0) }
+        else { flow_scale(rows.data, 21, 42, 0.023, 4) }
+    let latent = if gestures { 24u64 } else { 48u64 }
+    let conditions = if gestures { 9u64 } else { 7u64 }
+    let steps = if gestures { 20000u64 } else { 24000u64 }
+    let noise = if gestures { 0.022f32 } else { 0.055f32 }
+    let gain = if gestures { 5.0f32 } else { 1.0f32 }
+    let basis = pca(rows.data, scale, latent)?
+    let inputs = latent + 1 + conditions
+    let network = net(mut r, inputs, 128, latent)
+    let x = Vec.filled(256 * inputs, 0.0f32)
+    let truth = Vec.filled(256 * latent, 0.0f32)
+    for step in 1..=steps {
+        for i in 0..256 {
+            let unprompted = gestures && i < 64
+            let index = if unprompted || (!gestures && i < 46) {
+                rows.active[r.index(rows.active.len())]
+            } else if !gestures && i < 92 {
+                rows.flights[r.index(rows.flights.len())]
+            } else { r.index(rows.goals.len() / conditions) }
+            // Train on straight paths from Gaussian noise to a whitened
+            // performance. Regress the endpoint, even for zero wrist goals.
+            let t = r.uniform().to_f32()
+            for j in 0..latent {
+                let z = basis.z[index * latent + j]
+                truth[i * latent + j] = z
+                x[i * inputs + j] = r.normal().to_f32() * (1.0 - t) + z * t
+            }
+            x[i * inputs + latent] = 2.0 * t - 1.0
+            for j in 0..conditions {
+                let goal = rows.goals[index * conditions + j].to_f32()
+                x[i * inputs + latent + 1 + j] = if unprompted { 0.0 }
+                    else { gain * (goal + noise * r.normal().to_f32()) }
+            }
+        }
+        network.train(x, truth, [], step, steps)
+    }
+
+    // Follow the runtime's eight steps before any reach or contact solve.
+    let n = rows.held.len() / conditions
+    let state = Vec.filled(n * inputs, 0.0f32)
+    for i in 0..n {
+        for j in 0..latent { state[i * inputs + j] = r.normal().to_f32() }
+        for j in 0..conditions {
+            state[i * inputs + latent + 1 + j] = gain * rows.held[i * conditions + j].to_f32()
+        }
+    }
+    for step in 0..8 {
+        for i in 0..n { state[i * inputs + latent] = step.to_f32() * 0.25 - 1.0 }
+        let target = network.evaluate(state)
+        for i in 0..n {
+            for j in 0..latent {
+                let k = i * inputs + j
+                state[k] += (target[i * latent + j] - state[k]) / (8 - step).to_f32()
+            }
+        }
+    }
+    let output = Vec.with_capacity<f64>(n * scale.len())
+    for i in 0..n {
+        for col in 0..scale.len() {
+            let value = basis.mean[col].to_f64()
+            for j in 0..latent {
+                value += state[i * inputs + j].to_f64() * basis.decode[j * scale.len() + col].to_f64()
+            }
+            output.push(value)
+        }
+    }
+    let weights = std.bytes.of_str(if gestures { "KZG1" } else { "KZF2" })
+    append_floats(mut weights, basis.mean)?
+    append_floats(mut weights, basis.decode)?
+    network.append(mut weights)?
+    FlowFit { weights: move weights, output: move output }
+}

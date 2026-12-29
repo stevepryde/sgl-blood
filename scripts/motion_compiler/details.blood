@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech b3267c7 (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv struct DetailTrack {
+    width: u64 = 0
+    data: Vec<f64> = []
+}
+
+priv fn morph_track(g: Glb, anim: std.json.Value, pair: std.json.Value) -> GlbTrack fails { Error } {
+    let names = texts(pair)?
+    if names.len() != 2 { fail Error { message: "Expected morph [node, name]" } }
+    let .Some(face) = g.index.lookup(names[0]) else { fail Error { message: "Unknown morph node ${names[0]}" } }
+    let node = glb_entry(g.doc,"nodes",face)?
+    let mesh = glb_entry(g.doc,"meshes",uint(req(node,"mesh")?)?)?
+    let targets = texts(req(req(mesh,"extras")?,"targetNames")?)?
+    let index = targets.index_of(names[1]) catch {
+        std.NotFound {} => fail Error { message: "Unknown morph ${names[1]}" }
+    }
+    for channel in arr(req(anim,"channels")?)? {
+        let target = req(channel,"target")?
+        if text_field(target,"path")? != "weights" || uint(req(target,"node")?)? != face { continue }
+        let s = glb_entry(anim,"samplers",uint(req(channel,"sampler")?)?)?
+        let mode = if has(s,"interpolation") { text_field(s,"interpolation")? } else { "LINEAR" }
+        if mode != "LINEAR" && mode != "STEP" { fail Error { message: "Use LINEAR or STEP morph samples" } }
+        let times = g.accessor(uint(req(s,"input")?)?,false)?
+        let weights = g.accessor(uint(req(s,"output")?)?,false)?
+        if weights.len() != times.len()*targets.len() { fail Error { message: "Mismatched morph key counts" } }
+        let data: Vec<f64> = []
+        for i in 0..times.len() {
+            if times[i] < 0.0 || (i > 0 && times[i] <= times[i-1]) { fail Error { message: "Expected increasing morph key times" } }
+            data.push(weights[i*targets.len()+index])
+        }
+        return GlbTrack { times: move times, data: move data, step: mode == "STEP" }
+    }
+    fail Error { message: "Missing weight track for ${names[0]}" }
+}
+
+priv fn detail_track(g: Glb, spec: std.json.Value, columns: Vec<str>, mut slot: std.json.Value) -> DetailTrack fails { Error } {
+    let bones = if has(spec,"bones") { texts(field(spec,"bones"))? } else { [] }
+    let morphs = if has(spec,"morphs") { arr(field(spec,"morphs"))? } else { [] }
+    let width = 4*bones.len()+morphs.len()
+    if width == 0 { fail Error { message: "Name at least one bone or morph" } }
+    if width > 4096 { fail Error { message: "At most 4096 detail channels per bank" } }
+    let names: Vec<str> = []
+    for name in bones {
+        if columns.contains(name) { fail Error { message: "Detail bones must be outside the 22 body channels" } }
+        let .Some(id) = g.index.lookup(name) else { fail Error { message: "Missing detail bone $name" } }
+        let .Some(p) = g.parent.lookup(id) else { fail Error { message: "Missing parent for $name" } }
+        names.push(text_field(glb_entry(g.doc,"nodes",p)?,"name")?)
+    }
+    // Weight-only animations have no transform clock. Use the longest sampler,
+    // holding the final bone transform if the morph animation outlasts it.
+    let clip = text_field(spec,"clip")?
+    let anim = glb_animation(g.doc,clip)?
+    let duration = 0.0f64
+    for sampler in arr(req(anim,"samplers")?)? {
+        let clock = g.accessor(uint(req(sampler,"input")?)?,false)?
+        duration = std.num.max(duration,clock[clock.len()-1])
+    }
+    let intervals = std.f64.round_ties_even(duration*60.0)
+    if intervals >= 4294967295.0 { fail Error { message: "GLB animation too long" } }
+    let ticks = std.num.max(2,intervals.to_u64()+1)
+    let data = Vec.filled(ticks*width,0.0f64)
+    let n = bones.len()
+    if n > 0 {
+        names.append_cloned(bones)
+        let world = g.sample(names,clip)?
+        let last = world.g.len()/(2*n)-1
+        for j in 0..n {
+            let previous = Q {}
+            for i in 0..ticks {
+                let k = 2*n*std.num.min(i,last)+j
+                let q = action_sign(previous,world.g[k].inv().mul(world.g[k+n]).unit())
+                previous = q
+                let start = i*width+4*j
+                data[start] = q.x
+                data[start+1] = q.y
+                data[start+2] = q.z
+                data[start+3] = q.w
+            }
+        }
+    }
+    for j in 0..morphs.len() {
+        let track = morph_track(g,anim,morphs[j])?
+        for i in 0..ticks {
+            let (k,u) = track.segment(i.to_f64()/60.0)
+            let a = track.data[k]
+            data[i*width+4*n+j] = if u == 0.0 { a } else { a+u*(track.data[k+1]-a) }
+        }
+    }
+    put(mut slot,"bones",json(bones))
+    put(mut slot,"morphs",jarray(move morphs))
+    DetailTrack { width, data: move data }
+}
+
+priv fn detail_targets(item: ActionRecipe, x: [f32]) -> Vec<f64> {
+    let n = item.detail.width
+    let last = item.detail.data.len()/n-1
+    let ticks = (item.take.len()-1).to_f64()
+    let targets = Vec.with_capacity<f64>((x.len/17)*n)
+    for i in 0..x.len/17 {
+        let phase = (x[17*i+3].to_f64()+1.0)*0.5
+        let amount = action_amount(phase)
+        let delta = action_timing(amount,x[17*i+14].to_f64(),x[17*i+16].to_f64())
+        let t = (phase+delta/ticks).clamp(0.0,1.0)*last.to_f64()
+        let k = std.num.min(t.to_u64(),last-1)
+        for j in 0..n {
+            let a = item.detail.data[k*n+j]
+            targets.push(a+(t-k.to_f64())*(item.detail.data[(k+1)*n+j]-a))
+        }
+    }
+    move targets
+}
+
+// The readout for each action is a ridge fit on *its own* last hidden rows.
+// Other actions with no such channel contribute neither zeros nor constraints.
+priv fn fit_details(mut model: Net, bank: [ActionRecipe], x: [f32], target: fn(ActionRecipe,[f32]) -> Vec<f64>) needs { blas.Blas } fails { Error } {
+    for kind in 0..bank.len {
+        let width = bank[kind].detail.width
+        if width == 0 { continue }
+        let selected: Vec<f32> = []
+        for i in 0..x.len/17 {
+            if x[i*17+kind] > 0.0 {
+                for j in 0..17 { selected.push(x[i*17+j]) }
+            }
+        }
+        let rows = selected.len()/17
+        let truth = target(bank[kind],selected)
+        if rows == 0 || truth.len() != rows*width { fail Error { message: "Wrong detail shape for bank slot $kind" } }
+        let hidden = model.hidden(selected)
+        let cols = model.out.inputs
+        let design = Vec.with_capacity<f64>(rows*(cols+1))
+        for i in 0..rows {
+            for j in 0..cols { design.push(hidden[i*cols+j].to_f64()) }
+            design.push(1.0)
+        }
+        let fit = ridge(design,truth,rows,0.005)?
+        let old = model.out.outputs
+        let weights = Vec.with_capacity<f32>(cols*(old+width))
+        for i in 0..cols {
+            for j in 0..old { weights.push(model.out.w[i*old+j]) }
+            for j in 0..width { weights.push(fit[i*width+j].to_f32()) }
+        }
+        model.out.w = move weights
+        model.out.outputs += width
+        for j in 0..width { model.out.b.push(fit[cols*width+j].to_f32()) }
+    }
+}

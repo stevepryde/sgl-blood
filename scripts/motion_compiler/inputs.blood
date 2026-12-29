@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace motion
+
+priv fn checked_data(path: str, source: std.json.Value) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = read(path)?
+    if digest(bytes) != text_field(source, "sha256")? {
+        fail Error { message: "$path differs from its source record" }
+    }
+    move bytes
+}
+
+priv fn verified(src: std.json.Value, key: str) -> Glb needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path = resolve("", text_field(src, key)?)
+    let hashes = req(src, "sha256")?
+    let full = path.replace("\\", "/")
+    let expected = text_field(hashes, if has(hashes, full) { full } else { basename(path) })?
+    let bytes = read(path)?
+    if digest(bytes) != expected { fail Error { message: "$path differs from its source record" } }
+    parse_glb(path, bytes)?
+}
+
+priv fn source_paths(src: std.json.Value) -> Vec<str> needs { std.sys.Env } fails { Error } {
+    let paths: Vec<str> = []
+    for key in ["motion", "cuts"] {
+        if has(src, key) { paths.push(resolve("", text_field(src, key)?)) }
+    }
+    if has(src, "path") {
+        let path = text_field(src, "path")?
+        if path.ends_with(".bvh") {
+            let clips = object_field(src, "clips")?
+            for label in keys(clips) {
+                paths.push(resolve("", bvh_path(src, text_field(clips, label)?)?))
+            }
+        } else { paths.push(resolve("", path)) }
+    }
+    move paths
+}
+
+// Audit the complete declaration before opening any clip, including absent
+// optional inputs. Only the files actually used belong in the output credits.
+priv fn active_sources(entries: std.json.Value, target: str, base: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let records = audit(entries, false, base)?
+    if !records.contains(target) { fail Error { message: "Unknown target source: $target" } }
+    let active: Vec<std.json.Value> = []
+    for (name, entry) in Map.into_entries(move records) {
+        let paths = source_paths(entry)?
+        let filenames: Set<str> = Set.new()
+        let absent = false
+        for path in paths {
+            let _ = filenames.insert(basename(path))
+            if flag(entry, "optional_cached") {
+                let info = std.sys.Fs.stat(resolve(base, path)) ?? {
+                    absent = true
+                    break
+                }
+                if info.kind != .File { absent = true }
+            }
+        }
+        if absent {
+            if name == target { fail Error { message: "Target source $target cannot be omitted when inputs are missing" } }
+            continue
+        }
+        // Rig and motion exports in different directories can share a basename.
+        let hashes = obj()
+        let source = entry.clone()
+        for path in paths {
+            let key = if paths.len() == filenames.len() { basename(path) } else { path.replace("\\", "/") }
+            let hash = digest(read(resolve(base, path))?)
+            if !has(source, "version") { put(mut source, "version", json(hash)) }
+            put(mut hashes, key, json(hash))
+        }
+        if !has(source, "version") { fail Error { message: "$name needs a version or a file to hash" } }
+        put(mut source, "sha256", move hashes)
+        active.push(move source)
+    }
+    jarray(move active)
+}
+
+priv fn target_glb(sources: std.json.Value, name: str, base: str) -> Glb
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    for source in arr(sources)? {
+        if text_field(source, "name")? == name {
+            return load_glb(resolve(base, text_field(source, "path")?))?
+        }
+    }
+    fail Error { message: "Unknown target source: $name" }
+}
+
+priv fn recipe_clips(rig: Rig, cfg: std.json.Value, sources: std.json.Value, base: str)
+    -> Map<str, Take> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let clips: Map<str, Take> = Map.new()
+    for source in arr(sources)? {
+        if !has(source, "clips") { continue }
+        let src = source.clone()
+        if field(src, "map").as_str() is .Some(name) {
+            put(mut src, "map", req(field(cfg, "maps"), name)?)
+        }
+        let loaded = load_clips(rig, src, base)?
+        for (name, take) in Map.into_entries(move loaded) {
+            if clips.contains(name) { fail Error { message: "Duplicate clip $name" } }
+            clips.insert(name.clone(), take.clone())
+        }
+    }
+    move clips
+}

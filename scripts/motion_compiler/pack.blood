@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// Compiled reports may have been pretty-printed or sorted. Object keys are
+// unordered, but a different ordering of takes or joint columns matters.
+priv fn same_record(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() { return false }
+    if a.is_object() && b.is_object() {
+        for key in keys(a) {
+            let .Some(x) = a.get_view(key) else { return false }
+            let .Some(y) = b.get_view(key) else { return false }
+            if !same_record(x,y) { return false }
+        }
+        return true
+    }
+    if a.is_array() && b.is_array() {
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !same_record(x,y) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn biped_profile(move cfg: std.json.Value, target: Glb) -> std.json.Value fails { Error } {
+    prepare(mut cfg,target)?
+    let rig = make_rig(target,cfg)?
+    let spec = req(cfg,"biped")?
+    let positions: Vec<Vec<f64>> = []
+    let rotations: Vec<Vec<f64>> = []
+    for p in rig.rest { positions.push(vlist(p)) }
+    for q in rig.bind { rotations.push(qlist(q)) }
+    let shoes: Vec<Vec<f64>> = []
+    let sole: Vec<Vec<Vec<f64>>> = []
+    let home: Vec<Vec<f64>> = []
+    for side in 0..2 {
+        let foot = rig.feet[side]
+        let shoe = ankle_from_shoe(spec,side,rig.bind[foot])?
+        shoes.push(qlist(shoe))
+        let probes: Vec<Vec<f64>> = []
+        // The runtime applies ankle_from_shoe to each probe itself.
+        for k in 0..3 {
+            let point = shoe.inv().apply(rig.sole[3*side+k])
+            probes.push(vlist(point))
+            if k == 1 {
+                let ball = rig.rest[foot].add(point)
+                home.push([ball.x,0.0,ball.z])
+            }
+        }
+        sole.push(move probes)
+    }
+    let profile = obj()
+    put(mut profile,"names",json(rig.names))
+    put(mut profile,"positions",json(positions))
+    put(mut profile,"rotations",json(rotations))
+    put(mut profile,"axes",req(cfg,"knee_axes")?)
+    put(mut profile,"shoes",json(shoes))
+    put(mut profile,"sole",json(sole))
+    put(mut profile,"width",req(spec,"half_width")?)
+    put(mut profile,"home",if has(spec,"stance") { field(spec,"stance") } else { json(home) })
+    put(mut profile,"slots",jarray([]))
+    move profile
+}
+
+priv fn pack_section(mut blob: std.bytes.Bytes, data: [u8]) fails { Error } {
+    if data.len > std.u32.MAX.to_u64() { fail Error { message: "SGBP section exceeds u32 size" } }
+    blob.push_u32_le(data.len.to_u32())
+    blob.push_bytes(data)
+}
+
+priv fn pack_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let options = parse(args,[],["--include"],[])?
+    if options.positional.len() != 1 {
+        fail Error { message: "Expected pack DIRECTORY [--include refine gestures footwork actions]" }
+    }
+    let include = options.many("--include")
+    for name in include {
+        if name != "refine" && name != "gestures" && name != "footwork" && name != "actions" {
+            fail Error { message: "Unknown optional biped component $name" }
+        }
+    }
+    let directory = resolve("",options.positional[0])
+    let record = compiled(directory)?
+    let sources = audit(req(record,"sources")?,true,"")?
+    let cfg = req(record,"recipe")?
+    let name = text_field(cfg,"target")?
+    let .Some(target) = sources.get_view(name) else { fail Error { message: "Unknown target source: $name" } }
+    let profile = biped_profile(move cfg,verified(target,"path")?)?
+    let outputs = req(record,"outputs")?
+    let parts: Vec<Vec<u8>> = []
+    let reports: Vec<str> = []
+    // Fixed SGBP v2 order. Optional sections retain a zero length even
+    // when a later section is present. The actions report supplies slots.
+    for (part,report_name,key) in [
+        ("generate","controllers","generate_sha256"),
+        ("transition","transition","weights_sha256"),
+        ("refine","controllers","refine_sha256"),
+        ("gestures","gestures","sha256"),
+        ("footwork","footwork","sha256"),
+        ("actions","actions","sha256")
+    ] {
+        if part != "generate" && part != "transition" && !include.contains(part) {
+            parts.push([])
+            continue
+        }
+        let filename = "$report_name.json"
+        let report = read_json(std.path.join(directory,filename))?
+        let inputs = audit(req(report,"sources")?,true,"")?
+        let file = if part == "transition" { "transition.sgtn" } else { "$part.bin" }
+        let data = read(std.path.join(directory,file))?
+        if digest(data) != text_field(report,key)? {
+            fail Error { message: "$part differs from its training report" }
+        }
+        let .Some(input) = inputs.get_view(name) else { fail Error { message: "$part trained for another skeleton" } }
+        if !same_record(req(input,"sha256")?,req(target,"sha256")?) || req(report,"columns")? != field(profile,"names") {
+            fail Error { message: "$part trained for another skeleton" }
+        }
+        for binding in ["source","database"] {
+            if has(report,binding) && !same_record(field(report,binding),req(outputs,"locomotion.sgmm")?) {
+                fail Error { message: "$part trained from another database" }
+            }
+        }
+        if part == "actions" {
+            let takes = req(report,"inputs")?
+            if !takes.is_object() { fail Error { message: "Expected named action training inputs" } }
+            for take in keys(takes) {
+                if !same_record(field(takes,take),req(outputs,take)?) {
+                    fail Error { message: "Action training inputs differ from credited takes" }
+                }
+            }
+            if !has(report,"banks") { fail Error { message: "Retrain actions for the named SGBP v2 library" } }
+            put(mut profile,"slots",req(report,"slots")?)
+        }
+        parts.push(move data)
+        if !reports.contains(filename) { reports.push(move filename) }
+    }
+    let blob = std.bytes.Bytes.new()
+    blob.push_str("SGBP")
+    blob.push_byte(2)
+    pack_section(mut blob,std.bytes.of_str(profile.encode()))?
+    for data in parts { pack_section(mut blob,data)? }
+    let size = blob.len()
+    write(std.path.join(directory,"biped.sgbp"),std.bytes.Bytes.into_vec(move blob))?
+    reports.sort()
+    let files = std.text.join(reports,", ")
+    std.sys.Stdio.write_out("$size bytes. Retain ATTRIBUTION.txt, provenance.json and $files.\n") catch {
+        std.sys.IoError { .. } => fail Error { message: "Cannot write packing summary" }
+    }
+}

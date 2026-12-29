@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+struct Glb {
+    doc: std.json.Value
+    data: Vec<u8>
+    index: Map<str,u64>
+    parent: Map<u64,u64>
+}
+
+// World transforms in frame-major order, including the scale used for footwear.
+struct Samples {
+    p: Vec<V> = []
+    g: Vec<Q> = []
+    scale: Vec<f64> = []
+}
+
+priv fn glb_entry(doc: std.json.Value, key: str, i: u64) -> view std.json.Value fails { Error } {
+    if doc.get_view(key) is .Some(items) {
+        if items.at_view(i) is .Some(item) { return item }
+    }
+    fail Error { message: "Missing glTF ${key}[${i}]" }
+}
+
+priv fn load_glb(path: str) -> Glb needs { std.sys.Fs } fails { Error } {
+    parse_glb(path,read(path)?)?
+}
+
+priv fn parse_glb(path: str, bytes: Vec<u8>) -> Glb fails { Error } {
+    if bytes.len() < 20 || std.bytes.load_u32_le(bytes,0) != 0x46546c67 ||
+        std.bytes.load_u32_le(bytes,4) != 2 || std.bytes.load_u32_le(bytes,8).to_u64() != bytes.len() ||
+        std.bytes.load_u32_le(bytes,16) != 0x4e4f534a {
+        fail Error { message: "Expected a GLB 2.0 file: $path" }
+    }
+    let end = 20 + std.bytes.load_u32_le(bytes,12).to_u64()
+    if end > bytes.len() { fail Error { message: "Truncated GLB JSON: $path" } }
+    let doc = std.json.Value.parse_bytes(bytes[20..end]) catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid GLB JSON: $path" }
+    }
+    let data: Vec<u8> = []
+    if end < bytes.len() {
+        if end + 8 > bytes.len() || std.bytes.load_u32_le(bytes,end+4) != 0x004e4942 {
+            fail Error { message: "Expected GLB binary chunk: $path" }
+        }
+        let size = std.bytes.load_u32_le(bytes,end).to_u64()
+        let buffer = glb_entry(doc,"buffers",0)?
+        let length = uint(req(buffer,"byteLength")?)?
+        if size > bytes.len() - end - 8 || length > size || has(buffer,"uri") {
+            fail Error { message: "Expected an embedded GLB buffer: $path" }
+        }
+        // The BIN chunk may contain alignment padding after the buffer.
+        data = bytes.slice(end+8,end+8+length)
+    }
+    let index: Map<str,u64> = Map.new()
+    let parents: Map<u64,u64> = Map.new()
+    let nodes = arr(req(doc,"nodes")?)?
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if has(node,"name") { index.insert(text_field(node,"name")?,i) }
+        if has(node,"children") {
+            for c in indices(field(node,"children"))? {
+                if c >= nodes.len() || parents.contains(c) {
+                    fail Error { message: "Invalid or shared GLB child: $c" }
+                }
+                parents.insert(c,i)
+            }
+        }
+    }
+    Glb { doc: move doc, data: move data, index: move index, parent: move parents }
+}
+
+priv fn glb_offset(v: std.json.Value) -> u64 fails { Error } {
+    if has(v,"byteOffset") { uint(field(v,"byteOffset"))? } else { 0 }
+}
+
+fn Glb.accessor(g: Glb, i: u64, joints: bool) -> Vec<f64> fails { Error } {
+    let a = glb_entry(g.doc,"accessors",i)?
+    let b = glb_entry(g.doc,"bufferViews",uint(req(a,"bufferView")?)?)?
+    let width: u64 = match text_field(a,"type")? {
+        "SCALAR" => 1,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        "MAT4" => 16,
+        _ => fail Error { message: "Unsupported glTF accessor type" },
+    }
+    let component = uint(req(a,"componentType")?)?
+    let step: u64 = match component {
+        5121 if joints => 1,
+        5123 if joints => 2,
+        5126 if !joints => 4,
+        _ => fail Error { message: "Expected dense float data or unsigned joint indices" },
+    }
+    if has(a,"sparse") || uint(req(b,"buffer")?)? != 0 {
+        fail Error { message: "Expected dense accessor in GLB buffer zero" }
+    }
+    let count = uint(req(a,"count")?)?
+    let offset = glb_offset(a)?
+    let start = glb_offset(b)?
+    let size = uint(req(b,"byteLength")?)?
+    let span = width*step
+    let stride = if has(b,"byteStride") { uint(field(b,"byteStride"))? } else { span }
+    // Bound the final element before forming any products of JSON integers.
+    if count == 0 || stride < span || start > g.data.len() || size > g.data.len()-start ||
+        offset > size || span > size-offset || count-1 > (size-offset-span)/stride {
+        fail Error { message: "Out of bounds GLB accessor $i" }
+    }
+    let data = Vec.with_capacity<f64>(count*width)
+    for row in 0..count {
+        for k in 0..width {
+            let at = start+offset+row*stride+k*step
+            let x = match step {
+                1 => g.data[at].to_f64(),
+                2 => std.bytes.load_u16_le(g.data,at).to_f64(),
+                _ => std.f32.from_bits(std.bytes.load_u32_le(g.data,at)).to_f64(),
+            }
+            if !std.f64.is_finite(x) { fail Error { message: "Nonfinite GLB accessor $i" } }
+            data.push(x)
+        }
+    }
+    move data
+}
+
+struct GlbTrack {
+    times: Vec<f64>
+    data: Vec<f64>
+    step: bool
+}
+
+priv struct GlbNode {
+    p: V
+    r: Q
+    scale: V
+    tracks: Map<str,GlbTrack> = Map.new()
+}
+
+priv fn glb_rotation(q: Q) -> Q fails { Error } {
+    if q.dot(q) == 0.0 || !std.f64.is_finite(q.dot(q)) {
+        fail Error { message: "Invalid GLB rotation" }
+    }
+    q.unit()
+}
+
+priv fn glb_node(node: std.json.Value) -> GlbNode fails { Error } {
+    if has(node,"matrix") { fail Error { message: "Use TRS nodes" } }
+    GlbNode {
+        p: if has(node,"translation") { as_v(field(node,"translation"))? } else { V {} },
+        r: if has(node,"rotation") { glb_rotation(as_q(field(node,"rotation"))?)? } else { Q {} },
+        scale: if has(node,"scale") { as_v(field(node,"scale"))? } else { vec3(1.0,1.0,1.0) },
+    }
+}
+
+priv fn glb_animation(doc: std.json.Value, clip: str) -> view std.json.Value fails { Error } {
+    if doc.get_view("animations") is .Some(animations) {
+        for i in 0..animations.len() {
+            let anim = glb_entry(doc,"animations",i)?
+            if field(anim,"name").as_str() == .Some(clip.clone()) { return anim }
+        }
+    }
+    fail Error { message: "Missing GLB animation $clip" }
+}
+
+priv fn glb_tracks(g: Glb, clip: str, mut nodes: Map<u64,GlbNode>) -> f64 fails { Error } {
+    if clip.is_empty() { return 0.0 }
+    let anim = glb_animation(g.doc,clip)?
+    let duration: f64 = 0.0
+    for channel in arr(req(anim,"channels")?)? {
+        let target = req(channel,"target")?
+        let path = text_field(target,"path")?
+        if path != "translation" && path != "rotation" && path != "scale" { continue }
+        let node = uint(req(target,"node")?)?
+        let sampler = glb_entry(anim,"samplers",uint(req(channel,"sampler")?)?)?
+        let mode = if has(sampler,"interpolation") { text_field(sampler,"interpolation")? } else { "LINEAR" }
+        if mode != "LINEAR" && mode != "STEP" {
+            fail Error { message: "Only LINEAR and STEP glTF tracks supported" }
+        }
+        let input = uint(req(sampler,"input")?)?
+        let output = uint(req(sampler,"output")?)?
+        let kind = if path == "rotation" { "VEC4" } else { "VEC3" }
+        if text_field(glb_entry(g.doc,"accessors",input)?,"type")? != "SCALAR" ||
+           text_field(glb_entry(g.doc,"accessors",output)?,"type")? != kind {
+            fail Error { message: "Invalid GLB $path track" }
+        }
+        let times = g.accessor(input,false)?
+        for i in 0..times.len() {
+            if times[i] < 0.0 || (i > 0 && times[i] <= times[i-1]) {
+                fail Error { message: "Expected increasing GLB key times" }
+            }
+        }
+        duration = std.num.max(duration,times[times.len()-1])
+        let data = g.accessor(output,false)?
+        let width: u64 = if path == "rotation" { 4 } else { 3 }
+        if data.len() != times.len()*width { fail Error { message: "Mismatched GLB key counts" } }
+        if nodes.remove(node) is .Some(n) {
+            n.tracks.insert(move path,GlbTrack { times: move times, data: move data, step: mode == "STEP" })
+            nodes.insert(node,move n)
+        }
+    }
+    duration
+}
+
+// Last key at or before t. STEP switches on the key itself.
+fn GlbTrack.segment(track: GlbTrack, t: f64) -> (u64,f64) {
+    let lo: u64 = 0
+    let hi = track.times.len()
+    while hi-lo > 1 {
+        let mid = (lo+hi)/2
+        if track.times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    if track.step || hi == track.times.len() || t <= track.times[lo] { return (lo,0.0) }
+    (lo,(t-track.times[lo])/(track.times[hi]-track.times[lo]))
+}
+
+priv fn GlbTrack.vector(track: GlbTrack, i: u64) -> V {
+    vec3(track.data[3*i],track.data[3*i+1],track.data[3*i+2])
+}
+
+priv fn GlbTrack.rotation(track: GlbTrack, i: u64) -> Q fails { Error } {
+    glb_rotation(Q {
+        x: track.data[4*i], y: track.data[4*i+1], z: track.data[4*i+2], w: track.data[4*i+3],
+    })?
+}
+
+priv fn GlbNode.vector(node: GlbNode, path: str, t: f64, fallback: V) -> V {
+    let .Some(track) = node.tracks.get_view(path) else { return fallback }
+    let (i,u) = track.segment(t)
+    let a = track.vector(i)
+    if u == 0.0 { a } else { a.lerp(track.vector(i+1),u) }
+}
+
+priv fn GlbNode.rotation(node: GlbNode, t: f64) -> Q fails { Error } {
+    let .Some(track) = node.tracks.get_view("rotation") else { return node.r }
+    let (i,u) = track.segment(t)
+    let a = track.rotation(i)?
+    if u == 0.0 { a } else { a.slerp(track.rotation(i+1)?,u) }
+}
+
+priv struct GlbTransform {
+    p: V = V {}
+    r: Q = Q {}
+    scale: V = V { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+priv fn glb_product(a: V, b: V) -> V {
+    vec3(a.x*b.x,a.y*b.y,a.z*b.z)
+}
+
+fn Glb.sample(g: Glb, names: [str], clip: str) -> Samples fails { Error } {
+    // Walk parent chains once, keeping only requested nodes and their ancestors.
+    let nodes: Map<u64,GlbNode> = Map.new()
+    let order: Vec<u64> = []
+    let selected: Vec<u64> = []
+    for name in names {
+        let .Some(id) = g.index.lookup(name) else { fail Error { message: "Missing GLB joint $name" } }
+        selected.push(id)
+        let chain: Vec<u64> = []
+        let next: Option<u64> = .Some(id)
+        while next is .Some(i) {
+            if nodes.contains(i) { break }
+            if chain.contains(i) { fail Error { message: "Cyclic GLB hierarchy at $name" } }
+            chain.push(i)
+            next = g.parent.lookup(i)
+        }
+        for k in 0..chain.len() {
+            let i = chain[chain.len()-1-k]
+            nodes.insert(i,glb_node(glb_entry(g.doc,"nodes",i)?)?)
+            order.push(i)
+        }
+    }
+    let duration = glb_tracks(g,clip,mut nodes)?
+    let intervals = std.f64.round_ties_even(duration*60.0)
+    if intervals >= 4294967295.0 { fail Error { message: "GLB animation too long" } }
+    let frames = intervals.to_u64()+1
+    let samples = Samples {}
+    let world: Map<u64,GlbTransform> = Map.new()
+    for frame in 0..frames {
+        let t = if frames == 1 { 0.0 } else { duration*frame.to_f64()/intervals }
+        for i in order {
+            let .Some(node) = nodes.get_view(i) else { fail Error { message: "Missing GLB node $i" } }
+            let scale = node.vector("scale",t,node.scale)
+            let tolerance = 0.00001*(1.0+std.f64.abs(scale.x))
+            if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 ||
+               std.f64.abs(scale.x-scale.y) > tolerance || std.f64.abs(scale.x-scale.z) > tolerance {
+                fail Error { message: "Bake nonuniform scale on GLB node $i" }
+            }
+            let h = if g.parent.lookup(i) is .Some(j) { world.lookup(j) ?? GlbTransform {} } else { GlbTransform {} }
+            world.insert(i,GlbTransform {
+                p: h.p.add(h.r.apply(glb_product(h.scale,node.vector("translation",t,node.p)))),
+                r: h.r.mul(node.rotation(t)?),
+                scale: glb_product(h.scale,scale),
+            })
+        }
+        for i in selected {
+            let .Some(x) = world.lookup(i) else { fail Error { message: "Missing GLB transform $i" } }
+            samples.p.push(x.p)
+            samples.g.push(x.r)
+            samples.scale.push(x.scale.x)
+        }
+    }
+    move samples
+}

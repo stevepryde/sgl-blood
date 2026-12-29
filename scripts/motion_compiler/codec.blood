@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv fn wire_float(data: [u8],at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,at)) }
+priv fn wire_count(data: [u8],at: u64) -> u64 { std.bytes.load_u32_le(data,at).to_u64() }
+priv fn wire_vector(data: [u8],at: u64) -> V {
+    vec3(wire_float(data,at).to_f64(),wire_float(data,at+4).to_f64(),wire_float(data,at+8).to_f64())
+}
+
+priv fn motion_header(data: [u8],magic: [u8],expected: u64) -> u64 fails { Error } {
+    if data.len < 16 { fail Error { message: "Truncated header" } }
+    let joints = std.bytes.load_u16_le(data,6).to_u64()
+    if std.bytes.cmp(data[..4],magic) != .Equal || std.bytes.load_u16_le(data,4) != 1 ||
+        joints == 0 || (expected != 0 && joints != expected) {
+        fail Error { message: "Invalid header" }
+    }
+    joints
+}
+
+priv fn check_sample(f: Frame) fails { Error } {
+    for x in [f.root.x,f.root.y,f.root.z,f.yaw,f.hip.x,f.hip.y,f.hip.z] {
+        if !x.to_f32().is_finite() { fail Error { message: "Nonfinite transform" } }
+    }
+    if f.grounded {
+        for x in [f.left,f.right] {
+            if !(x >= 0.0 && x <= 1.0) { fail Error { message: "Invalid contacts" } }
+        }
+    }
+}
+
+priv fn check_rotation(q: Q) fails { Error } {
+    // Same squared-length tolerance as MotionTake.from_bytes.
+    let x = q.x.to_f32()
+    let y = q.y.to_f32()
+    let z = q.z.to_f32()
+    let w = q.w.to_f32()
+    if !(std.f32.abs(x*x+y*y+z*z+w*w-1.0) <= 0.0002) {
+        fail Error { message: "Invalid rotation" }
+    }
+}
+
+priv fn check_clip(t: Take) fails { Error } {
+    if t.len() < 2 || t.len() > 4294967295 || t.joints == 0 || t.joints > 65535 || t.rot.len() != t.len()*t.joints {
+        fail Error { message: "Invalid motion dimensions" }
+    }
+    for f in t.frames { check_sample(f)? }
+    for q in t.rot { check_rotation(q)? }
+}
+
+priv fn check_window(first: u64,last: u64,count: u64) fails { Error } {
+    if first >= last || last >= count { fail Error { message: "Invalid warp window" } }
+}
+
+// SGMT retains the root height. A flight frame has no support fields.
+priv fn action(t: Take,window: std.json.Value) -> Vec<u8> fails { Error } {
+    check_clip(t)?
+    let bytes: Vec<u8> = b"SGMT"
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(t.joints.to_u16())
+    bytes.push_u32_le(t.len().to_u32())
+    if window is .Null {
+        bytes.push_u32_le(0)
+    } else {
+        let ends = indices(window)?
+        if ends.len() != 2 { fail Error { message: "Invalid warp window" } }
+        check_window(ends[0],ends[1],t.len())?
+        bytes.push_u32_le(1)
+        for e in ends { bytes.push_u32_le(e.to_u32()) }
+    }
+    for i in 0..t.len() {
+        let f = t.frames[i]
+        for x in [f.root.x,f.root.y,f.root.z,f.yaw,f.hip.x,f.hip.y,f.hip.z] { bytes.push_u32_le(x.to_f32().to_bits()) }
+        if f.grounded {
+            bytes.push(1)
+            bytes.push_u32_le(f.left.to_f32().to_bits())
+            bytes.push_u32_le(f.right.to_f32().to_bits())
+        } else {
+            bytes.push(0)
+        }
+        for j in 0..t.joints {
+            let q = t.q(i,j)
+            for x in [q.x,q.y,q.z,q.w] { bytes.push_u32_le(x.to_f32().to_bits()) }
+        }
+    }
+    move bytes
+}
+
+priv fn decode_action(data: [u8],joints: u64) -> Take fails { Error } {
+    let n = motion_header(data,b"SGMT",joints)?
+    let count = wire_count(data,8)
+    let warp = wire_count(data,12)
+    let at = 16+8*warp
+    let width = 29+16*n
+    if warp > 1 || count < 2 || at+width*count > data.len { fail Error { message: "Invalid action header" } }
+    if warp == 1 { check_window(wire_count(data,16),wire_count(data,20),count)? }
+    let t = Take { joints: n }
+    for _ in 0..count {
+        if at+width > data.len { fail Error { message: "Truncated action" } }
+        let flag = data[at+28]
+        if flag > 1 || at+width+8*flag.to_u64() > data.len { fail Error { message: "Invalid action contacts" } }
+        let f = Frame { root: wire_vector(data,at),yaw: wire_float(data,at+12).to_f64(),hip: wire_vector(data,at+16),grounded: flag == 1 }
+        at += 29
+        if f.grounded {
+            f.left = wire_float(data,at).to_f64()
+            f.right = wire_float(data,at+4).to_f64()
+            at += 8
+        }
+        check_sample(f)?
+        t.frames.push(f)
+        for _ in 0..n {
+            let v = wire_vector(data,at)
+            let q = Q { x: v.x,y: v.y,z: v.z,w: wire_float(data,at+12).to_f64() }
+            check_rotation(q)?
+            t.rot.push(q)
+            at += 16
+        }
+    }
+    if at != data.len { fail Error { message: "Trailing action bytes" } }
+    move t
+}
+
+// SGMM blocks cross take boundaries. Each hip component and each retained
+// quaternion component has its own interval. Unused intervals are zero.
+@derive(Copy)
+priv struct ChannelRange {
+    lo: f32 = std.f32.INFINITY
+    hi: f32 = std.f32.NEG_INFINITY
+}
+
+priv fn ChannelRange.include(mut r: ChannelRange,x: f32) {
+    r.lo = std.f32.min(r.lo,x)
+    r.hi = std.f32.max(r.hi,x)
+}
+
+priv fn ChannelRange.pack(r: ChannelRange,x: f32) -> u16 {
+    if r.lo == r.hi { return 0 }
+    let u = (x.to_f64()-r.lo.to_f64())/(r.hi.to_f64()-r.lo.to_f64())
+    std.f64.round(u*65535.0).to_u16()
+}
+
+priv fn unorm(data: [u8],at: u64) -> f32 { std.bytes.load_u16_le(data,at).to_f32()/65535.0 }
+
+priv fn ChannelRange.unpack(r: ChannelRange,data: [u8],at: u64) -> f32 {
+    r.lo+(r.hi-r.lo)*unorm(data,at)
+}
+
+priv fn pack_contact(x: f32) -> u16 {
+    let u = std.f32.round(x*65535.0).to_u16()
+    // Keep the original lock and release decisions across UNORM16 rounding.
+    for threshold in [0.32f32,0.65] {
+        if (u.to_f32()/65535.0 > threshold) != (x > threshold) {
+            return if x > threshold { u+1 } else { u-1 }
+        }
+    }
+    u
+}
+
+@derive(Copy)
+priv struct SmallestThree { values: [f32;4], omit: u64 }
+
+priv fn smallest_three(q: Q) -> SmallestThree {
+    let v = [q.x.to_f32(),q.y.to_f32(),q.z.to_f32(),q.w.to_f32()]
+    let omit = 0u64
+    for k in 1..4 {
+        if std.f32.abs(v[k]) > std.f32.abs(v[omit]) { omit = k }
+    }
+    let norm = std.f32.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]+v[3]*v[3])
+    if v[omit] < 0.0 { norm = -norm }
+    for x in mut v { x /= norm }
+    SmallestThree { values: v,omit }
+}
+
+priv fn write_block(mut bytes: Vec<u8>,n: u64,frames: [Frame],rot: [SmallestThree]) fails { Error } {
+    let ranges = Vec.filled(3+4*n,ChannelRange {})
+    for i in 0..frames.len {
+        let h = frames[i].hip
+        ranges[0].include(h.x.to_f32())
+        ranges[1].include(h.y.to_f32())
+        ranges[2].include(h.z.to_f32())
+        for j in 0..n {
+            let q = rot[i*n+j]
+            for k in 0..4 {
+                if k != q.omit { ranges[3+4*j+k].include(q.values[k]) }
+            }
+        }
+    }
+    for r in ranges {
+        if r.lo > r.hi { bytes.push_u64_le(0); continue }
+        if !(r.hi-r.lo).is_finite() { fail Error { message: "Overflowing block range" } }
+        bytes.push_u32_le(r.lo.to_bits())
+        bytes.push_u32_le(r.hi.to_bits())
+    }
+    for i in 0..frames.len {
+        let f = frames[i]
+        for x in [f.root.x,f.root.z,f.yaw] { bytes.push_u32_le(x.to_f32().to_bits()) }
+        bytes.push_u16_le(ranges[0].pack(f.hip.x.to_f32()))
+        bytes.push_u16_le(ranges[1].pack(f.hip.y.to_f32()))
+        bytes.push_u16_le(ranges[2].pack(f.hip.z.to_f32()))
+        bytes.push_u16_le(pack_contact(f.left.to_f32()))
+        bytes.push_u16_le(pack_contact(f.right.to_f32()))
+        let at = bytes.len()
+        for _ in 0..(n+3)/4 { bytes.push(0) }
+        for j in 0..n {
+            let q = rot[i*n+j]
+            bytes[at+j/4] |= (q.omit << (2*(j%4))).to_u8()
+            for k in 0..4 {
+                if k != q.omit { bytes.push_u16_le(ranges[3+4*j+k].pack(q.values[k])) }
+            }
+        }
+    }
+}
+
+priv fn encode(rig: Rig,takes: [Take]) -> Vec<u8> fails { Error } {
+    let n = rig.names.len()
+    let rows: Vec<f32> = []
+    let stats = SearchStats {}
+    let count = 0u64
+    for t in takes {
+        check_clip(t)?
+        count += t.len()
+        if t.joints != n || count > 4294967295 { fail Error { message: "Invalid database dimensions" } }
+        for f in t.frames {
+            if !f.grounded || f.root.y != 0.0 { fail Error { message: "Expected grounded takes with contacts" } }
+        }
+        let table = features(rig,t)
+        stats.include(table)
+        rows.append_move(move table)
+    }
+    let scales = stats.weights()?
+    let bytes: Vec<u8> = b"SGMM"
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(n.to_u16())
+    bytes.push_u32_le(count.to_u32())
+    bytes.push_u32_le(takes.len.to_u32())
+    bytes.push_u32_le(0)
+    for x in scales { bytes.push_u32_le(x.to_bits()) }
+    for t in takes { bytes.push_u32_le(t.len().to_u32()) }
+    for i in 0..rows.len() {
+        if !(rows[i]*scales[i%30]).is_finite() { fail Error { message: "Invalid search table" } }
+        bytes.push_u32_le(rows[i].to_bits())
+    }
+    let frames: Vec<Frame> = []
+    let rotations: Vec<SmallestThree> = []
+    for t in takes {
+        for i in 0..t.len() {
+            frames.push(t.frames[i].clone())
+            for j in 0..n { rotations.push(smallest_three(t.q(i,j))) }
+            if frames.len() == 256 {
+                write_block(mut bytes,n,frames,rotations)?
+                frames.clear()
+                rotations.clear()
+            }
+        }
+    }
+    if !frames.is_empty() { write_block(mut bytes,n,frames,rotations)? }
+    move bytes
+}
+
+// Validate the fixed-size sections before indexing any rows or allocating
+// from the on-disk counts. Products of the u16/u32 dimensions fit in u64.
+priv fn database_start(data: [u8],n: u64,count: u64,takes: u64) -> u64 fails { Error } {
+    let table = 140+4*takes
+    let start = table+120*count
+    let stride = 22+(n+3)/4+6*n
+    if takes == 0 || takes > count || start+stride*count+((count+255)/256)*(3+4*n)*8 != data.len {
+        fail Error { message: "Invalid database size" }
+    }
+    let total = 0u64
+    let searchable = false
+    for k in 0..takes {
+        let length = wire_count(data,140+4*k)
+        if length == 0 { fail Error { message: "Invalid take lengths" } }
+        total += length
+        if length > 36 { searchable = true }
+    }
+    if total != count || !searchable { fail Error { message: "Invalid take lengths" } }
+    let scales = [0.0f32;30]
+    for j in 0..30 {
+        scales[j] = wire_float(data,20+4*j)
+        if scales[j] < 0.0 { fail Error { message: "Invalid search table" } }
+    }
+    for i in 0..count {
+        for j in 0..30 {
+            if !(wire_float(data,table+120*i+4*j)*scales[j]).is_finite() {
+                fail Error { message: "Invalid search table" }
+            }
+        }
+    }
+    start
+}
+
+priv fn read_pose(data: [u8],offset: u64,ranges: [ChannelRange],mut used: Vec<bool>,mut t: Take) fails { Error } {
+    let n = t.joints
+    let hip = vec3(ranges[0].unpack(data,offset+12).to_f64(),ranges[1].unpack(data,offset+14).to_f64(),
+                   ranges[2].unpack(data,offset+16).to_f64())
+    let f = Frame {
+        root: vec3(wire_float(data,offset).to_f64(),0.0,wire_float(data,offset+4).to_f64()),
+        yaw: wire_float(data,offset+8).to_f64(),hip,grounded: true,
+        left: unorm(data,offset+18).to_f64(),right: unorm(data,offset+20).to_f64()
+    }
+    check_sample(f)?
+    t.frames.push(f)
+    let flags = offset+22
+    let at = flags+(n+3)/4
+    if n%4 != 0 && data[at-1].to_u64() >> (2*(n%4)) != 0 { fail Error { message: "Nonzero padding" } }
+    for j in 0..n {
+        let omit = (data[flags+j/4].to_u64() >> (2*(j%4))) & 3
+        let v = [0.0f32;4]
+        let sum = 0.0f32
+        for k in 0..4 {
+            if k == omit { continue }
+            used[4*j+k] = true
+            v[k] = ranges[3+4*j+k].unpack(data,at)
+            sum += v[k]*v[k]
+            at += 2
+        }
+        if !(sum <= 1.0) { fail Error { message: "Impossible pose" } }
+        v[omit] = std.f32.sqrt(1.0-sum)
+        t.rot.push(Q { x: v[0].to_f64(),y: v[1].to_f64(),z: v[2].to_f64(),w: v[3].to_f64() }.unit())
+    }
+}
+
+priv fn decode(data: [u8],joints: u64) -> Vec<Take> fails { Error } {
+    let n = motion_header(data,b"SGMM",joints)?
+    if data.len < 140 || wire_count(data,16) != 0 { fail Error { message: "Invalid header" } }
+    let count = wire_count(data,8)
+    let at = database_start(data,n,count,wire_count(data,12))?
+    let takes: Vec<Take> = []
+    let t = Take { joints: n }
+    let ranges = Vec.filled(3+4*n,ChannelRange {})
+    let used = Vec.filled(4*n,false)
+    let first = 0u64
+    while first < count {
+        for r in mut ranges {
+            r.lo = wire_float(data,at)
+            r.hi = wire_float(data,at+4)
+            if r.lo > r.hi || !(r.hi-r.lo).is_finite() { fail Error { message: "Invalid block" } }
+            at += 8
+        }
+        for flag in mut used { flag = false }
+        let end = std.num.min(count,first+256)
+        for _ in first..end {
+            read_pose(data,at,ranges,mut used,mut t)?
+            at += 22+(n+3)/4+6*n
+            if t.len() == wire_count(data,140+4*takes.len()) {
+                takes.push(move t)
+                t = Take { joints: n }
+            }
+        }
+        for j in 0..used.len() {
+            if !used[j] && (ranges[3+j].lo != 0.0 || ranges[3+j].hi != 0.0) {
+                fail Error { message: "Nonzero unused range" }
+            }
+        }
+        first = end
+    }
+    move takes
+}

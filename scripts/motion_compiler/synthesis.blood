@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// Changes of pose invalidate support. Contact cleanup runs after synthesis.
+priv fn clear_support(mut t: Take) {
+    for f in mut t.frames {
+        f.grounded = false
+        f.left = 0.0
+        f.right = 0.0
+    }
+}
+
+priv fn posture(r: Rig, t: Take, offsets: std.json.Value) -> Take fails { Error } {
+    if !offsets.is_object() { fail Error { message: "Expected posture offsets by joint name" } }
+    let out = t.clone()
+    clear_support(mut out)
+    for name in keys(offsets) {
+        let j = r.names.index_of(name) catch {
+            NotFound => fail Error { message: "Unknown posture joint $name" }
+        }
+        if j == 0 || r.feet.contains(j) || r.knees.contains(j) ||
+            j == r.parents[r.knees[0]] || j == r.parents[r.knees[1]] {
+            fail Error { message: "Expected upper body joint: $name" }
+        }
+        let offset = qexp(as_v(field(offsets, name))?.scale(PI / 180.0))
+        for i in 0..t.len() { out.rot[i * t.joints + j] = offset.mul(t.q(i, j)) }
+    }
+    out
+}
+
+// Share the final sample of each cycle with the next. The unbounded root
+// accumulates the complete cycle displacement, including unwrapped yaw.
+priv fn cadence(t: Take, speed: f64, cycles: u64) -> Take fails { Error } {
+    if t.len() < 2 || speed <= 0.0 || cycles == 0 || cycles > std.u64.MAX / (t.len() - 1) {
+        fail Error { message: "Expected a loop, a positive speed and a positive cycle count" }
+    }
+    let period = t.len() - 1
+    let ticks = cycles * period
+    let intervals = std.f64.round_ties_even(ticks.to_f64() / speed)
+    if !(intervals >= 1.0 && intervals < std.u32.MAX.to_f64()) {
+        fail Error { message: "Invalid resampled frame count" }
+    }
+    let n = intervals.to_u64()
+    let travel = t.frames[period].root.sub(t.frames[0].root)
+    let turn = t.frames[period].yaw - t.frames[0].yaw
+    let out = Take { joints: t.joints, frames: Vec.with_capacity(n + 1), rot: Vec.with_capacity((n + 1) * t.joints) }
+    let step = ticks.to_f64() / intervals
+    for k in 0..=n {
+        let time = if k == n { ticks.to_f64() } else { step * k.to_f64() }
+        let i = std.num.min(time.to_u64(), ticks - 1)
+        let phase = i % period
+        let cycle = (i / period).to_f64()
+        let w = time - i.to_f64()
+        let a = t.frames[phase]
+        let b = t.frames[phase + 1]
+        out.frames.push(Frame {
+            root: a.root.lerp(b.root, w).add(travel.scale(cycle)),
+            yaw: a.yaw + w * (b.yaw - a.yaw) + cycle * turn,
+            hip: a.hip.lerp(b.hip, w),
+        })
+        for j in 0..t.joints {
+            out.rot.push(t.q(phase, j).slerp(t.q(phase + 1, j), w))
+        }
+    }
+    out
+}
+
+priv fn curve(t: Take, rate: f64) -> Take {
+    let out = t.clone()
+    clear_support(mut out)
+    let radians = rate * (PI / 180.0)
+    let position = V {}
+    let previous = 0.0f64
+    for i in 0..t.len() {
+        let turn = i.to_f64() * radians / 60.0
+        if i > 0 {
+            let step = t.frames[i].root.sub(t.frames[i - 1].root)
+            position = position.add(yaw(0.5 * (turn + previous)).apply(step))
+        }
+        out.frames[i].root = position
+        out.frames[i].yaw += turn
+        previous = turn
+    }
+    out
+}
+
+// Critically damp local offsets and root velocity toward the incoming take.
+// At t=0 advance by precisely the last outgoing step on every channel.
+priv fn transition(a: Take, b: Take) -> Take {
+    let last = a.len() - 1
+    let prev = a.frames[last - 1]
+    let from = a.frames[last]
+    let start = b.frames[0]
+    let next = b.frames[1]
+    let heading = yaw(from.yaw - start.yaw)
+    let root_error = from.root.sub(prev.root).sub(heading.apply(next.root.sub(start.root)))
+    let turn_error = (from.yaw - prev.yaw) - (next.yaw - start.yaw)
+    let advance = from.hip.sub(prev.hip)
+    let hip_offset = from.hip.add(advance).sub(next.hip)
+    let hip_velocity = advance.sub(next.hip.sub(start.hip)).scale(60.0)
+
+    let offsets = Vec.with_capacity<V>(a.joints)
+    let velocities = Vec.with_capacity<V>(a.joints)
+    for j in 0..a.joints {
+        let q = a.q(last, j)
+        let step = q.mul(a.q(last - 1, j).inv())
+        let offset = step.mul(q).mul(b.q(1, j).inv())
+        let incoming = b.q(1, j).mul(b.q(0, j).inv())
+        offsets.push(offset.log())
+        velocities.push(step.log().sub(offset.apply(incoming.log())).scale(60.0))
+    }
+    let out = a.clone()
+    clear_support(mut out)
+    let position = from.root
+    let angle = from.yaw
+    for i in 1..b.len() {
+        let time = (i - 1).to_f64() / 60.0
+        let decay = std.f64.exp(-16.0 * time)
+        let correction = (1.0 + 16.0 * time) * decay
+        let f = b.frames[i]
+        let before = b.frames[i - 1]
+        let delta = heading.apply(f.root.sub(before.root)).add(root_error.scale(correction))
+        position = position.add(delta)
+        angle += f.yaw - before.yaw + turn_error * correction
+        let hip = hip_offset.scale(correction).add(hip_velocity.scale(time * decay))
+        out.frames.push(Frame { root: position, yaw: angle, hip: f.hip.add(hip) })
+        for j in 0..a.joints {
+            let v = offsets[j].scale(correction).add(velocities[j].scale(time * decay))
+            out.rot.push(qexp(v).mul(b.q(i, j)))
+        }
+    }
+    out
+}
+
+priv fn phase_steps(t: Take, start: u64, count: u64) -> Vec<V> {
+    let steps = Vec.with_capacity<V>(count * t.joints)
+    for i in start..start + count {
+        for j in 0..t.joints { steps.push(t.q(i + 1, j).mul(t.q(i, j).inv()).log()) }
+    }
+    steps
+}
+
+// Only looped takes can change their cut phase. Preserve the entire authored
+// turn for other clips, retaining up to 60 approach and 90 follow-through ticks.
+priv fn match_transition(a: Take, b: Take, period_a: u64, period_b: u64) -> Take fails { Error } {
+    if a.joints != b.joints || a.len() < 2 || b.len() < 2 {
+        fail Error { message: "Expected two compatible takes of at least two frames" }
+    }
+    let ends = std.num.min(std.num.max(period_a, 1), a.len() - 1)
+    let starts = std.num.min(std.num.max(period_b, 1), b.len() - 1)
+    let first = a.len() - ends
+    let va = phase_steps(a, first - 1, ends)
+    let vb = phase_steps(b, 0, starts)
+    let end = a.len()
+    let start = 0u64
+    let best = std.f64.INFINITY
+    for i in 0..ends {
+        for k in 0..starts {
+            let cost = 0.0f64
+            for j in 0..a.joints {
+                // Half the squared Frobenius rotation distance is four times
+                // the squared norm of the relative quaternion's vector part.
+                let d = a.q(first + i, j).mul(b.q(k, j).inv())
+                let v = va[i * a.joints + j].sub(vb[k * b.joints + j])
+                cost += 4.0 * (d.x * d.x + d.y * d.y + d.z * d.z) + 9.0 * v.dot(v)
+            }
+            if cost < best {
+                best = cost
+                end = first + i + 1
+                start = k
+            }
+        }
+    }
+    transition(a.slice(std.num.max(end, 60) - 60, end), b.slice(start, std.num.min(start + 90, b.len())))
+}

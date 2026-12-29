@@ -65,7 +65,7 @@ On macOS use LLVM Clang with the Wasm target. For the automated
 ### 5. Optional Tooling
 
 - **FFmpeg (`libx264` + `ffprobe`)** on `PATH` for [`sgl.capture`](../pkg/capture/README.md) native video encoding and tests.
-- **Python 3.11+ with NumPy and SciPy** for [offline motion compilation](examples.md#motion-playback). The example uses uv to supply the packages.
+- [Offline motion compilation](examples.md#motion-playback) uses Blood. Only the optional capture downloader needs curl.
 
 ---
 

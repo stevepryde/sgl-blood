@@ -2,17 +2,20 @@
 
 Build 60 Hz locomotion databases, actions and optional neural weights for
 [`sgl.anim`](../../pkg/anim/README.md#motion-matching-and-actions). Compilation
-only reads local files. Games need no Python packages.
+only reads local files. The trainers use Blood’s BLAS implementation and
+macOS Accelerate where available. Games only need the compiled assets.
 
 ## Compile the included example
 
-Use Python 3.11+ with NumPy and SciPy. These commands run from the
-repository root using uv. If the Python packages are already cached, set
-`UV_OFFLINE=1` to keep uv offline too.
+Build the standalone tool with Blood 0.0.26 from the repository root.
+Run `out/sgl-motion --help` for the command list. Rebuild after editing the
+tool so the hashes recorded in the reports describe the code you ran.
 
 ```sh
+mkdir -p out
+(cd scripts/motion_compiler && blood build motion.main --release -o ../../out/sgl-motion)
 tools=scripts/motion_compiler
-uv run --with numpy --with scipy python -B "$tools/compile.py" "$tools/example_kaze_manifest.json"
+out/sgl-motion compile "$tools/example_kaze_manifest.json"
 ```
 
 The [sample rig](fixtures/ATTRIBUTION.txt) contains just Kaze’s 22 body
@@ -43,10 +46,13 @@ in mm per tick when the same foot exceeds 0.65 support on both samples.
 Penetration uses the lowest of six probes. Speed and yaw histograms count
 consecutive intervals, including bins below and above the listed edges.
 
-Run the same compiler from a game root with a local recipe.
+To run from a game root with a local recipe, point `SGL_BLOOD` at the
+checkout used to build the tool. The compiler reads its sources there to
+record their hashes.
 
 ```sh
-uv run --with numpy --with scipy python -B /path/to/sgl-blood/scripts/motion_compiler/compile.py art/motion.json --out out/motion
+export SGL_BLOOD=/path/to/sgl-blood
+"$SGL_BLOOD/out/sgl-motion" compile art/motion.json --out out/motion
 ```
 
 The manifest argument and explicit `--out` use the caller’s working
@@ -62,15 +68,15 @@ to Kaze. It uses local BVHs and Frame_Cuts.csv under `.local/mocap/`,
 keeps Cast grounded and writes to `out/motion/kaze-100style`.
 
 To download missing files explicitly, run
-`python3 scripts/motion_compiler/fetch_100style.py` with curl installed.
-The [fetcher](fetch_100style.py) uses [the author’s BVH links](https://www.ianxmason.com/100style/)
+`out/sgl-motion fetch` with curl installed.
+The [fetcher](fetch.blood) uses [the author’s BVH links](https://www.ianxmason.com/100style/)
 and checks the header and pinned SHA-256 of every file, including cache
 hits. To use a different cache, pass `--cache DIR` and change `path` and
 `cuts` in the recipe. Once the recordings are available, compile locally.
 
 ```sh
 tools=scripts/motion_compiler
-uv run --with numpy --with scipy python -B "$tools/compile.py" "$tools/example_100style_manifest.json"
+out/sgl-motion compile "$tools/example_100style_manifest.json"
 ```
 
 ## Recipe
@@ -121,11 +127,11 @@ sole contacts and solves leg IK before deriving features. The in-place example
 uses Idle and Walk. For actual travel, use a GLB with a root track or
 the [capture recipe](#compile-captured-takes).
 
-For another offline pass call
-`compile_manifest(config, augmenters={"label": ("walk", plugin)})`.
-Implement [OfflineAugmenter](synthesis.py) with sources for all additional
-code, data and weights, a JSON transformation description and an
-`augment` method returning a new take.
+To add an offline pass in Blood, pass an array of [Augmenter](compile.blood)
+records to `compile_manifest`. Supply the new label, base clip, credits for
+all extra code, data and weights, and a JSON transformation description.
+The callback takes the rig, base take and description and returns a
+`Result<Take, Error>`. See `apply_posture` for an example.
 
 ## Rights and distribution
 
@@ -134,7 +140,7 @@ before reading clips, including optional cached inputs and augmenters.
 It cannot authenticate claims. Each source needs a unique `name`,
 `creator`, HTTP(S) `source_url`, `license`, `modifications` and `version`
 or `commit`. A file input can use its content hash as the version.
-Use only [accepted identifiers](provenance.py). Supply `notice_file` for
+Use only [accepted identifiers](provenance.blood). Supply `notice_file` for
 software licences and retain any additional notices there. CC BY and CMU
 sources also require explicit `attribution`.
 
@@ -157,7 +163,7 @@ same three on the right. The pelvis is column zero. Train on the Kaze
 example from the repository root.
 
 ```sh
-uv run --with numpy --with scipy python -B scripts/motion_compiler/train_transitions.py \
+out/sgl-motion transitions \
     out/motion/kaze/locomotion.sgmm --legs 14 15 16 18 19 20 \
     --out out/motion/kaze/transition.sgtn
 ```
@@ -207,44 +213,27 @@ except the final one use tanh. See
 
 ### Exercise the packer with local clips
 
-For a small CPU training run, add biped roles to the Kaze recipe and repeat
-Walk to supply enough foot plants for both training and evaluation. This
+The [Kaze biped recipe](example_kaze_biped_manifest.json) adds biped
+roles and repeats Walk to supply enough foot plants for training and evaluation. This
 exercises the workflow with in-place motion. Use longer, independent
 recordings to evaluate motion quality.
 
 ```sh
 tools=scripts/motion_compiler
 out=out/motion/kaze-biped
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-recipe = json.loads(Path("scripts/motion_compiler/example_kaze_manifest.json").read_text())
-recipe["output"] = "out/motion/kaze-biped"
-recipe["cycles"] = {"walk": 16}
-recipe["sources"][0]["modifications"] += " Repeated Walk for gait training."
-recipe["biped"] = {
-    "spine": [0, 1, 2, 3, 4, 5],
-    "left_arm": [6, 7, 8, 9],
-    "right_arm": [10, 11, 12, 13],
-    "left_leg": [14, 15, 16, 17],
-    "right_leg": [18, 19, 20, 21],
-    "half_width": [0.043, 0.043],
-    "ankle_from_shoe": [[0, 0, 0, 1], [0, 0, 0, 1]]
-}
-path = Path(recipe["output"]).with_suffix(".json")
-path.parent.mkdir(exist_ok=True, parents=True)
-path.write_text(json.dumps(recipe, indent=2))
-PY
-uv run --with numpy --with scipy python -B "$tools/compile.py" "$out.json"
-uv run --with numpy --with scipy python -B "$tools/train_transitions.py" "$out/locomotion.sgmm" --out "$out/transition.sgtn"
-uv run --with numpy --with scipy python -B "$tools/controllers.py" "$out"
-uv run --with numpy --with scipy python -B "$tools/train_actions.py" "$out" cast
-uv run --with numpy --with scipy python -B "$tools/pack_biped.py" "$out" --include refine actions
+out/sgl-motion compile "$tools/example_kaze_biped_manifest.json"
+out/sgl-motion transitions "$out/locomotion.sgmm" --out "$out/transition.sgtn"
+out/sgl-motion controllers "$out"
+out/sgl-motion actions "$out" cast
+out/sgl-motion pack "$out" --include refine actions
 ```
 
-Load `out/motion/kaze-biped/biped.sgbp` with the supplied rig. The package
-contains gait, transition, refinement and one named action, `cast`.
+Load `out/motion/kaze-biped/biped.sgbp` with the supplied rig. The base
+package contains gait, transition, refinement and one named action, `cast`.
+To train gestures from the same fixture, run
+`out/sgl-motion gestures "$out" --actions Kaze --hold-out Walk`
+before packing and add `gestures` to `--include`.
+
 The playback example always reads the [base Kaze outputs](#compile-the-included-example)
 from `out/motion/kaze`. Keep those files when testing a trained controller.
 
@@ -266,21 +255,21 @@ The first pack supplies the target rig.
 ```sh
 tools=scripts/motion_compiler
 out=out/motion/biped
-uv run --with numpy --with scipy python -B "$tools/compile.py" "$tools/example_biped_manifest.json"
-uv run --with numpy --with scipy python -B "$tools/train_transitions.py" "$out/locomotion.sgmm" \
+out/sgl-motion compile "$tools/example_biped_manifest.json"
+out/sgl-motion transitions "$out/locomotion.sgmm" \
   --actions UAL1 UAL2 --hold-out Jump Punch Farm Slide Sword --out "$out/transition.sgtn"
-uv run --with numpy --with scipy python -B "$tools/controllers.py" "$out"
-uv run --with numpy --with scipy python -B "$tools/train_actions.py" "$out" punch roll strike recover
-uv run --with numpy --with scipy python -B "$tools/gestures.py" "$out"
-uv run --with numpy --with scipy python -B "$tools/footwork.py" "$out"
-uv run --with numpy --with scipy python -B "$tools/pack_biped.py" "$out" --include footwork gestures actions
+out/sgl-motion controllers "$out"
+out/sgl-motion actions "$out" punch roll strike recover
+out/sgl-motion gestures "$out"
+out/sgl-motion footwork "$out"
+out/sgl-motion pack "$out" --include footwork gestures actions
 ```
 
 Gait and transition weights are required. For each optional component,
 omit its trainer and its `--include` entry together. Add `refine` to include
-the upper-body denoiser from `controllers.py`. Footwork needs additional
+the upper-body denoiser from `out/sgl-motion controllers`. Footwork needs additional
 [100STYLE recordings](footwork_sources.json) under `.local/mocap`.
-Pass `--fetch` to `footwork.py` only to download missing recordings
+Pass `--fetch` to `out/sgl-motion footwork` only to download missing recordings
 explicitly. The trainer checks each recording against its pinned hash.
 
 ### Map another character
@@ -301,7 +290,7 @@ shared by both feet or one triple per side, plus two half-widths in metres.
 `biped.stance` optionally specifies the two relaxed ball anchors in the
 local ground plane. The input character must use metre units.
 
-`pack_biped.py` writes SGBP, version byte 2, then seven sections with u32
+`out/sgl-motion pack` writes SGBP, version byte 2, then seven sections with u32
 little-endian byte lengths. They contain the UTF-8 rig and action profile,
 gait, SGTN transition, refiner, gesture, footwork and action weights.
 Omitted optional sections have length zero. Retain the trainer reports
@@ -312,8 +301,8 @@ with [`sgl.anim.biped.Model.from_bytes`](../../pkg/anim/README.md#generated-bipe
 
 ## Named actions
 
-Train named moves from compiled SGMTs with `train_actions.py OUT punch roll strike recover`
-or use `train_actions.py OUT --library actions.json` with a game-owned array.
+Train named moves from compiled SGMTs with `out/sgl-motion actions OUT punch roll strike recover`
+or use `out/sgl-motion actions OUT --library actions.json` with a game-owned array.
 Keep the recipe outside OUT, which receives a training report named `actions.json`.
 For example, with the two Quaternius libraries, use this recipe.
 
@@ -340,10 +329,10 @@ For example, with the two Quaternius libraries, use this recipe.
   Use named parented bones outside the 22 body roles and named morphs.
   The trainer samples local rotations and linear or stepped weights from the
   verified target at 60 Hz and fits each action only to its own channels.
-  For custom timing, use `train(takes, slots, example, details)`. Return
-  features and body targets from `example(index,take,context)`. Give each
-  supervised slot a callback from selected feature rows to XYZW and morph
-  targets in declaration order, with `None` for unsupervised slots.
+  For custom timing in Blood, pass callbacks to [train_actions](actions_train.blood).
+  The example callback appends each performance’s features and body targets
+  to `ActionRows`. The detail callback supplies XYZW and morph values in
+  declaration order for the selected rows of each supervised slot.
 - SGBP v2 packs consecutive groups of three into independent KZA1 networks
   in the final section. Each starts with a little-endian u32 byte length.
   Each bank has three local inputs for action identity and at most 4096
@@ -368,12 +357,12 @@ Both flags accept 0 or 1. A zero contacts flag means no floor queries.
 ## Tests and origin
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 uv run --with numpy --with scipy --with pytest pytest -q -p no:cacheprovider scripts/motion_compiler/tests
+(cd scripts/motion_compiler && blood test)
 ```
 
-The Python suite runs entirely on [local inputs](fixtures/ATTRIBUTION.txt).
-It compares 220 feature rows against the original SGL database, exercises
-the compiler and action trainer together, and measures contact correction,
+The Blood suite runs entirely on [local inputs](fixtures/ATTRIBUTION.txt).
+It compares 220 feature rows against the original SGL database, checks
+how the action trainer reads compiled takes, and measures contact correction,
 leg IK, retiming, mirroring and transition accuracy. No capture download or
 separate SGL checkout is required.
 

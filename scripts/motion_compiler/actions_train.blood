@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech 2373218 (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv struct ActionRows {
+    x: Vec<f32> = []
+    y: Vec<f32> = []
+}
+
+priv fn action_amount(phase: f64) -> f64 {
+    let s = std.f64.sin(PI*phase)
+    s*s
+}
+
+priv fn action_timing(amount: f64, drive: f64, plant: f64) -> f64 {
+    (1.6*drive+plant)*amount
+}
+
+priv fn action_features(mut x: Vec<f32>, kind: u64, phase: f64, context: [f64;3]) {
+    for j in 0..3 { x.push(if j == kind%3 { 2.0 } else { 0.0 }) }
+    x.push((2.0*phase-1.0).to_f32())
+    for h in 1..=5 {
+        let (s,c) = std.f64.sin_cos(h.to_f64()*PI*phase)
+        x.push(s.to_f32())
+        x.push(c.to_f32())
+    }
+    for v in context { x.push(v.to_f32()) }
+}
+
+// One 60 Hz performance per control triple. Drive affects timing and height,
+// side turns the pelvis, and plant shifts the timing without moving endpoints.
+priv fn action_performance(kind: u64, item: ActionRecipe, context: [f64;3], mut rows: ActionRows) {
+    let take = item.take
+    let prev = 0.0f64
+    for i in 0..take.len() {
+        let phase = i.to_f64()/(take.len()-1).to_f64()
+        action_features(mut rows.x,kind,phase,context)
+        let amount = action_amount(phase)
+        let clock = i.to_f64()+action_timing(amount,context[0],context[2])
+        let k = std.num.min(std.f64.max(clock,0.0).to_u64(),take.len()-2)
+        let u = clock-k.to_f64()
+        let a = take.frames[k]
+        let b = take.frames[k+1]
+        let hip = a.hip.lerp(b.hip,u)
+        rows.y.push(hip.x.to_f32())
+        rows.y.push((hip.y-0.025*context[0]*amount).to_f32())
+        rows.y.push(hip.z.to_f32())
+        for j in 0..22 {
+            let p = take.q(k,j)
+            let q = take.q(k+1,j)
+            let r = Q {
+                x: p.x+u*(q.x-p.x), y: p.y+u*(q.y-p.y),
+                z: p.z+u*(q.z-p.z), w: p.w+u*(q.w-p.w),
+            }.unit()
+            if j == 0 { r = yaw(0.22*context[1]*amount).mul(r) }
+            rows.y.push(r.x.to_f32())
+            rows.y.push(r.y.to_f32())
+            rows.y.push(r.z.to_f32())
+            rows.y.push(r.w.to_f32())
+        }
+        rows.y.push((a.left+u*(b.left-a.left)).to_f32())
+        rows.y.push((a.right+u*(b.right-a.right)).to_f32())
+        let z = a.root.z+u*(b.root.z-a.root.z)
+        rows.y.push(if i == 0 { 0.0 } else { ((z-prev)*60.0).to_f32() })
+        prev = z
+        if item.grip.times.is_empty() {
+            for _ in 0..4 { rows.y.push(0.0) }
+        } else {
+            let (key,t) = item.grip.segment(clock)
+            for j in 0..4 {
+                let p = item.grip.data[key*4+j]
+                let q = if t == 0.0 { p } else { item.grip.data[(key+1)*4+j] }
+                rows.y.push((p+t*(q-p)).to_f32())
+            }
+        }
+    }
+}
+
+priv fn ActionRows.normalize(mut rows: ActionRows) -> (Vec<f32>,Vec<f32>) {
+    let n = rows.y.len()/98
+    let mean = Vec.filled(98,0.0f32)
+    let scale = Vec.filled(98,0.0f32)
+    for i in 0..n {
+        for j in 0..98 { mean[j] += rows.y[i*98+j] }
+    }
+    for j in 0..98 { mean[j] /= n.to_f32() }
+    for i in 0..n {
+        for j in 0..98 {
+            let delta = rows.y[i*98+j]-mean[j]
+            scale[j] += delta*delta
+        }
+    }
+    for j in 0..98 { scale[j] = (scale[j]/n.to_f32()).sqrt().max(0.035) }
+    for i in 0..n {
+        for j in 0..98 { rows.y[i*98+j] = (rows.y[i*98+j]-mean[j])/scale[j] }
+    }
+    (move mean,move scale)
+}
+
+priv fn action_quat(row: [f32], i: u64) -> Q {
+    Q { x: row[i].to_f64(), y: row[i+1].to_f64(), z: row[i+2].to_f64(), w: row[i+3].to_f64() }.unit()
+}
+
+priv fn action_metrics(model: Net, test_rows: ActionRows, mean: [f32], scale: [f32]) -> std.json.Value needs { blas.Blas } {
+    let pred = model.evaluate(test_rows.x)
+    let truth = test_rows.y
+    let n = pred.len()/98
+    let angles = Vec.with_capacity<f64>(n*22)
+    let total = 0.0f64
+    let hip = 0.0f64
+    let support = 0.0f64
+    for i in 0..n {
+        let at = i*98
+        for j in 0..98 { pred[at+j] = pred[at+j]*scale[j]+mean[j] }
+        let squared = 0.0f64
+        for j in 0..3 {
+            let d = (pred[at+j]-truth[at+j]).to_f64()
+            squared += d*d
+        }
+        hip += squared.sqrt()
+        for j in 91..93 { support += (pred[at+j]-truth[at+j]).abs().to_f64() }
+        for j in 0..22 {
+            let k = at+3+4*j
+            let deg = action_quat(pred,k).mul(action_quat(truth,k).inv()).log().norm()*180.0/PI
+            angles.push(deg)
+            total += deg
+        }
+    }
+    let stats = obj()
+    put(mut stats,"mean_joint_deg",json(total/angles.len().to_f64()))
+    put(mut stats,"p95_joint_deg",json(percentile(angles,95.0)))
+    put(mut stats,"hip_mm",json(1000.0*hip/n.to_f64()))
+    put(mut stats,"support_mae",json(support/(2*n).to_f64()))
+    move stats
+}
+
+priv fn fit_action_bank(mut random: Rng, mut train: ActionRows, validation: ActionRows, bank: [ActionRecipe],
+                        target: fn(ActionRecipe,[f32]) -> Vec<f64>) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
+    let (mean,scale) = train.normalize()
+    let weights = [1.0f32;98]
+    for i in 0..7 { weights[i] = 2.0 }
+    for i in 91..98 { weights[i] = 2.5 }
+    let model = net(mut random,17,128,98)
+    let x = Vec.filled(320*17,0.0f32)
+    let y = Vec.filled(320*98,0.0f32)
+    for step in 1..=10000 {
+        for row in 0..320 {
+            let i = random.index(train.x.len()/17)
+            for j in 0..17 { x[row*17+j] = train.x[i*17+j] }
+            for j in 0..98 { y[row*98+j] = train.y[i*98+j] }
+        }
+        model.train(x,y,weights,step,10000)
+    }
+    let stats = action_metrics(model,validation,mean,scale)
+    fit_details(mut model,bank,train.x,target)?
+    let count = model.out.outputs-98
+    if count > 0 {
+        put(mut stats,"details",json(count))
+        for _ in 0..count {
+            mean.push(0.0)
+            scale.push(1.0)
+        }
+    }
+    let data = std.bytes.of_str("KZA1")
+    append_floats(mut data,mean)?
+    append_floats(mut data,scale)?
+    model.append(mut data)?
+    (move data,move stats)
+}
+
+priv fn validate_actions(actions: [ActionRecipe]) fails { Error } {
+    if actions.len == 0 { fail Error { message: "Give each action a unique non-empty name" } }
+    let names = std.Set.new<str>()
+    let channels = 0u64
+    for i in 0..actions.len {
+        let item = actions[i]
+        let slot = item.slot
+        let name = text_field(slot,"name")?
+        if name.trim().is_empty() || !names.insert_str_view(name) {
+            fail Error { message: "Give each action a unique non-empty name" }
+        }
+        let n = item.take.len()
+        if uint(req(slot,"frames")?)? != n || n < 2 || n > 65535 {
+            fail Error { message: "Invalid duration for $name" }
+        }
+        for key in ["exit","travel_end"] {
+            let value = field(slot,key)
+            if value is .Null { continue }
+            if (value.as_u64() ?? n) >= n { fail Error { message: "Invalid $key for $name" } }
+        }
+        if i%3 == 0 { channels = 0 }
+        let width = 4*field(slot,"bones").len()+field(slot,"morphs").len()
+        channels += width
+        if channels > 4096 { fail Error { message: "At most 4096 detail channels per bank" } }
+        if width != item.detail.width {
+            fail Error { message: "Detail supervision does not match $name" }
+        }
+    }
+}
+
+// Custom examples receive the library index. Only the feature encoding wraps
+// that index into a bank-local identity. The target sees selected inputs only.
+priv fn train_actions(actions: [ActionRecipe], example: fn(u64,ActionRecipe,[f64;3],mut ActionRows) -> (),
+                      target: fn(ActionRecipe,[f32]) -> Vec<f64>) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
+    validate_actions(actions)?
+    let weights: Vec<u8> = []
+    let metrics: Vec<std.json.Value> = []
+    let slots: Vec<std.json.Value> = []
+    for b in 0..(actions.len+2)/3 {
+        let first = b*3
+        let bank = actions[first..std.num.min(actions.len,first+3)]
+        let random = rng(882)
+        let contexts: Vec<[f64;3]> = []
+        for i in 0..27 {
+            contexts.push([(i/9).to_f64()-1.0,(i/3%3).to_f64()-1.0,(i%3).to_f64()-1.0])
+        }
+        // Keep all 27 boundary cases in training, then draw disjoint contexts.
+        let training = 152u64
+        let held = 24u64
+        for _ in contexts.len()..training+held {
+            contexts.push([2.0*random.uniform()-1.0,2.0*random.uniform()-1.0,2.0*random.uniform()-1.0])
+        }
+        let train = ActionRows {}
+        let validation = ActionRows {}
+        let names: Vec<str> = []
+        for k in 0..bank.len {
+            slots.push(bank[k].slot.clone())
+            names.push(text_field(bank[k].slot,"name")?)
+            for c in contexts[..training] { example(first+k,bank[k],c,mut train) }
+            for c in contexts[training..] { example(first+k,bank[k],c,mut validation) }
+        }
+        let (data,stats) = fit_action_bank(mut random,mut train,validation,bank,target)?
+        put(mut stats,"names",json(names))
+        put(mut stats,"train_contexts",json(training))
+        put(mut stats,"validation_contexts",json(held))
+        weights.push_u32_le(data.len().to_u32())
+        weights.append_move(move data)
+        metrics.push(move stats)
+    }
+    let report = obj()
+    put(mut report,"slots",jarray(move slots))
+    put(mut report,"banks",jarray(move metrics))
+    (move weights,move report)
+}

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from sgl-tech 2373218, Steve Pryde (MIT). See ../../pkg/anim/LICENSE-sgl-tech.txt.
+namespace motion
+
+@derive(Copy)
+priv struct Swing { start: u64, end: u64, side: f64 }
+
+priv fn swings(floor: [f64], contact: [f64], jumps: bool) -> Vec<Swing> {
+    let events: Vec<Swing> = []
+    let n = floor.len() / 2
+    if jumps {
+        // Both soles must clear the ground. Include take-off and landing.
+        let lower = Vec.with_capacity<f64>(n)
+        for i in 0..n { lower.push(floor[i * 2].min(floor[i * 2 + 1])) }
+        for peak in find_peaks(lower, 18, 0.038, 0.0) {
+            let a = peak
+            let b = peak
+            while a > 0 && lower[a] > 0.012 { a -= 1 }
+            while b + 1 < n && lower[b] > 0.012 { b += 1 }
+            if b - a >= 7 && b - a <= 32 && a >= 16 && b + 17 < n {
+                events.push(Swing { start: a, end: b, side: 0.0 })
+            }
+        }
+        return events
+    }
+    // A swing is one uninterrupted low-support span with an opposite plant.
+    for side in 0..2 {
+        let i = 0u64
+        while i < n {
+            let start = i
+            let clearance = 0.0f64
+            let support = 0.0f64
+            while i < n && contact[i * 2 + side] < 0.55 {
+                clearance = clearance.max(floor[i * 2 + side])
+                support += contact[i * 2 + 1 - side]
+                i += 1
+            }
+            let duration = i - start
+            if duration == 0 {
+                i += 1
+                continue
+            }
+            if duration >= 10 && duration <= 53 && start >= 12 && i + 13 < n &&
+                clearance > 0.026 && support / duration.to_f64() > 0.48 {
+                events.push(Swing { start, end: i, side: if side == 0 { 1.0 } else { -1.0 } })
+            }
+        }
+    }
+    events
+}
+
+priv fn foot_center(pose: Pose) -> V {
+    let center = pose.p[16].add(pose.p[20]).scale(0.5)
+    center.y = 0.0
+    center
+}
+
+// The first five vectors have the same order as a gesture. Add hips, head,
+// and each boot's position, orientation and knee offset from the leg axis.
+priv fn foot_sample(mut samples: Vec<f64>, pose: Pose, frame: Q, wrist: Q, shoes: [Q], floor: [f64]) {
+    let center = foot_center(pose)
+    flow_vector(mut samples, frame.apply(pose.p[9].sub(pose.p[7])))
+    flow_vector(mut samples, frame.apply(pose.p[8].sub(pose.p[7])))
+    flow_vector(mut samples, pose.g[0].inv().mul(pose.g[3]).log())
+    flow_vector(mut samples, wrist.log())
+    flow_vector(mut samples, frame.apply(pose.p[13].sub(pose.p[11])))
+    flow_vector(mut samples, frame.apply(pose.p[0].sub(center)))
+    flow_vector(mut samples, frame.mul(pose.g[0]).log())
+    flow_vector(mut samples, pose.g[3].inv().mul(pose.g[5]).log())
+    for side in 0..2 {
+        let j = 16 + 4 * side
+        let boot = frame.apply(pose.p[j].sub(center))
+        boot.y = floor[side]
+        let axis = pose.p[j].sub(pose.p[j - 2]).unit()
+        let knee = pose.p[j - 1].sub(pose.p[j - 2])
+        flow_vector(mut samples, boot)
+        flow_vector(mut samples, frame.mul(pose.g[j]).mul(shoes[side]).log())
+        flow_vector(mut samples, frame.apply(knee.sub(axis.scale(knee.dot(axis)))))
+    }
+}
+
+// Sample the approach, swing and recovery separately so the fifth and
+// fifteenth intervals always end at lift-off and landing.
+priv fn foot_window(mut rows: FlowRows, event: Swing, samples: [f64], delta: f64, span: V, held: bool) {
+    let side = event.side
+    if delta.abs() >= 1.95 || std.f64.hypot(span.x, span.z) >= 0.85 ||
+        (side != 0.0 && span.x * side <= 0.045) { return }
+    let pad = if side == 0.0 { 16.0f64 } else { 12.0f64 }
+    let duration = (event.end - event.start).to_f64()
+    let row = Vec.with_capacity<f64>(21 * 42)
+    let hip = std.f64.INFINITY
+    let height = std.f64.NEG_INFINITY
+    for i in 0..21 {
+        let time = if i < 5 { event.start.to_f64() - pad * (5 - i).to_f64() / 5.0 }
+            else if i <= 15 { event.start.to_f64() + duration * (i - 5).to_f64() / 10.0 }
+            else { event.end.to_f64() + pad * (i - 15).to_f64() / 5.0 }
+        sample_flow(mut row, samples, 42, time)
+        let at = i * 42
+        for j in 0..3 {
+            if row[at + 27 + j].abs() >= 2.1 || row[at + 36 + j].abs() >= 2.1 { return }
+        }
+        hip = hip.min(row[at + 16])
+        if i >= 4 && i <= 16 { height = height.max(row[at + 1]) }
+    }
+    let goals = [side * 2.0, delta * 1.6, span.x * 3.0, span.z * 3.0,
+        reach_span(row, 42, 0, 21) * 2.0, (0.9 - hip) * 10.0, height * 4.0]
+    if held {
+        for goal in goals { rows.held.push(goal) }
+        return
+    }
+    let index = rows.goals.len() / 7
+    if side == 0.0 { rows.flights.push(index) }
+    else if goals[1].to_f32().abs() > 0.82 { rows.active.push(index) }
+    for goal in goals { rows.goals.push(goal) }
+    smooth_flow(mut row, 42, 0.57, true)
+    rows.data.append_move(move row)
+    for value in [duration, delta, span.x, span.z] { rows.data.push(value) }
+}
+
+priv fn foot_windows(mut rows: FlowRows, rig: Rig, t: Take, shoes: [Q], jumps: bool, held: bool) {
+    let points = sole_points(rig, t)
+    let scores = score(points, false)
+    let floor = Vec.with_capacity<f64>(t.len() * 2)
+    let contact = Vec.with_capacity<f64>(t.len() * 2)
+    for i in 0..t.len() * 2 {
+        floor.push(points[lowest_probe(points, 3 * i)].y)
+        contact.push(max_support(scores, 3 * i))
+    }
+    let events = swings(floor, contact, jumps)
+    if events.is_empty() { return }
+    // Turning in a smoothed frame keeps an unwrapped spin continuous.
+    let angles = Vec.with_capacity<f64>(t.len())
+    let poses = Vec.with_capacity<Pose>(t.len())
+    for i in 0..t.len() {
+        let pose = rig.fk(t, i, true)
+        angles.push(facing(pose.g[0]))
+        poses.push(move pose)
+    }
+    unwrap_angles(mut angles)
+    let heading = smooth(angles, 8.0, false)
+    let samples = Vec.with_capacity<f64>(t.len() * 42)
+    for i in 0..t.len() {
+        foot_sample(mut samples, poses[i], yaw(-heading[i]), t.q(i, 9), shoes, floor[2 * i..2 * i + 2])
+    }
+    for event in events {
+        let a = event.start
+        let b = event.end
+        let travel = if jumps { foot_center(poses[b]).sub(foot_center(poses[a])) }
+            else { poses[b].p[16].sub(poses[b].p[20]).scale(event.side) }
+        let span = yaw(-heading[b]).apply(travel)
+        foot_window(mut rows, event, samples, heading[b] - heading[a], span, held)
+    }
+}
+
+priv fn footwork_command(args: [str])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, blas.Blas } fails { Error } {
+    let opts = parse(args, [], [], ["--fetch"])?
+    if opts.positional.len() != 1 { fail Error { message: "Expected compiled biped directory" } }
+    let directory = opts.positional[0]
+    let record = compiled(directory)?
+    let sources = audit(req(record, "sources")?, true, "")?
+    let cfg = req(record, "recipe")?
+    let rig = flow_rig(cfg, sources)?
+    let spec = req(cfg, "biped")?
+    let shoes = [ankle_from_shoe(spec, 0, rig.bind[16])?, ankle_from_shoe(spec, 1, rig.bind[20])?]
+    let src = sources.get("100STYLE") ?? fail Error { message: "Footwork requires the credited 100STYLE release" }
+    if field(src, "map") is .Str { value } {
+        put(mut src, "map", req(req(cfg, "maps")?, value)?)
+    }
+    if !text_field(src, "path")?.contains("{style}") {
+        fail Error { message: "Footwork requires a 100STYLE path containing {style}" }
+    }
+    let cuts = resolve("", text_field(src, "cuts")?)
+    let cut_hash = digest(read(cuts)?)
+    if cut_hash != text_field(req(src, "sha256")?, basename(cuts))? {
+        fail Error { message: "Frame cuts differ from the 100STYLE record" }
+    }
+    let inputs = read_json(tool_path("footwork_sources.json"))?
+    for key in ["name", "license", "creator", "version", "source_url"] {
+        if req(inputs, key)? != req(src, key)? {
+            fail Error { message: "Footwork requires the credited 100STYLE release" }
+        }
+    }
+    let files = object_field(inputs, "files")?
+    let rows = FlowRows {}
+    let reserved: Vec<str> = []
+    for name in keys(files) {
+        let parts = name.replace(".bvh", "").split("_")
+        if parts.len() != 2 { fail Error { message: "Invalid footwork filename $name" } }
+        let style = parts[0]
+        let clip = parts[1]
+        let source = req(files, name)?
+        put(mut src, "style", json(style))
+        let clips = obj()
+        put(mut clips, clip, json(clip))
+        put(mut src, "clips", move clips)
+        let path = resolve("", bvh_path(src, clip)?)
+        cache_capture(path, text_field(source, "drive_id")?, text_field(source, "sha256")?,
+            opts.options.contains("--fetch"))?
+        let takes = load_clips(rig, src, "")?
+        let .Some(take) = takes.get_view(clip) else { fail Error { message: "Missing take $name" } }
+        let held = name.starts_with("Waving_") || name == "TwoFootJump_SW.bvh" || name == "SpinClock_TR1.bvh"
+        if held { reserved.push(name.clone()) }
+        let jumps = style == "TwoFootJump"
+        foot_windows(mut rows, rig, take, shoes, jumps, held)
+        foot_windows(mut rows, rig, rig.mirror(take), shoes, jumps, held)
+    }
+    let r = rng(283)
+    let fit = fit_flow(rows, mut r, false)?
+    let n = rows.held.len() / 7
+    let heading = 0.0f64
+    let placement = 0.0f64
+    for i in 0..n {
+        let at = i * 886 + 882
+        heading += (fit.output[at + 1] - rows.held[i * 7 + 1] / 1.6).abs()
+        placement += std.f64.hypot(fit.output[at + 2] - rows.held[i * 7 + 2] / 3.0,
+            fit.output[at + 3] - rows.held[i * 7 + 3] / 3.0)
+    }
+    let report = obj()
+    put(mut report, "training_events", json(rows.goals.len() / 7))
+    put(mut report, "jump_events", json(rows.flights.len()))
+    put(mut report, "turn_events", json(rows.active.len()))
+    put(mut report, "held_out_events", json(n))
+    put(mut report, "heading_error_degrees", json(heading * 180.0 / PI / n.to_f64()))
+    put(mut report, "placement_error_mm", json(placement * 1000.0 / n.to_f64()))
+    print_json(report)?
+    put(mut report, "held_out_clips", json(reserved))
+    put(mut report, "motion", move inputs)
+    put(mut report, "frame_cuts_sha256", json(cut_hash))
+    put(mut report, "modifications", json("Trimmed Ian Mason’s 100STYLE BVHs using Frame_Cuts.csv, scaled and retargeted to the target rig, mirrored and aligned individual swings and two-foot flights. Trained a conditional flow on synchronized whole-body motion, turn angle, landing displacement and duration. Retain ATTRIBUTION.txt and provenance.json with these weights and credits."))
+    save_flow(directory, "footwork", fit.weights, mut report, record, rig)?
+}

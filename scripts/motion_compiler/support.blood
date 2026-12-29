@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// A channel is either pelvis translation (0) or a local rotation (joint + 1).
+struct SupportLoss {
+    side: u64,
+    ids: Vec<u64>,
+    equations: Vec<f32> = [],
+}
+
+priv fn support_chain(rig: Rig, side: u64) -> SupportLoss {
+    let ids: Vec<u64> = []
+    let joint = rig.feet[side]
+    while joint != 0 {
+        ids.push(joint + 1)
+        joint = rig.parents[joint]
+    }
+    ids.push(1)
+    ids.push(0)
+    ids.reverse()
+    SupportLoss { side, ids: move ids }
+}
+
+// Apply the SO(3) left Jacobian to a tangent-space perturbation.
+// d exp(v) rotates the sole around its joint in the parent's world axes.
+priv fn sole_derivative(v: V, axes: Q, arm: V, delta: V) -> V {
+    let angle = v.norm()
+    let a = 0.5
+    let b = 1.0 / 6.0
+    if angle > 1e-6 {
+        let sinc = std.f64.sin(0.5 * angle) / (0.5 * angle)
+        a = 0.5 * sinc * sinc
+        b = (1.0 - std.f64.sin(angle) / angle) / (angle * angle)
+    }
+    let skew = v.cross(delta)
+    axes.apply(delta.add(skew.scale(a)).add(v.cross(skew).scale(b))).cross(arm)
+}
+
+priv fn support_normal(mut q: Vec<f64>, terms: [V], scale: f64) {
+    for i in 0..terms.len()-1 {
+        for j in 0..terms.len() {
+            q[i*terms.len()+j] += scale * terms[i].dot(terms[j])
+        }
+    }
+}
+
+// The last column is the mismatch of the cubic alone. Store the normal
+// equations for a window once, so training need not repeat FK each epoch.
+fn SupportLoss.add(mut loss: SupportLoss, rig: Rig, take: Take, points: [V],
+                         first: u64, truth: [V], base: [V], bend: [V], residual: [V]) {
+    let size = 4 * loss.ids.len()
+    let q = Vec.filled<f64>(size * (size+1), 0.0)
+    let terms = Vec.filled(size+1, V {})
+    let previous = Vec.filled(size+1, V {})
+    let step = Vec.filled(size+1, V {})
+    let last: u64 = 3
+    for tick in 0..residual.len() {
+        let i = first + tick
+        if take.frames[i].support(loss.side) <= 0.65 {
+            last = 3
+            continue
+        }
+        let probe = 6*i + 3*loss.side
+        let pivot = lowest_probe(points, probe) - probe
+        let point = points[probe+pivot]
+        let pose = rig.fk(take, i, true)
+        let heading = yaw(take.frames[i].yaw)
+        let bias = V {}
+        for j in 0..loss.ids.len() {
+            let id = loss.ids[j]
+            let at = tick * (take.joints+1) + id
+            let offset = base[at].sub(truth[at])
+            let a = bend[2*id]
+            let b = bend[2*id+1]
+            if id == 0 {
+                bias = bias.add(heading.apply(offset))
+                a = heading.apply(a)
+                b = heading.apply(b)
+            } else {
+                let axes = if id == 1 { heading } else { pose.g[rig.parents[id-1]] }
+                let arm = point.sub(pose.p[id-1])
+                bias = bias.add(sole_derivative(truth[at], axes, arm, offset))
+                a = sole_derivative(truth[at], axes, arm, a)
+                b = sole_derivative(truth[at], axes, arm, b)
+            }
+            terms[4*j] = a.scale(0.1 * residual[tick].x)
+            terms[4*j+1] = b.scale(0.1 * residual[tick].x)
+            terms[4*j+2] = a.scale(0.1 * residual[tick].y)
+            terms[4*j+3] = b.scale(0.1 * residual[tick].y)
+        }
+        terms[size] = bias
+        support_normal(mut q, terms, 1.0)
+        // A rolling foot can change pivot without incurring a step error.
+        if last == pivot {
+            for j in 0..=size { step[j] = terms[j].sub(previous[j]) }
+            support_normal(mut q, step, 4.0)
+        }
+        for j in 0..=size { previous[j] = terms[j] }
+        last = pivot
+    }
+    for value in q { loss.equations.push((value / residual.len().to_f64()).to_f32()) }
+}
+
+// Clip each foot as a whole. Both feet contribute to the shared pelvis.
+fn SupportLoss.gradient(loss: SupportLoss, rows: [u64], weights: [f32], mut grad: Vec<f32>) {
+    let size = 4 * loss.ids.len()
+    let stride = weights.len() / rows.len()
+    let w = Vec.filled<f32>(size, 0.0)
+    let g = Vec.filled<f32>(size, 0.0)
+    for i in 0..rows.len() {
+        for j in 0..size { w[j] = weights[i*stride + 4*loss.ids[j/4] + j%4] }
+        let scale: f32 = 0.0001
+        for j in 0..size {
+            let at = (rows[i]*size + j) * (size+1)
+            let v = loss.equations[at+size]
+            for k in 0..size { v += loss.equations[at+k] * w[k] }
+            g[j] = v
+            scale = scale.max(v.abs())
+        }
+        for j in 0..size {
+            grad[i*stride + 4*loss.ids[j/4] + j%4] += g[j] / scale / (weights.len()/4).to_f32()
+        }
+    }
+}

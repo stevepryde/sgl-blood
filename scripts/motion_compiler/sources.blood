@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv fn make_rig(target: Glb, cfg: std.json.Value) -> Rig fails { Error } {
+    let names = texts(req(cfg,"joint_names")?)?
+    if names.is_empty() { fail Error { message: "Expected a hips joint" } }
+    let bind = target.sample(names,"")?
+    let parents: Vec<u64> = [0]
+    let swap: Vec<u64> = []
+    let columns: Map<u64,u64> = Map.new()
+    for i in 0..names.len() {
+        let name = names[i]
+        let id = target.index.get(name) catch { _ => fail Error { message: "Missing joint $name" } }
+        if columns.contains(id) { fail Error { message: "Duplicate joint $name" } }
+        if i > 0 {
+            let parent = try { columns.get(target.parent.get(id)?)? } catch {
+                _ => fail Error { message: "Expected direct parent of $name before it in joint_names" }
+            }
+            parents.push(parent)
+        }
+        columns.insert(id,i)
+        swap.push(i)
+    }
+    for item in arr(req(cfg,"mirror_pairs")?)? {
+        let pair = indices(item)?
+        if pair.len() != 2 || pair[0] >= names.len() || pair[1] >= names.len() {
+            fail Error { message: "Invalid mirror pair" }
+        }
+        swap[pair[0]] = pair[1]
+        swap[pair[1]] = pair[0]
+    }
+    let feet = indices(req(cfg,"ankles")?)?
+    let axes = arr(req(cfg,"knee_axes")?)?
+    if feet.len() != 2 || axes.len() != 2 || feet[0] >= names.len() || feet[1] >= names.len() {
+        fail Error { message: "Expected two ankle indices and knee axes" }
+    }
+    let knees: Vec<u64> = [parents[feet[0]],parents[feet[1]]]
+    let probes = arr(req(cfg,"sole")?)?
+    let sole: Vec<V> = []
+    if probes.len() == 3 {
+        for _ in 0..2 {
+            for p in probes { sole.push(as_v(p)?) }
+        }
+    } else if probes.len() == 2 {
+        for side in probes {
+            let points = arr(side)?
+            if points.len() != 3 { fail Error { message: "Expected three probes per foot" } }
+            for p in points { sole.push(as_v(p)?) }
+        }
+    } else { fail Error { message: "Expected heel, ball and toe probes" } }
+    Rig {
+        names: move names, parents: move parents, rest: move bind.p, bind: move bind.g,
+        swap: move swap, feet: move feet, knees: move knees,
+        axes: [as_v(axes[0])?,as_v(axes[1])?], sole: move sole,
+    }
+}
+
+// Hip positions and joint rotations relative to the donor basis in world space.
+struct SourceMotion {
+    hip: Vec<V> = []
+    delta: Vec<Q> = []
+    root: Vec<V> = []
+    angle: Vec<f64> = []
+}
+
+priv fn facing(q: Q) -> f64 {
+    let forward = q.apply(V { z: 1.0 })
+    std.f64.atan2(forward.x,forward.z)
+}
+
+priv fn capture_root(mut motion: SourceMotion, joints: u64) {
+    let x: Vec<f64> = []
+    let z: Vec<f64> = []
+    for i in 0..motion.hip.len() {
+        x.push(motion.hip[i].x)
+        z.push(motion.hip[i].z)
+        motion.angle.push(facing(motion.delta[i*joints]))
+    }
+    unwrap_angles(mut motion.angle)
+    motion.angle = smooth(motion.angle,8.0,true)
+    x = smooth(x,6.0,true)
+    z = smooth(z,6.0,true)
+    for i in 0..x.len() { motion.root.push(vec3(x[i],0.0,z[i])) }
+}
+
+priv fn glb_motion(g: Glb, names: [str], clip: str, basis: [Q], rest: Q, joints: u64) -> SourceMotion fails { Error } {
+    let samples = g.sample(names,clip)?
+    let motion = SourceMotion {}
+    for i in 0..samples.p.len()/names.len() {
+        let start = i*names.len()
+        motion.hip.push(samples.p[start])
+        for j in 0..joints { motion.delta.push(samples.g[start+j].mul(basis[j].inv())) }
+        if names.len() > joints {
+            motion.root.push(samples.p[start+joints])
+            motion.angle.push(facing(samples.g[start+joints].mul(rest.inv())))
+        } else {
+            motion.root.push(V {})
+            motion.angle.push(0.0)
+        }
+    }
+    unwrap_angles(mut motion.angle)
+    move motion
+}
+
+priv fn align_floor(rig: Rig, mut take: Take, capture: bool) {
+    let floor: Vec<f64> = []
+    for i in 0..take.len() {
+        let pose = rig.fk(take,i,false)
+        let low = std.f64.MAX
+        for k in 0..6 {
+            let j = rig.feet[k/3]
+            low = low.min(pose.p[j].y+pose.g[j].apply(rig.sole[k]).y)
+        }
+        floor.push(low)
+    }
+    let bias = percentile(floor,15.0)
+    if capture {
+        // Follow slow drift while preserving the height of running flights.
+        for h in mut floor { h = h.min(bias+0.018) }
+        floor = smooth(floor,2.0,true)
+    }
+    for i in 0..take.len() { take.frames[i].hip.y -= if capture { floor[i] } else { bias } }
+}
+
+priv fn retarget(rig: Rig, motion: SourceMotion, src: std.json.Value, label: str, capture: bool) -> Take fails { Error } {
+    let scale = if has(src,"scale") { num(field(src,"scale"))? } else { 1.0 }
+    let take = Take { joints: rig.names.len() }
+    let g = Vec.filled(take.joints,Q {})
+    let turns = field(src,"turns")
+    let turning = has(turns,label)
+    let turn = if turning { num(field(turns,label))?*PI/180.0 } else { 0.0 }
+    for i in 0..motion.hip.len() {
+        let angle = motion.angle[i]
+        let frame = yaw(-angle)
+        let hip = frame.apply(motion.hip[i].sub(motion.root[i])).scale(scale)
+        for j in 0..take.joints {
+            let world = frame.mul(motion.delta[i*take.joints+j]).mul(rig.bind[j])
+            g[j] = world
+            take.rot.push(if j == 0 { world } else { g[rig.parents[j]].inv().mul(world) })
+        }
+        // Turning-frame clips already encode the pose relative to the turn.
+        if turning {
+            let progress = i.to_f64()/std.num.max(1,motion.hip.len()-1).to_f64()
+            let u = std.num.clamp((progress-0.14)/0.72,0.0,1.0)
+            angle = turn*u*u*(3.0-2.0*u)
+        }
+        take.frames.push(Frame { root: motion.root[i].scale(scale), yaw: angle, hip })
+    }
+    if flag(src,"align_floor") { align_floor(rig,mut take,capture) }
+    move take
+}
+
+priv fn source_names(rig: Rig, src: std.json.Value) -> Vec<str> fails { Error } {
+    let names = if has(src,"map") { texts(field(src,"map"))? } else { rig.names.clone() }
+    if names.len() != rig.names.len() || names.is_empty() { fail Error { message: "Incomplete joint mapping" } }
+    move names
+}
+
+priv fn glb_clips(rig: Rig, src: std.json.Value, donor: Glb, model: Glb) -> Map<str,Take> fails { Error } {
+    let names = source_names(rig,src)?
+    let reference = if has(src,"reference") { text_field(src,"reference")? } else { "" }
+    let basis = donor.sample(names,reference)?
+    let rest = Q {}
+    if has(src,"root") {
+        let root = text_field(src,"root")?
+        rest = donor.sample([root.clone()],"")?.g[0]
+        names.push(move root)
+    }
+    let clips = object_field(src,"clips")?
+    let takes: Map<str,Take> = Map.new()
+    for label in keys(clips) {
+        let motion = glb_motion(model,names,text_field(clips,label)?,basis.g,rest,rig.names.len())?
+        let take = retarget(rig,motion,src,label,false)?
+        takes.insert(label.clone(),move take)
+    }
+    move takes
+}
+
+priv fn load_clips(rig: Rig, src: std.json.Value, base: str) -> Map<str,Take>
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path = text_field(src,"path")?
+    if !path.ends_with(".bvh") {
+        let donor = load_glb(resolve(base,path))?
+        if has(src,"motion") {
+            let model = load_glb(resolve(base,text_field(src,"motion")?))?
+            return glb_clips(rig,src,donor,model)?
+        }
+        return glb_clips(rig,src,donor,donor)?
+    }
+    let names = source_names(rig,src)?
+    let clips = object_field(src,"clips")?
+    let takes: Map<str,Take> = Map.new()
+    for label in keys(clips) {
+        let motion = bvh(src,text_field(clips,label)?,names,base)?
+        capture_root(mut motion,names.len())
+        let take = retarget(rig,motion,src,label,true)?
+        takes.insert(label.clone(),move take)
+    }
+    move takes
+}

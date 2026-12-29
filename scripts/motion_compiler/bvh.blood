@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv fn bvh_path(src: std.json.Value, clip: str) -> str fails { Error } {
+    let style = if has(src,"style") { text_field(src,"style")? } else { "None" }
+    text_field(src,"path")?.replace("{style}",style).replace("{}",clip).replace("{0}",clip)
+}
+
+priv fn bvh_index(s: str) -> u64 fails { Error } {
+    std.num.parse_u64(s.trim()) catch { _ => fail Error { message: "Invalid BVH index: $s" } }
+}
+
+priv fn bvh_cut(data: [u8], style: str, clip: str) -> (u64,u64) fails { Error } {
+    let cursor = csv.Cursor.new(csv.bom_len(data),1)
+    let row = csv.OwnedRecord.new()
+    let columns: Vec<u64> = []
+    loop {
+        let record = cursor.next_record(data,csv.Options.rfc4180(),mut row) catch {
+            _ => fail Error { message: "Malformed frame cuts CSV" }
+        }
+        if record.is_none() { break }
+        let values: Vec<str> = []
+        for i in 0..row.len() {
+            values.push(std.text.from_utf8_slice(row.field(i)) catch {
+                _ => fail Error { message: "Expected UTF-8 frame cuts" }
+            })
+        }
+        if columns.is_empty() {
+            let keys: Vec<str> = ["STYLE_NAME","${clip}_START","${clip}_STOP"]
+            for key in keys {
+                columns.push(values.index_of(key) catch {
+                    _ => fail Error { message: "Missing frame cut column $key" }
+                })
+            }
+        } else if values.len() > columns[0] && values[columns[0]] == style {
+            if columns[1] >= values.len() || columns[2] >= values.len() {
+                fail Error { message: "Missing frame cuts for $style $clip" }
+            }
+            return (bvh_index(values[columns[1]])?,bvh_index(values[columns[2]])?)
+        }
+    }
+    fail Error { message: "No frame cuts for $style" }
+}
+
+priv struct BvhJoint {
+    parent: u64
+    axes: [V;3]
+}
+
+priv fn bvh_axis(token: str) -> V fails { Error } {
+    match token {
+        "Xrotation" => vec3(1.0,0.0,0.0),
+        "Yrotation" => vec3(0.0,1.0,0.0),
+        "Zrotation" => vec3(0.0,0.0,1.0),
+        _ => fail Error { message: "Invalid BVH channel $token" },
+    }
+}
+
+// Joint channels appear in preorder. End sites have no channels or children.
+priv fn bvh_hierarchy(header: str, names: [str]) -> (Vec<BvhJoint>,Vec<u64>) fails { Error } {
+    let stack: Vec<str> = []
+    let joints: Vec<BvhJoint> = []
+    let index: Map<str,u64> = Map.new()
+    for line in header.lines() {
+        let tokens = std.text.split_whitespace(line)
+        if tokens.is_empty() { continue }
+        match tokens[0] {
+            "ROOT" | "JOINT" | "End" => {
+                if tokens.len() < 2 { fail Error { message: "Unnamed BVH joint" } }
+                stack.push(tokens[1].clone())
+            },
+            "}" => {
+                let _ = stack.pop() catch { _ => fail Error { message: "Unexpected BVH closing brace" } }
+            },
+            "CHANNELS" => {
+                let root = joints.is_empty()
+                let width: u64 = if root { 6 } else { 3 }
+                if tokens.len() != width+2 || bvh_index(tokens[1])? != width || stack.is_empty() ||
+                    (root && (tokens[2] != "Xposition" || tokens[3] != "Yposition" || tokens[4] != "Zposition")) {
+                    fail Error { message: "Invalid BVH channels: $line" }
+                }
+                let parent: u64 = 0
+                if !root {
+                    if stack.len() < 2 { fail Error { message: "Expected a single BVH root" } }
+                    parent = index.get(stack[stack.len()-2]) catch {
+                        _ => fail Error { message: "BVH parent missing channels" }
+                    }
+                }
+                index.insert(stack[stack.len()-1].clone(),joints.len())
+                joints.push(BvhJoint {
+                    parent,
+                    axes: [bvh_axis(tokens[width-1])?,bvh_axis(tokens[width])?,bvh_axis(tokens[width+1])?],
+                })
+            },
+            _ => (),
+        }
+    }
+    if joints.is_empty() || !stack.is_empty() { fail Error { message: "Incomplete BVH hierarchy" } }
+    let selected: Vec<u64> = []
+    for name in names {
+        selected.push(index.get(name) catch { _ => fail Error { message: "Missing BVH joint $name" } })
+    }
+    (move joints,move selected)
+}
+
+priv fn bvh_number(data: [u8], mut at: u64) -> f64 fails { Error } {
+    while at < data.len() && std.bytes.is_space(data[at]) { at += 1 }
+    let start = at
+    while at < data.len() && !std.bytes.is_space(data[at]) { at += 1 }
+    let value = std.num.parse_f64_bytes(data[start..at]) catch {
+        _ => fail Error { message: "Missing or malformed BVH data at byte $start" }
+    }
+    if !value.is_finite() { fail Error { message: "Nonfinite BVH data at byte $start" } }
+    value
+}
+
+priv fn bvh(src: std.json.Value, clip: str, names: [str], base: str) -> SourceMotion
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path = resolve(base,bvh_path(src,clip)?)
+    let data = read(path)?
+    let pos = std.bytes.find(data,0,data.len(),"MOTION")
+    if pos == data.len() { fail Error { message: "Missing MOTION in $path" } }
+    let header = std.text.from_utf8_slice(data[0..pos]) catch {
+        _ => fail Error { message: "Invalid BVH header: $path" }
+    }
+    let (joints,selected) = bvh_hierarchy(header,names)?
+    let at = pos+6
+    let count_at = std.bytes.find_byte(data,at,data.len(),58)
+    if count_at == data.len() { fail Error { message: "Missing BVH frame count" } }
+    at = count_at+1
+    let count = bvh_number(data,mut at)?
+    let time_at = std.bytes.find_byte(data,at,data.len(),58)
+    if time_at == data.len() || count < 1.0 || count > data.len().to_f64() || count.floor() != count {
+        fail Error { message: "Invalid BVH frame count or missing frame interval" }
+    }
+    at = time_at+1
+    let interval = bvh_number(data,mut at)?
+    if interval <= 0.0 { fail Error { message: "Invalid BVH frame interval" } }
+    let hz = (1.0/interval).round_ties_even()
+    if hz < 60.0 || hz >= std.u64.MAX.to_f64() || hz.to_u64()%60 != 0 {
+        fail Error { message: "Use BVH at a multiple of 60 Hz" }
+    }
+    let stride = hz.to_u64()/60
+    let calibrate = flag(src,"t_pose")
+    let (first,last) = if has(src,"cuts") {
+        let cuts = read(resolve(base,text_field(src,"cuts")?))?
+        bvh_cut(cuts,text_field(src,"style")?,clip)?
+    } else {
+        let start: u64 = if calibrate { 1 } else { 0 }
+        (start,count.to_u64())
+    }
+    if first >= last || last > count.to_u64() { fail Error { message: "Invalid cut for $clip" } }
+
+    let result = SourceMotion {}
+    let basis = Vec.filled(joints.len(),Q {})
+    let world = Vec.filled(joints.len(),Q {})
+    for i in 0..count.to_u64() {
+        let keep = i >= first && i < last && (i-first)%stride == 0
+        let hip = vec3(bvh_number(data,mut at)?,bvh_number(data,mut at)?,bvh_number(data,mut at)?)
+        for j in 0..joints.len() {
+            let joint = joints[j]
+            let q = if j == 0 { Q {} } else { world[joint.parent] }
+            for axis in joint.axes {
+                let degrees = bvh_number(data,mut at)?
+                if keep || (i == 0 && calibrate) {
+                    q = q.mul(qexp(axis.scale(degrees*(PI/180.0))))
+                }
+            }
+            world[j] = q
+            if i == 0 && calibrate { basis[j] = q.inv() }
+        }
+        if keep {
+            result.hip.push(hip.scale(0.01))
+            for j in selected { result.delta.push(world[j].mul(basis[j])) }
+        }
+    }
+    while at < data.len() && std.bytes.is_space(data[at]) { at += 1 }
+    if at != data.len() { fail Error { message: "Extra BVH samples in $path" } }
+    move result
+}

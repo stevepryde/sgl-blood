@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from sgl-tech 2373218, Steve Pryde (MIT). See ../../pkg/anim/LICENSE-sgl-tech.txt.
+namespace motion
+
+priv fn clipped_turn(turn: V, limit: f64) -> V {
+    vec3(turn.x.clamp(-limit, limit), turn.y.clamp(-limit, limit), turn.z.clamp(-limit, limit))
+}
+
+priv fn gesture_window(mut rows: FlowRows, row: [f64], held: bool) {
+    let anchors = [3u64, 8, 13]
+    let forward = 0.0f64
+    for knot in anchors { forward += row[knot * 15 + 2] }
+    if forward / 3.0 <= 0.025 || reach_span(row, 15, 0, 17) <= 0.18 { return }
+    if !held {
+        // Reserve the unprompted quarter of each batch for visible motion.
+        let height = std.f64.NEG_INFINITY
+        let depth = 0.0f64
+        for i in 3..14 {
+            height = height.max(row[i * 15 + 1])
+            depth += row[i * 15 + 2]
+        }
+        if height > -0.12 && depth / 11.0 > 0.08 && reach_span(row, 15, 3, 14) > 0.36 {
+            rows.active.push(rows.goals.len() / 9)
+        }
+        for value in row { rows.data.push(value) }
+    }
+    for knot in anchors {
+        for j in 0..3 {
+            let goal = row[knot * 15 + j]
+            if held { rows.held.push(goal) } else { rows.goals.push(goal) }
+        }
+    }
+}
+
+priv fn gesture_windows(mut rows: FlowRows, rig: Rig, t: Take, held: bool, mut r: Rng) {
+    // Shoulder-relative wrists and elbow, pelvis-relative chest and local
+    // wrist rotation keep the movement independent of locomotion.
+    let samples = Vec.with_capacity<f64>(t.len() * 15)
+    for i in 0..t.len() {
+        let pose = rig.fk(t, i, false)
+        flow_vector(mut samples, pose.p[9].sub(pose.p[7]))
+        flow_vector(mut samples, pose.p[8].sub(pose.p[7]))
+        flow_vector(mut samples, clipped_turn(pose.g[0].inv().mul(pose.g[3]).log(), 0.8))
+        flow_vector(mut samples, clipped_turn(t.q(i, 9).log(), 1.0))
+        flow_vector(mut samples, pose.p[13].sub(pose.p[11]))
+    }
+    smooth_flow(mut samples, 15, 2.25, false)
+    let last = (t.len() - 1).to_f64()
+    let shortest = last.min(34.0)
+    let longest = last.min(104.0)
+    let row = Vec.with_capacity<f64>(17 * 15)
+    for i in 0..96 {
+        let span = shortest + r.uniform() * (longest - shortest)
+        let start = r.uniform() * (last - span)
+        row.clear()
+        for k in 0..17 {
+            let offset = if i % 2 == 0 { 16 - k } else { k }
+            sample_flow(mut row, samples, 15, start + span * offset.to_f64() / 16.0)
+        }
+        gesture_window(mut rows, row, held)
+    }
+}
+
+priv fn gestures_command(args: [str])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blas.Blas } fails { Error } {
+    let opts = parse(args, [], ["--actions", "--hold-out"], [])?
+    if opts.positional.len() != 1 { fail Error { message: "Expected compiled biped directory" } }
+    let directory = opts.positional[0]
+    let names = opts.many("--actions")
+    let reserved = opts.many("--hold-out")
+    if names.is_empty() { names = ["UAL1", "UAL2"] }
+    if reserved.is_empty() { reserved = ["Interact", "Punch", "Consume"] }
+    let record = compiled(directory)?
+    let sources = audit(req(record, "sources")?, true, "")?
+    let cfg = req(record, "recipe")?
+    let rig = flow_rig(cfg, sources)?
+    let r = rng(421)
+    let rows = FlowRows {}
+    let training: Vec<str> = []
+    let held: Vec<str> = []
+    for action in action_takes(rig, cfg, mut sources, names, reserved)? {
+        let before = rows.goals.len() + rows.held.len()
+        for t in action.pair { gesture_windows(mut rows, rig, t, action.held, mut r) }
+        if before == rows.goals.len() + rows.held.len() { continue }
+        if action.held { held.push(action.label.clone()) } else { training.push(action.label.clone()) }
+    }
+    let fit = fit_flow(rows, mut r, true)?
+    let n = rows.held.len() / 9
+    let error = 0.0f64
+    for i in 0..n {
+        for j in 0..3 {
+            let a = i * 255 + (3 + 5 * j) * 15
+            let b = i * 9 + 3 * j
+            let offset = vec3(fit.output[a] - rows.held[b], fit.output[a + 1] - rows.held[b + 1],
+                fit.output[a + 2] - rows.held[b + 2])
+            error += offset.norm()
+        }
+    }
+    let report = obj()
+    put(mut report, "training_windows", json(rows.goals.len() / 9))
+    put(mut report, "unprompted_subset", json(rows.active.len()))
+    put(mut report, "held_out_windows", json(n))
+    put(mut report, "held_out_mean_wrist_error_mm", json(error * 1000.0 / (3 * n).to_f64()))
+    print_json(report)?
+    put(mut report, "training_clips", json(training))
+    put(mut report, "held_out_clips", json(held))
+    put(mut report, "processing", json("Retargeted the listed clips to the target rig, mirrored, smoothed, cropped, time-scaled and reversed upper-body movements. Learned a temporal basis and a conditional flow from noise with optional wrist goals to 17 samples of both wrists, left elbow, torso turn and left wrist articulation. Evaluation uses excluded clip families including their mirrors, before runtime constraints. Retain ATTRIBUTION.txt and provenance.json."))
+    save_flow(directory, "gestures", fit.weights, mut report, record, rig)?
+}

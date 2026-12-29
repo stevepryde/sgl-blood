@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Training transforms adapted from Steve Pryde's sgl-tech motion compiler
+// (2373218 and b3267c7, ../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv struct Basis {
+    mean: Vec<f32>
+    decode: Vec<f32>
+    z: Vec<f32>
+}
+
+// The upper triangle of the population covariance suffices. Keep the
+// standardized columns contiguous for the pairwise dot products.
+priv fn pca(data: [f64],scale: [f64],latent: u64) -> Basis fails { Error } {
+    let n = scale.len()
+    if latent == 0 || latent > n || data.len()%n != 0 || data.len()/n <= latent {
+        fail Error { message: "Insufficient motion samples for $latent principal components" }
+    }
+    let rows = data.len()/n
+    let mean = Vec.with_capacity<f32>(n)
+    let flat = Vec.with_capacity<f64>(data.len())
+    for j in 0..n {
+        if scale[j] <= 0.0 || !std.f64.is_finite(scale[j]) {
+            fail Error { message: "Invalid motion scale at column $j" }
+        }
+        let center = 0.0f64
+        for i in 0..rows { center += data[i*n+j] }
+        center /= rows.to_f64()
+        mean.push(center.to_f32())
+        for i in 0..rows { flat.push((data[i*n+j]-center)/scale[j]) }
+    }
+    let cov = Vec.filled(n*n,0.0f64)
+    for i in 0..n {
+        for j in i..n {
+            let sum = 0.0f64
+            for k in 0..rows { sum += flat[i*rows+k]*flat[j*rows+k] }
+            cov[i*n+j] = sum/rows.to_f64()
+        }
+        if !std.f64.is_finite(cov[i*n+i]) {
+            fail Error { message: "Nonfinite motion variance at column $i" }
+        }
+    }
+    let d = Vec.filled(n,0.0f64)
+    let e = Vec.filled(n,0.0f64)
+    tridiagonalize(mut cov,mut d,mut e)
+    let vectors = symmetric_qr(mut d,mut e)?
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a,b => if d[a] < d[b] { .Less } else if d[a] > d[b] { .Greater } else { .Equal } }
+
+    // Keep the largest variances, ascending as in numpy.linalg.eigh.
+    // Each score and decoder use the same eigenvector (sign arbitrary).
+    let decode = Vec.with_capacity<f32>(latent*n)
+    let z = Vec.filled(rows*latent,0.0f32)
+    let scores = Vec.filled(rows,0.0f64)
+    let tolerance = std.f64.EPSILON*n.to_f64()*d[order[n-1]]
+    for k in 0..latent {
+        let index = order[n-latent+k]
+        if d[index] <= tolerance || !std.f64.is_finite(d[index]) {
+            fail Error { message: "Motion samples lack $latent independent components" }
+        }
+        let sigma = std.f64.sqrt(d[index])
+        let v = vectors.slice(index*n,(index+1)*n)
+        restore_eigenvector(cov,mut v)
+        for i in 0..rows { scores[i] = 0.0 }
+        for j in 0..n {
+            decode.push((v[j]*sigma*scale[j]).to_f32())
+            for i in 0..rows { scores[i] += flat[j*rows+i]*v[j] }
+        }
+        for i in 0..rows { z[i*latent+k] = (scores[i]/sigma).to_f32() }
+    }
+    Basis { mean: move mean,decode: move decode,z: move z }
+}
+
+// Householder reduction to diagonal d and superdiagonal e. Save each
+// unit reflector v over the eliminated row, so only the retained vectors
+// need the change of basis back to the original feature space.
+priv fn tridiagonalize(mut a: Vec<f64>,mut d: Vec<f64>,mut e: Vec<f64>) {
+    let n = d.len()
+    let w = Vec.filled(n,0.0f64)
+    for k in 0..n {
+        let base = k*n
+        let start = k+1
+        d[k] = a[base+k]
+        if start == n { break }
+        let length = 0.0f64
+        for j in start..n { length = std.f64.hypot(length,a[base+j]) }
+        if length == 0.0 { continue }
+        e[k] = -std.f64.copysign(length,a[base+start])
+        a[base+start] -= e[k]
+        let norm = std.f64.sqrt(2.0*length*std.f64.abs(a[base+start]))
+        for j in start..n {
+            a[base+j] /= norm
+            w[j] = 0.0
+        }
+        // H A H = A - 2(v w' + w v'), w = A v - (v' A v) v.
+        let dot = 0.0f64
+        for i in start..n {
+            let vi = a[base+i]
+            w[i] += a[i*n+i]*vi
+            for j in i+1..n {
+                w[i] += a[i*n+j]*a[base+j]
+                w[j] += a[i*n+j]*vi
+            }
+            dot += w[i]*vi
+        }
+        for i in start..n { w[i] -= dot*a[base+i] }
+        for i in start..n {
+            for j in i..n { a[i*n+j] -= 2.0*(a[base+i]*w[j]+w[i]*a[base+j]) }
+        }
+    }
+}
+
+priv fn restore_eigenvector(a: [f64],mut v: Vec<f64>) {
+    let n = v.len()
+    let k = n-1
+    while k > 0 {
+        k -= 1
+        let dot = 0.0f64
+        for j in k+1..n { dot += a[k*n+j]*v[j] }
+        for j in k+1..n { v[j] -= 2.0*dot*a[k*n+j] }
+    }
+}
+
+// Implicit shifted QR on the last unreduced block. Givens similarities
+// chase one off-band entry at a time. Accumulate eigenvectors as rows.
+priv fn symmetric_qr(mut d: Vec<f64>,mut e: Vec<f64>) -> Vec<f64> fails { Error } {
+    let n = d.len()
+    let q = Vec.filled(n*n,0.0f64)
+    for i in 0..n { q[i*n+i] = 1.0 }
+    let last = n-1
+    let steps = 0u64
+    while last > 0 {
+        let first = last
+        while first > 0 {
+            let i = first-1
+            if std.f64.abs(e[i]) <= std.f64.EPSILON*(std.f64.abs(d[i])+std.f64.abs(d[first])) {
+                e[i] = 0.0
+                break
+            }
+            first -= 1
+        }
+        if first == last {
+            last -= 1
+            continue
+        }
+        steps += 1
+        if steps > 30*n { fail Error { message: "Motion covariance eigensolver did not converge" } }
+
+        // Wilkinson shift, the trailing 2x2 eigenvalue nearest d[last].
+        let delta = (d[last-1]-d[last])*0.5
+        let b = e[last-1]
+        let denom = delta+std.f64.copysign(std.f64.hypot(delta,b),delta)
+        let shift = d[last]-b*(b/denom)
+        let x = d[first]-shift
+        let z = e[first]
+        for i in first..last {
+            let r = std.f64.hypot(x,z)
+            if i > first { e[i-1] = r }
+            if r == 0.0 { break }
+            let c = x/r
+            let s = z/r
+            let a = d[i]
+            let h = e[i]
+            let f = d[i+1]
+            d[i] = c*c*a+2.0*c*s*h+s*s*f
+            d[i+1] = s*s*a-2.0*c*s*h+c*c*f
+            e[i] = (c*c-s*s)*h+c*s*(f-a)
+            x = e[i]
+            z = s*e[i+1]
+            e[i+1] *= c
+            for j in i*n..(i+1)*n {
+                let u = q[j]
+                let v = q[j+n]
+                q[j] = c*u+s*v
+                q[j+n] = c*v-s*u
+            }
+        }
+    }
+    move q
+}
+
+// The action trainer supplies an explicit final bias column. Penalize it
+// along with all hidden features, and share one factor across the targets.
+priv fn ridge(x: [f64],y: [f64],rows: u64,penalty: f64) -> Vec<f64> fails { Error } {
+    if rows == 0 || x.len()%rows != 0 || y.len()%rows != 0 {
+        fail Error { message: "Invalid action detail dimensions" }
+    }
+    let n = x.len()/rows
+    let m = y.len()/rows
+    let l = Vec.filled(n*n,0.0f64)
+    let fit = Vec.filled(n*m,0.0f64)
+    for k in 0..rows {
+        for i in 0..n {
+            let weight = x[k*n+i]
+            for j in 0..=i { l[i*n+j] += weight*x[k*n+j] }
+            for j in 0..m { fit[i*m+j] += weight*y[k*m+j] }
+        }
+    }
+    // In-place Cholesky of X'X + penalty I, then solve L L' fit = X'Y.
+    for i in 0..n {
+        l[i*n+i] += penalty
+        for j in 0..=i {
+            let a = l[i*n+j]
+            for k in 0..j { a -= l[i*n+k]*l[j*n+k] }
+            if i == j {
+                if a <= 0.0 || !std.f64.is_finite(a) {
+                    fail Error { message: "Singular action detail regression" }
+                }
+                l[i*n+i] = std.f64.sqrt(a)
+            } else {
+                l[i*n+j] = a/l[j*n+j]
+            }
+        }
+        for k in 0..i {
+            for j in 0..m { fit[i*m+j] -= l[i*n+k]*fit[k*m+j] }
+        }
+        for j in 0..m { fit[i*m+j] /= l[i*n+i] }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        for k in i+1..n {
+            for j in 0..m { fit[i*m+j] -= l[k*n+i]*fit[k*m+j] }
+        }
+        for j in 0..m { fit[i*m+j] /= l[i*n+i] }
+    }
+    move fit
+}

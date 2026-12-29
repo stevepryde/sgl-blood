@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+@derive(Copy)
+priv struct GapError {
+    samples: u64 = 0,
+    hip: f64 = 0.0,
+    leg: f64 = 0.0,
+    other: f64 = 0.0,
+    supports: u64 = 0,
+    distance: f64 = 0.0,
+    pairs: u64 = 0,
+    travel: f64 = 0.0,
+}
+
+priv fn GapError.measure(mut error: GapError, take: Take, start: u64, truth: [V],
+                         estimate: [V], legs: Vec<u64>, target: Option<Rig>, actual: [V]) {
+    let count = take.joints+1
+    let ticks = truth.len()/count
+    let motion = Take { joints: take.joints }
+    error.samples += ticks
+    for tick in 0..ticks {
+        let at = tick*count
+        let frame = take.frames[start+tick+2]
+        frame.hip = take.frames[start].hip.add(estimate[at])
+        motion.frames.push(frame)
+        error.hip += estimate[at].sub(truth[at]).norm()
+        for j in 0..take.joints {
+            let q = qexp(estimate[at+j+1])
+            let angle = q.mul(qexp(truth[at+j+1]).inv()).log().norm()
+            if legs.contains(j) { error.leg += angle } else { error.other += angle }
+            if target.is_some() { motion.rot.push(q.mul(take.q(start,j))) }
+        }
+    }
+
+    // Measure actual nonlinear motion of the recorded pivot, including
+    // the coefficient caps. Never use the training linearization here.
+    let .Some(rig) = target else { return }
+    let predicted = sole_points(rig,motion)
+    for side in 0..2 {
+        let previous = V {}
+        let last: u64 = 3
+        for tick in 0..ticks {
+            let i = start+tick+2
+            if take.frames[i].support(side) <= 0.65 {
+                last = 3
+                continue
+            }
+            let first = i*6 + 3*side
+            let pivot = lowest_probe(actual,first)-first
+            let delta = predicted[tick*6+3*side+pivot].sub(actual[first+pivot])
+            error.supports += 1
+            error.distance += delta.norm()
+            if last == pivot {
+                error.pairs += 1
+                error.travel += delta.sub(previous).norm()
+            }
+            previous = delta
+            last = pivot
+        }
+    }
+}
+
+priv fn GapError.report(e: GapError, joints: u64, contacts: bool) -> std.json.Value {
+    let report = obj()
+    let degrees = 180.0/(PI*e.samples.to_f64())
+    put(mut report,"mean_joint_degrees",json((e.leg+e.other)*degrees/joints.to_f64()))
+    put(mut report,"mean_leg_degrees",json(e.leg*degrees/6.0))
+    put(mut report,"mean_other_degrees",json(e.other*degrees/(joints-6).to_f64()))
+    put(mut report,"mean_hip_mm",json(e.hip*1000.0/e.samples.to_f64()))
+    if contacts {
+        put(mut report,"support_samples",json(e.supports))
+        put(mut report,"support_pairs",json(e.pairs))
+        put(mut report,"mean_support_mm",if e.supports == 0 { .Null } else { json(1000.0*e.distance/e.supports.to_f64()) })
+        put(mut report,"mean_support_step_error_mm",if e.pairs == 0 { .Null } else { json(1000.0*e.travel/e.pairs.to_f64()) })
+    }
+    move report
+}
+
+fn TransitionNet.predict(model: TransitionNet, mut gap: Gap, basis: GapBasis) -> Vec<V> needs { blas.Blas } {
+    model.normalize(mut gap.input)
+    let f = model.forward(gap.input,gap.features)
+    let result = gap.base.clone()
+    let count = gap.amounts.len()
+    for j in 0..count {
+        let limit: f64 = if j == 0 { 0.05 } else { 0.35 }
+        for k in 0..2 {
+            let p = 4*j+2*k
+            let v = gap.bend[2*j].scale(f.weights[p].to_f64())
+                .add(gap.bend[2*j+1].scale(f.weights[p+1].to_f64())).scale(0.1)
+            let capped = v.scale(1.0/(v.norm()/limit).max(1.0))
+            for tick in 0..basis.residual.len() {
+                let r = basis.residual[tick]
+                let i = tick*count+j
+                result[i] = result[i].add(capped.scale(if k == 0 { r.x } else { r.y }))
+            }
+        }
+    }
+    move result
+}
+
+struct GapEvaluation {
+    windows: u64 = 0,
+    cubic: GapError = GapError {},
+    network: GapError = GapError {},
+}
+
+fn GapEvaluation.add(mut group: GapEvaluation, model: TransitionNet, take: Take,
+                           first: u64, legs: Vec<u64>, target: Option<Rig>) needs { blas.Blas } {
+    if take.len()-first < 14 { return }
+    let basis = gap_basis(12)
+    let actual = if target is .Some(rig) { sole_points(rig,take) } else { [] }
+    for i in first+1..take.len()-12 {
+        let .Some(gap) = gap_window(take,i,basis,legs) else { continue }
+        group.windows += 1
+        let estimate = model.predict(mut gap,basis)
+        group.cubic.measure(take,i,gap.truth,gap.base,legs,target,actual)
+        group.network.measure(take,i,gap.truth,estimate,legs,target,actual)
+    }
+}
+
+fn GapEvaluation.report(group: GapEvaluation, joints: u64, contacts: bool) -> std.json.Value {
+    let report = obj()
+    put(mut report,"held_out_windows",json(group.windows))
+    put(mut report,"cubic",group.cubic.report(joints,contacts))
+    put(mut report,"network",group.network.report(joints,contacts))
+    move report
+}

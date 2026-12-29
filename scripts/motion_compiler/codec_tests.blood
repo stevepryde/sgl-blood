@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (../../pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+// SGL's character_motion fixture stores 256 frames of uncompressed
+// 100STYLE capture. The original database supplies the 220 searchable rows.
+priv fn walk_samples() -> Take needs { std.sys.Fs,std.sys.Env } fails { Error } {
+    let data = read(tool_path("fixtures/bake_samples.bin"))?
+    let t = Take { joints: 22 }
+    for i in 0..256 {
+        let at = 384*i
+        t.frames.push(Frame {
+            root: vec3(wire_float(data,at).to_f64(),0.0,wire_float(data,at+4).to_f64()),
+            yaw: wire_float(data,at+8).to_f64(),hip: wire_vector(data,at+12),grounded: true,
+            left: wire_float(data,at+24).to_f64(),right: wire_float(data,at+28).to_f64()
+        })
+        for j in 0..22 {
+            let offset = at+32+16*j
+            let v = wire_vector(data,offset)
+            t.rot.push(Q { x: v.x,y: v.y,z: v.z,w: wire_float(data,offset+12).to_f64() }.unit())
+        }
+    }
+    move t
+}
+
+test "SGMM agrees with SGL walk index and bake weights" {
+    provide { std.sys.Host } {
+        let rig = fixture_rig()?
+        let t = walk_samples()?
+        let image = encode(rig,[move t])?
+        let reference = read(tool_path("fixtures/walk_features.bin"))?
+        for i in 0..220*30 {
+            assert (wire_float(image,144+4*i)-wire_float(reference,4*i)).abs() < 0.0001
+        }
+        let columns = [0u64,2,12,15,18,21,24,27]
+        let expected = [15.618969f32,12.495175,14.542425,1.9998793,13.791258,1.614024,4.9088883,0.29061294]
+        for i in 0..8 {
+            assert (wire_float(image,20+4*columns[i])-expected[i]).abs() < 0.0001
+        }
+    }
+}
+
+test "SGMM uses only searchable frames for population deviations" {
+    // Each take contributes -1 and +1, except the hip group which is
+    // constant. Extreme values after that must have no influence.
+    let table = Vec.filled(38*30,1e6f32)
+    for j in 0..30 {
+        let hip = j >= 24 && j < 27
+        table[j] = if hip { 7.0 } else { -1.0 }
+        table[j+30] = if hip { 7.0 } else { 1.0 }
+    }
+    let stats = SearchStats {}
+    stats.include(table)
+    stats.include(table)
+    let scales = stats.weights()?
+    let expected = [2.75f32,2.75,2.2,2.2,2.75,2.75,2.2,2.2,2.75,2.75,2.2,2.2,
+                    1.0,1.0,1.0,0.7,0.7,0.7,1.0,1.0,1.0,0.7,0.7,0.7,
+                    0.0,0.0,0.0,0.4,0.4,0.4]
+    for j in 0..30 { assert scales[j] == expected[j] }
+}
+
+test "SGMM contact quantization preserves both foot lock decisions" {
+    for threshold in [0.32f32,0.65] {
+        let lower = std.f32.from_bits(threshold.to_bits()-1)
+        let upper = std.f32.from_bits(threshold.to_bits()+1)
+        assert pack_contact(lower).to_f32()/65535.0 <= threshold
+        assert pack_contact(threshold).to_f32()/65535.0 <= threshold
+        assert pack_contact(upper).to_f32()/65535.0 > threshold
+    }
+}
+
+priv fn still_take(y: f64) -> Take {
+    Take { joints: 22,frames: Vec.filled(37,Frame { hip: V { y },grounded: true }),rot: Vec.filled(37*22,Q {}) }
+}
+
+test "SGMM rejects ranges overflowing only across takes" {
+    provide { std.sys.Host } {
+        let rig = fixture_rig()?
+        // Constant hip height within each take gives zero vertical speed.
+        let result = try encode(rig,[still_take(-1.8e38),still_take(1.8e38)])
+        assert result is .Err(Error { message: "Overflowing block range" })
+    }
+}
+
+priv fn reject_patch(data: Vec<u8>,at: u64,patch: [u8]) {
+    let bad = data.clone()
+    for k in 0..patch.len { bad[at+k] = patch[k] }
+    assert (try decode(bad,0)).is_err()
+}
+
+test "SGMM rejects damaged headers, search data, ranges and packed poses" {
+    provide { std.sys.Host } {
+        let rig = fixture_rig()?
+        let data = encode(rig,[still_take(0.0)])?
+        let _ = decode(data,0)?
+        let ranges = 144+37*120
+        let first = ranges+(3+22*4)*8
+        reject_patch(data,0,b"XXXX")
+        reject_patch(data,4,[2])
+        reject_patch(data,16,[1])
+        reject_patch(data,140,[35])
+        reject_patch(data,144,[0,0,192,127])
+        reject_patch(data,first+27,[255])
+        // Each stored component fits its interval, yet the sum of their
+        // squares exceeds one, so no fourth component can complete it.
+        let triple: Vec<u8> = []
+        for _ in 0..6 { triple.push_u32_le(0.57745f32.to_bits()) }
+        reject_patch(data,ranges+24,triple)
+        // Identity always omits W. Its unused interval must be zero.
+        reject_patch(data,ranges+48,[0,0,0,63,0,0,0,63])
+        assert (try decode(data[..data.len()-1],0)).is_err()
+        data.push(0)
+        assert (try decode(data,0)).is_err()
+    }
+}
+
+test "motion assets require samples and warp endpoints must be in the action" {
+    provide { std.sys.Host } {
+        let rig = fixture_rig()?
+        assert (try encode(rig,[])).is_err()
+        let t = still_take(0.0)
+        assert (try action(t.slice(0,1),.Null)).is_err()
+        let window: Vec<u64> = [0,3]
+        assert (try action(t.slice(0,3),json(window))).is_err()
+    }
+}

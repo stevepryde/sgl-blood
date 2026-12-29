@@ -88,7 +88,9 @@ The player checks locomotion, flight on ticks 5–14 and the
 Cast action's destination at tick 20.
 
 ```sh
-uv run --with numpy --with scipy python -B scripts/motion_compiler/compile.py scripts/motion_compiler/example_kaze_manifest.json
+mkdir -p out
+(cd scripts/motion_compiler && blood build motion.main --release -o ../../out/sgl-motion)
+out/sgl-motion compile scripts/motion_compiler/example_kaze_manifest.json
 blood build motion_playback.main -o out/motion_playback
 out/motion_playback
 ```

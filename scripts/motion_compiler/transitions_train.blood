@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+struct TransitionNet {
+    mean: Vec<f64>,
+    scale: Vec<f64>,
+    pose: Layer,
+    joint: Net,
+}
+
+priv struct GapForward {
+    context: Vec<f32>,
+    features: Vec<f32>,
+    a: Vec<f32>,
+    h: Vec<f32>,
+    weights: Vec<f32>,
+}
+
+fn TransitionNet.normalize(model: TransitionNet, mut input: Vec<f32>) {
+    for i in 0..input.len() {
+        let j = i%model.mean.len()
+        input[i] = ((input[i].to_f64()-model.mean[j])/model.scale[j]).clamp(-4.0,4.0).to_f32()
+    }
+}
+
+// Broadcast one pose embedding to every joint and to the hip translation.
+fn TransitionNet.forward(model: TransitionNet, x: [f32], local: [f32]) -> GapForward needs { blas.Blas } {
+    let context = model.pose.forward(x,true)
+    let count = local.len()/9
+    let channels = count/(context.len()/16)
+    let features = Vec.with_capacity<f32>(25*count)
+    for i in 0..count {
+        for j in 0..9 { features.push(local[9*i+j]) }
+        for j in 0..16 { features.push(context[16*(i/channels)+j]) }
+    }
+    let a = model.joint.a.forward(features,true)
+    let h = model.joint.h.forward(a,true)
+    let weights = model.joint.out.forward(h,false)
+    GapForward { context: move context, features: move features, a: move a, h: move h, weights: move weights }
+}
+
+priv fn gap_batch(values: [f32], rows: [u64], width: u64) -> Vec<f32> {
+    let batch = Vec.with_capacity<f32>(width*rows.len())
+    for i in rows {
+        for j in 0..width { batch.push(values[i*width+j]) }
+    }
+    move batch
+}
+
+fn TransitionNet.update(mut model: TransitionNet, data: TransitionRows,
+                             rows: [u64], channels: u64, rate: f32) needs { blas.Blas } {
+    let x = gap_batch(data.inputs,rows,model.mean.len())
+    let local = gap_batch(data.features,rows,channels*9)
+    let f = model.forward(x,local)
+    let count = rows.len()*channels
+    let grad = Vec.filled<f32>(4*count,0.0)
+    // Each pair of network outputs mixes the two normalized boundary
+    // deviations into one XYZ coefficient. Accumulate its Huber gradient.
+    for i in 0..count {
+        let at = 6*(rows[i/channels]*channels + i%channels)
+        for k in 0..2 {
+            let p = 4*i+2*k
+            for xyz in 0..3 {
+                let a = data.bend[at+xyz]
+                let b = data.bend[at+3+xyz]
+                let diff = f.weights[p]*a + f.weights[p+1]*b - data.targets[at+3*k+xyz]
+                let g = diff.clamp(-0.5,0.5)/count.to_f32()
+                grad[p] += g*a
+                grad[p+1] += g*b
+            }
+        }
+    }
+    for support in data.supports { support.gradient(rows,f.weights,mut grad) }
+    let dh = model.joint.out.backward(grad)
+    tanh_grad(mut dh,f.h)
+    let da = model.joint.h.backward(dh)
+    tanh_grad(mut da,f.a)
+    let df = model.joint.a.backward(da)
+    let dc = Vec.filled<f32>(f.context.len(),0.0)
+    for i in 0..count {
+        for j in 0..16 { dc[16*(i/channels)+j] += df[25*i+9+j] }
+    }
+    tanh_grad(mut dc,f.context)
+    model.pose.update(x,dc,rate,1e-8)
+    model.joint.a.update(f.features,da,rate,1e-8)
+    model.joint.h.update(f.a,dh,rate,1e-8)
+    model.joint.out.update(f.h,grad,rate,1e-8)
+}
+
+priv fn train_gaps(mut data: TransitionRows, joints: u64) -> TransitionNet needs { blas.Blas } {
+    let width = 17+15*joints
+    let rows = data.inputs.len()/width
+    let mean = Vec.filled<f64>(width,0.0)
+    let scale = Vec.filled<f64>(width,0.0)
+    for i in 0..data.inputs.len() { mean[i%width] += data.inputs[i].to_f64() }
+    for j in 0..width { mean[j] /= rows.to_f64() }
+    for i in 0..data.inputs.len() {
+        let d = data.inputs[i].to_f64() - mean[i%width]
+        scale[i%width] += d*d
+    }
+    for j in 0..width { scale[j] = (scale[j]/rows.to_f64()).sqrt().max(1e-5) }
+    let r = rng(42)
+    let model = TransitionNet {
+        mean: move mean, scale: move scale, pose: layer(mut r,width,16), joint: net(mut r,25,32,4),
+    }
+    model.normalize(mut data.inputs)
+    let order = Vec.with_capacity<u64>(rows)
+    let step: u64 = 0
+    for epoch in 0..30 {
+        order.clear()
+        for i in 0..rows {
+            order.push(i)
+            order.swap(i,r.index(i+1))
+        }
+        let lr: f64 = if epoch < 24 { 0.002 } else { 0.0005 }
+        let first: u64 = 0
+        while first < rows {
+            let end = std.num.min(first+512,rows)
+            step += 1
+            model.update(data,order[first..end],joints+1,adam_rate(lr,step))
+            first = end
+        }
+    }
+    move model
+}
+
+// SGTN uses output-major weights, unlike the other trainer formats.
+priv fn append_gap_layer(mut bytes: Vec<u8>, l: Layer) fails { Error } {
+    let transposed = Vec.with_capacity<f32>(l.w.len())
+    for j in 0..l.outputs {
+        for i in 0..l.inputs { transposed.push(l.w[l.outputs*i+j]) }
+    }
+    append_floats(mut bytes,transposed)?
+    append_floats(mut bytes,l.b)?
+}
+
+fn TransitionNet.encode(model: TransitionNet, joints: u64, legs: [u64]) -> Vec<u8> fails { Error } {
+    let header = std.bytes.Bytes.new()
+    header.push_str("SGTN")
+    header.push_u16_le(2)
+    header.push_u16_le(joints.to_u16())
+    for id in legs { header.push_u16_le(id.to_u16()) }
+    let bytes = std.bytes.Bytes.into_vec(move header)
+    let stats: Vec<f32> = []
+    for x in model.mean { stats.push(x.to_f32()) }
+    for x in model.scale { stats.push(x.to_f32()) }
+    append_floats(mut bytes,stats)?
+    append_gap_layer(mut bytes,model.pose)?
+    append_gap_layer(mut bytes,model.joint.a)?
+    append_gap_layer(mut bytes,model.joint.h)?
+    append_gap_layer(mut bytes,model.joint.out)?
+    move bytes
+}

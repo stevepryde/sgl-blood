@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Adapted from Steve Pryde's sgl-tech motion compiler (pkg/anim/LICENSE-sgl-tech.txt).
+namespace motion
+
+priv struct ActionPair { label: str, pair: Vec<Take>, held: bool }
+
+priv fn action_library(rig: Rig, cfg: std.json.Value, mut src: std.json.Value,
+                        donor: Glb, model: Glb) -> Map<str,Take> fails { Error } {
+    let names: Vec<str> = []
+    for item in arr(req(model.doc,"animations")?)? {
+        let clip = text_field(item,"name")?
+        if clip != "A_TPose" { names.push(move clip) }
+    }
+    names.sort()
+    let clips = obj()
+    for name in names { put(mut clips,name,json(name)) }
+    put(mut src,"clips",move clips)
+    let changes = text_field(src,"modifications")?
+    put(mut src,"modifications",json("$changes Retargeted and mirrored for full-body in-between training."))
+    if field(src,"map").as_str() is .Some(name) {
+        let mapped = src.clone()
+        put(mut mapped,"map",req(req(cfg,"maps")?,name)?)
+        return glb_clips(rig,mapped,donor,model)?
+    }
+    glb_clips(rig,src,donor,model)?
+}
+
+priv fn action_takes(rig: Rig, cfg: std.json.Value, mut sources: Map<str,std.json.Value>,
+                     names: [str], hold_out: [str]) -> Vec<ActionPair>
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let actions: Vec<ActionPair> = []
+    for name in names {
+        let src = sources.get(name) ?? fail Error { message: "Unknown action source $name" }
+        let donor = verified(src,"path")?
+        let clips = if has(src,"motion") {
+            let model = verified(src,"motion")?
+            action_library(rig,cfg,mut src,donor,model)?
+        } else { action_library(rig,cfg,mut src,donor,donor)? }
+        sources.insert(name.clone(),move src)
+        for (label,clip) in Map.into_entries(move clips) {
+            if clip.len() < 14 { continue }
+            let take = clip.clone()
+            let scores = score(sole_points(rig,take),false)
+            for i in 0..take.len() {
+                take.frames[i].grounded = true
+                take.frames[i].left = max_support(scores,6*i)
+                take.frames[i].right = max_support(scores,6*i+3)
+            }
+            let mirror = rig.mirror(take)
+            let family = label.split("_")[0]
+            let held = false
+            for reserved in hold_out { if reserved == family { held = true } }
+            actions.push(ActionPair { label: "$name/$label", pair: [move take,move mirror], held })
+        }
+    }
+    move actions
+}
+
+priv fn transition_legs(args: Args, cfg: std.json.Value, joints: u64) -> Vec<u64> fails { Error } {
+    let legs: Vec<u64> = []
+    for arg in args.many("--legs") {
+        legs.push(std.num.parse_u64(arg) ?? fail Error { message: "Invalid leg column $arg" })
+    }
+    if has(cfg,"biped") {
+        let expected: Vec<u64> = []
+        for key in ["left_leg","right_leg"] {
+            let role = indices(req(field(cfg,"biped"),key)?)?
+            if role.len() < 3 { fail Error { message: "Invalid biped leg mapping" } }
+            for i in 0..3 { expected.push(role[i]) }
+        }
+        if !legs.is_empty() && legs != expected {
+            fail Error { message: "Compiled biped leg columns are ${std.json.encode(expected)}. Omit --legs." }
+        }
+        legs = move expected
+    }
+    if legs.is_empty() { fail Error { message: "Supply --legs for a database without biped roles" } }
+    let seen: Set<u64> = Set.new()
+    for id in legs {
+        if id == 0 || id >= joints || !seen.insert(id) { fail Error { message: "Invalid leg binding" } }
+    }
+    if legs.len() != 6 { fail Error { message: "Supply six leg columns" } }
+    move legs
+}
+
+priv fn fit_transitions(takes: [Take], actions: [ActionPair], legs: Vec<u64>, target: Option<Rig>)
+    -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
+    let joints = takes[0].joints
+    let data = TransitionRows {}
+    if target is .Some(rig) {
+        for side in 0..2 { data.supports.push(support_chain(rig,side)) }
+    }
+    // Split before sampling so even the context and velocity frames of
+    // a training window cannot overlap a held-out gap.
+    for take in takes { data.collect(take.slice(0,9*take.len()/10),legs,target) }
+    let reserved: Vec<str> = []
+    for action in actions {
+        if action.held { reserved.push(action.label.clone()) }
+        else { for take in action.pair { data.collect(take,legs,target) } }
+    }
+    let windows = data.inputs.len()/(17+15*joints)
+    let insufficient = "Need a take long enough for independent training and validation gaps"
+    if windows == 0 { fail Error { message: insufficient } }
+    let model = train_gaps(mut data,joints)
+    let stats = obj()
+    put(mut stats,"training_windows",json(windows))
+    put(mut stats,"held_out_actions",json(reserved))
+    let locomotion = GapEvaluation {}
+    for take in takes { locomotion.add(model,take,9*take.len()/10,legs,target) }
+    if locomotion.windows == 0 { fail Error { message: insufficient } }
+    put(mut stats,"locomotion",locomotion.report(joints,target.is_some()))
+    let held = GapEvaluation {}
+    for action in actions {
+        if action.held { for take in action.pair { held.add(model,take,0,legs,target) } }
+    }
+    if held.windows > 0 { put(mut stats,"actions",held.report(joints,target.is_some())) }
+    (model.encode(joints,legs)?,move stats)
+}
+
+priv fn transitions_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, blas.Blas } fails { Error } {
+    let opts = parse(args,["--out"],["--legs","--actions","--hold-out"],[])?
+    let out = opts.one("--out","")
+    if opts.positional.len() != 1 || out.is_empty() {
+        fail Error { message: "Supply a motion database and --out FILE" }
+    }
+    let report_path = std.path.with_extension_in(std.path.host_flavor(),out,"json")
+        ?? fail Error { message: "Invalid output path $out" }
+    let path = opts.positional[0]
+    let record = read_json(std.path.join(parent(path),"provenance.json"))?
+    let sources = audit(req(record,"sources")?,true,"")?
+    let source = req(req(record,"outputs")?,basename(path))?
+    let cfg = req(record,"recipe")?
+    let columns = req(cfg,"joint_names")?
+    let takes = decode(checked_data(path,source)?,texts(columns)?.len())?
+    let legs = transition_legs(opts,cfg,takes[0].joints)?
+    let names = opts.many("--actions")
+    let hold_out = opts.many("--hold-out")
+    let target: Option<Rig> = .None
+    let actions: Vec<ActionPair> = []
+    if !names.is_empty() {
+        let rig = flow_rig(cfg,sources)?
+        actions = action_takes(rig,cfg,mut sources,names,hold_out)?
+        target = .Some(move rig)
+    }
+    for family in hold_out {
+        let found = false
+        for item in actions {
+            if item.held && item.label.split("/")[1].split("_")[0] == family { found = true }
+        }
+        if !found { fail Error { message: "No evaluation clips for $family" } }
+    }
+    let (weights,results) = fit_transitions(takes,actions,legs,target)?
+    let report = results.clone()
+    put(mut report,"database",move source)
+    put(mut report,"sources",jarray(sources.values()))
+    put(mut report,"columns",move columns)
+    put(mut report,"legs",json(legs))
+    put(mut report,"action_sources",json(names))
+    put(mut report,"held_out_families",json(hold_out))
+    let processing = "5-12 tick gaps. Held out final tenth of each SGMM take and whole action clips with mirrors. Full-body tangent-space residuals fitted with 16 full-pose features and shared 32-unit joint layers. "
+    if target.is_some() { processing.push("Fitted world-space support position and displacement on the verified target rig. ") }
+    processing.push("Retain the supplied source credits and terms with these weights.")
+    put(mut report,"processing",json(processing))
+    put(mut report,"trainer_sha256",json(trainer_hash("transitions.blood")?))
+    put(mut report,"trainers",compiler_hashes()?)
+    put(mut report,"weights_sha256",json(digest(weights)))
+    write(out,weights)?
+    write_json(report_path,report)?
+    print_json(results)?
+}
