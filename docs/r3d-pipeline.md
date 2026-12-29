@@ -535,8 +535,12 @@ render size and active methods as it records the frame.
    Draw transparency that contributes to it before resolving reflections.
    For a deferred GI capture, request `capture_light` and use `deferred_light()`.
 3. Call `resolve` with the same pictures and the optional post-effect
-   context. Crystal uses that context. Velvet builds its own depth pyramid
-   and filtered history. Planar pictures overlay the result in place.
+   context. Crystal uses that context. Velvet builds its own filtered history
+   and nearest-depth pyramid. It starts with surface depth or half-resolution
+   blocker depth and reduces up to four levels per dispatch. Odd axes include
+   the overlapping third texel. The culling pyramid stores farthest depth on
+   a power-of-two grid and cannot supply those samples.
+   Planar pictures overlay the result in place.
    World reflections need a source-ID attachment and the `ray_lit` group.
    They classify tiles, trace the scene and denoise the hits before
    opaque composition. With `observe`, copy the stage's `observation`

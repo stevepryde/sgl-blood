@@ -988,45 +988,97 @@ priv const STAGE_GODOT_REFLECTIONS_HIZ: str = r#"// WGSL port of Godot Engine's
 // servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_hiz.glsl
 // (https://github.com/godotengine/godot, revision
 // ed1daf0bf001b61586d9930840f2f1394092c079, 4.7.2-stable), MIT licensed
-// (LICENSE-godot.txt). Modified: translated to WGSL; the odd-size shader
-// variants are branches on the source size.
+// (LICENSE-godot.txt). Modified to reduce up to four reversed-Z levels per
+// dispatch. Odd parent axes overlap by one texel at EVERY output position.
 
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var dest: texture_storage_2d<r32float, write>;
+@group(0) @binding(1) var dest1: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var dest2: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var dest3: texture_storage_2d<r32float, write>;
+@group(0) @binding(4) var dest4: texture_storage_2d<r32float, write>;
+
+fn reduce_source(p: vec2u, size: vec2u) -> f32 {
+    let b = 2u * p;
+    var z = max(textureLoad(source, b, 0).x, textureLoad(source, b + vec2u(1,0), 0).x);
+    z = max(z, max(textureLoad(source, b + vec2u(0,1), 0).x, textureLoad(source, b + vec2u(1,1), 0).x));
+    if (size.x % 2u != 0u) {
+        z = max(z, max(textureLoad(source, b + vec2u(2,0), 0).x, textureLoad(source, b + vec2u(2,1), 0).x));
+    }
+    if (size.y % 2u != 0u) {
+        z = max(z, max(textureLoad(source, b + vec2u(0,2), 0).x, textureLoad(source, b + vec2u(1,2), 0).x));
+        if (size.x % 2u != 0u) { z = max(z, textureLoad(source, b + vec2u(2,2), 0).x); }
+    }
+    return z;
+}
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-	let pixel_pos = vec2<i32>(global_id.xy);
-	let screen_size = vec2<i32>(textureDimensions(dest));
+fn single(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(source);
+    if (all(id.xy < size / 2u)) {
+        textureStore(dest1, id.xy, vec4f(reduce_source(id.xy, size)));
+    }
+}
 
-	if (any(pixel_pos >= screen_size)) {
-		return;
-	}
+// Each group owns 8, 4, 2 and 1 texels per axis. Working back from
+// level 4, every odd parent adds one sample after doubling the span.
+// Thus each level needs its core plus (size % core) extra texels per
+// axis. Only the core is stored. The extra samples stay in this group.
+// Disjoint regions of 15x15, 7x7 and 3x3 avoid in-place reduction races.
+var<workgroup> tile: array<f32, 283>;
 
-	let parent_size = textureDimensions(source);
-	let odd_width = (parent_size.x % 2u) != 0u;
-	let odd_height = (parent_size.y % 2u) != 0u;
+fn reduce_tile(p: vec2u, size: vec2u, start: u32, stride: u32) -> f32 {
+    let a = start + 2u * (p.y * stride + p.x);
+    let b = a + stride;
+    var z = max(max(tile[a], tile[a+1u]), max(tile[b], tile[b+1u]));
+    if (size.x % 2u != 0u) { z = max(z, max(tile[a+2u], tile[b+2u])); }
+    if (size.y % 2u != 0u) {
+        let c = b + stride;
+        z = max(z, max(tile[c], tile[c+1u]));
+        if (size.x % 2u != 0u) { z = max(z, tile[c+2u]); }
+    }
+    return z;
+}
 
-	var depth = textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 0), 0).x;
-	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 0), 0).x);
-	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 1), 0).x);
-	depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 1), 0).x);
-
-	if (odd_width) {
-		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 0), 0).x);
-		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 1), 0).x);
-	}
-
-	if (odd_height) {
-		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(0, 2), 0).x);
-		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(1, 2), 0).x);
-	}
-
-	if (odd_width && odd_height) {
-		depth = max(depth, textureLoad(source, pixel_pos * 2 + vec2<i32>(2, 2), 0).x);
-	}
-
-	textureStore(dest, pixel_pos, vec4<f32>(depth, 0.0, 0.0, 0.0));
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(workgroup_id) group_id: vec3u, @builtin(local_invocation_id) local_id: vec3u) {
+    let g = group_id.xy;
+    let lane = local_id.xy;
+    let size = textureDimensions(source);
+    // Floor division gives a zero extent past the last real mip on
+    // the shorter axis. No lane writes the padding views.
+    let s1 = size / 2u;
+    let s2 = size / 4u;
+    let s3 = size / 8u;
+    let s4 = size / 16u;
+    let span = vec2u(8) + s1 % 8u;
+    for (var y = lane.y; y < span.y; y += 8u) {
+        for (var x = lane.x; x < span.x; x += 8u) {
+            let p = g * 8u + vec2u(x,y);
+            if (all(p < s1)) {
+                let z = reduce_source(p, size);
+                tile[y * 15u + x] = z;
+                if (x < 8u && y < 8u) { textureStore(dest1, p, vec4f(z)); }
+            }
+        }
+    }
+    workgroupBarrier();
+    let p2 = g * 4u + lane;
+    if (all(lane < vec2u(4) + s2 % 4u) && all(p2 < s2)) {
+        let z = reduce_tile(lane, s1, 0u, 15u);
+        tile[225u + lane.y * 7u + lane.x] = z;
+        if (all(lane < vec2u(4))) { textureStore(dest2, p2, vec4f(z)); }
+    }
+    workgroupBarrier();
+    let p3 = g * 2u + lane;
+    if (all(lane < vec2u(2) + s3 % 2u) && all(p3 < s3)) {
+        let z = reduce_tile(lane, s2, 225u, 7u);
+        tile[274u + lane.y * 3u + lane.x] = z;
+        if (all(lane < vec2u(2))) { textureStore(dest3, p3, vec4f(z)); }
+    }
+    workgroupBarrier();
+    if (all(lane == vec2u(0)) && all(g < s4)) {
+        textureStore(dest4, g, vec4f(reduce_tile(lane, s3, 274u, 3u)));
+    }
 }
 "#
 

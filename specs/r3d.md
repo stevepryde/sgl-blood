@@ -142,8 +142,8 @@ picture that has yet to render supplies its previous contents.
 
 For each camera, prepare lists, shadows, sky and fog bindings. Cull and
 record depth and lighting, including the late occlusion phase when active.
-When the fused layout exceeds the device budget, cull decals against sky
-depth before the split G-buffer. Refine the light list against opaque depth.
+Before a split G-buffer, cull against sky depth only when the camera
+list contains decals. Refine the light list against opaque depth.
 Apply ambient occlusion and material outlines, integrate fog and measure
 opaque coverage. Write masked sprite depth and motion before the receiver
 and volume passes, then resolve reflections. Complete the incident source before tracing Crystal or Velvet

@@ -160,7 +160,7 @@ wave5c = {
         ("receiver_screen_fs", receiver), ("receiver_fade_fs", "b0 t1 t2 t8 t9"), ("receiver_over_fs", "t10")]},
     "VelvetInputs": {"inputs_half": "t0 t1 t2 t3 b4 t5 t7 t8 t9", "inputs_full": "t0 t1 t2 t3 b4 t5 t6 t7 t8 t9"},
     "VelvetDownsample": {"main": "t0 t1 t2 t3 t4 t5 t6"},
-    "VelvetHiz": {"main": "t0 t1"},
+    "VelvetHiz": {"main": "t0 t1 t2 t3 t4", "single": "t0 t1"},
     "VelvetTrace": {"main": "t0 t1 t2 t3 t4 b5 b6 s7 t8 t9"},
     "VelvetTemporal": {"main": "t0 t1 t2 t3 t4 t5 t6 s7 b8 t9 t10"},
     "VelvetFilter": {"main": "t0 t1 b2 s3"},
