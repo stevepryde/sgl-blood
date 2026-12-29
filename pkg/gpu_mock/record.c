@@ -34,7 +34,7 @@ typedef struct {
     uint32_t cap;
 } DrawList;
 typedef struct {
-    uint32_t kind, refs, width, height, format, blend, mask, usage, cull;
+    uint32_t kind, refs, writes, width, height, format, blend, mask, usage, cull;
     uint64_t size;
     uint32_t mip, mips, layers, base, entry_count, dimension;
     uint32_t binding_nums[MAX_LAYOUT_ENTRIES];
@@ -213,6 +213,23 @@ uint32_t record_uploads(void) { return logbook.uploads; }
 uint64_t record_upload_bytes(void) { return logbook.upload_bytes; }
 uint64_t record_buffer_bytes(void) { return logbook.buffer_bytes; }
 uint32_t record_writes(void) { return logbook.writes; }
+// Include retired resources so a replacement cannot hide a duplicate allocation.
+uint32_t record_buffers(uint64_t size) {
+    uint32_t count = 0;
+    for (uint32_t i = 1; i <= logbook.created; ++i) {
+        const Resource *r = &logbook.objects[i];
+        if (r->kind == 1 && r->size == size) ++count;
+    }
+    return count;
+}
+uint32_t record_textures(uint32_t width, uint32_t height, uint32_t format) {
+    uint32_t count = 0;
+    for (uint32_t i = 1; i <= logbook.created; ++i) {
+        const Resource *r = &logbook.objects[i];
+        if (r->kind == 4 && r->width == width && r->height == height && r->format == format) ++count;
+    }
+    return count;
+}
 uint32_t record_draws(void) { return logbook.total_draws; }
 void record_upload(Upload *out) { *out = logbook.upload; }
 uint32_t record_passes(void) { return logbook.passes; }
@@ -282,6 +299,7 @@ void sgl_write(uint64_t q, uint64_t id, const uint8_t *bytes, size_t n) {
     assert(n <= r->size);
     logbook.buffer_bytes += n;
     ++logbook.writes;
+    ++r->writes;
     memcpy(r->words, bytes, n < sizeof r->words ? n : sizeof r->words);
     if ((r->usage & 64) && n <= sizeof logbook.uniforms) memcpy(logbook.uniforms, bytes, n);
 }
@@ -292,6 +310,7 @@ void sgl_rows(uint64_t q, uint64_t id, const float (*rows)[4], size_t n) {
     if (n > r->size / 16 || ((r->usage & 64) && n > sizeof logbook.uniforms / 16)) return;
     logbook.buffer_bytes += n * 16;
     ++logbook.writes;
+    ++r->writes;
     if (r->usage & 32) memcpy(logbook.vertices, rows, n > 128 ? sizeof logbook.vertices : n * 16);
     if (r->usage & 64 && n > 4) {
         memcpy(logbook.uniforms, rows, n * 16);
@@ -555,6 +574,7 @@ uint32_t record_volume_view(uint64_t id) {
     Resource *v = live(id,3);
     return v->dimension == 5 && live(v->bindings[0],4)->dimension == 3;
 }
+uint32_t record_buffer_writes(uint64_t id) { return live(id,1)->writes; }
 uint32_t record_word(uint64_t id, uint32_t i) { assert(i < 64); return live(id,1)->words[i]; }
 uint64_t record_render_group(uint32_t i) { assert(i < logbook.passes); return logbook.groups[i]; }
 
@@ -733,6 +753,7 @@ void sgl_write_offset(uint64_t queue, uint64_t buffer, uint64_t offset, const ui
     assert(offset <= r->size && data_len <= r->size - offset);
     logbook.buffer_bytes += data_len;
     ++logbook.writes;
+    ++r->writes;
     if (offset >= sizeof r->words) return;
     size_t room = sizeof r->words - offset;
     memcpy((uint8_t *)r->words + offset,data,data_len < room ? data_len : room);

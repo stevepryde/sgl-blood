@@ -4,11 +4,11 @@ namespace sgl.r3d
 linear struct TemporalState {
     mode: Antialiasing = .Off, render: [u32;2] = [0;2], scene: [u32;2] = [0;2],
     backdrop: Option<TemporalBackdrop> = .None, pending: Option<TemporalBackdrop> = .None,
-    taa: Option<PostFx> = .None, fsr: Option<FsrState> = .None, metalfx: Option<MetalFxState> = .None
+    taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None, fsr: Option<FsrState> = .None, metalfx: Option<MetalFxState> = .None
 }
 fn TemporalState.release(move s: TemporalState) needs { sgl.gpu.Driver } {
     let TemporalState {taa,fsr,metalfx,..} = move s
-    if taa.take() is .Some(fx) { PostFx.release(move fx) }
+    if taa.take() is .Some(t) { sgl.post_fx.TemporalAntiAliasing.release(move t) }
     if move metalfx is .Some(m) { MetalFxState.release(move m) }
     if move fsr is .Some(u) { FsrState.release(move u) }
 }
@@ -21,7 +21,7 @@ pub fn AntialiasingStage.metalfx_available(s: AntialiasingStage) -> bool { !s.fa
 pub fn AntialiasingStage.fsr_available(s: AntialiasingStage) -> bool { !s.failed_fsr }
 pub fn AntialiasingStage.render_size(s: AntialiasingStage) -> [u32;2] { s.active.render }
 pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, requested: ViewSizes, selection: Antialiasing,
-    history: HistoryFrame) -> Jitter needs { sgl.gpu.Driver } fails { SceneError } {
+    history: HistoryFrame, mut post: Option<PostFx>, crystal: bool = false) -> Jitter needs { sgl.gpu.Driver } fails { SceneError } {
     let sizes = requested
     let mode = selection
     if mode == .MetalFx && (s.failed_metalfx || sgl.gpu.Driver.limit(gpu.device,27) == 0) {
@@ -45,20 +45,28 @@ pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, r
                 .Err(_) => {
                     s.failed_fsr = true
                     sizes.render = sizes.scene
-                    TemporalState {mode:.Taa,render:sizes.render,scene:sizes.scene,taa:.Some(PostFx.new(gpu,true)?)}
+                    TemporalState {mode:.Taa,render:sizes.render,scene:sizes.scene}
                 }
             }
         } else {
-            let taa: Option<PostFx> = if mode == .Taa { Option.Some(PostFx.new(gpu,true)?) } else { .None }
-            TemporalState {mode,render:sizes.render,scene:sizes.scene,taa:move taa}
+            TemporalState {mode,render:sizes.render,scene:sizes.scene}
         }
         if std.mem.replace(mut s.previous,.Some(std.mem.replace(mut s.active,move next))) is .Some(displaced) { TemporalState.release(move displaced) }
     }
     s.prepared = true
     let jitter = Jitter {}
-    if s.active.taa.take() is .Some(fx) {
-        jitter = fx.prepare(sizes.render,history.frames,valid)
-        s.active.taa = .Some(move fx)
+    if s.active.mode == .Taa || crystal {
+        if post.is_none() { post = .Some(PostFx.new(gpu)?) }
+        let .Some(fx) = post.take() else { fail .InvalidFrame }
+        defer post = .Some(move fx)
+        if s.active.mode == .Taa && s.active.taa.is_none() {
+            s.active.taa = .Some(sgl.post_fx.TemporalAntiAliasing.new(gpu.device))
+        }
+        fx.prepare(sizes.render,history.frames,valid)
+        if s.active.taa.take() is .Some(taa) {
+            jitter = fx.prepare_taa(mut taa)
+            s.active.taa = .Some(move taa)
+        }
     }
     if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
         jitter = u.jitter.prepare(sizes)
@@ -71,7 +79,7 @@ pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: UploadContext, r
     jitter
 }
 pub fn AntialiasingStage.encode(mut s: AntialiasingStage, encoder: u64, t: ViewTargets, history: HistoryFrame,
-    receivers: bool, options: TemporalFrame, ms: f32, exposure: u64) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
+    receivers: bool, options: TemporalFrame, ms: f32, exposure: u64, mut post: Option<PostFx>) -> ViewTarget needs { sgl.gpu.Driver } fails { SceneError } {
     if !s.prepared || s.active.render != t.sizes.render || s.active.scene != t.sizes.scene { fail .InvalidFrame }
     if encoder == 0 && s.active.mode == .MetalFx { fail .InvalidFrame }
     if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) {
@@ -96,11 +104,12 @@ pub fn AntialiasingStage.encode(mut s: AntialiasingStage, encoder: u64, t: ViewT
             .Err(_) => { s.failed_fsr = true; return t.composite }
         }
     }
-    if s.active.taa.take() is .Some(fx) {
-        defer s.active.taa = .Some(move fx)
-        fx.begin(encoder,t,history,receivers,.None)?
+    if s.active.taa.take() is .Some(taa) {
+        defer s.active.taa = .Some(move taa)
+        let .Some(fx) = post.take() else { fail .InvalidFrame }
+        defer post = .Some(move fx)
         let flags = TemporalFrame {rigid:options.rigid || history.visibility_changed,background_changed:options.background_changed}
-        let view_id = fx.temporal_anti_aliasing(encoder,t,t.composite.view_id,flags)?
+        let view_id = fx.temporal_anti_aliasing(encoder,t,t.composite.view_id,flags,mut taa)?
         return ViewTarget {view_id,size:t.sizes.render}
     }
     if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
@@ -116,10 +125,10 @@ pub fn AntialiasingStage.encode(mut s: AntialiasingStage, encoder: u64, t: ViewT
 }
 pub fn AntialiasingStage.settle(mut s: AntialiasingStage, submitted: bool) needs { sgl.gpu.Driver } {
     if s.active.pending.take() is .Some(bg) && submitted { s.active.backdrop = .Some(move bg) }
-    if s.active.taa.take() is .Some(fx) {
-        fx.settle(submitted)
-        if !submitted { fx.forget_inputs() }
-        s.active.taa = .Some(move fx)
+    if s.active.taa.take() is .Some(taa) {
+        taa.settle(submitted)
+        if !submitted { taa.forget_inputs() }
+        s.active.taa = .Some(move taa)
     }
     if std.mem.replace(mut s.active.fsr,.None) is .Some(u) { u.settle(submitted); s.active.put(move u) }
     if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) { m.settle(submitted); s.active.put_metalfx(move m) }

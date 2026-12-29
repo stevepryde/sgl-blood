@@ -65,13 +65,13 @@ struct FxHistory {
 pub struct PostFx {
     priv masks: Vec<u64> = []
     priv device: u64, priv context: sgl.post_fx.PostFxContext, priv cleared: ViewTarget,
-    priv taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None, priv ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
+    priv ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
     priv previous_ssr: Option<sgl.post_fx.ScreenSpaceReflection> = .None,
     priv traced: TracedInputs = TracedInputs {}, priv last: Option<FxHistory> = .None,
     priv result_drawn_over: bool = false, priv reset_ssr: bool = true, priv ran_ssr: bool = false
     priv pending: FxHistory = FxHistory {index:0,size:[0;2]}, priv reset: bool = true, priv far: f32 = 0.0
 }
-pub fn PostFx.new(gpu: UploadContext, taa: bool) -> PostFx needs { sgl.gpu.Driver } fails { SceneError } {
+pub fn PostFx.new(gpu: UploadContext) -> PostFx needs { sgl.gpu.Driver } fails { SceneError } {
     if sgl.gpu.Driver.limit(gpu.device,0) < 512 || sgl.gpu.Driver.limit(gpu.device,1) < 1216 { fail .DeviceLimit }
     let b = TargetBatch {device:gpu.device}
     errdefer b.made.release()
@@ -80,25 +80,19 @@ pub fn PostFx.new(gpu: UploadContext, taa: bool) -> PostFx needs { sgl.gpu.Drive
     // dim the first frames and make a replay depend on discarded attempts.
     let context = sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo {transition_duration:0.0})
     if !context.resources_ready() { sgl.post_fx.PostFxContext.release(move context); fail .GpuAllocation }
-    let fx = PostFx {device:gpu.device,cleared,context:move context}
-    if taa { fx.taa = .Some(sgl.post_fx.TemporalAntiAliasing.new(gpu.device)) }
-    move fx
+    PostFx {device:gpu.device,cleared,context:move context}
 }
-pub fn PostFx.prepare(mut fx: PostFx, size: [u32;2], index: u32, valid: bool) -> Jitter needs { sgl.gpu.Driver } {
+pub fn PostFx.prepare(mut fx: PostFx, size: [u32;2], index: u32, valid: bool) needs { sgl.gpu.Driver } {
     fx.pending = FxHistory {index,size}
     fx.reset = true
     if valid && fx.last is .Some(last) && last.size == size {
         fx.reset = index.to_u64() != ((last.index.to_u64()+1) & 0xffffffff)
     }
     fx.context.prepare_resources(sgl.post_fx.FrameDesc {index,width:size[0],height:size[1],output_width:size[0],output_height:size[1]},sgl.post_fx.REVERSED_DEPTH)
-    let jitter = Jitter {}
-    if fx.taa.take() is .Some(t) {
-        t.prepare_resources(fx.context,0)
-        jitter.mip_bias = -0.5
-        if !fx.reset { jitter.ndc = t.get_jitter_offset(0) }
-        fx.taa = .Some(move t)
-    }
-    jitter
+}
+pub fn PostFx.prepare_taa(fx: PostFx, mut taa: sgl.post_fx.TemporalAntiAliasing) -> Jitter needs { sgl.gpu.Driver } {
+    taa.prepare_resources(fx.context,0)
+    Jitter {mip_bias:-0.5,ndc:if fx.reset { [0.0;2] } else { taa.get_jitter_offset(0) }}
 }
 pub fn PostFx.begin(mut fx: PostFx, encoder: u64, t: ViewTargets, history: HistoryFrame, receivers: bool,
     coverage: Option<u64>) needs { sgl.gpu.Driver } fails { SceneError } {
@@ -114,7 +108,7 @@ pub fn PostFx.begin(mut fx: PostFx, encoder: u64, t: ViewTargets, history: Histo
     let previous = camera.clone()
     // TemporalAA returns fresh colour before sampling depth on reset. Bind the
     // first ping-pong pair immediately so the third frame reuses its group.
-    let depth = if fx.taa.is_some() && fx.last.is_none() && t.options.history {
+    let depth = if coverage.is_none() && fx.last.is_none() && t.options.history {
         t.surface(receivers).1
     } else { fx.cleared.view_id }
     if !fx.reset && fx.last is .Some(last) && last.depth_generation == t.depth_generation && history.previous_camera is .Some(old) && t.options.history {
@@ -156,8 +150,7 @@ pub fn PostFx.screen_space_reflections(mut fx: PostFx, encoder: u64, t: ViewTarg
     output
 }
 pub fn PostFx.temporal_anti_aliasing(mut fx: PostFx, encoder: u64, t: ViewTargets, color: u64,
-    options: TemporalFrame) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
-    let .Some(taa) = fx.taa.take() else { fail .InvalidFrame }
+    options: TemporalFrame, mut taa: sgl.post_fx.TemporalAntiAliasing) -> u64 needs { sgl.gpu.Driver } fails { SceneError } {
     let masks = std.mem.replace(mut fx.masks,[])
     masks.clear()
     if t.options.masks { masks.push(t.reactive.view_id); masks.push(t.composition.view_id) }
@@ -169,7 +162,6 @@ pub fn PostFx.temporal_anti_aliasing(mut fx: PostFx, encoder: u64, t: ViewTarget
     let status = taa.execute(fx.context,encoder,inputs)
     fx.masks = move inputs.responsive_masks
     let output = taa.get_accumulated_frame_srv(false,0)
-    fx.taa = .Some(move taa)
     if status != .Ready { fail .GpuAllocation }
     output
 }
@@ -187,12 +179,10 @@ pub fn PostFx.settle(mut fx: PostFx, finished: bool) needs { sgl.gpu.Driver } {
     }
     if fx.ran_ssr { fx.result_drawn_over = fx.pending.drawn_over || (fx.result_drawn_over && !finished) }
     fx.ran_ssr = false
-    if fx.taa.take() is .Some(t) { t.settle(finished); fx.taa = .Some(move t) }
 }
 pub fn PostFx.forget_inputs(mut fx: PostFx) needs { sgl.gpu.Driver } {
     fx.context.forget_inputs()
     fx.traced.kernel.group.release()
-    if fx.taa.take() is .Some(t) { t.forget_inputs(); fx.taa = .Some(move t) }
     if fx.ssr.take() is .Some(s) { s.forget_inputs(); fx.ssr = .Some(move s) }
     if fx.previous_ssr.take() is .Some(s) { s.forget_inputs(); fx.previous_ssr = .Some(move s) }
 }
@@ -208,7 +198,6 @@ pub fn PostFx.release(move fx: PostFx) needs { sgl.gpu.Driver } {
     fx.release_screen_space_reflections()
     fx.traced.kernel.release()
     fx.cleared.release()
-    if fx.taa.take() is .Some(t) { sgl.post_fx.TemporalAntiAliasing.release(move t) }
     let PostFx {context,..} = move fx
     sgl.post_fx.PostFxContext.release(move context)
 }

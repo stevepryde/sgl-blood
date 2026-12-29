@@ -404,10 +404,12 @@ to that cache. Record their use before replacing or releasing them.
   Use `renderer.compile_step(scene,mut plan,budget)?` to warm the renderer's
   geometry cache or `plan.step` for a standalone cache. Each step spends
   its budget on misses and leaves a failed slot pending for retry.
-- `PostFx.prepare` supplies camera jitter. Pass the resulting history to
-  `begin` with the planar coverage view when running Crystal SSR. The
-  compute pass packs receiver and opaque lobes for `sgl.post_fx`.
-  Resolve reflections and TAA, then call `settle` with the submission
+- Each view shares one `PostFx` between Crystal SSR and TAA. The AA stage
+  calls `PostFx.prepare` before rasterization and `prepare_taa` for TAA jitter.
+  After marking planar coverage, call `PostFx.begin` once to upload both
+  cameras. Supply the coverage view only for Crystal to pack receiver and
+  opaque lobes. Resolve reflections before the final transparent pass and TAA
+  after exposure. Settle both the AA stage and `PostFx` with the submission
   outcome. `MotionTiles.encode` writes tile and neighbourhood maxima into
   the open compute pass. Call `ComputeGroups.finish` before reusing the
   encoder.
@@ -585,13 +587,15 @@ same submission result. On failure, discard the encoder and call
 `settle(false)` before retrying. This preserves the last submitted temporal
 images, exposure and sample count. Release the stages when retiring the
 view. The linear owner `AntialiasingStage.release(move aa)` releases its
-TAA context, FidelityFX upscaler or MetalFX scaler and associated resources.
+TAA history, FidelityFX upscaler or MetalFX scaler and associated resources.
+Release the shared context separately with `PostFx.release(move fx)`.
 
 - Include `aa.fsr_available()` and `aa.metalfx_available()` in the corresponding
   view capabilities before calling `EffectiveConfig.for_scene`. Resolve
   `ViewSizes` with `effective.fsr || effective.metalfx`. Preview history with
   `ViewHistory.begin(input, Jitter {}, origin, teleport)`. Pass that frame
-  and `effective.temporal_mode()` to `AntialiasingStage.prepare`. Use
+  and `effective.temporal_mode()` to `AntialiasingStage.prepare`, along with
+  the view’s mutable `Option<PostFx>` and whether Crystal is enabled. Use
   `aa.render_size()` for target allocation. MetalFX creates its scaler from
   the live textures on first encode. A failure disables MetalFX on that view
   and tries FSR with the same jitter. FSR creation failure during preparation
@@ -599,8 +603,8 @@ TAA context, FidelityFX upscaler or MetalFX scaler and associated resources.
   the frame uses the composite and later frames use scene-sized TAA. Supply
   its jitter to `FrameContext.prepare` with the same origin and teleport
   distance. For TAA, call `responsive` with the prepared frame uniform and
-  the view's rigid motion flag. Pass the result to `encode`. Off and SMAA
-  pass the composite through unchanged.
+  the view's rigid motion flag. Pass the result and the same mutable
+  `Option<PostFx>` to `encode`. Off and SMAA pass the composite through unchanged.
 - Call `ExposureStage.prepare_fixed(gpu, exposure)` before transparency and
   bind the returned view. Automatic exposure uses the last submitted value
   (initially 1.0). Call `encode` on the HDR composite with the same settings
