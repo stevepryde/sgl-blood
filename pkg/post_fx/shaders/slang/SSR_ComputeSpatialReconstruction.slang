@@ -205,6 +205,22 @@ static const float2 SSR_SPATIAL_RECONSTRUCTION_POISSON[SSR_SPATIAL_RECONSTRUCTIO
     float2( 0.1564120, -0.8198990),
 };
 
+// A frozen Bayer rotation still imprints its 4x4 period on HDR edges.
+// Deterministic rays use the same disk everywhere. XY are offsets within
+// the tile reach, Z is the Gaussian weight at radius 0, 0.5 or 0.85.
+static const int DISK_SAMPLES = 9;
+static const float3 DISK[DISK_SAMPLES] = {
+    float3( 0.0,  0.0, 1.0),
+    float3(-0.5,  0.0, 0.856996894),
+    float3( 0.5,  0.0, 0.856996894),
+    float3( 0.0, -0.5, 0.856996894),
+    float3( 0.0,  0.5, 0.856996894),
+    float3(-0.60104076, -0.60104076, 0.640191674),
+    float3( 0.60104076, -0.60104076, 0.640191674),
+    float3(-0.60104076,  0.60104076, 0.640191674),
+    float3( 0.60104076,  0.60104076, 0.640191674),
+};
+
 // Compare receivers in the centre's tangent plane. A grazing floor can
 // span many metres of camera Z while remaining on the same plane.
 float ReceiverWeight(int2 SampleCoord, float3 PositionWS, float3 NormalWS, float PlaneScale)
@@ -277,13 +293,29 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     {
         return ReconstructCenter(Position, PositionWS, Depth, ViewWS, NormalWS, Ggx, NdotV, PlaneScale);
     }
+    // Scale the footprint by the reflected part of the optical path.
+    // Keep the full search radius on misses and across split receiver quads.
+    let CenterCoord = ReconstructionTapCoord(Position, float2(0.0));
+    let CenterColor = HlslLoad(g_TextureIntersectSpecular, CenterCoord, 0);
+    var ConeScale = 1.0;
+    if (CenterColor.a > 0.0 && (!SSR_OPTION_HALF_RESOLUTION ||
+        ReceiverWeight(CenterCoord, PositionWS, NormalWS, PlaneScale) > 1e-6))
+    {
+        let CenterRay = HlslLoad(g_TextureRayDirectionPDF, CenterCoord, 0);
+        let CenterRayLenSq = dot(CenterRay.xyz, CenterRay.xyz);
+        let CenterHitDistance = CenterRayLenSq > 1e-12 ? sqrt(CenterRayLenSq) : 0.0;
+        let CameraSurfaceDistance = distance(g_Camera.f4Position.xyz, PositionWS);
+        ConeScale = saturate(2.0 * CenterHitDistance / max(CenterHitDistance + CameraSurfaceDistance, 1e-5));
+    }
+
     let RoughnessFactor = saturate(float(SSR_SPATIAL_RECONSTRUCTION_ROUGHNESS_FACTOR) * Roughness);
-    let Radius = lerp(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, float(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor);
-    // When rays follow the deterministic mirror peak (GGXImportanceSampleBias >= 1.0,
-    // DFX-20), keep the Bayer spatial kernel rotation static across frames so glossy
-    // reflections do not shimmer on a stationary view (matching D-149).
-    let RotationFrame = (g_SSRAttribs.GGXImportanceSampleBias >= 1.0 ? 0u : g_Camera.uiFrameIndex);
-    let Rotator = ComputeBlurKernelRotation(uint2(PixelCoord), RotationFrame);
+    let Radius = lerp(0.0, min(g_SSRAttribs.SpatialReconstructionRadius, float(SSR_SPATIAL_RECONSTRUCTION_MAX_RADIUS)), RoughnessFactor) * ConeScale;
+    let Deterministic = g_SSRAttribs.GGXImportanceSampleBias >= 1.0;
+    let SampleCount = Deterministic ? DISK_SAMPLES : SSR_SPATIAL_RECONSTRUCTION_SAMPLES;
+    var Rotator = float4(0.0);
+    if (!Deterministic) {
+        Rotator = ComputeBlurKernelRotation(uint2(PixelCoord), g_Camera.uiFrameIndex);
+    }
 
     PixelAreaStatistic PixelAreaStat = {};
     PixelAreaStat.ColorSum = float4(0.0, 0.0, 0.0, 0.0);
@@ -294,13 +326,19 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     var NearestSurfaceHitDistance = 0.0;
     var SourceDisagreement = 0.0;
 
-    for (var SampleIdx = 0; SampleIdx < SSR_SPATIAL_RECONSTRUCTION_SAMPLES; SampleIdx++)
+    for (var SampleIdx = 0; SampleIdx < SampleCount; SampleIdx++)
     {
-        let Xi = RotateVector(Rotator, SSR_SPATIAL_RECONSTRUCTION_POISSON[SampleIdx]);
-        let SampleCoord = ReconstructionTapCoord(Position, Radius * Xi);
+        float3 Tap;
+        if (Deterministic) {
+            Tap = DISK[SampleIdx];
+        } else {
+            let Xi = RotateVector(Rotator, SSR_SPATIAL_RECONSTRUCTION_POISSON[SampleIdx]);
+            Tap = float3(Xi, SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx]);
+        }
+        let SampleCoord = ReconstructionTapCoord(Position, Radius * Tap.xy);
         let SurfaceWeight = ReceiverWeight(SampleCoord, PositionWS, NormalWS, PlaneScale);
         if (SurfaceWeight <= 1e-6) { continue; }
-        let WeightS = SSR_SPATIAL_RECONSTRUCTION_WEIGHTS[SampleIdx] * SurfaceWeight;
+        let WeightS = Tap.z * SurfaceWeight;
         let WeightLength = ComputeWeightRayLengthPrepared(SampleCoord, ViewWS, NormalWS, Ggx, NdotV, WeightS);
         var SampleColor = HlslLoad(g_TextureIntersectSpecular, SampleCoord, 0);
         // DFX-16: tone-map before averaging so a single bright hit cannot dominate;

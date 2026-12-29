@@ -96,21 +96,30 @@ float LoadCameraZ(int2 Local)
     return g_Surfaces[CellIndex(Local)].w;
 }
 
-// The camera Z's change a pixel along X and Y: upstream's derivatives, the
-// differences within the 2x2 quad of pixels the pixel lies in. Where an odd
-// size cuts the quad, the last two pixels' difference.
-float2 GradCameraZ(ListedTile Tile, int2 Local, int2 Size)
+float MinMod(float a, float b)
 {
-    let Quad = min(Local & int2(~1), Size - 2 - Tile.Origin);
-    return float2(LoadCameraZ(int2(Quad.x + 1, Local.y)) - LoadCameraZ(int2(Quad.x, Local.y)),
-                     LoadCameraZ(int2(Local.x, Quad.y + 1)) - LoadCameraZ(int2(Local.x, Quad.y)));
+    // Opposing slopes mark a ridge or groove, not a plane to extrapolate.
+    if (!((a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0))) { return 0.0; }
+    return abs(a) < abs(b) ? a : b;
 }
 
-float4 Filter(ListedTile Tile, int2 Local, int2 Size, int EffectiveRadius)
+// Use the gentler one-sided slope on each axis so a depth cliff inside
+// a 2x2 quad does not become the receiver's slope.
+float2 GradCameraZ(int2 Local)
 {
-    let GradCamZ = GradCameraZ(Tile, Local, Size);
+    let CenterZ = LoadCameraZ(Local);
+    let dX = MinMod(LoadCameraZ(Local + int2(1, 0)) - CenterZ, CenterZ - LoadCameraZ(Local - int2(1, 0)));
+    let dY = MinMod(LoadCameraZ(Local + int2(0, 1)) - CenterZ, CenterZ - LoadCameraZ(Local - int2(0, 1)));
+    return float2(dX, dY);
+}
+
+float4 Filter(int2 Local, int EffectiveRadius)
+{
+    let GradCamZ = GradCameraZ(Local);
     let Surface = g_Surfaces[CellIndex(Local)];
     let ToleranceZ = SSR_BILATERAL_DEPTH_TOLERANCE * abs(Surface.w);
+    // Match spatial reconstruction's 2% depth scale, independent of tap distance.
+    let ScaleZ = SSR_BILATERAL_SIGMA_DEPTH * (0.02 * abs(Surface.w) + ToleranceZ);
     var ColorSum = float4(0.0, 0.0, 0.0, 0.0);
     var WeightSum = 0.0f;
     for (var x = -EffectiveRadius; x <= EffectiveRadius; x++)
@@ -120,7 +129,9 @@ float4 Filter(ListedTile Tile, int2 Local, int2 Size, int EffectiveRadius)
             let Cell = CellIndex(Local + int2(x, y));
             let Sampled = g_Surfaces[Cell];
             let WeightS = SpatialWeight(int2(x, y));
-            let WeightZ = exp(-abs(Surface.w - Sampled.w) / (SSR_BILATERAL_SIGMA_DEPTH * (abs(dot(float2(float(x), float(y)), GradCamZ)) + ToleranceZ)));
+            let ExpectedZ = Surface.w + dot(float2(float(x), float(y)), GradCamZ);
+            let ResidualZ = abs(Sampled.w - ExpectedZ);
+            let WeightZ = exp(-ResidualZ / ScaleZ);
             let WeightN = NormalWeight(dot(Surface.xyz, Sampled.xyz));
             let Weight = WeightS * WeightN * WeightZ;
 
@@ -184,7 +195,7 @@ void ComputeBilateralCleanupCS(uint3 WorkGroup : SV_GroupID,
         // is the output of one, a retired tile's written here once.
         var RadianceResult = float4(0.0);
         if (EffectiveRadius > 0) {
-            RadianceResult = Filter(Tile, Local, Size, EffectiveRadius);
+            RadianceResult = Filter(Local, EffectiveRadius);
         } else if (Eligible) {
             RadianceResult = g_TextureRadiance.Load(int3(Pixel, 0));
         }
