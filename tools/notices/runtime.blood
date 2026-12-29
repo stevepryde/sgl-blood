@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace notices
+
+// The package sources and the runtime selections below were reviewed together.
+priv const BLOOD_VERSION: str = "0.0.26"
+priv const BLOOD_COMMIT: str = "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+
+priv fn is_blood(name: str, source: PackageSource) -> bool {
+    (name == "image" || name == "math") && source.url == "https://github.com/anomalyco/blood.git"
+        && source.commit == BLOOD_COMMIT && source.path == "pkg/$name"
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.stat(resolved) ?? return false
+    stat.kind == .Dir
+}
+
+priv fn toolchain() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let data = command("blood", ["--version", "--json"])?
+    let version = try { std.json.Cursor.new(data).field("version")?.as_str()? } catch {
+        _ => fail Error { message: "Cannot read Blood version" }
+    }
+    if version != BLOOD_VERSION {
+        fail Error { message: "Blood $version: review the runtime notices for this release (currently mapped for $BLOOD_VERSION)" }
+    }
+
+    // The launcher can select a workspace pin different from its default.
+    if !std.os.windows() {
+        let home = std.sys.Env.var("BLOOD_HOME") ?? join(std.sys.home_dir() ?? "", ".blood")
+        let pinned = join(home, "toolchains/v$version")
+        if is_directory(pinned) { return move pinned }
+    }
+    let program = std.sys.which("blood", .BinaryOnly) ?? fail Error { message: "Cannot find blood on PATH" }
+    let binary = std.path.resolve(program) ?? fail Error { message: "Cannot resolve $program" }
+    let folder = std.path.parent_in(std.path.host_flavor(), binary) ?? fail Error { message: "No parent for $binary" }
+    // Windows puts bin/blood.exe one directory below the notice files.
+    if std.os.windows() {
+        return std.path.parent_in(.Windows, folder) ?? fail Error { message: "No parent for $folder" }
+    }
+    move folder
+}
+
+priv fn add_blood(mut bundle: Bundle, directory: str, image: bool, wasm: bool)
+    needs { std.sys.Fs } fails { Error } {
+    add(mut bundle, "Anomaly Blood $BLOOD_VERSION — compiler runtime, std and Blood packages", read(join(directory, "LICENSE"))?)?
+    add(mut bundle, "Unicode data", read(join(directory, "UNICODE-LICENSE.txt"))?)?
+
+    // Preserve upstream headings and bodies, excluding build tools and test data.
+    let path = join(directory, "THIRD-PARTY-NOTICES.md")
+    let sections = read(path)?.split("\n## ")
+    let entries = Map.new<str, std.text.Pair>()
+    for i in 1..sections.len() {
+        let section = sections[i].split_once("\n") ?? continue
+        let key = section.before.split(" — ")[0].clone()
+        entries.insert(move key, move section)
+    }
+    let names: Vec<str> = ["Unicode License V3", "Zstandard", "libdeflate", "FDLIBM", "Żmij", "Dragonbox"]
+    if image { names.push("image-rs") }
+    if wasm { names.push("musl") }
+    // SGL already includes the full Apache 2.0 licence.
+    names.push("MIT License")
+    names.push("LLVM Exceptions to the Apache 2.0 License")
+    names.push("BSD License (Zstandard)")
+    for name in names {
+        let .Some(entry) = entries.get_view(name) else {
+            fail Error { message: "Missing Blood notice for $name in $path" }
+        }
+        add(mut bundle, "Blood — ${entry.before}", entry.after)?
+    }
+}
+
+// SystemFs lists each directory in name order. Walking depth first sorts
+// by path components and gives stable slash-separated labels on every host.
+priv fn slang_files(mut files: Vec<str>, sdk: str, folder: str) needs { std.sys.Fs } fails { Error } {
+    let path = join(sdk, folder)
+    let entries = std.sys.Fs.list(path) ?? fail Error { message: "Cannot list $path" }
+    // The previous generator used case-insensitive Windows path ordering.
+    if std.os.windows() { entries.sort_by_key { entry => std.text.lower(entry.name) } }
+    for entry in entries {
+        let file = "$folder/${entry.name}"
+        if entry.kind == .Dir {
+            slang_files(mut files, sdk, file)?
+        } else if !entry.name.starts_with(".") {
+            if entry.kind == .Symlink {
+                let resolved = std.path.resolve(join(sdk, file)) ?? continue
+                let stat = std.sys.Fs.stat(resolved) ?? continue
+                if stat.kind != .File { continue }
+            } else if entry.kind != .File { continue }
+            files.push(move file)
+        }
+    }
+}
+
+priv fn add_slang(mut bundle: Bundle, sdk: str, d3d12: bool) needs { std.sys.Fs } fails { Error } {
+    let files: Vec<str> = ["LICENSE"]
+    slang_files(mut files, sdk, "LICENSES")?
+    slang_files(mut files, sdk, "third-party-notices")?
+
+    // Slang 2026.24.2 ships a shared core plus platform-specific extras.
+    // Keep all extras and reject partial SDKs missing any of the core files.
+    let required: Vec<str> = [
+        "LICENSES/Apache-2.0.txt", "LICENSES/LLVM-exception.txt", "LICENSES/MIT.txt",
+        "LICENSES/BSL-1.0.txt", "LICENSES/CC-BY-4.0.txt", "LICENSES/LicenseRef-UOI-NCSA.txt",
+        "LICENSES/Unlicense.txt", "third-party-notices/cmark-COPYING",
+        "third-party-notices/glslang-LICENSE.txt", "third-party-notices/lz4-LICENSE",
+        "third-party-notices/miniz-LICENSE", "third-party-notices/spirv-tools-LICENSE",
+        "third-party-notices/unordered_dense-LICENSE",
+    ]
+    if d3d12 { required.push("third-party-notices/mimalloc-LICENSE") }
+    for file in required {
+        if !files.contains(file) { fail Error { message: "Missing Slang notice $sdk/$file" } }
+    }
+    for file in files { add(mut bundle, "Slang compiler — $file", read(join(sdk, file))?)? }
+}
+
+priv fn add_runtime(mut bundle: Bundle, root: str, image: bool, target: str, slang_root: str, dxc_notice: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    if !dxc_notice.is_empty() && target != "d3d12" {
+        fail Error { message: "--dxc-notice requires --target d3d12" }
+    }
+    if !slang_root.is_empty() && (target == "native" || target == "web") {
+        fail Error { message: "--slang-root is for the metal, vulkan and d3d12 targets" }
+    }
+    add_blood(mut bundle, toolchain()?, image, target == "web")?
+
+    // Metal only needs Slang when shipping custom passes.
+    if target == "vulkan" || target == "d3d12" || (target == "metal" && !slang_root.is_empty()) {
+        let sdk = if slang_root.is_empty() {
+            std.sys.Env.var("SGL_SLANG_ROOT") ?? join(root, ".local/slang")
+        } else { slang_root.clone() }
+        add_slang(mut bundle, sdk, target == "d3d12")?
+    }
+    if target != "d3d12" { return }
+    add(mut bundle, "SPIRV-Cross", read(join(root, "licenses/native/SPIRV-Cross.txt"))?)?
+    if dxc_notice.is_empty() {
+        fail Error { message: "Supply --dxc-notice for the matching dxcompiler.dll and dxil.dll redistribution notices. Repeat for multiple files." }
+    }
+    for path in dxc_notice {
+        if is_directory(path) {
+            // Standalone Microsoft DXC release. Windows SDK terms are supplied as files.
+            for name in ["LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE-MS.txt"] {
+                add(mut bundle, "DirectX Shader Compiler and validator — $name", read(join(path, name))?)?
+            }
+        } else {
+            add(mut bundle, "DirectX Shader Compiler and validator — ${basename(path)}", read(path)?)?
+        }
+    }
+}

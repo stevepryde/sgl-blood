@@ -9,15 +9,16 @@ test dependencies, examples, native SDKs and game assets.
 
 ## Generate a game's notices
 
-Use Python 3.9+ and the same Blood installation, lockfile and package selection
-as the release build. For Git dependencies, point `SGL_BLOOD` at a clean
-SGL checkout at the game's locked revision. Run from the game root after
-`blood pkg fetch`. Use the **package name** from `package.blood`, without
-the entry function.
+Use the same Blood installation, lockfile and package selection as the release
+build. Set `SGL_BLOOD` to the absolute path of a clean SGL checkout at the
+game's locked revision. Build the [notice tool](../tools/notices/) once in that
+checkout, then run it from the game root after `blood pkg fetch`. Use the
+**package name** from `package.blood`, without the entry function.
 
 ```sh
-python3 "$SGL_BLOOD/scripts/distribution_notices.py" out/NOTICES.txt \
-  --package my_game --target web
+(cd "$SGL_BLOOD" && blood build notices.main -o out/notices)
+"$SGL_BLOOD/out/notices" distribution out/NOTICES.txt \
+  --sgl-root "$SGL_BLOOD" --package my_game --target web
 ```
 
 Repeat `--package` for additional packages shipped together. The generator
@@ -49,8 +50,11 @@ from the **same Windows SDK** as the two DXC DLLs. Use one combined UTF-8 file
 or repeat `--dxc-notice` for separate files.
 
 ```powershell
-python "$env:SGL_BLOOD\scripts\distribution_notices.py" out\NOTICES.txt `
-  --package my_game --target d3d12 --dxc-notice licenses\windows-sdk-dxc.txt
+Push-Location $env:SGL_BLOOD
+try { blood build notices.main -o out\notices.exe } finally { Pop-Location }
+& "$env:SGL_BLOOD\out\notices.exe" distribution out\NOTICES.txt `
+  --sgl-root "$env:SGL_BLOOD" --package my_game --target d3d12 `
+  --dxc-notice licenses\windows-sdk-dxc.txt
 ```
 
 If shipping binaries from a [standalone Microsoft DXC release](https://github.com/microsoft/DirectXShaderCompiler/releases)
@@ -91,19 +95,19 @@ the excerpt in generated notices without changing the local original. Review
 
 ```sh
 # Rebuild the source aggregate from local files, or compare it without writing.
-python3 scripts/source_notices.py generate
-python3 scripts/source_notices.py check
+blood run notices.main -- source generate
+blood run notices.main -- source check
 
-# When updating pinned source licences, fetch the recorded originals.
-python3 scripts/source_notices.py refresh
+# Fetch the recorded originals with curl and rebuild the source aggregate.
+blood run notices.main -- source refresh
 
 # Regenerate the SDK-independent workspace snapshot.
-python3 scripts/distribution_notices.py DISTRIBUTION_NOTICES.txt --workspace --target web
+blood run notices.main -- distribution DISTRIBUTION_NOTICES.txt --workspace --target web
 ```
 
 On a toolchain upgrade, review the release's `THIRD-PARTY-NOTICES.md`,
 `UNICODE-LICENSE.txt`, and package revisions against
-[runtime_notices.py](../scripts/runtime_notices.py). Include inherited standard
+[runtime.blood](../tools/notices/runtime.blood). Include inherited standard
 library code and target-specific runtime components. Keep compiler-only tools,
 benchmarks, unrelated packages and test fixtures out of game bundles. When
 upgrading SPIRV-Cross, update the [retained notices](../licenses/native/SPIRV-Cross.txt)

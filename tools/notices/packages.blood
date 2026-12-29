@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace notices
+
+@derive(std.Json)
+priv struct PackageSource {
+    kind: str
+    path: str = ""
+    url: str = ""
+    commit: str = ""
+}
+
+@derive(std.Json)
+priv struct PackageInfo {
+    version: str
+    source: PackageSource
+    test_only: bool
+    deps: Vec<str>
+}
+
+priv struct Graph {
+    selected: Set<str>
+    image: bool
+    rows: str
+}
+
+// Blood 0.0.26 takes a package name for pkg info. Read the top-level name
+// from SGL's manifests, leaving all dependency resolution to Blood itself.
+priv fn library_paths(root: str) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let libraries = Map.new<str, str>()
+    let folder = join(root, "pkg")
+    let entries = std.sys.Fs.list(folder) catch {
+        _ => fail Error { message: "Cannot list $folder" }
+    }
+    for entry in entries {
+        if entry.kind != .Dir { continue }
+        let path = "pkg/${entry.name}"
+        let manifest = join(root, "$path/package.blood")
+        if !(std.sys.Fs.exists(manifest) ?? false) { continue }
+        let text = read(manifest)?
+        let name = ""
+        for line in text.lines() {
+            let .Ok(value) = try line.trim().strip_prefix("name:") else { continue }
+            let parts = value.split("\"")
+            if parts.len() >= 3 { name = parts[1].clone() }
+            break
+        }
+        if name.is_empty() { fail Error { message: "Cannot find package name in $manifest" } }
+        libraries.insert(move name, move path)
+    }
+    move libraries
+}
+
+priv fn resolve_packages(move pending: Vec<str>) -> Map<str, PackageInfo>
+    needs { std.sys.Process } fails { Error } {
+    let resolved = Map.new<str, PackageInfo>()
+    loop {
+        let name = pending.pop() ?? break
+        if resolved.contains(name) { continue }
+        let data = command("blood", ["pkg", "info", name.clone(), "--frozen", "--json"]) catch {
+            _ => fail Error { message: "Cannot resolve $name. Run blood pkg info $name --frozen from the game root." }
+        }
+        let info = std.json.decode<PackageInfo>(data) catch {
+            _ => fail Error { message: "Invalid package metadata for $name" }
+        }
+        if info.test_only { fail Error { message: "$name is a test-only package" } }
+        for dep in info.deps { pending.push(dep.clone()) }
+        resolved.insert(move name, move info)
+    }
+    move resolved
+}
+
+priv fn sgl_packages(root: str, resolved: Map<str, PackageInfo>, libraries: Map<str, str>)
+    -> Set<str> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let selected = Set.new<str>()
+    let head = ""
+    let pinned = false
+    for name in resolved.keys_view() {
+        let .Some(info) = resolved.get_view(name) else { continue }
+        let source: view PackageSource = info.source
+        if source.kind == "workspace" {
+            let path = std.path.resolve(source.path) catch {
+                _ => fail Error { message: "Cannot resolve package directory for $name" }
+            }
+            let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+            if parent == join(root, "pkg") || parent == join(root, "examples") {
+                selected.insert(name.clone())
+            }
+        } else if source.kind == "git" && libraries.get_view(name) is .Some(path) && path == source.path {
+            // A mirror of the same commit has the same contents. Other Git
+            // dependencies can share a name and path such as pkg/font.
+            if head.is_empty() { head = command("git", ["-C", root.clone(), "rev-parse", "HEAD"])?.trim() }
+            if head != source.commit {
+                let url = source.url.trim_matches("/")
+                let repo = url.strip_suffix(".git") ?? move url
+                if repo.ends_with("/stevepryde/sgl-blood") || repo.ends_with(":stevepryde/sgl-blood") {
+                    fail Error { message: "Use an sgl-blood checkout at ${name}'s locked revision (${source.commit}). Pin all SGL packages together." }
+                }
+                continue
+            }
+            pinned = true
+            selected.insert(name.clone())
+        }
+    }
+    if pinned {
+        let dirty = command("git", ["-C", root.clone(), "status", "--porcelain", "--",
+            "licenses", "LICENSE*", "pkg/*/LICENSE*", "tools/notices"])?
+        if !dirty.is_empty() {
+            fail Error { message: "Use unmodified notice files from the game's pinned SGL revision." }
+        }
+    }
+    if selected.is_empty() { fail Error { message: "No SGL libraries found. Select the game package using SGL." } }
+    move selected
+}
+
+priv fn resolve_graph(mut bundle: Bundle, root: str, workspace: bool, packages: Vec<str>, supplied: Vec<str>)
+    -> Graph needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let libraries = library_paths(root)?
+    let roots = if workspace {
+        let names = libraries.keys().filter { name => name != "sgl.gpu_mock" }
+        names.sort()
+        move names
+    } else { packages.clone() }
+    let resolved = resolve_packages(move roots)?
+    let selected = sgl_packages(root, resolved, libraries)?
+    let covered = Set.new<str>()
+    for item in supplied {
+        let pair = item.split_once("=") catch { _ => fail Error { message: "Expected --package-notice NAME=FILE" } }
+        if pair.before.is_empty() || pair.after.is_empty() {
+            fail Error { message: "Expected --package-notice NAME=FILE" }
+        }
+        if !resolved.contains(pair.before) {
+            fail Error { message: "${pair.before} is outside the selected dependency graph" }
+        }
+        add(mut bundle, "${pair.before} (${basename(pair.after)})", read(pair.after)?)?
+        covered.insert(move pair.before)
+    }
+    let names = resolved.keys()
+    names.sort()
+    let rows = Vec.new<str>()
+    let image = false
+    for name in names {
+        let .Some(info) = resolved.get_view(name) else { continue }
+        let source: view PackageSource = info.source
+        let row = "$name@${info.version}"
+        if source.kind == "git" { row.push(" (${source.commit})") }
+        if selected.contains(name) {
+            row.push(" — SGL, Stephen Pryde")
+        } else if is_blood(name, source) {
+            row.push(" — Blood, Anomaly")
+            if name == "image" { image = true }
+        } else if source.kind != "workspace" && !covered.contains(name) {
+            fail Error { message: "Missing upstream notices for $row. Supply --package-notice ${name}=FILE for its licence and attribution." }
+        }
+        rows.push(move row)
+    }
+    Graph { selected: move selected, image, rows: std.text.join(rows, "\n") }
+}

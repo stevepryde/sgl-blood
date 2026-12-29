@@ -5,6 +5,13 @@ This file is the primary entry point for AI coding agents working **with** or **
 > For human-facing overview, see [`README.md`](README.md).
 > For the original Rust SGL website and conceptual documentation, see [sgl.inspiredjourneys.dev](https://sgl.inspiredjourneys.dev).
 
+## Repository tooling
+
+Write all new repository tools and their tests in Blood. Use Blood when
+replacing existing tools. Keep the existing motion tooling for its separate
+migration. Tools may invoke external programs such as Git and native compilers
+directly through `std.sys.Process`.
+
 ## Hard rule — never let experiments drive the design
 
 **Never let experiments drive the design.** Before experimenting, state the
@@ -59,7 +66,7 @@ roles when multi-model delegation is available:
 
 ## 1. Repository Layout
 
-`workspace.blood` pins **Blood `0.0.26`** and includes `pkg/*` and `examples/*`.
+`workspace.blood` pins **Blood `0.0.26`** and includes `pkg/*`, `examples/*` and `tools/notices`.
 
 | Path | Contents |
 | --- | --- |
@@ -71,6 +78,7 @@ roles when multi-model delegation is available:
 | `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`), dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
 | `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Slang → SPIR-V → SPIRV-Cross → HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
 | `tools/slang/` | Shared Slang compiler for native Vulkan and D3D12 pipeline specialization |
+| `tools/notices/` | Blood CLI to [refresh source licences and generate game notices](docs/licensing.md) |
 | `scripts/` | `sgl-cc` (`BLOOD_CC` wrapper for `sgl.host`), `build` (Velox, Thalassa and WebGPU), `test-web.py`, [motion compiler](scripts/motion_compiler/README.md) |
 
 All build outputs go to `out/` (git-ignored). Local native dependencies (such as the Slang SDK under `.local/slang` and Thalassa assets under `.local/thalassa`) live under `.local/` (git-ignored). No Rust SGL checkout is required.
