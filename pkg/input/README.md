@@ -27,7 +27,7 @@ provide { sgl.input.Driver } {
 }
 ```
 
-Blood 0.0.27 requires pure trait methods. The native entry point returns
+Blood 0.0.28 requires pure trait methods. The native entry point returns
 `NativeGamepads`, which owns a [`NativeBackend`](native.blood). Its operations carry the required service effect and use
 the same state machine as `Gamepads.with_backend(...)`. Opening off the main
 thread fails with `Error.MainThreadRequired`. Unsupported hosts return

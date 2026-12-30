@@ -19,7 +19,7 @@ All scene loaders resolve relative files under the document directory.
 They reject parent segments, schemes and symlink components in external
 references. The loader checks each component with
 `lstat`, checks the resolved path against the canonical directory, then
-opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.27
+opens the final file with `read_regular_bounded_nofollow`. Blood 0.0.28
 lacks descriptor-relative `openat` traversal in `std.sys.Fs`. A concurrent
 writer can swap a parent directory for a symlink between the checks and
 open ([#6](https://github.com/stevepryde/sgl-blood/issues/6)).

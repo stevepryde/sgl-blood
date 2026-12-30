@@ -8,7 +8,7 @@ This guide covers installing the required toolchains, running the workspace test
 
 ### 1. Blood Compiler (Required)
 
-The [Blood workspace](../workspace.blood) pins **Blood `0.0.27`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and ensure `blood` is on your `PATH`.
+The [Blood workspace](../workspace.blood) pins **Blood `0.0.28`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and ensure `blood` is on your `PATH`.
 
 ```sh
 blood --version
@@ -55,7 +55,7 @@ See [native examples](examples.md#native-3d-examples) for commands and validatio
 
 The [Velox and Thalassa examples](examples.md#velox-interactive-ocean-window)
 use the same native host. Run `scripts/build native`, `window`, `thalassa` or
-`benchmark` from the checkout in a shell with Blood 0.0.27 on `PATH`.
+`benchmark` from the checkout in a shell with Blood 0.0.28 on `PATH`.
 The script looks in `.local/bin` last. Thalassa also requires the
 [local models and score](examples.md#first-time-asset-setup).
 
