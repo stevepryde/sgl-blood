@@ -97,6 +97,7 @@ static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height,
 @implementation SglHostView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (BOOL)isFlipped { return YES; }
 
 - (void)emitKey:(NSEvent *)e down:(BOOL)down {
@@ -185,11 +186,23 @@ static bool configure_surface(SglWindowHost *w, uint32_t width, uint32_t height,
     }
 }
 
-- (void)mouseDown:(NSEvent *)e { [self emitPointer:e button:0 down:YES]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!self.window.isKeyWindow) [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self];
+    [self emitPointer:e button:0 down:YES];
+}
 - (void)mouseUp:(NSEvent *)e { [self emitPointer:e button:0 down:NO]; }
-- (void)rightMouseDown:(NSEvent *)e { [self emitPointer:e button:1 down:YES]; }
+- (void)rightMouseDown:(NSEvent *)e {
+    if (!self.window.isKeyWindow) [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self];
+    [self emitPointer:e button:1 down:YES];
+}
 - (void)rightMouseUp:(NSEvent *)e { [self emitPointer:e button:1 down:NO]; }
-- (void)otherMouseDown:(NSEvent *)e { [self emitPointer:e button:(int32_t)e.buttonNumber down:YES]; }
+- (void)otherMouseDown:(NSEvent *)e {
+    if (!self.window.isKeyWindow) [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self];
+    [self emitPointer:e button:(int32_t)e.buttonNumber down:YES];
+}
 - (void)otherMouseUp:(NSEvent *)e { [self emitPointer:e button:(int32_t)e.buttonNumber down:NO]; }
 - (void)mouseMoved:(NSEvent *)e { [self emitPointer:e button:-1 down:NO]; }
 - (void)mouseDragged:(NSEvent *)e { [self emitPointer:e button:-1 down:NO]; }
@@ -327,7 +340,10 @@ uint64_t sgl_host_window_open(const uint8_t *title, size_t title_len, uint32_t w
 
         [window makeFirstResponder:view];
         [window makeKeyAndOrderFront:nil];
-        [NSApp activate];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
         if (flags & FLAG_FULLSCREEN) [window toggleFullScreen:nil];
 
         NSSize bsize = [view convertRectToBacking:view.bounds].size;
