@@ -5,7 +5,7 @@ on macOS (Metal + AppKit), Linux (Vulkan 1.3 + X11), and Windows (Direct3D 12 or
 
 `sgl.host` lets **Blood's `pub fn main()` own the application loop directly**,
 avoiding per-game Objective-C/C host boilerplate, `--emit staticlib`,
-`std.hot.box_*` handles, and Blood 0.0.26's static-archive framework workaround
+`std.hot.box_*` handles, and Blood 0.0.27's static-archive framework workaround
 for `sgl.audio` and `sgl.input`.
 
 > Native Windows Blood uses [Direct3D 12](#windows-x64-with-direct3d-12).
