@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn conductor(roughness: f32) -> sgl.r3d.SurfaceMaterial {
+    let m = mirror()
+    m.base = [1.0;4]
+    m.metallic = 1.0
+    m.roughness = roughness
+    move m
+}
+
+priv fn accuracy_floor(mut scene: sgl.r3d.Scene, roughness: f32) -> sgl.r3d.MaterialId
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let mat = material(mut scene,conductor(roughness))?
+    let _ = quad(mut scene,mat,math.Vec3.Z.scale(-10.0),math.Vec3.X.scale(18.0),math.Vec3.NEG_Z.scale(14.0))?
+    mat
+}
+
+priv fn image_pixel(c: sgl.r3d.Camera, size: [u32;2], point: math.Vec3) -> math.Vec2 {
+    let p = c.projection.mul(c.view).mul_vec4(point.extend(1.0))
+    math.Vec2.new(0.5*size[0].to_f32()*(1.0+p.x/p.w),0.5*size[1].to_f32()*(1.0-p.y/p.w))
+}
+
+@derive(Copy)
+priv struct ColumnLight { energy: f32, centroid: f32 }
+
+priv fn column_light(r: Rig, x: u64, top: u64, bottom: u64) -> ColumnLight {
+    let energy = 0.0f32
+    let moment = 0.0f32
+    for y in top..bottom {
+        let value = reflection_luma(r,x,y)
+        energy += value
+        moment += value*(y.to_f32()+0.5)
+    }
+    ColumnLight {energy,centroid:if energy > 0.0 { moment/energy } else { std.f32.NAN }}
+}
+
+@derive(Copy)
+priv struct CalibrationBar { center: math.Vec3, axis: math.Vec3, up: math.Vec3, start: u64 }
+
+priv fn plane_image(point: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    point.sub(n.scale(2.0*point.sub(math.Vec3.new(0.0,0.0,-4.0)).dot(n)))
+}
+
+priv fn check_calibration(r: Rig, bars: [CalibrationBar], n: math.Vec3, label: str, jitter: [f32;2],
+    mean_limit: f32, peak_limit: f32, bias_limit: f32, windowed: bool = false) -> bool needs { std.sys.Stdio } {
+    let camera = r.views[0].input.camera
+    for bar in bars {
+        // Reflect both long edges. Intersect their projections with each
+        // column centre before taking the midpoint (perspective foreshortening).
+        let edges = [math.Vec2.ZERO;4]
+        for i in 0..4 {
+            let corner = bar.center.add(bar.axis.scale(if i%2 == 0 { -1.0 } else { 1.0 }))
+                .add(bar.up.scale(if i < 2 { -1.0 } else { 1.0 }))
+            edges[i] = image_pixel(camera,r.sample_size,plane_image(corner,n))
+        }
+        let sum = 0.0f32
+        let signed = [0.0f32;51]
+        for x in bar.start..bar.start+50 {
+            let u = x.to_f32()+0.5-jitter[0]*96.5
+            let expected = -jitter[1]*64.5
+            for i in [0u64,2] {
+                let delta = edges[i+1].sub(edges[i])
+                expected += 0.5*(edges[i].y+(u-edges[i].x)*delta.y/delta.x)
+            }
+            let row = expected.to_u64()
+            let light = column_light(r,x,row-10,row+11)
+            let error = std.f32.abs(light.centroid-expected)
+            if !(error <= peak_limit) {
+                std.sys.Stdio.eprintln("${label} column ${x} expected y ${expected}, measured ${light.centroid}, energy ${light.energy}, limit ${peak_limit}")
+                return false
+            }
+            sum += error
+            let i = x-bar.start
+            signed[i+1] = signed[i]+(light.centroid-expected)
+        }
+        if !within("${label} bias from column ${bar.start}",signed[50]/50.0,-bias_limit,bias_limit) { return false }
+        if windowed {
+            // The fixed 4x4 sampling pattern repeats every eight full
+            // pixels. Bound drift over every pair of complete periods.
+            for w in 0..35 {
+                let bias = (signed[w+16]-signed[w])/16.0
+                if !within("${label} window from column ${bar.start+w}",bias,-mean_limit,mean_limit) { return false }
+            }
+        } else if !within("${label} mean absolute error from column ${bar.start}",sum/50.0,0.0,mean_limit) { return false }
+    }
+    true
+}
+
+fn reflection_plane_accuracy(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let size = [193u32,129]
+    let n = math.Vec3.new(0.18,0.94,0.28913665).normalize_or_zero()
+    let u = math.Vec3.Y.cross(n).normalize_or_zero()
+    let floor = material(mut scene,conductor(0.0))?
+    let mesh = quad_mesh(floor,math.Vec3.new(0.0,0.0,-4.0),u.scale(12.0),n.cross(u).scale(12.0))
+    for vertex in mut mesh.vertices {
+        vertex.uv[1] = 1.0-vertex.uv[1]
+        vertex.tangent[3] = -1.0
+    }
+    let model = scene.add_model(sgl.r3d.PreparedModel.new([move mesh])?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(model),.Static)?
+    let eye = math.Vec3.new(0.65,1.45,1.8)
+    let target = math.Vec3.new(-0.2,0.15,-4.8)
+    let forward = target.sub(eye).normalize_or_zero()
+    let cam_right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    let cam_up = cam_right.cross(forward)
+    let board = eye.add(forward.scale(8.4))
+    let bar_up = cam_up.scale(0.26)
+    let white = material(mut scene,emitter([4.0;3]))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let bars = [
+        CalibrationBar {
+            center:board.add(cam_right.scale(-2.15)).add(cam_up.scale(2.35)),
+            axis:cam_right.sub(cam_up.scale(0.09)).scale(2.25),up:bar_up,start:35
+        },
+        CalibrationBar {
+            center:board.add(cam_right.scale(2.35)).add(cam_up.scale(2.12)),
+            axis:cam_right.sub(cam_up.scale(0.10)).scale(2.15),up:bar_up,start:102
+        }
+    ]
+    let lights = Vec.new<sgl.r3d.InstanceId>()
+    let backings = Vec.new<sgl.r3d.InstanceId>()
+    for b in bars {
+        lights.push(quad(mut scene,white,b.center,b.axis,b.up)?)
+        let back = quad(mut scene,black,b.center.add(forward.scale(0.005)).add(b.up.scale(1.2)),b.axis.scale(1.12),b.up.scale(2.8))?
+        let state = sgl.r3d.InstanceState.new(scene.instance(back)?.model)
+        state.capture_visible = false
+        scene.set_instance(back,state)?
+        backings.push(back)
+    }
+    r.views[0].input.camera = sgl.r3d.Camera {eye,
+        view:math.Mat4.look_at_rh(eye,target,math.Vec3.Y),
+        projection:sgl.r3d.perspective(0.85,193.0/129.0,NEAR)}
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.hardware_ray_tracing = false
+    r.resize(size)?
+    for (label,resolution,method,world) in [
+        ("Crystal full",sgl.r3d.ScreenSpaceReflections.Full,sgl.r3d.ReflectionMethod.Crystal,false),
+        ("Crystal half",.Half,.Crystal,false),("Velvet half",.Half,.Velvet,false),("Portable",.Full,.Crystal,true)
+    ] {
+        if world {
+            // Portable rays require screen tracing to be enabled. Remove
+            // the bars and their screen-space backing frames from the camera
+            // image while keeping the emitter bars in the BVH.
+            for id in lights {
+                let state = sgl.r3d.InstanceState.new(scene.instance(id)?.model)
+                state.visible = false
+                scene.set_instance(id,state)?
+            }
+            for id in backings { scene.remove_instance(id)? }
+        }
+        r.views[0].settings.screen_space_reflections = resolution
+        r.views[0].settings.reflection_method = method
+        r.views[0].settings.world_space_reflections = if world { .All } else { .Off }
+        if resolution == .Full && !world {
+            // A reset has zero automatic jitter. Put each phase into the
+            // projection for one frame and measure against the stable lens.
+            let base_proj = r.views[0].input.camera.projection
+            for phase in [1u32,8] {
+                let j = sgl.post_fx.jitter(phase,193,129)
+                r.views[0].view.reset_history()
+                r.views[0].input.camera_cut = true
+                r.views[0].input.camera.projection = math.Mat4.from_translation(math.Vec3.new(j[0],j[1],0.0)).mul(base_proj)
+                r.draw(mut scene,.Composite)?
+                r.views[0].input.camera.projection = base_proj
+                if !check_calibration(r,bars,n,"Crystal phase ${phase}",j,0.28,0.75,0.08) { return false }
+            }
+            r.views[0].input.camera_cut = false
+        }
+        r.views[0].view.reset_history()
+        for _ in 0..79 { r.draw(mut scene,.Warmup)? }
+        r.draw(mut scene,.Antialiased)?
+        let velvet = method == .Velvet
+        let windowed = world || (!velvet && resolution == .Half)
+        let mean = if windowed { 0.22f32 } else if velvet { 0.25 } else { 0.12 }
+        let peak = if windowed { 1.05f32 } else if velvet { 0.40 } else { 0.25 }
+        if !check_calibration(r,bars,n,label,[0.0;2],mean,peak,0.10,windowed) { return false }
+    }
+    true
+}
+
+priv fn seam_profile(mut r: Rig, mut scene: sgl.r3d.Scene) -> Vec<ColumnLight>
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    r.views[0].view.reset_history()
+    for _ in 0..47 { r.draw(mut scene,.Warmup)? }
+    r.draw(mut scene,.Antialiased)?
+    let profile = Vec.new<ColumnLight>()
+    for x in 68..189 { profile.push(column_light(r,x,88,160)) }
+    move profile
+}
+
+priv fn seam_window(profile: [ColumnLight], start: u64) -> ColumnLight {
+    let energy = 0.0f32
+    let moment = 0.0f32
+    for i in start..start+32 {
+        let column = profile[i]
+        energy += column.energy
+        moment += column.centroid*column.energy
+    }
+    ColumnLight {energy,centroid:moment/energy}
+}
+
+fn reflection_hybrid_seam(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let floor = accuracy_floor(mut scene,0.0)?
+    let white = material(mut scene,emitter([1.0;3]))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let forward = math.Vec3.new(0.0,-0.14,-1.0).normalize_or_zero()
+    let cam_up = math.Vec3.X.cross(forward)
+    let bar_center = math.Vec3.new(0.0,1.45,-5.5)
+    let bar_u = math.Vec3.X.scale(2.32).add(cam_up.scale(0.38*2.32))
+    let _ = quad(mut scene,white,bar_center,bar_u,cam_up.scale(0.16),false,.Moving)?
+    // Catch rays passing just under the bar on the same fronto-parallel
+    // plane so screen-space depth cells match 3D ray hits without bias.
+    let back = quad(mut scene,black,bar_center.add(forward.scale(0.004)),math.Vec3.X.scale(3.5),cam_up.scale(1.22))?
+    let back_state = sgl.r3d.InstanceState.new(scene.instance(back)?.model)
+    back_state.capture_visible = false
+    scene.set_instance(back,back_state)?
+    let eye = math.Vec3.Y
+    reflection_pose(mut r,eye,0.14,1.6)
+    r.views[0].input.camera.projection = sgl.r3d.perspective(0.90,1.6,NEAR)
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.reflection_method = .Crystal
+    r.resize([256,160])?
+    let c = r.views[0].input.camera
+    let left = bar_center.sub(bar_u)
+    let right = bar_center.add(bar_u)
+    let a = image_pixel(c,[256,160],math.Vec3.new(left.x,-left.y,left.z))
+    let b = image_pixel(c,[256,160],math.Vec3.new(right.x,-right.y,right.z))
+    let slope = (b.y-a.y)/(b.x-a.x)
+    let hw = reflection_has_hardware(r,scene)
+    for roughness in [0.0f32,0.08] {
+        scene.set_material(floor,sgl.r3d.asset.Material.default(),conductor(roughness),[])?
+        for quality in [sgl.r3d.ScreenSpaceReflections.Full,.Half] {
+            let half = quality == .Half
+            let glossy = roughness > 0.0
+            r.views[0].settings.screen_space_reflections = quality
+            r.views[0].settings.world_space_reflections = .Off
+            r.views[0].settings.hardware_ray_tracing = false
+            let reference = seam_profile(mut r,mut scene)?
+            let card = quad(mut scene,black,math.Vec3.new(-1.0,1.1,-1.6),math.Vec3.X,math.Vec3.Y.scale(0.4))?
+            let portable = Vec.new<ColumnLight>()
+            for hardware in [false,true] {
+                if hardware && !hw { continue }
+                r.views[0].settings.hardware_ray_tracing = hardware
+                r.views[0].settings.world_space_reflections = if hardware { .Moving } else { .All }
+                let profile = seam_profile(mut r,mut scene)?
+                if hardware && scene.ray_tracing_stats().hardware == 0 {
+                    std.sys.Stdio.eprintln("Hybrid seam missing hardware rays")
+                    return false
+                }
+                let label = "Seam roughness ${roughness} half ${half} hardware ${hardware}"
+                for i in 0..profile.len() {
+                    let x = 68+i
+                    let p = profile[i]
+                    if !within("${label} x ${x} centroid delta",p.centroid-reference[i].centroid,-1.05,1.05) { return false }
+                    if hardware && (!within("${label} x ${x} portable centroid delta",p.centroid-portable[i].centroid,-0.05,0.05) ||
+                        !within("${label} x ${x} portable energy",p.energy/portable[i].energy,0.985,1.015)) { return false }
+                }
+                let limit = if glossy { 0.30f32 } else if half { 0.22 } else { 0.15 }
+                let ratio = if glossy { 0.13f32 } else if half { 0.055 } else { 0.04 }
+                for w in 0..profile.len()-31 {
+                    let x = 68+w
+                    let p = seam_window(profile,w)
+                    let control = seam_window(reference,w)
+                    if !within("${label} window ${x} centroid delta",p.centroid-control.centroid,-limit,limit) ||
+                        !within("${label} window ${x} energy",p.energy/control.energy,1.0-ratio,1.0+ratio) { return false }
+                    if x >= 98 && x < 118 {
+                        let measured = (seam_window(profile,w+8).centroid-p.centroid)/8.0
+                        if !within("${label} window ${x} slope",measured,slope-0.08,slope+0.08) { return false }
+                    }
+                }
+                if !hardware { portable = move profile }
+            }
+            scene.remove_instance(card)?
+        }
+    }
+    true
+}
+
+priv fn moving_camera(t: f32) -> sgl.r3d.Camera {
+    let eye = math.Vec3.new(-0.56+0.14*t,1.36,1.78)
+    let yaw = 0.025*t
+    let direction = math.Vec3.new(std.f32.sin(yaw),-0.14,-std.f32.cos(yaw)).normalize_or_zero()
+    sgl.r3d.Camera {eye,view:math.Mat4.look_to_rh(eye,direction,math.Vec3.Y),
+        projection:sgl.r3d.perspective(0.85,1.5,NEAR)}
+}
+
+priv fn moving_centroid(r: Rig) -> math.Vec2 {
+    let moment = math.Vec2.ZERO
+    let energy = 0.0f32
+    // This includes the whole trail back to t=0 but excludes the direct bar.
+    for y in 94..160 {
+        for x in 108..208 {
+            let l = reflection_luma(r,x,y)
+            energy += l
+            moment = moment.add(math.Vec2.new(x.to_f32()+0.5,y.to_f32()+0.5).scale(l))
+        }
+    }
+    if energy > 0.0 { moment.scale(1.0/energy) } else { math.Vec2.new(std.f32.NAN,std.f32.NAN) }
+}
+
+fn reflection_camera_motion(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let _ = accuracy_floor(mut scene,0.02)?
+    let white = material(mut scene,emitter([4.0;3]))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let bar = quad(mut scene,white,math.Vec3.new(1.9,1.15,-4.2),math.Vec3.X.scale(0.16),math.Vec3.Y.scale(0.16),false,.Moving)?
+    let back = quad(mut scene,black,math.Vec3.new(1.9,1.15,-4.205),math.Vec3.X.scale(0.40),math.Vec3.Y.scale(0.40))?
+    let back_state = sgl.r3d.InstanceState.new(scene.instance(back)?.model)
+    back_state.capture_visible = false
+    scene.set_instance(back,back_state)?
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.hardware_ray_tracing = false
+    r.resize([240,160])?
+    let hidden = false
+    let fresh = math.Vec2.ZERO
+    for (label,method,world) in [
+        ("Crystal",sgl.r3d.ReflectionMethod.Crystal,sgl.r3d.WorldSpaceReflections.Off),
+        ("Velvet",.Velvet,.Off),("Portable",.Crystal,.All),("Moving",.Crystal,.Moving)
+    ] {
+        // Measure the converged full-resolution stationary reference at the
+        // final pose before switching to BVH-only mode.
+        if !hidden {
+            r.views[0].settings.reflection_method = method
+            r.views[0].settings.screen_space_reflections = .Full
+            r.views[0].settings.world_space_reflections = .Off
+            r.views[0].view.reset_history()
+            r.views[0].input.camera_cut = false
+            r.views[0].input.camera = moving_camera(7.0)
+            for t in 0..48 {
+                r.draw(mut scene,if t == 47 { .Composite } else { .Warmup })?
+            }
+            fresh = moving_centroid(r)
+        }
+        if world != .Off && !hidden {
+            let state = sgl.r3d.InstanceState.new(scene.instance(bar)?.model)
+            state.visible = false
+            scene.set_instance(bar,state)?
+            scene.remove_instance(back)?
+            hidden = true
+        }
+        r.views[0].settings.reflection_method = method
+        r.views[0].settings.screen_space_reflections = .Full
+        r.views[0].settings.world_space_reflections = world
+        r.views[0].view.reset_history()
+        for t in 0..8 {
+            r.views[0].input.camera = moving_camera(t.to_f32())
+            r.draw(mut scene,if t == 7 { .Composite } else { .Warmup })?
+        }
+        let moving = moving_centroid(r)
+        let jitter = sgl.post_fx.jitter(7,240,160)
+        let offset = math.Vec2.new(jitter[0]*120.0,-jitter[1]*80.0)
+        let current = image_pixel(moving_camera(7.0),[240,160],math.Vec3.new(2.06,-1.15,-4.2)).add(offset)
+        for t in [4u32,5] {
+            let j = sgl.post_fx.jitter(t,240,160)
+            let shift = math.Vec2.new(j[0]*120.0,-j[1]*80.0)
+            for i in 0..9 {
+                let point = math.Vec3.new(1.9,-1.15+(i.to_f32()-4.0)*0.04,-4.2)
+                let old = image_pixel(moving_camera(t.to_f32()),[240,160],point).add(shift)
+                if old.x-current.x <= 6.0 { continue }
+                let l = reflection_luma(r,old.x.to_u64(),old.y.to_u64())
+                if !(l < 0.03) {
+                    std.sys.Stdio.eprintln("${label} frame ${t} trail (${old.x},${old.y}) luma ${l}, expected < 0.03")
+                    return false
+                }
+            }
+        }
+        if !within("${label} moving x",moving.x,fresh.x-0.20,fresh.x+0.20) ||
+            !within("${label} moving y",moving.y,fresh.y-0.20,fresh.y+0.20) { return false }
+    }
+    true
+}
+
+priv fn partition_patch(r: Rig, reference: [f32], radiance: f32, roughness: f32, crystal: bool, label: str) -> bool
+    needs { std.sys.Stdio } {
+    let extreme = radiance == 8192.0
+    let three_way = false
+    let green_hit = false
+    let red_hit = false
+    for y in 86..128 {
+        for x in 16..176 {
+            let blue = reference[(y-86)*160+x-16]
+            let rgb = fx_rgb(r,x,y)
+            let red = (rgb[0]/radiance)/(blue*0.5)
+            let green = (rgb[1]/4.0)/(blue*0.5)
+            let sky = rgb[2]/blue
+            let sum = red+green+sky
+            let interior = roughness == 0.05 && x >= 120 && x < 136 && y >= 102 && y < 112
+            let ok = blue > 0.0 && blue.is_finite()
+            if extreme {
+                for v in rgb { ok = ok && v.is_finite() && v >= 0.0 }
+                ok = ok && green >= 0.0 && green <= 1.005 && sky >= 0.0 && sky <= 1.005
+                if interior && crystal { ok = ok && green <= 0.002 && sky <= 0.002 && red > 0.0 }
+            } else {
+                for w in [red,green,sky] { ok = ok && w >= -0.002 && w <= 1.005 }
+                ok = ok && sum >= 0.985 && sum <= 1.015
+                if interior && crystal { ok = ok && red > 0.9 }
+            }
+            // Velvet's distance fade g^0.15 * (1-g)^2 always leaves a
+            // complementary sky share, including on a smooth mirror.
+            if interior && !crystal {
+                ok = ok && green <= 0.002 && sum >= 0.985 && sum <= 1.015
+                if extreme {
+                    ok = ok && red >= 0.18 && red <= 1.005 && sky >= 0.0 && sky <= 0.82
+                } else {
+                    ok = ok && red >= 0.29 && red <= 0.46
+                }
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("${label} L ${radiance} roughness ${roughness} (${x},${y}) reference ${blue} weights ${red},${green},${sky} sum ${sum}")
+                return false
+            }
+            if x < 96 && green > 0.05 { green_hit = true }
+            if x >= 96 && red > 0.05 { red_hit = true }
+            if x >= 88 && x < 104 && red > 0.0 && green > 0.0 && sky > 0.0 { three_way = true }
+        }
+    }
+    if !green_hit || !red_hit || (!extreme && roughness > 0.05 && !three_way) {
+        std.sys.Stdio.eprintln("${label} L ${radiance} roughness ${roughness} screen ${red_hit} world ${green_hit} mixed seam ${three_way}")
+        return false
+    }
+    true
+}
+
+fn reflection_partition_unity(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let floor = accuracy_floor(mut scene,0.05)?
+    let green = material(mut scene,emitter([0.0,4.0,0.0]))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let red = material(mut scene,emitter([4.0,0.0,0.0]))?
+    let _ = quad(mut scene,green,math.Vec3.new(-1.5,1.2,-5.5),math.Vec3.X.scale(1.5),math.Vec3.Y.scale(0.8),false,.Moving)?
+    let _ = quad(mut scene,black,math.Vec3.new(-1.0,1.1,-1.6),math.Vec3.X,math.Vec3.Y.scale(0.4))?
+    // Red is raster-only so a world ray cannot replace a missed screen hit.
+    let panel = quad(mut scene,red,math.Vec3.new(1.5,1.2,-5.5),math.Vec3.X.scale(1.5),math.Vec3.Y.scale(0.8))?
+    let state = sgl.r3d.InstanceState.new(scene.instance(panel)?.model)
+    state.capture_visible = false
+    scene.set_instance(panel,state)?
+    reflection_pose(mut r,math.Vec3.Y,0.0,1.5)
+    r.views[0].input.environment = reflection_sky(mut scene,[0,0,0x4000,0x3c00])?
+    r.views[0].input.backdrop = .Color([0.0,0.0,2.0])
+    r.views[0].settings.ambient_occlusion = .Off
+    r.resize([192,128])?
+    let hw = reflection_has_hardware(r,scene)
+    for (method,midpoint) in [(sgl.r3d.ReflectionMethod.Crystal,0.175f32),(.Velvet,0.35)] {
+        r.views[0].settings.reflection_method = method
+        for roughness in [0.05f32,midpoint] {
+            scene.set_material(floor,sgl.r3d.asset.Material.default(),conductor(roughness),[])?
+            r.views[0].settings.hardware_ray_tracing = false
+            r.views[0].settings.screen_space_reflections = .Off
+            r.views[0].settings.world_space_reflections = .Off
+            r.views[0].view.reset_history()
+            r.draw(mut scene)?
+            let reference = Vec.with_capacity<f32>(160*42)
+            for y in 86..128 { for x in 16..176 { reference.push(r.pixel(x,y,2)) } }
+            r.views[0].settings.screen_space_reflections = .Full
+            for radiance in [4.0f32,8192.0] {
+                scene.set_material(red,sgl.r3d.asset.Material.default(),emitter([radiance,0.0,0.0]),[])?
+                for hardware in [false,true] {
+                    if hardware && !hw { continue }
+                    r.views[0].settings.hardware_ray_tracing = hardware
+                    r.views[0].settings.world_space_reflections = if hardware { .Moving } else { .All }
+                    reflection_settle(mut r,mut scene,5)?
+                    if hardware && scene.ray_tracing_stats().hardware == 0 {
+                        std.sys.Stdio.eprintln("Spectral partition missing hardware rays")
+                        return false
+                    }
+                    if !partition_patch(r,reference,radiance,roughness,method == .Crystal,"Crystal ${method == .Crystal} hardware ${hardware}") { return false }
+                }
+            }
+        }
+    }
+    true
+}

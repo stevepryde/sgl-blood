@@ -166,7 +166,8 @@ void resolve_half(
 	}
 
 	// Convert the full-resolution pixel center to half-resolution texel centers.
-	let half_tex_coord = (float2(pixel_pos) + 0.5) * 0.5 - 0.5;
+	let half_size = int2(textureDimensions(source_color));
+	let half_tex_coord = (float2(pixel_pos) + 0.5) / float2(screen_size) * float2(half_size) - 0.5;
 	let base_pixel = int2(floor(half_tex_coord));
 	let bilinear_weights = frac(half_tex_coord);
 	let base_local = uint2(base_pixel - half_origin);

@@ -166,6 +166,21 @@ float reflected_depth(float3 receiver, float distance) {
 	return reflection_virtual_depth(clip.z / clip.w, length(receiver), distance);
 }
 
+bool is_near_origin_self_hit(int2 cell, float cell_depth, float hit_t, float2 screen_size, float3 screen_ray_dir, float3 ray_dir) {
+	if (any(abs(screen_ray_dir.xy * hit_t) >= 2.0 / screen_size)) {
+		return false;
+	}
+	if (any(cell < int2(0)) || any(cell >= params.screen_size)) {
+		return false;
+	}
+	let cell_receiver = receiver_depth[cell].x;
+	if (cell_receiver <= 0.0 || abs(cell_depth - cell_receiver) > 0.25 * cell_depth) {
+		return false;
+	}
+	let hit_normal = source_normal_roughness[cell].xyz * 2.0 - 1.0;
+	return dot(ray_dir, hit_normal) >= 0.0;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 global_id : SV_DispatchThreadID) {
@@ -293,8 +308,10 @@ void main(uint3 global_id : SV_DispatchThreadID) {
 			if (cur_level == 0) {
 				let z0 = linearize_depth(cell_depth);
 				let z1 = linearize_depth(cur_screen_pos.z);
+				let hit_t = select(facing_camera, t, max(t, depth_t));
 
-				if ((z0 - z1) > params.depth_tolerance) {
+				if ((z0 - z1) > params.depth_tolerance ||
+					(hit && is_near_origin_self_hit(int2(cell_index), cell_depth, hit_t, screen_size, screen_ray_dir, ray_dir))) {
 					hit = false;
 					mip_offset = 0; // Keep the mip index the same to prevent it from decreasing and increasing in repeat.
 				}
@@ -339,12 +356,8 @@ void main(uint3 global_id : SV_DispatchThreadID) {
 		// face along a grazing ray even when it hits visible target geometry.
 		// Only test a hit against its own normal. A nearer rough blocker
 		// can occupy the same block as a different glossy receiver.
-		if ((all(abs(screen_ray_dir.xy * t) < 2.0 / screen_size) &&
-				hit_depth == receiver_depth[cur_pixel_pos].x)) {
-			let hit_normal = source_normal_roughness[cur_pixel_pos].xyz * 2.0 - 1.0;
-			if (dot(ray_dir, hit_normal) >= 0.0) {
-				validity = 0.0;
-			}
+		if (is_near_origin_self_hit(cur_pixel_pos, hit_depth, t, screen_size, screen_ray_dir, ray_dir)) {
+			validity = 0.0;
 		}
 
 		let cur_pos = compute_view_pos(cur_screen_pos);

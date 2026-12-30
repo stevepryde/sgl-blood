@@ -99,7 +99,7 @@
 // (a = 0) and a zero length, so composition keeps probe and sky specular
 // there; under `All`, a ray that misses every scene triangle escaped to the
 // sky, storing the sharp reflection environment along `direction` with full
-// coverage (a = 1) and `world.range` as its length so rotational hit
+// coverage (a = 1) and `-world.range` as its length so rotational hit
 // reprojection places the sky at far distance. Which tracing pixels
 // trace is the classification's (world_reflections_classify.wgsl), which
 // lists them and writes every pixel's unresolved zero first; the trace runs over its
@@ -163,8 +163,8 @@ WorldRay world_trace_ray(uint2 tracing,int2 pixel) {
    direction=normalize(reflect(direction,face));
   }
  }
- // Direct queries must reach distant geometry. Keep real hit
- // distances in R32Float for virtual depth, and world.range for sky alone.
+ // Direct queries must reach distant geometry. Keep positive hit
+ // distances in R32Float for virtual depth, and negative world.range for sky.
  let limit=select(world.direct!=0u, WORLD_FLT_MAX, world.range);
  let ray=SceneRay(float4(origin,.01),float4(direction,limit));
  // One trace call site for both `All` (one nearest query) and `Moving`
@@ -200,7 +200,7 @@ WorldRay world_trace_ray(uint2 tracing,int2 pixel) {
    let env_scale=world_anisotropy[clamp(pixel,int2(0),int2(textureDimensions(world_anisotropy))-1)].w;
    let sky=max(float3(0.),collection_sky_radiance(environment_map,environment_sampler,direction,0.,frame.reflection_yaw,frame.reflection_intensity))*env_scale;
    output.indirect=float4(sky,1.);
-   output.length=world.range;
+   output.length=-world.range;
   }
   return output;
  }

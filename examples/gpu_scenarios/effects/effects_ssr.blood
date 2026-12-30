@@ -9,21 +9,21 @@ linear struct FxMirror {
     rough: FxImage, motion: FxImage
 }
 
-fn FxMirror.new(gpu: sgl.r3d.UploadContext, reversed: bool, jitter: [f32;2] = [0.0;2])
+fn FxMirror.new(gpu: sgl.r3d.UploadContext, reversed: bool, jitter: [f32;2] = [0.0;2], size: [u32;2] = FX_SIZE)
     -> FxMirror needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let depth = FxImage.depth(gpu,FX_SIZE)?
+    let depth = FxImage.depth(gpu,size)?
     errdefer release_target(depth.target)
-    let color = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    let color = FxImage.new(gpu,size,.Rgba32Float)?
     errdefer release_target(color.target)
-    let normal = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    let normal = FxImage.new(gpu,size,.Rgba32Float)?
     errdefer release_target(normal.target)
-    let motion = FxImage.new(gpu,FX_SIZE,.Rgba32Float)?
+    let motion = FxImage.new(gpu,size,.Rgba32Float)?
     errdefer release_target(motion.target)
-    let rough = FxImage.new(gpu,FX_SIZE,.R32Float)?
+    let rough = FxImage.new(gpu,size,.R32Float)?
     motion.vector({ _,_ => [0.0,0.0,0.0,1.0] })
     FxMirror {
         ctx: sgl.post_fx.PostFxContext.new(gpu.device,gpu.queue,sgl.post_fx.CreateInfo { transition_duration: 0.0 }),
-        ssr: sgl.post_fx.ScreenSpaceReflection.new(gpu.device), cam: fx_camera(FX_SIZE,reversed,0.1,0.0,jitter),
+        ssr: sgl.post_fx.ScreenSpaceReflection.new(gpu.device), cam: fx_camera(size,reversed,0.1,0.0,jitter),
         color: move color, normal: move normal, depth: move depth, rough: move rough,
         motion: move motion
     }
@@ -41,13 +41,15 @@ fn FxMirror.release(move m: FxMirror) needs { sgl.gpu.Driver } {
 // neighbouring hit into a miss and leave only subnormal confidence.
 fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0,
     attribs: sgl.post_fx.ScreenSpaceReflectionAttribs = sgl.post_fx.ScreenSpaceReflectionAttribs {},
-    index: u32 = 0) needs { sgl.gpu.Driver, sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    index: u32 = 0, previous: Option<sgl.post_fx.CameraAttribs> = .None) needs { sgl.gpu.Driver, sgl.host.Native, std.sys.Stdio } fails { sgl.r3d.SceneError } {
     let enc = r.host.encoder_new()
     if enc == 0 { fail .GpuAllocation }
     m.cam.ui_frame_index = index
-    fx_prepare(mut m.ctx,index,FX_SIZE,m.cam.f_far_plane_depth == 0.0)
+    let size = m.depth.target.size
+    fx_prepare(mut m.ctx,index,size,m.cam.f_far_plane_depth == 0.0)
     m.ssr.prepare_resources(m.ctx,enc,flags)
-    m.ctx.execute(m.depth.target.view_id,m.cam,m.cam)
+    if previous is .Some(old) { m.ctx.execute(m.depth.target.view_id,m.cam,old) }
+    else { m.ctx.execute(m.depth.target.view_id,m.cam,m.cam) }
     let inputs = sgl.post_fx.SsrInputs {
         color: m.color.target.view_id, depth: m.depth.target.view_id, normal: m.normal.target.view_id,
         motion: m.motion.target.view_id, material: m.rough.target.view_id,
@@ -58,7 +60,7 @@ fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0,
         fail .InvalidFrame
     }
     let (texture,view_id) = m.ssr.get_ssr_radiance()
-    let target = sgl.r3d.ViewTarget { texture,view_id,format: .Rgba16Float,size: FX_SIZE }
+    let target = sgl.r3d.ViewTarget { texture,view_id,format: .Rgba16Float,size }
     let buffer = fx_encode(mut r,enc,target) ?? {
         sgl.host.Gpu.encoder_drop(enc)
         fail .InvalidFrame
@@ -68,8 +70,8 @@ fn FxMirror.trace(mut m: FxMirror, mut r: Rig, flags: u32 = 0,
 }
 
 fn fx_point(cam: sgl.post_fx.CameraAttribs, x: f32, y: f32, z: f32) -> math.Vec3 {
-    math.Vec3.new((x/32.0-1.0-cam.f2_jitter[0])*z/cam.m_proj[0],
-        (1.0-y/24.0-cam.f2_jitter[1])*z/cam.m_proj[5],z)
+    math.Vec3.new((2.0*x/cam.f4_viewport_size[0]-1.0-cam.f2_jitter[0])*z/cam.m_proj[0],
+        (1.0-2.0*y/cam.f4_viewport_size[1]-cam.f2_jitter[1])*z/cam.m_proj[5],z)
 }
 
 // A single mirror texel at (16,24), with a normal bisecting the eye
@@ -503,6 +505,210 @@ fn effects_projection(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
                     }
                 }
                 if lit <= 200 { return false }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct AimedRay {
+    x: u64, y: u64, tx: u64, ty: u64, z: f32 = 1.75
+}
+
+priv fn oblique_depth(x: u64, y: u64) -> f32 {
+    if (x == 128 && y == 50) || (x == 66 && y == 96) { return 3.25 }
+    if x == 36 && y == 16 { return 1.5 }
+    if x < 24 && y < 11 { return 0.0 }
+    12.0+0.09375*(x.to_f32()-64.0)-0.0625*(y.to_f32()-48.0)
+}
+
+priv fn aimed_normal(cam: sgl.post_fx.CameraAttribs, x: u64, y: u64, z: f32, target: math.Vec3) -> [f32;4] {
+    let origin = fx_point(cam,x.to_f32()+0.5,y.to_f32()+0.5,z)
+    let direction = target.sub(origin).normalize_or_zero()
+    let n = direction.sub(origin.normalize_or_zero()).normalize_or_zero()
+    [n.x,n.y,n.z,0.0]
+}
+
+fn effects_hiz_oblique(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // The first two slopes are 3/4 and -3/8. The final half-ray block
+    // must supply the extra column, row and corner as well as its own pixels.
+    let rays = [
+        AimedRay {x:16,y:12,tx:112,ty:84}, AimedRay {x:24,y:60,tx:104,ty:30},
+        AimedRay {x:32,y:86,tx:128,ty:50}, AimedRay {x:2,y:48,tx:66,ty:96},
+        AimedRay {x:116,y:76,tx:36,ty:16,z:14.0},
+        AimedRay {x:128,y:96,tx:32,ty:24}, AimedRay {x:127,y:95,tx:32,ty:24},
+        AimedRay {x:128,y:48,tx:32,ty:84}, AimedRay {x:127,y:48,tx:32,ty:84},
+        AimedRay {x:64,y:96,tx:8,ty:54}, AimedRay {x:64,y:95,tx:8,ty:54}
+    ]
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed,[0.0;2],[129,97])?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        m.depth.scalar({ x,y =>
+            for p in rays { if x == p.x && y == p.y { return fx_depth(cam,p.z) } }
+            fx_depth(cam,if x == 12 && y == 6 { 14.0 } else { oblique_depth(x,y) })
+        })
+        m.normal.vector({ x,y =>
+            for p in rays {
+                if x != p.x || y != p.y { continue }
+                // Aim inside the edge texel, 0.8 px from the image edge.
+                // At its centre the 4.85 px smoothstep vignette is only 0.030.
+                let u = p.tx.to_f32()+(if p.tx == 128 { 0.2f32 } else { 0.5 })
+                let v = p.ty.to_f32()+(if p.ty == 96 { 0.2f32 } else { 0.5 })
+                return aimed_normal(cam,x,y,p.z,fx_point(cam,u,v,oblique_depth(p.tx,p.ty)))
+            }
+            if x == 12 && y == 6 { return aimed_normal(cam,x,y,14.0,fx_point(cam,18.5,8.5,0.05)) }
+            if x == 36 && y == 16 { [0.0,0.0,1.0,0.0] } else { [0.0,0.0,-1.0,0.0] }
+        })
+        m.rough.scalar({ x,y =>
+            for p in rays { if x == p.x && y == p.y { return 0.0 } }
+            if x == 12 && y == 6 { 0.0 } else { 1.0 }
+        })
+        m.color.vector({ x,y => [x.to_f32(),y.to_f32(),1.0,1.0] })
+        for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+            m.trace(mut r,flags)?
+            for p in rays {
+                let a = r.pixel(p.x,p.y,3)
+                let red = r.pixel(p.x,p.y)
+                let green = r.pixel(p.x,p.y,1)
+                if a <= 0.05 || std.f32.abs(red/a-p.tx.to_f32()) > 0.05 || std.f32.abs(green/a-p.ty.to_f32()) > 0.05 {
+                    std.sys.Stdio.eprintln("Oblique reversed ${reversed} flags ${flags} receiver (${p.x},${p.y}) expected (${p.tx},${p.ty}) got RG (${red},${green}) alpha ${a}")
+                    return false
+                }
+            }
+            for c in 0..4 {
+                if !within("near clip channel ${c} reversed ${reversed} flags ${flags}",r.pixel(12,6,c),0.0,0.0) { return false }
+            }
+        }
+        // The lower floor reflects the upper half-wall at z=8. The right
+        // half is open sky. Its vertical boundary bisects both HDR bands.
+        let f = 48.5*cam.m_proj[5]
+        m.depth.scalar({ x,y =>
+            let d = y.to_f32()-48.0
+            if d > f/8.0 { fx_depth(cam,f/d) } else { fx_depth(cam,if x < 64 { 8.0 } else { 0.0 }) }
+        })
+        m.normal.vector({ _,y => if y.to_f32()-48.0 > f/8.0 { [0.0,1.0,0.0,0.0] } else { [0.0,0.0,-1.0,0.0] } })
+        m.rough.scalar({ _,y => if y.to_f32()-48.0 > f/8.0 { 0.12 } else { 1.0 } })
+        m.color.vector({ x,y =>
+            let l = if x >= 64 { 0.0f32 } else if y < 36 { 65504.0 } else { 16384.0 }
+            [l,l*0.5,l*0.25,1.0]
+        })
+        for flags in [0u32,sgl.post_fx.HALF_RESOLUTION] {
+            m.trace(mut r,flags)?
+            for (top,end) in [(66u64,78u64),(88,97)] {
+                let partial = 0u64
+                for y in top..end {
+                    for x in 0..129 {
+                        let a = r.pixel(x,y,3)
+                        if a < 0.0 || a > 1.0 || (x == 32 && (a == 0.0 || r.pixel(x,y) <= 1.0)) {
+                            std.sys.Stdio.eprintln("HDR reversed ${reversed} flags ${flags} (${x},${y}) red ${r.pixel(x,y)} alpha ${a}")
+                            return false
+                        }
+                        for c in 0..3 {
+                            if !within("HDR (${x},${y}) channel ${c}",r.pixel(x,y,c),0.0,65504.0) { return false }
+                        }
+                        if x >= 60 && x <= 67 && a > 0.05 && a < 0.95 { partial += 1 }
+                    }
+                }
+                if partial == 0 {
+                    std.sys.Stdio.eprintln("No partial HDR coverage in rows ${top}..${end} reversed ${reversed} flags ${flags}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn fx_columns(m: math.Mat4) -> [f32;16] {
+    let columns = sgl.r3d.low_level.matrix_columns(m)
+    let values = [0.0f32;16]
+    for i in 0..16 { values[i] = columns[i/4][i%4] }
+    values
+}
+
+priv fn old_wall_camera(reversed: bool) -> sgl.post_fx.CameraAttribs {
+    let old = fx_camera([96,72],reversed,0.1,0.0,[-0.75/96.0,0.5/72.0])
+    let eye = math.Vec3.new(-0.15,0.08,-0.25)
+    let pose = math.Mat4.from_translation(eye).mul(math.Mat4.from_rotation_y(-0.06)).mul(math.Mat4.from_rotation_x(-0.05))
+    old.f4_position = [eye.x,eye.y,eye.z,1.0]
+    old.m_view_inv = fx_columns(pose)
+    old.m_view = fx_columns(pose.try_inverse().unwrap_or(math.Mat4.IDENTITY))
+    for i in 0..4 {
+        for j in 0..4 {
+            old.m_view_proj[i*4+j] = 0.0
+            old.m_view_proj_inv[i*4+j] = 0.0
+            for k in 0..4 {
+                old.m_view_proj[i*4+j] += old.m_proj[k*4+j]*old.m_view[i*4+k]
+                old.m_view_proj_inv[i*4+j] += old.m_view_inv[k*4+j]*old.m_proj_inv[i*4+k]
+            }
+        }
+    }
+    move old
+}
+
+priv fn wall_motion(cam: sgl.post_fx.CameraAttribs, old: sgl.post_fx.CameraAttribs, x: u64, y: u64) -> [f32;4] {
+    let p = fx_point(cam,x.to_f32()+0.5,y.to_f32()+0.5,5.0)
+    let q = [0.0f32;3]
+    for i in 0..3 { q[i] = old.m_view[i]*p.x+old.m_view[4+i]*p.y+old.m_view[8+i]*p.z+old.m_view[12+i] }
+    let u = if x >= 86 { (x.to_f32()+0.5)/96.0-1.03 } else { 0.5*(cam.m_proj[0]*p.x/5.0-old.m_proj[0]*q[0]/q[2]) }
+    [u,-0.5*(cam.m_proj[5]*p.y/5.0-old.m_proj[5]*q[1]/q[2]),q[2]-5.0,1.0]
+}
+
+fn effects_previous_frame(mut r: Rig, mut _scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    for reversed in [false,true] {
+        let m = FxMirror.new(r.gpu,reversed,[0.5/96.0,-0.75/72.0],[96,72])?
+        defer { FxMirror.release(move m) }
+        let cam = m.cam.clone()
+        let old = old_wall_camera(reversed)
+        let f = 36.0*cam.m_proj[5]
+        let cy = 36.0*(1.0-cam.f2_jitter[1])
+        let seam = cy+f/5.0
+        m.depth.scalar({ _,y =>
+            let v = y.to_f32()+0.5
+            fx_depth(cam,if v > seam { f/(v-cy) } else { 5.0 })
+        })
+        m.normal.vector({ _,y => if y.to_f32()+0.5 > seam { [0.0,1.0,0.0,0.0] } else { [0.0,0.0,-1.0,0.0] } })
+        m.motion.vector({ x,y => wall_motion(cam,old,x,y) })
+        m.color.vector({ x,y => [x.to_f32()+0.5,y.to_f32()+0.5,1.0,1.0] })
+        for half in [false,true] {
+            // Leave one eligible receiver per quad for exact half-grid readback.
+            m.rough.scalar({ x,y =>
+                if y.to_f32()+0.5 > seam && (!half || (x%2 == 1 && y%2 == 1)) { 0.0 } else { 1.0 }
+            })
+            let flags = sgl.post_fx.PREVIOUS_FRAME | (if half { sgl.post_fx.HALF_RESOLUTION } else { 0u32 })
+            m.trace(mut r,flags,sgl.post_fx.ScreenSpaceReflectionAttribs {
+                motion_scale:[2.0,-2.0],bilateral_cleanup_spatial_sigma_factor:0.25
+            },0,.Some(old.clone()))?
+            for y in 64..72 {
+                if half && y%2 == 0 { continue }
+                let hit = 2.0*seam-(y.to_f32()+0.5)
+                for x in 8..92 {
+                    if half && x%2 == 0 { continue }
+                    let a = r.pixel(x,y,3)
+                    if x >= 86 {
+                        if !within("previous border (${x},${y}) reversed ${reversed} half ${half}",a,0.0,0.0) { return false }
+                        continue
+                    }
+                    // Previous colour uses the current jittered hit minus
+                    // unjittered motion at the containing wall texel.
+                    let source = std.f32.floor(hit)+0.5
+                    let point = fx_point(cam,x.to_f32()+0.5,source,5.0)
+                    let clip = [0.0f32;4]
+                    for i in 0..4 {
+                        clip[i] = old.m_view_proj[i]*point.x+old.m_view_proj[4+i]*point.y+
+                            old.m_view_proj[8+i]*point.z+old.m_view_proj[12+i]
+                    }
+                    let u = std.f32.floor(48.0*(1.0+clip[0]/clip[3]-old.f2_jitter[0]+cam.f2_jitter[0]))+0.5
+                    let v = std.f32.floor(36.0*(1.0-clip[1]/clip[3]+old.f2_jitter[1]-cam.f2_jitter[1])+hit-source)+0.5
+                    if a <= 0.0 || std.f32.abs(r.pixel(x,y)/a-u) > 0.05 || std.f32.abs(r.pixel(x,y,1)/a-v) > 0.05 {
+                        std.sys.Stdio.eprintln("Previous (${x},${y}) reversed ${reversed} half ${half} expected (${u},${v}) got RG (${r.pixel(x,y)},${r.pixel(x,y,1)}) alpha ${a}")
+                        return false
+                    }
+                }
             }
         }
     }

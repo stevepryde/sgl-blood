@@ -171,6 +171,21 @@ void world_empty_resolve(int2 p) {
  resolve_variance_output.Store(p,float4(-1.));
  reprojection_output.Store(p,float4(0.));
 }
+// The reduced grid contains whole 2x2 blocks on axes >= 2, and a 1x1 block
+// on a 1-pixel axis. On an odd axis >= 3 its last texel centre is one full
+// pixel farther from the far edge of the view.
+float2 world_block_step() {
+ return min(world.full.xy,float2(WORLD_DOWNSCALE));
+}
+float2 world_reduced_uv_scale() {
+ return world.full.xy*world.reduced.zw/world_block_step();
+}
+float2 world_block_full_uv(int2 p) {
+ return (float2(p)+.5)*world_block_step()*world.full.zw;
+}
+float2 world_full_to_reduced_uv(float2 full_uv) {
+ return full_uv*world_reduced_uv_scale();
+}
 // A workgroup a listed tile; a retiring tile's texels cleared.
 [shader("compute")]
 [numthreads(WORLD_TILE,WORLD_TILE,1)]
@@ -192,7 +207,7 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
   return;
  }
  // Reconstruct at the reduced texel centre used for virtual reprojection.
- let uv=(float2(id)+.5)*world.reduced.zw;
+ let uv=world_block_full_uv(p);
  let position=world_position(uv,receiver.depth);
  // Anchor the tangent plane where the receiver depth was sampled.
  let plane_pos=world_position((float2(receiver_pixel)+.5)*world.full.zw,receiver.depth);
@@ -207,12 +222,14 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  var weight_sum=0.;
  var mean=0.;
  var s=0.;
- var closest_length=0.;
+ var finite_length=WORLD_FLT_MAX;
+ var any_finite=false;
+ var sky_length=0.;
  let eye_dist=distance(world.eye.xyz,position);
  let plane_scale=max(.02*eye_dist,1e-4);
  var cone_scale=1.;
  if (ray_indirect[p].a>0. && ray_direction_pdf[p].w>0.) {
-  let center_hit=ray_length[p].x;
+  let center_hit=abs(ray_length[p].x);
   cone_scale=saturate(2.*center_hit/max(center_hit+eye_dist,1e-5));
  }
  let radius=.5*spatial*cone_scale;
@@ -258,7 +275,14 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
   }
   // Miss rays carry an endpoint but no virtual surface (DFX-56).
   if (color.a>0. && weight>1e-6) {
-   closest_length=max(closest_length,ray_length[neighbor].x);
+   // Positive lengths are finite hits; negative lengths are sky rays.
+   let len=ray_length[neighbor].x;
+   if (len>0.) {
+    finite_length=min(finite_length,len);
+    any_finite=true;
+   } else if (len<0.) {
+    sky_length=max(sky_length,-len);
+   }
   }
  }
  if (weight_sum<=0.) {
@@ -267,10 +291,11 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  }
  result=world_inverse_karis(result/weight_sum);
  let variance=max(s/weight_sum,0.);
+ let closest_length=select(any_finite,finite_length,sky_length);
  let reprojection=reflection_virtual_depth(receiver.depth,eye_dist,closest_length);
  resolve_output.Store(p,result);
  resolve_variance_output.Store(p, float4(variance));
- reprojection_output.Store(p, float4(reprojection));
+ reprojection_output.Store(p, float4(select(any_finite,reprojection,-reprojection)));
 }
 
 // Temporal.
@@ -464,9 +489,9 @@ float4 world_history_color(int2 p,float2 uv,float2 candidate_uv) {
  return temporal_history.SampleLevel(linear_sampler,candidate_uv,0.);
 }
 // As in temporal_accumulate, compare the two on-screen candidates to
-// the local mean, then check depth in the previous camera.
+// the current sample, then check depth in the previous camera.
 TemporalHistory world_previous(TemporalView view,int2 p,float2 uv,float2 by_velocity,float2 by_hit,
- float previous_depth,float4 mean) {
+ float previous_depth,float4 current,bool allow_velocity) {
  let velocity_inside=temporal_saturated(by_velocity);
  let hit_inside=temporal_saturated(by_hit);
  if (!velocity_inside && !hit_inside) {
@@ -474,9 +499,9 @@ TemporalHistory world_previous(TemporalView view,int2 p,float2 uv,float2 by_velo
  }
  let velocity=world_history_color(p,uv,by_velocity);
  let hit=world_history_color(p,uv,by_hit);
- let distance_velocity=abs(luminance(velocity.rgb)-luminance(mean.rgb));
- let distance_hit=abs(luminance(hit.rgb)-luminance(mean.rgb));
- let use_velocity=!hit_inside || (velocity_inside && distance_velocity<distance_hit);
+ let distance_velocity=abs(luminance(velocity.rgb)-luminance(current.rgb));
+ let distance_hit=abs(luminance(hit.rgb)-luminance(current.rgb));
+ let use_velocity=!hit_inside || (allow_velocity && velocity_inside && distance_velocity<distance_hit);
  return temporal_previous_color(view,select(use_velocity,by_velocity,by_hit),
   select(use_velocity,velocity,hit),previous_depth);
 }
@@ -541,9 +566,12 @@ void world_temporal(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
   temporal_variance_output.Store(p,float4(raw_variance,first_record,enc_normal));
   return;
  }
- // Exclude empty footprints from both the reprojection reference and
- // the Karis moments. The centre contributes at least one observation.
- var mean=float4(0.);
+ let full_uv=world_block_full_uv(p);
+ let raw_hit_z=temporal_reprojection[p].x;
+ var has_finite_hit=raw_hit_z>0.;
+ var hit_z=abs(raw_hit_z);
+ var best_hit_z=0.;
+ // Exclude empty footprints from the Karis moments and foreground search.
  var m1_k=float4(0.);
  var m2_k=float4(0.);
  var spatial_var_sum=0.;
@@ -554,23 +582,39 @@ void world_temporal(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
    let variance=temporal_variance_current[q].x;
    if (variance<0.) { continue; }
    let sample_value=temporal_current[q];
+   if (!has_finite_hit && (luminance(sample_value.rgb)>luminance(current.rgb)+1e-4 || sample_value.a>current.a+1e-4)) {
+    let rq=temporal_reprojection[q].x;
+    if (rq>0.) { best_hit_z=max(best_hit_z,rq); }
+   }
    let k=world_karis(sample_value);
-   mean+=sample_value;
    m1_k+=k;
    m2_k+=k*k;
    spatial_var_sum+=variance;
    count+=1.;
   }
  }
- let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta);
+ if (best_hit_z>0.) {
+  hit_z=best_hit_z;
+  has_finite_hit=true;
+ }
+ // The reprojection matrix acts on the full view. Motion, depth jitter
+ // and history lookups must all use the reduced texture's UV scale.
+ let scale_uv=world_reduced_uv_scale();
+ let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta*scale_uv);
  let motion=world_motion[pixel];
  let previous_depth=linear_depth(view.near,depth)+motion.z;
  let uv=(float2(p)+.5)*world.reduced.zw;
- let by_velocity=uv-motion.xy;
- let by_hit=temporal_reprojection_uv(view,uv,temporal_reprojection[p].x);
+ let by_velocity=uv-motion.xy*scale_uv;
+ let raw_hit=temporal_reprojection_uv(view,full_uv,hit_z);
+ let by_hit=select(raw_hit.x>=0.,raw_hit*scale_uv,float2(-1.));
+ let raw_static=temporal_reprojection_uv(view,full_uv,depth);
+ let static_uv=select(raw_static.x>=0.,raw_static*scale_uv,float2(-1.));
+ let static_receiver=temporal_saturated(static_uv) && length((by_velocity-static_uv)*world.reduced.xy)<.5;
+ let parallax_apart=temporal_saturated(by_hit) && length((by_velocity-by_hit)*world.reduced.xy)>1.;
  var previous=TemporalHistory(float4(0.),0.,float2(-1.));
  if (motion.w>0. && previous_depth>view.previous_near) {
-  previous=world_previous(view,p,uv,by_velocity,by_hit,previous_depth,mean/count);
+  previous=world_previous(view,p,uv,by_velocity,by_hit,previous_depth,current,
+   !(has_finite_hit && static_receiver && parallax_apart));
  }
  if (previous.disocclusion<=DISOCCLUSION_THRESHOLD || !temporal_saturated(previous.uv) ||
     !world_history_matches(previous.uv,world_surface(receiver))) {
@@ -638,7 +682,7 @@ groupshared Atomic<uint> upsample_edge;
 // The reduced grid's texel coordinates at full-resolution `uv`, as the
 // bilinear filter places its texel centres.
 float2 world_reduced_coord(float2 uv) {
- return uv*world.reduced.xy-.5;
+ return uv*(world.full.xy/world_block_step())-.5;
 }
 // The first texel of the window of the workgroup over the square `group`
 // of the full grid's UPSAMPLE_GROUP-pixel squares: the first that the read
@@ -702,7 +746,7 @@ WorldFootprint world_footprint(float2 uv,WorldSurface surface) {
 // four texels, and the empty colour where nothing is left.
 float4 world_upsample_read(Texture2D<float4> reduced,float2 uv,WorldFootprint footprint) {
  if (footprint.whole) {
-  return reduced.SampleLevel(linear_sampler, uv, 0.);
+  return reduced.SampleLevel(linear_sampler, world_full_to_reduced_uv(uv), 0.);
  }
  let total=dot(footprint.weights,float4(1.));
  if (total<=0.) {
@@ -760,9 +804,10 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  var variance=0.;
  var sample_count=1.;
  if (whole) {
-  output=upsample_temporal.SampleLevel(linear_sampler,uv,0.);
-  variance=upsample_variance.SampleLevel(linear_sampler,uv,0.).x;
-  let center_texel=world_texel_clamped(int2(floor(uv*world.reduced.xy)));
+  let red_uv=world_full_to_reduced_uv(uv);
+  output=upsample_temporal.SampleLevel(linear_sampler,red_uv,0.);
+  variance=upsample_variance.SampleLevel(linear_sampler,red_uv,0.).x;
+  let center_texel=world_texel_clamped(int2(floor(red_uv*world.reduced.xy)));
   sample_count=max(world_unpack_record(upsample_variance[center_texel].y).x,1.);
  } else {
   let footprint=world_footprint(uv,world_surface(receiver));
@@ -809,7 +854,7 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
     let sample_uv=(float2(q)+.5)*world.full.zw;
     var color=float4(0.);
     if (whole) {
-     color=upsample_temporal.SampleLevel(linear_sampler, sample_uv, 0.);
+     color=upsample_temporal.SampleLevel(linear_sampler, world_full_to_reduced_uv(sample_uv), 0.);
     } else {
      color=world_upsample_read(upsample_temporal,sample_uv,world_footprint(sample_uv,world_surface(sampleValue)));
     }

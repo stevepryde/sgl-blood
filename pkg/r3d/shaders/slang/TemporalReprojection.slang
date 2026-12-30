@@ -190,12 +190,8 @@ TemporalHistory temporal_previous_color(TemporalView view,float2 previous_uv,flo
  }
  return TemporalHistory(color,disocclusion,uv);
 }
-// Accumulates `current`, the colour at traced pixel `p` whose receiver is at
-// device depth `depth` and moved by the G-buffer's `motion` (gbuffer.wgsl:
-// xy current minus previous UV, z previous minus current view depth, w above
-// 0 where that depth motion is valid), over the history the better of its
-// two reprojections finds. The result is not yet clamped to zero; its
-// disocclusion and UV are the history's.
+// Select and clamp history in the encoded colour space. The caller
+// blends it with the current sample after decoding to linear radiance.
 TemporalHistory temporal_accumulate(TemporalView view,int2 p,float4 current,float4 motion,float reprojection_depth,float depth) {
  // Welford's online algorithm over the 3x3 neighbourhood.
  var m1=float4(0.);
@@ -234,17 +230,22 @@ TemporalHistory temporal_accumulate(TemporalView view,int2 p,float4 current,floa
  }
  let color_velocity=temporal_history.SampleLevel(linear_sampler, by_velocity, 0.);
  let color_hit=temporal_history.SampleLevel(linear_sampler, by_hit, 0.);
- let distance_velocity=abs(luminance(color_velocity.rgb)-luminance(mean.rgb));
- let distance_hit=abs(luminance(color_hit.rgb)-luminance(mean.rgb));
+ let distance_velocity=abs(luminance(color_velocity.rgb)-luminance(current.rgb));
+ let distance_hit=abs(luminance(color_hit.rgb)-luminance(current.rgb));
  // A clamp-to-edge colour outside the viewport is no history candidate,
  // even when its luminance fits better (as Crystal's DFX-57 selection).
- let use_velocity=!hit_inside || (velocity_inside && distance_velocity<distance_hit);
+ let static_uv=temporal_reprojection_uv(view,uv,depth);
+ let static_diff=length((by_velocity-static_uv)*view.size.xy);
+ let hit_diff=length((by_velocity-by_hit)*view.size.xy);
+ let static_parallax=hit_inside && abs(reprojection_depth-depth)>1e-5*depth && static_diff<.5 && hit_diff>1.;
+ let use_velocity=!hit_inside || (!static_parallax && velocity_inside && distance_velocity<distance_hit);
  let previous=temporal_previous_color(view,select(use_velocity, by_velocity, by_hit),select(use_velocity, color_velocity, color_hit),previous_depth);
- var result=current;
- if (previous.disocclusion>DISOCCLUSION_THRESHOLD && temporal_saturated(previous.uv)) {
-  // Colour box clamp.
-  let history=clamp(previous.color,mean-TEMPORAL_SCALE*stddev,mean+TEMPORAL_SCALE*stddev);
-  result=lerp(current,history,TEMPORAL_RESPONSE);
- }
- return TemporalHistory(result,previous.disocclusion,previous.uv);
+ // Intersect the segment from mean to history with the variance box so
+ // Karis-encoded RGB and confidence stay inside luminance(rgb) + a <= 1.
+ let extent=TEMPORAL_SCALE*stddev;
+ let delta=previous.color-mean;
+ let ratio=select(abs(delta)>extent,extent/max(abs(delta),float4(1e-20)),float4(1.));
+ let clip_t=min(min(ratio.x,ratio.y),min(ratio.z,ratio.w));
+ let history=mean+delta*clip_t;
+ return TemporalHistory(history,previous.disocclusion,previous.uv);
 }

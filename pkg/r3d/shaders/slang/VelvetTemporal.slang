@@ -4,6 +4,7 @@
 #include "Depth.slang"
 #include "TemporalReprojection.slang"
 #include "VelvetCutoff.slang"
+#include "VelvetToneMap.slang"
 
 // Accumulates Godot's traced reflections over frames before its roughness
 // filter. Godot's trace is deterministic, but TAA's jitter moves its depth,
@@ -69,6 +70,31 @@ void main(uint3 id : SV_DispatchThreadID) {
 	let view = TemporalView(params.reprojection, params.size, params.previous_near, params.near, params.jitter_delta);
 	// SGL3D motion of the pixel whose depth `z` is.
 	let moved = motion[p];
-	let accumulated = temporal_accumulate(view, p, c, moved, reprojection[p].x, z);
-	history_output.Store(p, max(accumulated.color, float4(0.0)));
+	var hit_z = reprojection[p].x;
+	if (c.a <= 0.0) {
+		// A miss within the clamp footprint can retain lit history. Move
+		// that history with the closest reflected surface in the footprint.
+		var best_hit_z = 0.0;
+		for (var dy = -1; dy <= 1; dy++) {
+			for (var dx = -1; dx <= 1; dx++) {
+				if (dx == 0 && dy == 0) { continue; }
+				let q = clamp(p + int2(dx, dy), int2(0), int2(params.size.xy) - 1);
+				if (temporal_current[q].a > 0.0) {
+					let nq = reprojection[q].x;
+					let zq = depth[q].x;
+					if (nq > 0.0 && abs(nq - zq) > 1e-5 * zq) {
+						best_hit_z = max(best_hit_z, nq);
+					}
+				}
+			}
+		}
+		if (best_hit_z > 0.0) { hit_z = best_hit_z; }
+	}
+	let previous = temporal_accumulate(view, p, c, moved, hit_z, z);
+	var result = c;
+	if (previous.disocclusion > DISOCCLUSION_THRESHOLD && temporal_saturated(previous.uv)) {
+		let history = ssr_inverse_tone_map(max(previous.color, float4(0.0)));
+		result = ssr_tone_map(lerp(ssr_inverse_tone_map(c), history, TEMPORAL_RESPONSE));
+	}
+	history_output.Store(p, max(result, float4(0.0)));
 }

@@ -41,6 +41,25 @@ function checkFrame(image, depth, moved) {
   }
 }
 
+// At f = 96 px, the virtual images (-2,-3,-6) and (3,0,-9)
+// project to (128,144) and (192,96). Check the receiver depths too.
+function checkReflections(color, depth, world) {
+  for (const [cx, cy, z, channel] of [[128, 144, 1 / 30, 0], [192, 96, 0.025, world ? 1 : -1]]) {
+    for (let y = cy - 3; y < cy + 3; y++) {
+      for (let x = cx - 3; x < cx + 3; x++) {
+        const i = y * 320 + x;
+        const rgb = color.subarray(i * 4, i * 4 + 3);
+        const matches = channel < 0
+          ? rgb.every(v => v < 20)
+          : rgb[channel] > 165 && rgb.every((v, c) => c === channel || rgb[channel] > v + 55);
+        if (!(Math.abs(depth[i] - z) < 0.004 && matches)) {
+          throw new Error(`Reflection WSR=${world} at (${x},${y}) RGB ${rgb}, depth ${depth[i]}`);
+        }
+      }
+    }
+  }
+}
+
 async function run(device) {
   const [response, shaders] = await Promise.all([
     fetch("/out/r3d_web.wasm"),
@@ -61,7 +80,7 @@ async function run(device) {
   const gpu = hold(device), queue = hold(device.queue);
   let target, staging, view, buffer, handle;
 
-  async function capture(moved, warm = false) {
+  async function capture(moved, warm = false, world = null) {
     const image = images[Number(moved)];
     const encoder = device.createCommandEncoder();
     const commands = hold(encoder);
@@ -83,6 +102,7 @@ async function run(device) {
     try {
       const bytes = staging.getMappedRange();
       const color = new Uint8Array(bytes, 0, planeBytes);
+      if (world !== null) return checkReflections(color, new Float32Array(bytes, planeBytes), world);
       if (warm && color.some((v, i) => Math.abs(v - image.data[i]) > 2)) {
         throw new Error("Color changed when rendering the same view after warmup.");
       }
@@ -105,23 +125,35 @@ async function run(device) {
       });
       view = hold(target.createView());
       buffer = hold(staging);
-      handle = demo.r3d_create(gpu, queue, view, width, height);
-      if (!handle) throw new Error("sgl.r3d could not create the scene, renderer or view.");
     });
-    await checked(device, "Pipeline planning", async () => {
-      // Renderer.compile rolls back its attempt. Never submit this encoder.
-      const commands = hold(device.createCommandEncoder());
-      try {
-        const ok = await bridge.compilePipelines(() => demo.r3d_plan(handle, commands));
-        if (!ok) throw new Error("Renderer.compile rejected the scene.");
-      } finally {
-        release(commands);
-      }
-    });
+    async function prepare(mode) {
+      if (handle) demo.r3d_drop(handle);
+      handle = 0n;
+      await checked(device, "Renderer setup", () => {
+        handle = demo.r3d_create(gpu, queue, view, width, height, mode);
+        if (!handle) throw new Error("sgl.r3d could not create the scene, renderer or view.");
+      });
+      await checked(device, "Pipeline planning", async () => {
+        // Renderer.compile rolls back its attempt. Never submit this encoder.
+        const commands = hold(device.createCommandEncoder());
+        try {
+          const ok = await bridge.compilePipelines(() => demo.r3d_plan(handle, commands));
+          if (!ok) throw new Error("Renderer.compile rejected the scene.");
+        } finally {
+          release(commands);
+        }
+      });
+    }
+    await prepare(0);
     await capture(false);
     await capture(true);
     // Returning from the other side also catches a stale color or depth copy.
     await capture(false, true);
+    // An SSR-only control prevents a world hit from hiding a broken screen trace.
+    for (const world of [false, true]) {
+      await prepare(world ? 2 : 1);
+      await capture(false, false, world);
+    }
   } finally {
     try {
       if (handle) demo.r3d_drop(handle);

@@ -320,6 +320,14 @@ float VirtualPlaneSupport(float2 Position, float Depth, float HitDepth, float2 R
     return PixelFootprintOverlap(SampleOffset, Offset);
 }
 
+// Compare in the storage format of the virtual depth (DFX-59).
+bool SeparateHit(float HitDepth, float SurfaceDepth)
+{
+    return SSR_OPTION_INVERTED_DEPTH
+        ? RoundToBinary16(HitDepth) != RoundToBinary16(SurfaceDepth)
+        : HitDepth != SurfaceDepth;
+}
+
 // The histories of the pixel `Pixel`, the pixel `Local` of the workgroup's tile.
 Accumulation Accumulate(int2 Pixel, int2 Local)
 {
@@ -342,11 +350,37 @@ Accumulation Accumulate(int2 Pixel, int2 Local)
     let Curr = cbCameraAttribs.g_CurrCamera;
     let Prev = cbCameraAttribs.g_PrevCamera;
     let NdcToPixels = F3NDC_XYZ_TO_UVD_SCALE.xy * Curr.f4ViewportSize.xy;
+    let PixelStat = ComputePixelStatistic(Local);
+    let ColorMin = PixelStat.Mean - SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
+    let ColorMax = PixelStat.Mean + SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
+    let SurfaceDepth = HlslLoadDepth(g_TextureDepth, Pixel, 0);
+    var EffectiveHitDepth = HitDepth;
+    var HasSeparateHit = SeparateHit(HitDepth, SurfaceDepth);
+    // Where the clamp admits neighbouring light, reproject the miss fringe
+    // at the nearest virtual surface. Its depth need not follow the mirror's slope.
+    if (Current.a <= 0.0 && !HasSeparateHit && any(ColorMax > float4(0.0))) {
+        var BestHit = DepthFarPlane;
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) { continue; }
+                if (LoadCurrRadiance(Local, int2(dx, dy)).a <= 0.0) { continue; }
+                let Q = ClampScreenCoord(Pixel + int2(dx, dy), int2(Curr.f4ViewportSize.xy));
+                let NHit = HlslLoad(g_TextureCurrVarianceDepth, Q, 0).b;
+                let NSurf = HlslLoadDepth(g_TextureDepth, Q, 0);
+                if (SeparateHit(NHit, NSurf)) {
+                    BestHit = ClosestDepth(BestHit, NHit);
+                    HasSeparateHit = true;
+                }
+            }
+        }
+        if (HasSeparateHit) { EffectiveHitDepth = BestHit; }
+    }
+
     // Both bilinear history reads use the stable Diligent history grid. For
     // projection, add the current jitter before unprojecting and remove the
     // previous jitter when returning to that grid.
     let PrevIncidentPoint = Position - Motion.xy * NdcToPixels;
-    let PrevReflectionHit = PreviousCameraPixel(Position + Curr.f2Jitter * NdcToPixels, HitDepth)
+    let PrevReflectionHit = PreviousCameraPixel(Position + Curr.f2Jitter * NdcToPixels, EffectiveHitDepth)
                             - Prev.f2Jitter * NdcToPixels;
 
     // PROVENANCE.md DFX-57: a clamp-to-edge sample outside the previous
@@ -354,20 +388,22 @@ Accumulation Accumulate(int2 Pixel, int2 Local)
     // This also excludes DFX-31's behind-camera sentinel.
     let IncidentInside = IsInsideScreen_f2(PrevIncidentPoint, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
     let HitInside = IsInsideScreen_f2(PrevReflectionHit, cbCameraAttribs.g_CurrCamera.f4ViewportSize.xy);
-    let SurfaceDepth = HlslLoadDepth(g_TextureDepth, Pixel, 0);
-    // A zero or unresolvable secondary distance puts the virtual image at
-    // the receiver's stored depth. Prefer its measured motion when on-screen.
-    // Compare in the format used for the virtual depth (DFX-59).
-    let HasSeparateHit = SSR_OPTION_INVERTED_DEPTH
-        ? RoundToBinary16(HitDepth) != RoundToBinary16(SurfaceDepth)
-        : HitDepth != SurfaceDepth;
+    // Compare receiver motion on the raster grid, and the two possible
+    // history locations on the stable grid.
+    let StaticSurface = PreviousCameraPixel(Position, SurfaceDepth);
+    let MeasuredSurface = PreviousMotionPixel(Position, Motion.xy);
+    let StaticOverlap = PixelFootprintOverlap(MeasuredSurface, StaticSurface);
+    let HitIncidentOverlap = PixelFootprintOverlap(PrevIncidentPoint, PrevReflectionHit);
+    let SourceWeight = 1.0 - CurrVarianceDepth.g;
     var UseIncidentPoint = !HitInside || (IncidentInside && !HasSeparateHit);
     var PrevColor = float4(0.0);
     if (UseIncidentPoint) {
         if (IncidentInside) {
             PrevColor = SamplePrevRadianceLinear(PrevIncidentPoint);
         }
-    } else if (!IncidentInside) {
+    } else if (!IncidentInside || (StaticOverlap > 0.5 && HitIncidentOverlap <= 0.0 && SourceWeight > 0.5)) {
+        // A static mirror cannot carry a separated stationary image at
+        // the velocity of the mirror surface.
         PrevColor = SamplePrevRadianceLinear(PrevReflectionHit);
     } else {
         let PrevColorIncidentPoint = SamplePrevRadianceLinear(PrevIncidentPoint);
@@ -384,10 +420,6 @@ Accumulation Accumulate(int2 Pixel, int2 Local)
     Accumulation Output = {};
     if (Reprojection.IsSuccess)
     {
-        // DFX-70: the neighbourhood's statistics, which only a history clamps to.
-        let PixelStat = ComputePixelStatistic(Local);
-        let ColorMin = PixelStat.Mean - SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
-        let ColorMax = PixelStat.Mean + SSR_TEMPORAL_VARIANCE_GAMMA * PixelStat.StdDev;
         let PrevRadiance = clamp(Reprojection.Color, ColorMin, ColorMax);
         let PrevVariance = SamplePrevVarianceLinear(Reprojection.PrevCoord);
         // A moving receiver can still carry valid history when its reflected
@@ -396,22 +428,16 @@ Accumulation Accumulate(int2 Pixel, int2 Local)
         // competing correspondence; keep the candidate that passed depth testing.
         var ReceiverWeight = 1.0;
         if (HasSeparateHit && IncidentInside && HitInside) {
-            // The measured depth belongs to the raster pixel. Both sides of
-            // this comparison must include the same jitter displacement.
-            let StaticSurface = PreviousCameraPixel(Position, SurfaceDepth);
-            let MeasuredSurface = PreviousMotionPixel(Position, Motion.xy);
-            ReceiverWeight = max(PixelFootprintOverlap(MeasuredSurface, StaticSurface),
-                                 PixelFootprintOverlap(PrevIncidentPoint, PrevReflectionHit));
-            if (!UseIncidentPoint && Motion.w > 0.0 && ReceiverWeight < 1.0) {
+            ReceiverWeight = max(UseIncidentPoint ? 0.0 : StaticOverlap, HitIncidentOverlap);
+            if (Motion.w > 0.0 && ReceiverWeight < 1.0) {
                 let RasterHit = Reprojection.PrevCoord + Prev.f2Jitter * NdcToPixels;
                 if (IsInsideScreen_f2(RasterHit, Prev.f4ViewportSize.xy)) {
-                    let PlaneSupport = VirtualPlaneSupport(Position, SurfaceDepth, HitDepth, RasterHit,
+                    let PlaneSupport = VirtualPlaneSupport(Position, SurfaceDepth, EffectiveHitDepth, RasterHit,
                                                           Reprojection.PrevCoord - PrevReflectionHit);
                     ReceiverWeight = max(ReceiverWeight, PlaneSupport);
                 }
             }
         }
-        let SourceWeight = 1.0 - CurrVarianceDepth.g;
         Output.Radiance = lerp(Current, PrevRadiance,
                               g_SSR.Attribs.TemporalRadianceStabilityFactor * ReceiverWeight * SourceWeight);
         Output.Variance = lerp(CurrVarianceDepth.r, PrevVariance, g_SSR.Attribs.TemporalVarianceStabilityFactor);
