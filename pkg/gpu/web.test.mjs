@@ -28,6 +28,195 @@ function pipelines(device) {
   };
 }
 
+test("identical shader sources share a device module with independent handle lifetimes", () => {
+  const { memory, env, hold } = setup();
+  const modules = [], used = [];
+  function device() {
+    return hold({
+      createShaderModule(desc) { modules.push(desc); return desc; },
+      createPipelineLayout: () => ({}),
+      createComputePipeline({ compute }) { used.push(compute.module); return {}; },
+    });
+  }
+  const gpu = device(), other = device(), layout = hold({});
+  const code = new TextEncoder().encode("@compute @workgroup_size(1) fn cs() {}");
+  new Uint8Array(memory.buffer, 0, code.length).set(code);
+  const first = env.sgl_shader(gpu, 0, code.length);
+  const second = env.sgl_shader(gpu, 0, code.length);
+  assert.notEqual(first, second);
+  assert.equal(modules.length, 1);
+  env.sgl_release(5, first);
+  const third = env.sgl_shader(other, 0, code.length);
+  assert.equal(modules.length, 2);
+  for (const [d, shader] of [[gpu, second], [other, third]]) {
+    env.sgl_compute_pipeline(d, shader, layout, 0n, code.length - 7, 2, 0, 0);
+    env.sgl_release(5, shader);
+  }
+  assert.equal(used[0], modules[0]);
+  assert.equal(used[1], modules[1]);
+});
+
+test("shader module cache evicts the oldest source at capacity even after a hit", () => {
+  const { memory, env, hold } = setup();
+  const created = [];
+  const gpu = hold({ createShaderModule({ code }) { created.push(code); return {}; } });
+  function request(i) {
+    const code = new TextEncoder().encode(`const n = ${i};`);
+    new Uint8Array(memory.buffer).set(code);
+    env.sgl_release(5, env.sgl_shader(gpu, 0, code.length));
+  }
+  for (let i = 0; i < 128; i++) request(i);
+  request(0);
+  request(128);
+  request(1);
+  assert.equal(created.length, 129);
+  request(0);
+  assert.equal(created.length, 130);
+  assert.equal(created.at(-1), created[0]);
+});
+
+test("invalid concurrency refuses the plan without locking the bridge", async () => {
+  const b = setup();
+  for (const concurrency of [0, -1, 1.5, NaN, Infinity]) {
+    await assert.rejects(b.compilePipelines(() => assert.fail("plan ran"), { concurrency }), RangeError);
+  }
+  await b.compilePipelines(() => {});
+});
+
+test("render and compute workers share the limit and report each completion", async () => {
+  let active = 0, peak = 0;
+  async function create() {
+    peak = Math.max(peak, ++active);
+    await setImmediate();
+    active--;
+    return {};
+  }
+  const b = pipelines({ createRenderPipelineAsync: create, createComputePipelineAsync: create });
+  const events = [];
+  const options = { concurrency: 2, onProgress: (done, total) => events.push([done, total]) };
+  await b.compilePipelines(() => {
+    b.render();
+    b.compute();
+    b.mrt();
+    b.computeEx();
+    b.render3d();
+    assert.equal(active, 2);
+  }, options);
+  assert.equal(peak, 2);
+  assert.deepEqual(events, [[0,5],[1,5],[2,5],[3,5],[4,5],[5,5]]);
+  events.length = 0;
+  await b.compilePipelines(() => {}, options);
+  assert.deepEqual(events, [[0,0]]);
+});
+
+test("device loss fails running and queued handles without waiting for a stalled pipeline", async () => {
+  const loss = Promise.withResolvers();
+  let starts = 0;
+  const b = pipelines({
+    lost: loss.promise,
+    createRenderPipelineAsync() { starts++; return new Promise(() => {}); },
+  });
+  let running, queued;
+  const plan = b.compilePipelines(() => {
+    running = b.render();
+    queued = b.mrt();
+  }, { concurrency: 1 });
+  loss.resolve({ message: "reset" });
+  await assert.rejects(plan, /WebGPU device lost: reset/);
+  assert.equal(starts, 1);
+  const pass = b.hold({});
+  for (const id of [running, queued]) assert.throws(() => b.env.sgl_set_pipeline(pass, id), /failed/);
+  await b.compilePipelines(() => {});
+});
+
+for (const timing of ["already lost", "same turn", "lost promise rejected"]) {
+  test(`device loss beats error pipelines and stops queued work: ${timing}`, async () => {
+    const loss = Promise.withResolvers(), first = Promise.withResolvers();
+    const events = [], handles = [];
+    let starts = 0;
+    if (timing === "already lost") {
+      loss.resolve({ message: "reset" });
+      first.resolve({ invalid: true });
+    }
+    const b = pipelines({
+      lost: loss.promise,
+      createRenderPipelineAsync() { starts++; return first.promise; },
+    });
+    const plan = b.compilePipelines(() => handles.push(b.render(), b.mrt()), {
+      concurrency: 1, onProgress: (done, total) => events.push([done, total]),
+    });
+    if (timing === "lost promise rejected") loss.reject(new Error("reset"));
+    if (timing === "same turn") loss.resolve({ message: "reset" });
+    if (timing !== "already lost") first.resolve({ invalid: true });
+    await assert.rejects(plan, /reset/);
+    assert.equal(starts, 1);
+    assert.deepEqual(events, [[0, 2]]);
+    const pass = b.hold({ setPipeline: () => assert.fail("bound a lost pipeline") });
+    for (const id of handles) assert.throws(() => b.env.sgl_set_pipeline(pass, id), /failed/);
+  });
+}
+
+test("device loss invalidates completed pipelines without touching recycled slots", async () => {
+  const loss = Promise.withResolvers(), stalled = Promise.withResolvers();
+  const pipeline = {};
+  const b = pipelines({
+    lost: loss.promise,
+    createRenderPipelineAsync: async () => pipeline,
+    createComputePipelineAsync: () => stalled.promise,
+  });
+  let complete, released;
+  const plan = b.compilePipelines(() => {
+    complete = b.render();
+    released = b.mrt();
+    b.compute();
+  });
+  await setImmediate();
+  b.release(released);
+  const replacement = b.hold(pipeline);
+  assert.equal(replacement, released);
+  loss.resolve({ reason: "destroyed" });
+  await assert.rejects(plan, /destroyed/);
+  const bound = [], pass = b.hold({ setPipeline: p => bound.push(p) });
+  assert.throws(() => b.env.sgl_set_pipeline(pass, complete), /failed/);
+  b.env.sgl_set_pipeline(pass, replacement);
+  assert.equal(bound[0], pipeline);
+});
+
+for (const source of ["plan", "async plan", "initial progress", "worker progress"]) {
+  test(`${source} failure drains in-flight work and abandons queued pipelines`, async () => {
+    const started = [], handles = [];
+    const b = pipelines({
+      createRenderPipelineAsync() {
+        const job = Promise.withResolvers();
+        started.push(job);
+        return job.promise;
+      },
+    });
+    const error = new Error("callback failed");
+    const plan = b.compilePipelines(() => {
+      for (let i = 0; i < 5; i++) handles.push(b.render());
+      if (source === "plan") throw error;
+      if (source === "async plan") return Promise.resolve();
+    }, {
+      concurrency: 2,
+      onProgress(done) {
+        if (source === "initial progress" || (source === "worker progress" && done === 1)) throw error;
+      },
+    });
+    const rejected = assert.rejects(plan, source === "async plan" ? /synchronous/ : error);
+    started[0].resolve({});
+    await setImmediate();
+    assert.equal(started.length, 2);
+    await assert.rejects(b.compilePipelines(() => {}), /in progress/);
+    started[1].resolve({});
+    await rejected;
+    assert.equal(started.length, 2);
+    const pass = b.hold({});
+    for (const id of handles.slice(2)) assert.throws(() => b.env.sgl_set_pipeline(pass, id), /failed/);
+    await b.compilePipelines(() => {});
+  });
+}
+
 test("planning starts all variants, suppresses disposable draws, and binds completed pipelines in place", async () => {
   const renders = [], computes = [];
   function start(jobs) {

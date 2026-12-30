@@ -82,6 +82,25 @@ export async function loadShaderPacks(...urls) {
   return assets;
 }
 
+const MAX_CACHED_MODULES = 128;
+const shaderModules = new WeakMap();
+
+// Device promises can outlive a plan. Keep only cancellation state in
+// their reactions, never the queued descriptors or the bridge's handles.
+async function watchDevice(gpu, state) {
+  let error;
+  try {
+    const info = await gpu.lost;
+    error = new Error(`WebGPU device lost: ${info?.message || info?.reason || "unknown"}`);
+  } catch (reason) {
+    error = reason;
+  }
+  if (state.settled) return;
+  state.cancelled = true;
+  state.lost.add(gpu);
+  throw error;
+}
+
 export function webGPU(memory, shaders = new Map()) {
   // Reuse handle slots and their i64 values even for short-lived render passes.
   const slots = [null];
@@ -102,19 +121,62 @@ export function webGPU(memory, shaders = new Map()) {
       // A group or recorded command may still own this resource. Explicit
       // destroy() here would invalidate other live WebGPU objects.
       slot.value = null;
+      slot.pipelineToken = null;
       free.push(slot);
     }
   }
   const get = id => slots[u64(id)].value;
 
-  // Blood caches handles synchronously. Limit the dry run to the callback,
-  // then wait for every job (even after a callback or pipeline failure).
+  // Blood caches handles synchronously. Only the callback is a dry run.
   let planning = false, jobs = null;
-  async function compilePipelines(plan) {
+  async function compilePipelines(plan, options = {}) {
     if (jobs) throw new Error("Pipeline compilation already in progress");
-    jobs = [];
+    const concurrency = options?.concurrency ?? 6;
+    if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("Invalid pipeline concurrency");
+    const queue = [], workers = [], devices = new Map();
+    const state = { cancelled: false, settled: false, lost: new WeakSet() };
+    let next = 0, completed = 0;
+    let result, failure;
+    function progress() {
+      if (state.cancelled || typeof options?.onProgress !== "function") return;
+      try {
+        options.onProgress(completed, queue.length);
+      } catch (error) {
+        state.cancelled = true;
+        failure = { error };
+      }
+    }
+    async function build(job) {
+      const { gpu, create, descriptor, slot, token } = job;
+      try {
+        const pipeline = await create.call(gpu, descriptor);
+        // Release may recycle this slot before the device finishes.
+        if (slot.value === token) {
+          slot.value = state.cancelled ? failedPipeline : pipeline;
+          slot.pipelineToken = token;
+        }
+      } catch (error) {
+        if (slot.value === token) slot.value = failedPipeline;
+        job.failure = { error };
+      }
+    }
+    async function work() {
+      while (!state.cancelled && next < queue.length) {
+        await build(queue[next++]);
+        if (state.cancelled) return;
+        completed++;
+        progress();
+      }
+    }
+    jobs = job => {
+      queue.push(job);
+      // Observe loss before an eager creation can return an error pipeline.
+      if (!devices.has(job.gpu) && typeof job.gpu.lost?.then === "function") {
+        devices.set(job.gpu, watchDevice(job.gpu, state));
+      }
+      if (workers.length < concurrency) workers.push(work());
+    };
     planning = true;
-    let result, outcomes;
     try {
       result = plan();
       if (typeof result?.then === "function") {
@@ -123,14 +185,29 @@ export function webGPU(memory, shaders = new Map()) {
         Promise.resolve(result).catch(() => {});
         throw new TypeError("Pipeline planning requires a synchronous callback");
       }
+    } catch (error) {
+      state.cancelled = true;
+      failure = { error };
     } finally {
       planning = false;
-      outcomes = await Promise.allSettled(jobs);
+    }
+    try {
+      progress();
+      // A lost device may never settle its in-flight pipeline promises.
+      await Promise.race([Promise.all(workers), ...devices.values()]);
+    } finally {
+      state.settled = true;
+      if (state.cancelled) {
+        for (const { gpu, slot, token } of queue) {
+          if (slot.value === token || (slot.pipelineToken === token && state.lost.has(gpu))) {
+            slot.value = failedPipeline;
+          }
+        }
+      }
       jobs = null;
     }
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") throw outcome.reason;
-    }
+    if (failure) throw failure.error;
+    for (const job of queue) if (job.failure) throw job.failure.error;
     return result;
   }
 
@@ -139,16 +216,9 @@ export function webGPU(memory, shaders = new Map()) {
     if (planning) {
       const create = descriptor.compute ? gpu.createComputePipelineAsync : gpu.createRenderPipelineAsync;
       if (typeof create === "function") {
-        const promise = create.call(gpu, descriptor);
-        // Release may recycle this slot before the device finishes.
         const token = Symbol("pending pipeline");
         const id = hold(token), slot = slots[u64(id)];
-        jobs.push(promise.then(pipeline => {
-          if (slot.value === token) slot.value = pipeline;
-        }, error => {
-          if (slot.value === token) slot.value = failedPipeline;
-          throw error;
-        }));
+        jobs({ gpu, create, descriptor, slot, token });
         return id;
       }
     }
@@ -448,7 +518,16 @@ export function webGPU(memory, shaders = new Map()) {
     },
     sgl_shader(device, ptr, length) {
       if (!length) return 0n;
-      return hold(get(device).createShaderModule({ code: text(ptr, length) }));
+      const gpu = get(device), code = text(ptr, length);
+      let cache = shaderModules.get(gpu);
+      if (!cache) shaderModules.set(gpu, cache = new Map());
+      let module = cache.get(code);
+      if (!module) {
+        module = gpu.createShaderModule({ code });
+        if (cache.size >= MAX_CACHED_MODULES) cache.delete(cache.keys().next().value);
+        cache.set(code, module);
+      }
+      return hold(module);
     },
     sgl_layout(device, ptr, count) {
       const data = words(ptr, count);

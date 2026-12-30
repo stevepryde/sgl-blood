@@ -40,6 +40,19 @@ const CAUSTICS_MODES = { off: 0, low: 1, high: 2 };
 const FOG_MODES = { off: 0, low: 1, high: 2 };
 
 const QUALITY_PRESETS = {
+  low: {
+    scene_resolution: "1080p",
+    ssr: "half",
+    ssr_method: "crystal",
+    wsr: "off",
+    planar: "off",
+    dynamic_gi: "low",
+    ambient_occlusion: "low",
+    shadows: "low",
+    contact_shadows: "off",
+    water_caustics: "low",
+    atmosphere: "low",
+  },
   balanced: {
     scene_resolution: "1080p",
     ssr: "half",
@@ -139,6 +152,13 @@ function applyQualityPreset(name) {
   }
 }
 
+function defaultQuality() {
+  const mobile = matchMedia("(max-width: 900px) and (pointer: coarse)").matches ||
+    /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+    (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  return mobile ? "low" : "high";
+}
+
 function matchingQualityPreset() {
   const el = panel.elements;
   for (const [name, preset] of Object.entries(QUALITY_PRESETS)) {
@@ -219,6 +239,7 @@ function bindControls() {
   presets.forEach(button => button.addEventListener("click", () => select(button)));
   $("#reset").addEventListener("click", () => {
     panel.reset();
+    applyQualityPreset(defaultQuality());
     orbit.setAttribute("aria-pressed", "false");
     select(initial);
   });
@@ -317,6 +338,12 @@ function fallback(title, message, error) {
   $(".card p").textContent = message;
 }
 
+function showFsrFallback() {
+  panel.elements.antialiasing.value = "smaa";
+  $('[value="fsr3"]').disabled = true;
+  syncControlStates();
+}
+
 function frame(now) {
   if (!app) return;
   try {
@@ -346,11 +373,7 @@ function frame(now) {
         }
       }
     }
-    if (fsrFallback) {
-      panel.elements.antialiasing.value = "smaa";
-      $('[value="fsr3"]').disabled = true;
-      syncControlStates();
-    }
+    if (fsrFallback) showFsrFallback();
     requestAnimationFrame(frame);
   } catch (error) {
     fallback("Rendering stopped", "Reload to restart the courtyard.", error);
@@ -393,7 +416,7 @@ async function start() {
     if (app) app.failure ??= failure;
   });
   device.lost.then(info => {
-    failure ??= new Error(`WebGPU device lost: ${info.message || info.reason}`);
+    failure ??= new Error(`WebGPU device lost: ${info?.message || info?.reason || "unknown"}`);
     if (app) app.failure ??= failure;
   });
 
@@ -415,6 +438,11 @@ async function start() {
   const exports = instance.exports;
   exports.__wasm_call_ctors?.();
 
+  const requestedQuality = params.get("quality");
+  applyQualityPreset(Object.hasOwn(QUALITY_PRESETS, requestedQuality) ? requestedQuality : defaultQuality());
+  const requestedAa = params.get("aa");
+  if (Object.hasOwn(AA_MODES, requestedAa)) panel.elements.antialiasing.value = requestedAa;
+  syncControlStates();
   resize();
   const preferred = navigator.gpu.getPreferredCanvasFormat();
   const format = preferred.replace(/-srgb$/, "");
@@ -462,37 +490,38 @@ async function start() {
     failure,
   };
 
+  initial.setAttribute("aria-pressed", "true");
+  sun.value = String(Math.round(exports.feature_lab_preset(handle, presetId)));
+  configure();
   setProgress(0.4, "Compiling shaders…");
   await nextFrame();
   const dummyTexture = device.createTexture({
     label: "Feature Lab compile target",
-    size: [canvas.width, canvas.height],
+    size: [app.width, app.height],
     format,
     usage: GPUTextureUsage.RENDER_ATTACHMENT,
   });
   const dummyView = bridge.hold(dummyTexture.createView());
   const planCommands = bridge.hold(device.createCommandEncoder());
   try {
-    const ok = await bridge.compilePipelines(() =>
-      exports.feature_lab_plan(handle, planCommands, dummyView),
+    const planBits = await bridge.compilePipelines(
+      () => exports.feature_lab_plan(handle, planCommands, dummyView),
+      {
+        concurrency: 4,
+        onProgress(done, total) {
+          const frac = total > 0 ? done / total : 0;
+          setProgress(0.4 + 0.58 * frac, total > 0 ? `Compiling shaders (${done}/${total})…` : "Compiling shaders…");
+        },
+      },
     );
-    if (!ok) throw new Error("Shader compilation failed.");
+    if (!(planBits & 1)) throw new Error("Shader compilation failed.");
+    if (planBits & 2) showFsrFallback();
   } finally {
     bridge.release(planCommands);
     bridge.release(dummyView);
     dummyTexture.destroy();
   }
   if (app.failure) throw app.failure;
-
-  const requestedQuality = params.get("quality");
-  if (requestedQuality && QUALITY_PRESETS[requestedQuality]) {
-    applyQualityPreset(requestedQuality);
-  }
-  const requestedAa = params.get("aa");
-  if (requestedAa && requestedAa in AA_MODES) {
-    panel.elements.antialiasing.value = requestedAa;
-  }
-  syncControlStates();
 
   setProgress(1, "Ready");
   window.addEventListener("pagehide", destroyApp);
@@ -501,10 +530,13 @@ async function start() {
   bindControls();
   card.hidden = true;
   canvas.hidden = tools.hidden = false;
-  select(initial);
+  initial.scrollIntoView({ block: "nearest", inline: "nearest" });
   requestAnimationFrame(frame);
 }
 
-start().catch(error =>
-  fallback("Couldn’t start the lab", "Check your WebGPU support and reload the page.", error),
-);
+start().catch(error => {
+  const message = /device lost/i.test(error?.message)
+    ? "The GPU reset during startup. Reload or try ?quality=low."
+    : "Check your WebGPU support and reload the page.";
+  fallback("Couldn’t start the lab", message, error);
+});

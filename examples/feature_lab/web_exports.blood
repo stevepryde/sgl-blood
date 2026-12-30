@@ -3,6 +3,7 @@
 namespace feature_lab
 
 priv linear struct FeatureLabApp {
+    gpu: sgl.r3d.UploadContext
     scene: sgl.r3d.Scene
     renderer: sgl.r3d.Renderer
     views: Vec<sgl.r3d.ViewFrame>
@@ -41,27 +42,12 @@ priv fn setup_app(
 
     let lab = FeatureLab.new(mut scene)?
     lab.preset(preset_id)
-    let settings = lab.config.settings()
-
     let renderer = sgl.r3d.Renderer.new(gpu)?
-    errdefer sgl.r3d.Renderer.release(move renderer)
-
-    let view = sgl.r3d.View.new(renderer, gpu, format, size, 1.0, settings)?
-    errdefer sgl.r3d.View.release(move view)
-    let aspect = size[0].to_f32() / size[1].to_f32()
-    let input = lab.frame(mut scene, aspect, 0.0)?
-    let views = Vec.new<sgl.r3d.ViewFrame>()
-    let placeholder = sgl.r3d.ViewTarget { view_id: 0, size, format }
-    views.push(sgl.r3d.ViewFrame.new(
-        move view,
-        move input,
-        settings,
-        .External(sgl.r3d.PostOutput.texture(placeholder)),
-    ))
     FeatureLabApp {
+        gpu,
         scene: move scene,
         renderer: move renderer,
-        views: move views,
+        views: [],
         lab: move lab,
         format,
         size,
@@ -86,36 +72,73 @@ pub fn feature_lab_create(
     }
 }
 
+// Plan and draw use the same settings and fallback. Bit 0 means success,
+// bit 1 means that the host should switch its FSR 3 control to SMAA.
+priv fn ensure_view(mut app: FeatureLabApp, dt: f32, target_view: u64) -> u32 needs { sgl.gpu.Driver } {
+    let settings = app.lab.config.settings()
+    let aspect = app.size[0].to_f32() / app.size[1].to_f32()
+    // Planning and discarding preserve the queued simulation step. A retry
+    // must consume it before advancing either the basin or the embers again.
+    let pending = (app.scene.particle_pool(app.lab.embers) ?? return 0).pending
+    let input = app.lab.frame(mut app.scene, aspect, if pending { 0.0 } else { dt }) ?? return 0
+    let output: sgl.r3d.ViewOutput = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
+        view_id: target_view, size: app.size, format: app.format
+    }))
+    if app.views.is_empty() {
+        let view = sgl.r3d.View.new(app.renderer, app.gpu, app.format, app.size, 1.0, settings) ?? return 0
+        app.views.push(sgl.r3d.ViewFrame.new(move view, move input, settings, output))
+    } else {
+        app.views[0].view.resize(app.size, 1.0, settings) ?? return 0
+        app.views[0].input = move input
+        app.views[0].settings = settings
+        app.views[0].output = output
+    }
+    if settings.antialiasing == .Fsr3 && app.views[0].view.antialiasing_in_effect(settings) != .Fsr3 {
+        app.lab.config.antialiasing = .Smaa
+        settings.antialiasing = .Smaa
+        app.views[0].view.resize(app.size, 1.0, settings) ?? return 0
+        app.views[0].settings = settings
+        return 3
+    }
+    1
+}
+
 @export("feature_lab_plan")
 pub fn feature_lab_plan(handle: u64, encoder: u64, target_view: u64) -> u32 needs { sgl.gpu.Driver } {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    // Warm the last 40 ms before the first drop, crossing both the water
+    // and ember emission boundaries. Later plans preserve the live basin.
+    let initial = app.views.is_empty()
+    let saved_time = app.lab.time
+    let saved_orbit = app.lab.orbit
+    let dt = if initial { 0.04f32 } else { 0.0f32 }
+    if initial { app.lab.time = 1.0 / 3.0 - dt }
+    let bits = ensure_view(mut app, dt, target_view)
+    app.lab.time = saved_time
+    app.lab.orbit = saved_orbit
+    app.lab.cut = true
+    let FeatureLabApp { gpu, scene, renderer, views, lab, format, size } = move app
     defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
+        gpu, scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
     })
-    views[0].output = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
-        view_id: target_view, size, format
-    }))
-    let ok = (try renderer.compile(mut scene, encoder, mut views)).is_ok()
-    if ok { 1 } else { 0 }
+    let ok = bits != 0 && (try renderer.compile(mut scene, encoder, mut views)).is_ok()
+    if initial { scene.reset_water(lab.field) ?? return 0 }
+    if ok { bits } else { 0 }
 }
 
 @export("feature_lab_preset")
 pub fn feature_lab_preset(handle: u64, preset_id: u32) -> f32 {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
-    defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
-    })
-    lab.preset(preset_id)
-    lab.config.sun_elevation
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    defer std.hot.box_put(handle, move app)
+    app.lab.preset(preset_id)
+    app.lab.config.sun_elevation
 }
 
 @export("feature_lab_orbit")
 pub fn feature_lab_orbit(handle: u64, dx: f32, dy: f32, zoom: f32) {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
-    defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
-    })
-    lab.orbit(dx, dy, zoom)
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    defer std.hot.box_put(handle, move app)
+    app.lab.orbit(dx, dy, zoom)
 }
 
 @export("feature_lab_configure")
@@ -138,143 +161,129 @@ pub fn feature_lab_configure(
     fog_mode: u32,
     sun_elevation: f32,
 ) {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
-    defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
-    })
-    lab.config.bloom = (flags & 1) != 0
-    lab.config.stylized = (flags & 2) != 0
-    lab.config.auto_orbit = (flags & 4) != 0
-    lab.config.antialiasing = match aa_mode {
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    defer std.hot.box_put(handle, move app)
+    app.lab.config.bloom = (flags & 1) != 0
+    app.lab.config.stylized = (flags & 2) != 0
+    app.lab.config.auto_orbit = (flags & 4) != 0
+    app.lab.config.antialiasing = match aa_mode {
         1 => .Smaa
         2 => .Fsr3
         3 => .Off
         _ => .Taa
     }
-    lab.config.fsr_quality = match fsr_quality {
+    app.lab.config.fsr_quality = match fsr_quality {
         1 => .Quality
         2 => .Balanced
         3 => .Performance
         _ => .NativeAa
     }
-    lab.config.scene_resolution = match scene_res {
+    app.lab.config.scene_resolution = match scene_res {
         0 => .Full
         2 => .ThreeQuarter
         3 => .Half
         _ => .FullHd
     }
-    lab.config.tone_mapping = match tone_mode {
+    app.lab.config.tone_mapping = match tone_mode {
         1 => .Agx
         2 => .KhronosPbrNeutral
         _ => .AcesFilmic
     }
-    lab.config.screen_space_reflections = match ssr_mode {
+    app.lab.config.screen_space_reflections = match ssr_mode {
         0 => .Off
         2 => .Full
         _ => .Half
     }
-    lab.config.reflection_method = match ssr_method {
+    app.lab.config.reflection_method = match ssr_method {
         1 => .Velvet
         _ => .Crystal
     }
-    lab.config.world_space_reflections = match wsr_mode {
+    app.lab.config.world_space_reflections = match wsr_mode {
         0 => .Off
         1 => .Moving
         _ => .All
     }
-    lab.config.planar_reflections = match planar_mode {
+    app.lab.config.planar_reflections = match planar_mode {
         0 => .Off
         1 => .Quarter
         3 => .Full
         _ => .Half
     }
-    lab.config.dynamic_gi = match gi_quality {
+    app.lab.config.dynamic_gi = match gi_quality {
         0 => .Off
         1 => .Low
         2 => .Medium
         _ => .High
     }
-    lab.config.ambient_occlusion = match ao_quality {
+    app.lab.config.ambient_occlusion = match ao_quality {
         0 => .Off
         1 => .Low
         2 => .Medium
         4 => .Ultra
         _ => .High
     }
-    lab.config.shadows = shadow_mode != 0
-    lab.config.shadow_quality = match shadow_mode {
+    app.lab.config.shadows = shadow_mode != 0
+    app.lab.config.shadow_quality = match shadow_mode {
         1 => .Low
         _ => .High
     }
-    lab.config.soft_shadows = match shadow_mode {
+    app.lab.config.soft_shadows = match shadow_mode {
         2 => .On
         _ => .Off
     }
-    lab.config.contact_shadows = match contact_mode {
+    app.lab.config.contact_shadows = match contact_mode {
         1 => .Short
         2 => .Medium
         3 => .Long
         _ => .Off
     }
-    lab.config.water_caustics = match caustics_mode {
+    app.lab.config.water_caustics = match caustics_mode {
         0 => .Off
         1 => .Low
         _ => .High
     }
-    lab.config.atmosphere = fog_mode != 0
-    lab.config.fog_quality = match fog_mode {
+    app.lab.config.atmosphere = fog_mode != 0
+    app.lab.config.fog_quality = match fog_mode {
         1 => .Low
         _ => .High
     }
     if sun_elevation.is_finite() {
-        lab.config.sun_elevation = std.num.clamp(sun_elevation, -3.0, 80.0)
+        app.lab.config.sun_elevation = std.num.clamp(sun_elevation, -3.0, 80.0)
     }
 }
 
 @export("feature_lab_resize")
 pub fn feature_lab_resize(handle: u64, width: u32, height: u32) -> u32 needs { sgl.gpu.Driver } {
     if width == 0 || height == 0 { return 0 }
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
-    defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
-    })
-    size = [width, height]
-    let settings = lab.config.settings()
-    if (try views[0].view.resize(size, 1.0, settings)).is_ok() { 1 } else { 0 }
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    defer std.hot.box_put(handle, move app)
+    app.size = [width, height]
+    if !app.views.is_empty() {
+        app.views[0].view.resize(app.size, 1.0, app.lab.config.settings()) ?? return 0
+    }
+    1
 }
 
-// Returns bitfield: bit 0 = recorded ok, bit 1 = FSR3 fell back to SMAA.
 @export("feature_lab_render")
 pub fn feature_lab_render(handle: u64, encoder: u64, target_view: u64, dt: f32) -> u32 needs { sgl.gpu.Driver } {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
-    defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
-    })
-    let aspect = size[0].to_f32() / size[1].to_f32()
+    let app = std.hot.box_take<FeatureLabApp>(handle)
     let clamped_dt = if dt.is_finite() { std.num.clamp(dt, 0.0, 0.08) } else { 0.0 }
-    let input = lab.frame(mut scene, aspect, clamped_dt) ?? return 0
-    let settings = lab.config.settings()
-    views[0].view.resize(size, 1.0, settings) ?? return 0
-    let fallback = settings.antialiasing == .Fsr3 && views[0].view.antialiasing_in_effect(settings) != .Fsr3
-    if fallback {
-        lab.config.antialiasing = .Smaa
-        settings.antialiasing = .Smaa
-        views[0].view.resize(size, 1.0, settings) ?? return 0
-    }
-    views[0].input = move input
-    views[0].settings = settings
-    views[0].output = .External(sgl.r3d.PostOutput.texture(sgl.r3d.ViewTarget {
-        view_id: target_view, size, format
-    }))
+    let bits = ensure_view(mut app, clamped_dt, target_view)
+    let FeatureLabApp { gpu, scene, renderer, views, lab, format, size } = move app
+    defer std.hot.box_put(handle, FeatureLabApp {
+        gpu, scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
+    })
+    if bits == 0 { return 0 }
     renderer.render(mut scene, encoder, mut views) ?? return 0
-    if fallback { 3 } else { 1 }
+    bits
 }
 
 @export("feature_lab_settle")
 pub fn feature_lab_settle(handle: u64, submitted: u32) -> u32 needs { sgl.gpu.Driver } {
-    let FeatureLabApp { scene, renderer, views, lab, format, size } = std.hot.box_take<FeatureLabApp>(handle)
+    let app = std.hot.box_take<FeatureLabApp>(handle)
+    let FeatureLabApp { gpu, scene, renderer, views, lab, format, size } = move app
     defer std.hot.box_put(handle, FeatureLabApp {
-        scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
+        gpu, scene: move scene, renderer: move renderer, views: move views, lab: move lab, format, size
     })
     let ok = if submitted != 0 {
         renderer.finish_frame(mut scene, mut views)

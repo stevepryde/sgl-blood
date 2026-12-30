@@ -71,11 +71,16 @@ try {
 }
 ```
 
-The bridge runs the callback once. It starts `createRenderPipelineAsync`
-and `createComputePipelineAsync` for new pipelines and fills the same handles
-in Blood's caches. Each missing async method falls back to the corresponding
-synchronous one. The promise returns the callback's result after all jobs
-settle. Keep one plan in flight per bridge and await it before rendering.
+The bridge runs the callback once. Render and compute pipelines share a
+limit of six concurrent async creations. Pass a second argument such as
+`{ concurrency: 4, onProgress(done, total) { … } }` to change the limit
+and receive counts after planning and after each job settles. An empty
+plan reports `(0, 0)` once. Missing async methods fall back to synchronous
+creation. Await the plan before rendering or starting another plan.
+It returns the callback's result after all jobs settle.
+
+Each device caches up to 128 shader modules by exact WGSL source, evicting
+the oldest on insertion. Each request still owns a separate handle.
 
 Discard the planning encoder without finishing or submitting it. During the
 callback the bridge skips pipeline binds, draws and dispatches. Resource
@@ -83,11 +88,15 @@ creation, queue uploads and other encoder commands still run. The bridge
 never submits or replays the plan. Variants first reached outside planning,
 including explicit probe work, still compile synchronously.
 
-On a thrown callback or rejected pipeline the promise rejects. Release the
+If planning or progress reporting throws, the bridge stops starting new
+jobs and waits for in-flight creations. A pipeline rejection alone lets
+the remaining jobs finish. In either case the plan rejects. Release the
 affected Wasm owners and recreate their caches before retrying. A failed
-handle cannot be bound. Device features and limits still apply. The host
-must handle device loss and WebGPU error scopes, including validation errors
-from synchronous creation, separately.
+handle cannot be bound. Losing a participating device rejects the plan
+immediately and invalidates pending handles and any pipelines the plan
+already created on that device, even if compilation stalls.
+The host still handles device recovery and WebGPU error scopes, including
+validation errors from synchronous creation.
 
 ## Texture uploads and render passes
 
