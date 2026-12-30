@@ -329,16 +329,37 @@ For example, with the two Quaternius libraries, use this recipe.
   Use named parented bones outside the 22 body roles and named morphs.
   The trainer samples local rotations and linear or stepped weights from the
   verified target at 60 Hz and fits each action only to its own channels.
-  For custom timing in Blood, pass callbacks to [train_actions](actions_train.blood).
-  The example callback appends each performance’s features and body targets
-  to `ActionRows`. The detail callback supplies XYZW and morph values in
-  declaration order for the selected rows of each supervised slot.
 - SGBP v2 packs consecutive groups of three into independent KZA1 networks
   in the final section. Each starts with a little-endian u32 byte length.
   Each bank has three local inputs for action identity and at most 4096
   additional detail values, concatenated in slot order. Keep sources and
   reports for every bank. To migrate v1 retrain actions and rerun the packer.
   Existing gait, gesture, footwork and transition weights can be reused.
+
+### Train game-specific actions in Blood
+
+Depend on the `motion` package at Git path `scripts/motion_compiler`.
+Grant the capabilities and FFI access in [the CLI package](cli/package.blood).
+Use [the CLI entry point](cli/main.blood) as an example of providing the
+host and BLAS services. The runtime game only needs the packed data.
+
+1. Open a fresh compile with `motion.ActionLibrary.open(directory)`. Call
+   `load` with each SGMT stem, including takes used for recovery. The library
+   verifies them and records every input in the training report.
+2. Edit the returned `motion.Take` values and call `add` in gameplay order
+   with a [motion.ActionSpec](action_library.blood) for each. Use ticks in
+   the processed take for windows. Mirroring runs after edits. Custom slots
+   use the speed you supply for travel.
+3. Call `train(perform, clock, trainer_dir, processing)`. Both functions get
+   the global zero-based slot and controls in drive, side, plant order.
+   `perform` receives the take, optional mirrored rotations in frame order
+   and tick, and returns a `motion.ActionPose`. The detail clock maps
+   normalized phase to a sample tick on the target clip. The library
+   samples the declared tracks, fits each bank and writes the same weights
+   and report format as the CLI.
+
+Keep the trainer's Blood sources and lockfile in `trainer_dir` so the report
+identifies the game code and pinned library. Run `pack` with `actions` included.
 
 ### SGMT v1 action layout
 

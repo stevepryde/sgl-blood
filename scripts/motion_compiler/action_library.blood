@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace motion
+
+/// One game-defined slot. Windows are in processed take ticks. Flight ends
+/// are exclusive. Speed from the performance drives travel without a root curve.
+pub struct ActionSpec {
+    pub name: str
+    pub mirror: bool = false
+    pub grip: Option<str> = .None
+    pub exit: Option<u64> = .None
+    pub travel_end: Option<u64> = .None
+    pub warp: Option<[u64;2]> = .None
+    pub flight: Vec<[u64;2]> = []
+    pub clip: str = ""
+    pub bones: Vec<str> = []
+    pub morphs: Vec<[str;2]> = []
+}
+
+/// Body targets at one tick. Supply unit rotations in biped order, left
+/// and right support, forward metres/second and [weight,pitch,reach,height].
+pub struct ActionPose {
+    pub hip: V
+    pub rotations: [Q;22]
+    pub left: f64
+    pub right: f64
+    pub speed: f64
+    pub grip: [f64;4]
+}
+
+@derive(Copy)
+priv enum ActionStyle {
+    Standard,
+    Custom {
+        perform: fn(u64,Take,[Q],u64,[f64;3]) -> ActionPose,
+        clock: fn(u64,f64,[f64;3],u64) -> f64,
+    },
+}
+
+/// A compiled biped and its ordered action slots.
+pub struct ActionLibrary {
+    priv directory: str
+    priv sources: std.json.Value
+    priv outputs: std.json.Value
+    priv inputs: std.json.Value
+    priv cfg: std.json.Value
+    priv target: std.json.Value
+    priv columns: Vec<str>
+    priv actions: Vec<ActionRecipe> = []
+}
+
+/// Read the canonical biped mapping and audit the compiled credits.
+pub fn ActionLibrary.open(directory: str) -> ActionLibrary needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let record = compiled(directory)?
+    let sources = req(record,"sources")?
+    let audited = audit(sources,true,"")?
+    let cfg = req(record,"recipe")?
+    let name = text_field(cfg,"target")?
+    let target = audited.shift_remove(name) ?? fail Error { message: "Missing target $name" }
+    ActionLibrary {
+        directory: directory.clone(), sources: move sources, outputs: req(record,"outputs")?,
+        inputs: obj(), columns: texts(req(cfg,"joint_names")?)?, cfg: move cfg, target: move target,
+    }
+}
+
+/// Load a named SGMT by stem. Every successful read enters the training
+/// report, even when several takes contribute to a single slot.
+pub fn ActionLibrary.load(mut lib: ActionLibrary, name: str) -> Take needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." {
+        fail Error { message: "Expected a single action filename stem: $name" }
+    }
+    let key = "$name.sgmt"
+    let take = read_take(lib.directory,key,lib.outputs)?
+    put(mut lib.inputs,key,req(lib.outputs,key)?)
+    move take
+}
+
+/// Add a processed take. Mirroring uses the target rig after all retiming
+/// and filtering, with matching quaternion signs for component blending.
+pub fn ActionLibrary.add(mut lib: ActionLibrary, move take: Take, spec: ActionSpec)
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if take.joints != 22 { fail Error { message: "Expected 22 biped joints" } }
+    check_clip(take)?
+    let slot = obj()
+    put(mut slot,"name",json(spec.name))
+    put(mut slot,"frames",json(take.len()))
+    if spec.grip is .Some(mode) { set_grip(mut slot,mode)? }
+    if spec.exit is .Some(tick) { put(mut slot,"exit",json(tick)) }
+    if spec.travel_end is .Some(tick) { put(mut slot,"travel_end",json(tick)) }
+    if spec.warp is .Some(span) {
+        check_window(span[0],span[1],take.len())?
+        put(mut slot,"warp",json(std.slice.to_vec(span)))
+    }
+    if !spec.flight.is_empty() {
+        for span in spec.flight {
+            if span[0] >= span[1] || span[1] > take.len() { fail Error { message: "Invalid flight interval for ${spec.name}" } }
+        }
+        put(mut slot,"flight",json(spec.flight.map { span => std.slice.to_vec(span) }))
+    }
+    let item = ActionRecipe { take: move take, slot: move slot }
+    let details = !spec.clip.is_empty() || !spec.bones.is_empty() || !spec.morphs.is_empty()
+    if spec.mirror || details {
+        let hero = verified(lib.target,"path")?
+        if spec.mirror {
+            let rig = make_rig(hero,lib.cfg)?
+            let mirror = rig.mirror(item.take)
+            for i in 0..mirror.rot.len() {
+                mirror.rot[i] = action_sign(item.take.rot[i],mirror.rot[i].unit())
+            }
+            item.mirrored = move mirror.rot
+        }
+        if details {
+            let tracks = obj()
+            put(mut tracks,"clip",json(spec.clip))
+            put(mut tracks,"bones",json(spec.bones))
+            put(mut tracks,"morphs",json(spec.morphs.map { pair => std.slice.to_vec(pair) }))
+            item.detail = detail_track(hero,tracks,lib.columns,mut item.slot)?
+        }
+    }
+    lib.actions.push(move item)
+}
+
+/// Fit and write actions.bin and actions.json. Both callbacks receive the
+/// global slot and [drive,side,plant]. The performance gets the processed
+/// take, optional frame-major mirrored rotations and tick. The detail clock
+/// maps normalized phase to a sample tick given the last detail tick.
+pub fn ActionLibrary.train(lib: ActionLibrary, perform: fn(u64,Take,[Q],u64,[f64;3]) -> ActionPose,
+                           clock: fn(u64,f64,[f64;3],u64) -> f64, trainer_dir: str, processing: str)
+    needs { std.sys.Fs, std.sys.Stdio, blas.Blas } fails { Error } {
+    finish_actions(lib,.Custom { perform,clock },source_hashes(trainer_dir)?,processing,[])?
+}

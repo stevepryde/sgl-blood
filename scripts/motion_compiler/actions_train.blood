@@ -27,51 +27,64 @@ priv fn action_features(mut x: Vec<f32>, kind: u64, phase: f64, context: [f64;3]
     for v in context { x.push(v.to_f32()) }
 }
 
-// One 60 Hz performance per control triple. Drive affects timing and height,
-// side turns the pelvis, and plant shifts the timing without moving endpoints.
-priv fn action_performance(kind: u64, item: ActionRecipe, context: [f64;3], mut rows: ActionRows) {
+// Drive affects timing and height, side turns the pelvis, and plant shifts
+// the timing without moving endpoints.
+priv fn standard_pose(item: ActionRecipe, i: u64, phase: f64, context: [f64;3], mut prev: f64) -> ActionPose {
     let take = item.take
-    let prev = 0.0f64
-    for i in 0..take.len() {
-        let phase = i.to_f64()/(take.len()-1).to_f64()
-        action_features(mut rows.x,kind,phase,context)
-        let amount = action_amount(phase)
-        let clock = i.to_f64()+action_timing(amount,context[0],context[2])
-        let k = std.num.min(std.f64.max(clock,0.0).to_u64(),take.len()-2)
-        let u = clock-k.to_f64()
-        let a = take.frames[k]
-        let b = take.frames[k+1]
-        let hip = a.hip.lerp(b.hip,u)
-        rows.y.push(hip.x.to_f32())
-        rows.y.push((hip.y-0.025*context[0]*amount).to_f32())
-        rows.y.push(hip.z.to_f32())
-        for j in 0..22 {
-            let p = take.q(k,j)
-            let q = take.q(k+1,j)
-            let r = Q {
-                x: p.x+u*(q.x-p.x), y: p.y+u*(q.y-p.y),
-                z: p.z+u*(q.z-p.z), w: p.w+u*(q.w-p.w),
-            }.unit()
-            if j == 0 { r = yaw(0.22*context[1]*amount).mul(r) }
-            rows.y.push(r.x.to_f32())
-            rows.y.push(r.y.to_f32())
-            rows.y.push(r.z.to_f32())
-            rows.y.push(r.w.to_f32())
+    let amount = action_amount(phase)
+    let clock = i.to_f64()+action_timing(amount,context[0],context[2])
+    let k = std.num.min(std.f64.max(clock,0.0).to_u64(),take.len()-2)
+    let u = clock-k.to_f64()
+    let a = take.frames[k]
+    let b = take.frames[k+1]
+    let hip = a.hip.lerp(b.hip,u)
+    hip.y -= 0.025*context[0]*amount
+    let rotations = [Q {};22]
+    for j in 0..22 {
+        let p = take.q(k,j)
+        let q = take.q(k+1,j)
+        rotations[j] = Q {
+            x: p.x+u*(q.x-p.x), y: p.y+u*(q.y-p.y),
+            z: p.z+u*(q.z-p.z), w: p.w+u*(q.w-p.w),
+        }.unit()
+    }
+    rotations[0] = yaw(0.22*context[1]*amount).mul(rotations[0])
+    let z = a.root.z+u*(b.root.z-a.root.z)
+    let speed = if i == 0 { 0.0 } else { (z-prev)*60.0 }
+    prev = z
+    let grip = [0.0f64;4]
+    if !item.grip.times.is_empty() {
+        let (key,t) = track_segment(item.grip,clock)
+        for j in 0..4 {
+            let p = item.grip.data[key*4+j]
+            let q = if t == 0.0 { p } else { item.grip.data[(key+1)*4+j] }
+            grip[j] = p+t*(q-p)
         }
-        rows.y.push((a.left+u*(b.left-a.left)).to_f32())
-        rows.y.push((a.right+u*(b.right-a.right)).to_f32())
-        let z = a.root.z+u*(b.root.z-a.root.z)
-        rows.y.push(if i == 0 { 0.0 } else { ((z-prev)*60.0).to_f32() })
-        prev = z
-        if item.grip.times.is_empty() {
-            for _ in 0..4 { rows.y.push(0.0) }
-        } else {
-            let (key,t) = item.grip.segment(clock)
-            for j in 0..4 {
-                let p = item.grip.data[key*4+j]
-                let q = if t == 0.0 { p } else { item.grip.data[(key+1)*4+j] }
-                rows.y.push((p+t*(q-p)).to_f32())
-            }
+    }
+    ActionPose { hip,rotations,left: a.left+u*(b.left-a.left),right: a.right+u*(b.right-a.right),speed,grip }
+}
+
+priv fn action_performance(kind: u64, item: ActionRecipe, context: [f64;3], style: ActionStyle, mut rows: ActionRows) fails { Error } {
+    let prev = 0.0f64
+    for i in 0..item.take.len() {
+        let phase = i.to_f64()/(item.take.len()-1).to_f64()
+        let pose = match style {
+            .Standard => standard_pose(item,i,phase,context,mut prev),
+            .Custom { perform, .. } => perform(kind,item.take,item.mirrored,i,context),
+        }
+        action_features(mut rows.x,kind,phase,context)
+        for v in [pose.hip.x,pose.hip.y,pose.hip.z] { rows.y.push(v.to_f32()) }
+        for q in pose.rotations {
+            check_rotation(q)?
+            rows.y.push(q.x.to_f32())
+            rows.y.push(q.y.to_f32())
+            rows.y.push(q.z.to_f32())
+            rows.y.push(q.w.to_f32())
+        }
+        for v in [pose.left,pose.right,pose.speed] { rows.y.push(v.to_f32()) }
+        for v in pose.grip { rows.y.push(v.to_f32()) }
+        for v in rows.y[rows.y.len()-98..] {
+            if !v.is_finite() { fail Error { message: "Nonfinite pose in action $kind at tick $i" } }
         }
     }
 }
@@ -135,7 +148,7 @@ priv fn action_metrics(model: Net, test_rows: ActionRows, mean: [f32], scale: [f
 }
 
 priv fn fit_action_bank(mut random: Rng, mut train: ActionRows, validation: ActionRows, bank: [ActionRecipe],
-                        target: fn(ActionRecipe,[f32]) -> Vec<f64>) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
+                        first: u64, style: ActionStyle) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
     let (mean,scale) = train.normalize()
     let weights = [1.0f32;98]
     for i in 0..7 { weights[i] = 2.0 }
@@ -152,7 +165,7 @@ priv fn fit_action_bank(mut random: Rng, mut train: ActionRows, validation: Acti
         model.train(x,y,weights,step,10000)
     }
     let stats = action_metrics(model,validation,mean,scale)
-    fit_details(mut model,bank,train.x,target)?
+    fit_details(mut model,bank,train.x,first,style)?
     let count = model.out.outputs-98
     if count > 0 {
         put(mut stats,"details",json(count))
@@ -200,8 +213,7 @@ priv fn validate_actions(actions: [ActionRecipe]) fails { Error } {
 
 // Custom examples receive the library index. Only the feature encoding wraps
 // that index into a bank-local identity. The target sees selected inputs only.
-priv fn train_actions(actions: [ActionRecipe], example: fn(u64,ActionRecipe,[f64;3],mut ActionRows) -> (),
-                      target: fn(ActionRecipe,[f32]) -> Vec<f64>) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
+priv fn train_actions(actions: [ActionRecipe], style: ActionStyle) -> (Vec<u8>,std.json.Value) needs { blas.Blas } fails { Error } {
     validate_actions(actions)?
     let weights: Vec<u8> = []
     let metrics: Vec<std.json.Value> = []
@@ -226,10 +238,10 @@ priv fn train_actions(actions: [ActionRecipe], example: fn(u64,ActionRecipe,[f64
         for k in 0..bank.len {
             slots.push(bank[k].slot.clone())
             names.push(text_field(bank[k].slot,"name")?)
-            for c in contexts[..training] { example(first+k,bank[k],c,mut train) }
-            for c in contexts[training..] { example(first+k,bank[k],c,mut validation) }
+            for c in contexts[..training] { action_performance(first+k,bank[k],c,style,mut train)? }
+            for c in contexts[training..] { action_performance(first+k,bank[k],c,style,mut validation)? }
         }
-        let (data,stats) = fit_action_bank(mut random,mut train,validation,bank,target)?
+        let (data,stats) = fit_action_bank(mut random,mut train,validation,bank,first,style)?
         put(mut stats,"names",json(names))
         put(mut stats,"train_contexts",json(training))
         put(mut stats,"validation_contexts",json(held))
