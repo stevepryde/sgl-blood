@@ -1,18 +1,138 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace thalassa
 
-// `blood run thalassa` needs exactly one function in this namespace.
-pub fn main() -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
-    for (program, arg) in [("scripts/build", "thalassa"), ("open", "out/Thalassa.app")] {
-        let cmd = std.sys.command(program)
-        cmd.args.push(arg.clone())
-        cmd.stdout = .Inherit
-        cmd.stderr = .Inherit
-        match std.sys.Process.run_status(cmd)?.status {
-            .Code { code } => if code != 0 { return code }
-            .Signal { number } => return 128 + number
-            .Unknown => return 1
+// The tour follows the device's read cursor. The ring may still hold several
+// video frames of audio, so the write cursor alone would lead the score.
+priv linear struct Score {
+    pcm: sgl.audio.DecodedPcm
+    device: u64 = 0
+    capacity: u64 = 0
+    cursor: u64 = 0
+    next: u64 = 0
+    muted: bool = false
+}
+
+priv fn Score.release(move score: Score) needs { sgl.audio.Driver } {
+    let Score { device, .. } = move score
+    if device != 0 { sgl.audio.Driver.close(device) }
+}
+
+priv fn Score.frames(s: Score) -> u64 { s.pcm.samples.len() / 2 }
+
+priv fn Score.position(mut s: Score) -> bool needs { sgl.audio.Driver } {
+    if s.device == 0 { return true }
+    let available = sgl.audio.Driver.available(s.device)
+    if available < 0 { return false }
+    let queued = s.capacity.saturating_sub(available.to_u64())
+    let length = s.frames()
+    s.cursor = (s.next + length - queued % length) % length
+    true
+}
+
+// Stop on pause, occlusion or seek so no samples from the old position
+// survive in the output queue. Reopen only after presenting the new view.
+priv fn Score.stop(mut s: Score) needs { sgl.audio.Driver } {
+    if s.device != 0 {
+        sgl.audio.Driver.close(s.device)
+        s.device = 0
+    }
+    s.next = s.cursor
+}
+
+priv fn Score.pump(mut s: Score) -> bool needs { sgl.audio.Driver } {
+    if s.device == 0 {
+        s.device = sgl.audio.Driver.open(s.pcm.rate)
+        if s.device == 0 { return false }
+        let capacity = sgl.audio.Driver.available(s.device)
+        if capacity <= 0 { return false }
+        s.capacity = capacity.to_u64()
+    }
+    let available = sgl.audio.Driver.available(s.device)
+    if available < 0 { return false }
+    let left = available.to_u64()
+    let silence = [0.0f32; 512]
+    let length = s.frames()
+    while left > 0 {
+        let n = std.num.min(256u64, std.num.min(left, length - s.next))
+        let samples = if s.muted { silence[0..2*n] } else { s.pcm.samples[2*s.next..2*(s.next+n)] }
+        if !sgl.audio.Driver.push_frames(s.device, samples) { return false }
+        s.next = (s.next + n) % length
+        left -= n
+    }
+    true
+}
+
+priv fn run(root: str) -> u8
+    needs { sgl.host.Native, sgl.gpu.Driver, velox_demo.Trig, sgl.audio.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { sgl.host.Error, std.sys.IoError } {
+    let pcm = sgl.audio.decode_wav(std.sys.Fs.read("$root/score.wav")?) ?? {
+        std.sys.Stdio.eprintln("Cannot decode $root/score.wav")
+        return 1
+    }
+    if pcm.channels != .Stereo || pcm.rate == 0 || pcm.samples.len() < 2 {
+        std.sys.Stdio.eprintln("Thalassa requires a non-empty stereo score.wav with a valid sample rate")
+        return 1
+    }
+    let score = Score { pcm: move pcm }
+    defer Score.release(move score)
+    let win = sgl.host.Window.open(sgl.host.WindowConfig { title: "Thalassa Sanctum", width: 960, height: 540 })?
+    defer sgl.host.Window.release(move win)
+    let scene = velox_host.load_tour(win.device(), win.queue(), root, win.size())?
+    defer velox_demo.Window.release(move scene)
+    let controls = velox_host.Controls.new()
+    while controls.poll(win) {
+        if !score.position() { std.sys.Stdio.eprintln("Score playback failed"); return 1 }
+        for event in controls.events {
+            if event is .Key { code, down, repeat, .. } {
+                if !down { continue }
+                if code == sgl.host.KEY_M && !repeat {
+                    score.muted = !score.muted
+                } else if code == sgl.host.KEY_R {
+                    controls.yaw = 0.0
+                    controls.pitch = 0.0
+                    score.cursor = 0
+                    score.stop()
+                    controls.dirty = true
+                } else if code == sgl.host.KEY_LEFT || code == sgl.host.KEY_RIGHT {
+                    let length = score.frames()
+                    let jump = (5 * score.pcm.rate.to_u64()) % length
+                    let offset = if code == sgl.host.KEY_LEFT { length - jump } else { jump }
+                    score.cursor = (score.cursor + offset) % length
+                    score.stop()
+                    controls.dirty = true
+                }
+            }
+        }
+        if controls.paused || win.is_occluded() { score.stop() }
+        let time = score.cursor.to_f32() / score.pcm.rate.to_f32()
+        let shown = controls.present(win, mut scene, time)?
+        if !controls.paused && (shown || score.device != 0) && !score.pump() {
+            std.sys.Stdio.eprintln("Cannot play Thalassa score")
+            return 1
         }
     }
     0
+}
+
+priv fn resources() -> str needs { std.sys.Env } {
+    if std.sys.Env.arg(0) is .Some(dir) { return dir }
+    if std.os.macos() {
+        if std.os.argv0_bytes() is .Some(bytes) {
+            let path = bytes.to_str() ?? ""
+            if path.ends_with("/Contents/MacOS/Thalassa") {
+                return std.path.join(std.path.parent(path) ?? ".", "../Resources")
+            }
+        }
+        return "out/Thalassa.app/Contents/Resources"
+    }
+    "out/thalassa-assets"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { sgl.host.Native, sgl.gpu.Driver, velox_demo.Trig, sgl.audio.Driver } {
+        run(resources()) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("Thalassa setup or presentation failed"); 1 }
+        }
+    }
 }

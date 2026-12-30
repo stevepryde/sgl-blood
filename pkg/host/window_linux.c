@@ -403,6 +403,7 @@ static uint32_t map_keysym(KeySym ks) {
         case 'x': return 7;
         case 'c': return 8;
         case 'v': return 9;
+        case 0x00a7: /* section */ return 10;
         case 'b': return 11;
         case 'q': return 12;
         case 'w': return 13;
@@ -448,12 +449,44 @@ static uint32_t map_keysym(KeySym ks) {
         case 0xffec: /* Super_R */ return 54;
         case 0xffeb: /* Super_L */ return 55;
         case 0xffe1: /* Shift_L */ return 56;
+        case 0xffe5: /* Caps_Lock */ return 57;
         case 0xffe9: /* Alt_L */ return 58;
         case 0xffe3: /* Control_L */ return 59;
         case 0xffe2: /* Shift_R */ return 60;
         case 0xffea: /* Alt_R */ return 61;
         case 0xffe4: /* Control_R */ return 62;
+        // LookupKeysym at level zero often returns keypad navigation symbols
+        // even with Num Lock on. Keep the keypad distinct from navigation.
+        case 0xff9f: /* KP_Delete */
+        case 0xffae: /* KP_Decimal */ return 65;
+        case 0xffaa: /* KP_Multiply */ return 67;
+        case 0xffab: /* KP_Add */ return 69;
+        case 0xff7f: /* Num_Lock */
+        case 0xff0b: /* Clear */ return 71;
+        case 0xffaf: /* KP_Divide */ return 75;
         case 0xff8d: /* KP_Enter */ return 76;
+        case 0xffad: /* KP_Subtract */ return 78;
+        case 0xffbd: /* KP_Equal */ return 81;
+        case 0xff9e: /* KP_Insert */
+        case 0xffb0: /* KP_0 */ return 82;
+        case 0xff9c: /* KP_End */
+        case 0xffb1: /* KP_1 */ return 83;
+        case 0xff99: /* KP_Down */
+        case 0xffb2: /* KP_2 */ return 84;
+        case 0xff9b: /* KP_Page_Down */
+        case 0xffb3: /* KP_3 */ return 85;
+        case 0xff96: /* KP_Left */
+        case 0xffb4: /* KP_4 */ return 86;
+        case 0xff9d: /* KP_Begin */
+        case 0xffb5: /* KP_5 */ return 87;
+        case 0xff98: /* KP_Right */
+        case 0xffb6: /* KP_6 */ return 88;
+        case 0xff95: /* KP_Home */
+        case 0xffb7: /* KP_7 */ return 89;
+        case 0xff97: /* KP_Up */
+        case 0xffb8: /* KP_8 */ return 91;
+        case 0xff9a: /* KP_Page_Up */
+        case 0xffb9: /* KP_9 */ return 92;
         case 0xffbe: /* F1 */ return 122;
         case 0xffbf: /* F2 */ return 120;
         case 0xffc0: /* F3 */ return 99;
@@ -466,6 +499,16 @@ static uint32_t map_keysym(KeySym ks) {
         case 0xffc7: /* F10 */ return 109;
         case 0xffc8: /* F11 */ return 103;
         case 0xffc9: /* F12 */ return 111;
+        case 0xffca: /* F13 */ return 105;
+        case 0xffcb: /* F14 */ return 107;
+        case 0xffcc: /* F15 */ return 113;
+        case 0xffcd: /* F16 */ return 106;
+        case 0xffce: /* F17 */ return 64;
+        case 0xffcf: /* F18 */ return 79;
+        case 0xffd0: /* F19 */ return 80;
+        case 0xffd1: /* F20 */ return 90;
+        case 0xff63: /* Insert */
+        case 0xff6a: /* Help */ return 114;
         case 0xff50: /* Home */ return 115;
         case 0xff55: /* Page_Up */ return 116;
         case 0xffff: /* Delete */ return 117;

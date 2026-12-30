@@ -1,6 +1,6 @@
 # Velox contract
 
-The [game](../examples/velox/demo.blood) creates the device, queue, textures,
+The [game](../examples/velox_native/main.blood) creates the device, queue, textures,
 encoder and single-sample output view. The caller submits once after each
 encoded frame and owns presentation, readback and query resolution. The
 renderer never waits for the GPU. An overlay may load the same target.

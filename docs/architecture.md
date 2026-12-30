@@ -48,6 +48,11 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
   - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `sgl.fidelity` and `sgl.r3d.asset`.
   - [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) owns scene data and depends on `sgl.anim`, `gltf`, `ktx2`, `bcdec`, `mikktspace`, `image` and `math`. The renderer converts imported lights and samplers into GPU state.
 
+The [Velox demo](../examples/velox/) shares scene code between WebGPU and native builds.
+The browser supplies the GPU handles through Wasm exports. The [native examples](../examples/velox_native/)
+and [Thalassa](../examples/thalassa/) use `sgl.host` for device ownership and submission.
+Slang generates WGSL for the browser, where the WebGPU examples exercise compilation and readback.
+
 Both renderers and the CPU importer declare `caps: []`. File access is opt-in.
 [`sgl.r3d.fs`](../pkg/r3d_fs/README.md) supplies a bounded reader to the CPU importer and can run without a GPU.
 [`sgl.r2d.fs`](../pkg/r2d_fs/README.md) calls the renderer's byte APIs and inherits its FFI dependency.

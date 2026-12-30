@@ -73,7 +73,6 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 | `bcdec` | [`pkg/bcdec`](pkg/bcdec/README.md) | BC1–BC7 texture block decoder and cropped image output |
 | `font` | [`pkg/font`](pkg/font/README.md) | TrueType font outlines, Unicode lookup, kerning and 8-bit antialiased glyph masks |
 | `mikktspace` | [`pkg/mikktspace`](pkg/mikktspace/README.md) | Per-corner MikkTSpace tangent frames for indexed triangle lists |
-| `wgsl` | [`pkg/wgsl`](pkg/wgsl/README.md) | Headless WGSL diagnostics in Blood |
 
 ### GPU Interface & Tooling
 
@@ -114,10 +113,10 @@ Runnable demos live in [`examples/`](examples/README.md) and are documented step
 - **[Native host](examples/host_smoke/)** — render and read back a 3D scene or open a window with `--window`.
 - **[Headless GPU regressions](examples/gpu_scenarios/README.md)** — check 2D, R3D, Velox, post effects and capture with pixel readbacks. See the [renderer examples](docs/r3d-examples.md) for individual effects.
 - **[Motion playback](examples/motion_playback/)** — compile and play locomotion and an action without a GPU.
-- **Velox Native Window (macOS)** — interactive ocean and sky rendered directly to Metal (`scripts/build window && open out/Velox.app`).
+- **[Velox Native Window](docs/examples.md#velox-interactive-ocean-window)** — interactive ocean and sky on Metal, Vulkan or Direct3D 12 (`scripts/build window`).
 - **Velox Offscreen Readback** — native headless GPU readback verification (`scripts/build native`).
-- **Browser WebGPU** — build [retained 3D](examples/r3d_web/) and [Velox](examples/velox/) together with `scripts/build web`.
-- **Thalassa Sanctum Tour (macOS)** — 48-second looping island tour with vegetation, particles, score playback (`blood run thalassa`), and an offscreen GPU timestamp benchmark (`scripts/build benchmark`).
+- **Browser WebGPU** — build [retained 3D](examples/r3d_web/), [Velox](examples/velox/) and [Feature Lab](examples/feature_lab/web/) together with `scripts/build web`.
+- **[Thalassa Sanctum Tour](docs/examples.md#thalassa-sanctum-tour)** — 48-second island tour with score playback (`scripts/build thalassa`) and an offscreen GPU timestamp benchmark (`scripts/build benchmark`).
 
 ---
 

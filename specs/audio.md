@@ -2,7 +2,9 @@
 
 ## Clocks and ownership
 
-The application owns the engine, playback clock and optional device. The
+The application owns the engine, playback clock and optional device.
+The [native driver](../pkg/audio/native.blood) reports available stereo frames
+in its output ring on macOS, Linux and Windows. The
 headless engine retains frame counts and rates. Its `update(dt_secs)`
 advances playing voices by elapsed seconds. Offline playback advances only
 when `render_frames` writes a caller-owned, even-length interleaved stereo

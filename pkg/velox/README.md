@@ -2,8 +2,10 @@
 
 Use [scene.blood](scene.blood) for public inputs and [renderer.blood](renderer.blood)
 for the frame API. Add these members to a Blood workspace alongside your game
-and give its package access to the host GPU symbols. The [example manifest](../../examples/velox/package.blood)
-and [consumer](../../examples/velox/demo.blood) show the imports.
+and give its package access to the host GPU symbols. See the [native manifest](../../examples/velox_native/package.blood) and
+[Blood main](../../examples/velox_native/main.blood) for a complete `sgl.host` example.
+The [shared scene code](../../examples/velox/demo.blood) also supplies the Wasm exports
+used by the [WebGPU page](../../examples/velox/index.html).
 
 ```blood
 namespace game

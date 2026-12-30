@@ -12,5 +12,7 @@ See [Building & Running Examples](../docs/examples.md) for prerequisites, comman
 | [`examples/feature_lab_native`](feature_lab_native/) | Native desktop window and headless `--still` runner for the SGL3D Feature Lab |
 | [`examples/r3d_web`](r3d_web/) | WebGPU pipeline planning, scene updates and colour and depth readback across three frames |
 | [`examples/motion_playback`](motion_playback/) | [`sgl.anim`](../pkg/anim/README.md) plays locomotion and actions from the [offline motion compiler](../scripts/motion_compiler/README.md) on the CPU |
-| [`examples/velox`](velox/) | Blood `sgl.velox` consumer with native C offscreen readback (`native.c`), interactive macOS Metal window & Thalassa Sanctum tour (`window.m`, `tour.blood`, `island.blood`), offscreen GPU timestamp benchmark (`benchmark.m`), and browser WebGPU test harness (`index.html`, `web.mjs`) |
-| [`examples/thalassa`](thalassa/) | Small Blood launcher (`blood run thalassa`) that builds and opens `out/Thalassa.app` on macOS |
+| [`examples/velox`](velox/) | Shared `velox_demo` scenes, tour camera and WebGPU readback page |
+| [`examples/velox_host`](velox_host/) | Native texture and island loading, window controls and presentation |
+| [`examples/velox_native`](velox_native/) | Blood executables for card readback, the ocean window and the GPU timestamp benchmark |
+| [`examples/thalassa`](thalassa/) | Native island tour with `sgl.host` and score playback via `sgl.audio` |

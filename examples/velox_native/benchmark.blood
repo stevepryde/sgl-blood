@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace velox_native.benchmark
+
+priv const TIMES: [f32; 6] = [0.0, 12.0, 19.0, 24.5, 28.5, 43.0]
+priv const SIZES: [[u32; 2]; 2] = [[1920, 1080], [1280, 720]]
+
+@derive(Copy)
+priv struct Timing { wall: f64, gpu: f64, encode: f64 }
+
+priv fn render(gpu: sgl.host.Gpu, mut scene: velox_demo.Window, target: velox_native.Target,
+               seconds: f32, capture: bool) -> Timing
+    needs { sgl.host.Native, sgl.gpu.Driver, velox_demo.Trig, std.sys.Stdio } fails { sgl.host.Error } {
+    let slot = gpu.acquire_timing() ?? fail .TimingInitFailed
+    let begin = sgl.host.now_ns()
+    let encoder = gpu.encoder_new()
+    if encoder == 0 { fail .FrameFailed }
+    scene.encode(gpu.queue(), encoder, target.output, seconds, 0.0, 0.0, slot.query_set) catch {
+        sgl.velox.Error.InvalidInput { message } => {
+            sgl.host.Gpu.encoder_drop(encoder)
+            std.sys.Stdio.eprintln(message)
+            fail .FrameFailed
+        }
+    }
+    let encode = sgl.host.now_ns() - begin
+    if capture { target.copy_pixels(encoder) }
+    if !gpu.encoder_submit(encoder) { fail .FrameFailed }
+    gpu.submit_timing(slot.slot, 2)
+    let ticks = [0u64; 2]
+    let done = 0u32
+    let count = 0u32
+    for _ in 0..4 {
+        gpu.poll(true)
+        if !gpu.poll_timings() || gpu.has_error() { fail .FrameFailed }
+        count = gpu.read_timing_into(mut done, mut ticks)
+        if count != 0 { break }
+    }
+    if count != 2 || done != slot.slot || ticks[0] == 0 || ticks[1] <= ticks[0] || ticks[1] == std.u64.MAX {
+        std.sys.Stdio.eprintln("Invalid GPU timestamps at $seconds s")
+        fail .FrameFailed
+    }
+    let elapsed = (ticks[1] - ticks[0]).to_f64() * gpu.timestamp_period_ns().to_f64()
+    Timing { wall: (sgl.host.now_ns() - begin).to_f64() / 1e6, gpu: elapsed / 1e6, encode: encode.to_f64() / 1e6 }
+}
+
+priv fn label(time: f32) -> str {
+    std.text.fmt_f32_fixed(time, if time.fract() == 0.0 { 0 } else { 1 })
+}
+
+priv fn run(root: str, out: str)
+    needs { sgl.host.Native, sgl.gpu.Driver, velox_demo.Trig, std.sys.Fs, std.sys.Stdio }
+    fails { sgl.host.Error, std.sys.IoError, sgl.velox.Error } {
+    let start = sgl.host.now_ns()
+    let gpu = sgl.host.Gpu.open_headless()?
+    defer sgl.host.Gpu.release(move gpu)
+    let period = gpu.timestamp_period_ns()
+    if !gpu.has_timestamps() || !period.is_finite() || period <= 0.0 { fail .TimingInitFailed }
+    gpu.init_timings(2)?
+    std.sys.Stdio.eprintln("GPU timestamps: $period ns/tick")
+    let scene = velox_host.load_tour(gpu.device(), gpu.queue(), root, SIZES[0])?
+    defer velox_demo.Window.release(move scene)
+    let csv = "width,height,seconds,sample,wall_ms,gpu_ms,encode_ms\n"
+    for size in SIZES {
+        scene.resize(size[0], size[1])?
+        let target = velox_native.Target.new(gpu.device(), size, .Bgra8Unorm)?
+        defer velox_native.Target.release(move target)
+        if size == SIZES[0] {
+            let setup = (sgl.host.now_ns() - start).to_f64() / 1e9
+            std.sys.Stdio.eprintln("Setup ${std.text.fmt_f64_fixed(setup, 3)}s")
+        }
+        for seconds in TIMES {
+            let _ = render(gpu, mut scene, target, seconds, false)?
+            for sample in 0..12 {
+                let t = render(gpu, mut scene, target, seconds, false)?
+                let wall = std.text.fmt_f64_fixed(t.wall, 6)
+                let elapsed = std.text.fmt_f64_fixed(t.gpu, 6)
+                let encode = std.text.fmt_f64_fixed(t.encode, 6)
+                csv.push("${size[0]},${size[1]},${label(seconds)},$sample,$wall,$elapsed,$encode\n")
+            }
+        }
+    }
+    std.sys.write_text("$out/bench.csv", csv)?
+    let size = SIZES[0]
+    scene.resize(size[0], size[1])?
+    let target = velox_native.Target.new(gpu.device(), size, .Bgra8Unorm)?
+    defer velox_native.Target.release(move target)
+    for seconds in TIMES {
+        let _ = render(gpu, mut scene, target, seconds, true)?
+        target.read(gpu)?
+        std.sys.Fs.write("$out/t${label(seconds)}.bgra", target.pixels)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { sgl.host.Native, sgl.gpu.Driver, velox_demo.Trig } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: benchmark RESOURCES_DIR OUTPUT_DIRECTORY")
+            return 2
+        }
+        run(args[0], args[1]) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error: $path"); return 1 }
+            sgl.velox.Error.InvalidInput { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            sgl.host.Error.TimingInitFailed => { std.sys.Stdio.eprintln("Benchmark requires GPU timestamp queries"); return 1 }
+            _ => { std.sys.Stdio.eprintln("Benchmark failed"); return 1 }
+        }
+        0
+    }
+}

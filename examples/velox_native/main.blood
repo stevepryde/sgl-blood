@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace velox_native
+
+pub linear struct Target {
+    size: [u32; 2]
+    priv texture: u64
+    output: u64
+    priv buffer: u64
+    pixels: Vec<u8>
+}
+
+pub fn Target.new(device: u64, size: [u32; 2], format: sgl.gpu.TextureFormat)
+    -> Target needs { sgl.gpu.Driver } fails { sgl.host.Error } {
+    let texture = sgl.gpu.Driver.texture(device, size[0], size[1], 1, format.code(), 1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC)
+    if texture == 0 { fail .FrameFailed }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+    let output = velox_host.texture_view(texture)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.VIEW, output)
+    let bytes = size[0].to_u64() * size[1].to_u64() * 4
+    let buffer = sgl.gpu.Driver.buffer(device, bytes, 1 | sgl.gpu.BUF_COPY_DST) // MAP_READ
+    if buffer == 0 { fail .FrameFailed }
+    Target { size, texture, output, buffer, pixels: Vec.filled(bytes, 0u8) }
+}
+
+pub fn Target.release(move t: Target) needs { sgl.gpu.Driver } {
+    let Target { texture, output, buffer, .. } = move t
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER, buffer)
+    sgl.gpu.Driver.release(sgl.gpu.VIEW, output)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE, texture)
+}
+
+pub fn Target.copy_pixels(t: Target, encoder: u64) needs { sgl.gpu.Driver } {
+    // All three offscreen widths give 256-byte aligned rows.
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder, t.texture, 0, 0, 0, 0, t.size[0], t.size[1],
+        t.buffer, 0, t.size[0] * 4, t.size[1])
+}
+
+pub fn Target.read(mut t: Target, gpu: sgl.host.Gpu) needs { sgl.host.Native } fails { sgl.host.Error } {
+    let bytes = t.pixels.len()
+    if !gpu.read_buffer(t.buffer, bytes, mut t.pixels) || gpu.has_error() { fail .FrameFailed }
+}
+
+priv fn offscreen(args: [str]) needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { sgl.host.Error, sgl.velox.Error, std.sys.IoError } {
+    let gpu = sgl.host.Gpu.open_headless()?
+    defer sgl.host.Gpu.release(move gpu)
+    let device = gpu.device()
+    let queue = gpu.queue()
+    let base = velox_host.solid(device, queue, .Rgba8UnormSrgb, [224, 36, 20, 255])?
+    defer sgl.gpu.Driver.release(sgl.gpu.VIEW, base)
+    let normal = velox_host.solid(device, queue, .Rgba8Unorm, [128, 128, 255, 255])?
+    defer sgl.gpu.Driver.release(sgl.gpu.VIEW, normal)
+    let orm = velox_host.solid(device, queue, .Rgba8Unorm, [255, 235, 0, 255])?
+    defer sgl.gpu.Driver.release(sgl.gpu.VIEW, orm)
+    let renderer = velox_demo.card(device, queue, base, normal, orm, 256, 192)?
+    defer sgl.velox.Renderer.release(move renderer)
+    let target = Target.new(device, [256, 192], .Rgba8Unorm)?
+    defer Target.release(move target)
+    for mode in [0u32, 3, 1] {
+        let enc = gpu.encoder_new()
+        if enc == 0 { fail .FrameFailed }
+        try {
+            if mode == 3 { velox_demo.warm(mut renderer, queue, enc, target.output)? }
+            else { velox_demo.draw(mut renderer, queue, enc, target.output, mode)? }
+        } catch { e => { sgl.host.Gpu.encoder_drop(enc); fail e } }
+        target.copy_pixels(enc)
+        if !gpu.encoder_submit(enc) { fail .FrameFailed }
+        target.read(gpu)?
+        let i = (96u64 * 256 + 128) * 4
+        let red = target.pixels[i]
+        let blue = target.pixels[i + 2]
+        let label = if mode == 1 { "sky" } else { "card" }
+        std.sys.Stdio.write_out("$label center RGB $red ${target.pixels[i + 1]} $blue\n")?
+        if (mode == 1 && red >= blue) || (mode != 1 && red <= blue) {
+            std.sys.Stdio.eprintln("Expected the red foreground to move away and reveal the sky")
+            fail .FrameFailed
+        }
+        if mode != 3 && mode.to_u64() < args.len() { std.sys.Fs.write(args[mode], target.pixels)? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { sgl.host.Native, sgl.gpu.Driver } {
+        let args = std.os.args()
+        if args.len() > 2 {
+            std.sys.Stdio.eprintln("usage: velox [card.rgba [sky.rgba]]")
+            return 2
+        }
+        offscreen(args) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error: $path"); return 1 }
+            sgl.velox.Error.InvalidInput { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            _ => { std.sys.Stdio.eprintln("Velox offscreen render failed"); return 1 }
+        }
+        0
+    }
+}

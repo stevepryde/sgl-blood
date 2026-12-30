@@ -69,10 +69,10 @@ roles when multi-model delegation is available:
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 24 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 23 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
-| [`examples/`](examples/README.md) | Native `host_smoke` and `gpu_scenarios`, CPU `motion_playback`, browser `r3d_web`, native/browser `velox` and the macOS `thalassa` launcher |
+| [`examples/`](examples/README.md) | Native `host_smoke`, `gpu_scenarios`, `lighting`, `dynamic_gi`, `feature_lab_native`, `velox_native` and `thalassa`, CPU `motion_playback`, browser `r3d_web` and `feature_lab`, shared `velox` scenes and WebGPU exports, and `velox_host` native helpers |
 | `tools/metal/` | Direct Objective-C Metal 3 native GPU backend (`libsgl_metal.a`, default on macOS via `scripts/sgl-cc` and `scripts/build`) with precompiled Metal libraries and runtime Slang for custom passes, HW RT (BLAS/TLAS), bindless ray maps, subgroups, binary archive pipeline cache & MetalFX |
 | `tools/vulkan/` | Direct C11/C++17 Vulkan 1.3 native GPU backend (`libsgl_vulkan.a`, default on Linux and optional via `SGL_BACKEND=vulkan` on Windows) with Slang SPIR-V (`//sgl:spv`, `//sgl:slang`), dynamic rendering, sync2, HW RT (`VK_KHR_ray_query`), bindless ray maps & disk pipeline cache |
 | `tools/d3d12/` | Direct3D 12 on Windows x64 via `build.ps1` (MSVC, `sgl_native.lib`) or `scripts/sgl-cc` (MinGW, `libsgl_d3d12.a`). Slang → SPIR-V → SPIRV-Cross → HLSL, DXC (`dxcompiler.dll` + `dxil.dll`), DXR Tier 1.1, bindless ray maps & disk DXIL cache |
@@ -103,7 +103,7 @@ Nightly hardening (Bash with jq). Tape tests require the VM, so select native te
 
 ```bash
 set -eo pipefail
-blood test sgl.core gltf ktx2 bcdec font wgsl sgl.physics sgl.net sgl.capture --engine vm -k fuzz --fuzz 30s
+blood test sgl.core gltf ktx2 bcdec font sgl.physics sgl.net sgl.capture --engine vm -k fuzz --fuzz 30s
 
 native_tests() {
   local mode=$1
@@ -113,10 +113,10 @@ native_tests() {
     xargs -0 -r blood test --all-reaching "$mode"
 }
 
-native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font wgsl
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font
 native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.fidelity
 native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input
-native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font wgsl
+native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font
 ```
 
 Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
@@ -167,15 +167,15 @@ blood map 'sgl.r3d.*' --sig     # Exact signatures across std & packages
 blood show sgl.r3d.Scene        # Definition inspection
 ```
 
-For Velox, Thalassa and both browser examples, see [setup](docs/getting-started.md).
-The Velox C host uses `scripts/sgl-cc` for Metal on macOS, Vulkan on Linux and Direct3D 12 or Vulkan on Windows with MinGW.
+For Velox, Thalassa and WebGPU, see [setup](docs/getting-started.md) and [examples](docs/examples.md).
+The native Blood examples use `sgl.host` and `scripts/sgl-cc` for Metal on macOS, Vulkan on Linux and Direct3D 12 or Vulkan on Windows with MinGW.
 
 ```sh
 scripts/build native        # Offscreen readback binary -> out/velox
-scripts/build window        # macOS Metal window app  -> out/Velox.app
-scripts/build thalassa      # macOS Thalassa tour app -> out/Thalassa.app
+scripts/build window        # out/Velox.app on macOS, out/velox_window elsewhere
+scripts/build thalassa      # out/Thalassa.app on macOS, out/thalassa elsewhere
 scripts/build benchmark     # Offscreen GPU benchmark -> out/benchmark
-scripts/build web           # out/velox.wasm and out/r3d_web.wasm
+scripts/build web           # Velox, R3D and Feature Lab Wasm and WebGPU packs
 (cd tools/web_test && blood build web_test.main -o ../../out/web_test)
 out/web_test                # Both readbacks in Chrome, add --swiftshader for software rendering
 ```
@@ -211,7 +211,6 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `bcdec` | `pkg/bcdec` | [README](pkg/bcdec/README.md) | — | None | Pure Blood BC1–BC7 block decoder |
 | `font` | `pkg/font` | [README](pkg/font/README.md) | — | None | Pure Blood TrueType outline parser & glyph rasterizer |
 | `mikktspace` | `pkg/mikktspace` | [README](pkg/mikktspace/README.md) | — | None | Pure Blood MikkTSpace tangent generator |
-| `wgsl` | `pkg/wgsl` | [README](pkg/wgsl/README.md) | — | None | Pure Blood headless WGSL diagnostics |
 
 Keep Velvet SSR, MetalFX integration and the camera and display stages in
 `sgl.r3d`. These stages handle auto exposure, bloom, local exposure, tone

@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace velox_host
+
+priv fn sampled(device: u64, format: sgl.gpu.TextureFormat, side: u32, levels: u32)
+    -> u64 needs { sgl.gpu.Driver } fails { sgl.host.Error } {
+    let tex = sgl.gpu.Driver.texture_ex(device, side, side, 1, levels, format.code(), 1,
+        sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_COPY_DST)
+    if tex == 0 { fail .FrameFailed }
+    tex
+}
+
+pub fn texture_view(tex: u64) -> u64 needs { sgl.gpu.Driver } fails { sgl.host.Error } {
+    let handle = sgl.gpu.Driver.view(tex, 0, 1)
+    if handle == 0 { fail .FrameFailed }
+    handle
+}
+
+pub fn solid(device: u64, queue: u64, format: sgl.gpu.TextureFormat, rgba: [u8; 4])
+    -> u64 needs { sgl.gpu.Driver } fails { sgl.host.Error } {
+    let tex = sampled(device, format, 1, 1)?
+    defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+    sgl.gpu.Driver.write_texture(queue, tex, 0, 0, 0, 1, 1, 4, rgba)
+    texture_view(tex)?
+}
+
+// Each record is a square RGBA8 texture followed by every mip down to 1x1.
+priv fn upload_maps(device: u64, queue: u64, data: [u8], mut maps: Vec<u64>)
+    needs { sgl.gpu.Driver } fails { sgl.host.Error, std.Malformed } {
+    let pos = 0u64
+    while pos < data.len() {
+        if data.len() - pos < 8 { fail std.Malformed { at: pos } }
+        let side = std.bytes.load_u32_le(data, pos)
+        let srgb = std.bytes.load_u32_le(data, pos + 4) != 0
+        pos += 8
+        if side == 0 || side > 8192 || (side & (side - 1)) != 0 { fail std.Malformed { at: pos } }
+        let levels = 1u32
+        while (side >> levels) > 0 { levels += 1 }
+        let format = if srgb { sgl.gpu.TextureFormat.Rgba8UnormSrgb } else { sgl.gpu.TextureFormat.Rgba8Unorm }
+        let tex = sampled(device, format, side, levels)?
+        defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, tex)
+        for level in 0..levels {
+            let bytes = side.to_u64() * side.to_u64() * 4
+            if bytes > data.len() - pos { fail std.Malformed { at: pos } }
+            sgl.gpu.Driver.write_texture_3d(queue, tex, 0, 0, 0, level, side, side, 1,
+                side * 4, side, data[pos..pos + bytes])
+            pos += bytes
+            side >>= 1
+        }
+        maps.push(texture_view(tex)?)
+    }
+}
+
+pub fn load_tour(device: u64, queue: u64, root: str, size: [u32; 2]) -> velox_demo.Window
+    needs { sgl.gpu.Driver, std.sys.Fs, std.sys.Stdio } fails { sgl.host.Error, std.sys.IoError } {
+    let maps: Vec<u64> = []
+    defer release_maps(maps)
+    upload_maps(device, queue, std.sys.Fs.read("$root/textures.bin")?, mut maps) catch {
+        std.Malformed { at } => { std.sys.Stdio.eprintln("Malformed $root/textures.bin at byte $at"); fail .FrameFailed }
+        _ => ?
+    }
+    let coast = sampled(device, .R8Unorm, 1024, 1)?
+    defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE, coast)
+    let shoreline = texture_view(coast)?
+    defer sgl.gpu.Driver.release(sgl.gpu.VIEW, shoreline)
+    let pixels: Vec<u8> = []
+    let counts = [0u32; 3]
+    let renderer = velox_demo.tour_create(device, queue, shoreline, size[0], size[1],
+        std.sys.Fs.read("$root/vertices.bin")?, std.sys.Fs.read("$root/indices.bin")?,
+        std.sys.Fs.read("$root/meshes.bin")?, maps, mut pixels, mut counts) catch {
+        sgl.velox.Error.InvalidInput { message } => { std.sys.Stdio.eprintln(message); fail .FrameFailed }
+        _ => ?
+    }
+    sgl.gpu.Driver.write_texture(queue, coast, 0, 0, 0, 1024, 1024, 1024, pixels)
+    std.sys.Stdio.eprintln("${counts[0]} instances, ${counts[1]} point lights, ${counts[2]} GI emitters")
+    move renderer
+}
+
+priv fn release_maps(maps: [u64]) needs { sgl.gpu.Driver } {
+    for handle in maps { sgl.gpu.Driver.release(sgl.gpu.VIEW, handle) }
+}

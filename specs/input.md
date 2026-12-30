@@ -9,8 +9,8 @@ player assignment, game actions or dead zones.
 macOS 11.3+ uses Game Controller and Core Haptics on the main thread. Owners
 share background monitoring and restore its prior value on the last release.
 Each removes only handlers it still owns. Browser hosts use the standard Web
-Gamepad mapping. Native evdev and XInput are pending in
-[#4](https://github.com/stevepryde/sgl-blood/issues/4).
+Gamepad mapping. The [NativeBackend](../pkg/input/native.blood) uses evdev on Linux
+and XInput on Windows.
 
 ## Controls and polling
 

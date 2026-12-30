@@ -53,6 +53,12 @@ as the build and launch. It configures the MSVC library path, Slang and the SDK'
 Distribute the matching x64 `slang-compiler.dll`, `dxcompiler.dll` and `dxil.dll` with your executable.
 See [native examples](examples.md#native-3d-examples) for commands and validation options.
 
+The [Velox and Thalassa examples](examples.md#velox-interactive-ocean-window)
+use the same native host. Run `scripts/build native`, `window`, `thalassa` or
+`benchmark` from the checkout in a shell with Blood 0.0.26 on `PATH`.
+The script looks in `.local/bin` last. Thalassa also requires the
+[local models and score](examples.md#first-time-asset-setup).
+
 ### 4. Browser WebAssembly + WebGPU Builds (Optional)
 
 For the examples, install Slang to generate the shaders once or set

@@ -42,9 +42,9 @@ After a successful shift, supply positions in the new coordinates.
 ## Native (macOS, Linux, Windows)
 
 For native calls, grant the dependency `allow_ffi: true` and provide
-`sgl.audio.Driver`. Create an `Output` for the same rate as the offline
+[`sgl.audio.Driver`](native.blood). Create an `Output` for the same rate as the offline
 engine. Keep it across game frames and call `pump` regularly. At 48 kHz
-the ring holds about 43 ms and a 60 Hz game can pump once per frame.
+the 4,096-frame ring holds about 85 ms and a 60 Hz game can pump once per frame.
 The callback fills underruns with smooth fade-out silence. Release the owner at shutdown.
 
 - **macOS (`macos.c`):** AudioToolbox (`AudioQueue` + `ExtAudioFile` codec decoding).

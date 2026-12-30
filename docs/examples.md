@@ -97,13 +97,15 @@ out/motion_playback
 
 ---
 
-## Velox Interactive Ocean Window (macOS)
+## Velox Interactive Ocean Window
 
-Use the [macOS build tools](getting-started.md#3-native-gpu-builds) to build the Metal app.
+Use the [native build tools](getting-started.md#3-native-gpu-builds) for your platform.
+The shell build uses Metal on macOS, Vulkan on Linux and Direct3D 12 or Vulkan with MinGW on Windows.
 
 ```sh
 scripts/build window
-open out/Velox.app
+open out/Velox.app   # macOS
+out/velox_window     # Linux or Windows
 ```
 
 **Controls:**
@@ -111,7 +113,8 @@ open out/Velox.app
 - **Space** — pause or resume
 - **Esc** — quit
 
-The [AppKit host](../examples/velox/window.m) opens a `sgl_host` Metal surface backed by `CAMetalLayer`. [Blood](../examples/velox/window.blood) drives the camera and renders the open ocean and sky with the Thalassa style.
+The [native loop](../examples/velox_native/window.blood) uses `sgl.host` for events and presentation.
+The [shared scene](../examples/velox/window.blood) renders the open ocean and sky with the Thalassa style.
 
 ---
 
@@ -126,16 +129,16 @@ out/velox out/card.rgba out/sky.rgba
 
 The offscreen example checks a red panel, a warmed frame, and the sky after moving the panel. Output file paths are optional; each output is tightly packed 256×192 RGBA8 with no row padding.
 
-This C host uses [`scripts/sgl-cc`](../scripts/sgl-cc) to link Metal on macOS, Vulkan on Linux
+The [Blood program](../examples/velox_native/main.blood) uses [`scripts/sgl-cc`](../scripts/sgl-cc) to link Metal on macOS, Vulkan on Linux
 and Direct3D 12 on Windows with MinGW. Install the [shader SDKs](getting-started.md#2-slang-shaders)
 and put `slang-compiler.dll`, `dxcompiler.dll` and `dxil.dll` on `PATH` for Direct3D 12.
 For Vulkan on Windows, use `SGL_BACKEND=vulkan scripts/build native`.
 
 ---
 
-## Thalassa Sanctum Tour (macOS)
+## Thalassa Sanctum Tour
 
-The [Blood tour](../examples/velox/tour.blood) runs for 48 seconds and loops. Blood assembles the [island](../examples/velox/island.blood), places vegetation and lights, generates shoreline data, and animates the camera and particles. The AppKit host uploads textures, presents each frame through Metal, and uses the original score as the playback clock.
+The [Blood tour](../examples/velox/tour.blood) runs for 48 seconds and loops. Blood assembles the [island](../examples/velox/island.blood), places vegetation and lights, generates shoreline data, and animates the camera and particles. The [native tour](../examples/thalassa/main.blood) uses `sgl.host` for presentation and the frames consumed by `sgl.audio` as its playback clock.
 
 ### First-Time Asset Setup
 
@@ -144,16 +147,31 @@ The [Blood tour](../examples/velox/tour.blood) runs for 48 seconds and loops. Bl
 
 ### Build & Launch
 
-From the repository root:
+Build from the repository root and run the command for your platform.
 
 ```sh
-blood run thalassa
+scripts/build thalassa
+open out/Thalassa.app     # macOS
+out/thalassa              # Linux or Windows
 ```
 
-The launcher rebuilds the code in release mode and reuses previously prepared assets in `out/Thalassa.app`. To refresh assets or build the app without launching it, pass the asset directory explicitly:
+The build reuses the prepared models, textures and score. Run
+`scripts/build thalassa .local/thalassa` to refresh them from source.
+The executable accepts a prepared resource directory as its optional first argument.
+You can also run the Blood entry point directly after preparing the assets.
 
 ```sh
-scripts/build thalassa .local/thalassa
+BLOOD_CC="$PWD/scripts/sgl-cc" blood run thalassa.main --release
+```
+
+For native Windows Blood, [set up Direct3D 12](getting-started.md#3-native-gpu-builds)
+and run the following in PowerShell. Use a prepared directory for the tour and benchmark.
+
+```powershell
+blood build velox_native.main --release -o out/velox.exe
+blood build velox_native.window.main --release -o out/velox_window.exe
+blood build thalassa.main --release -o out/thalassa.exe
+blood build velox_native.benchmark.main --release -o out/benchmark.exe
 ```
 
 **Controls:**
@@ -166,12 +184,13 @@ scripts/build thalassa .local/thalassa
 
 ### Offscreen GPU Benchmark
 
-Once `out/Thalassa.app` has been built, you can benchmark six fixed camera views headlessly on an adapter that supports timestamp queries. The benchmark reads only the prepared scene data, opens no window, and plays no audio:
+Once `scripts/build thalassa` has prepared the tour, you can benchmark six fixed camera views headlessly on an adapter that supports timestamp queries. The benchmark reads only the prepared scene data, opens no window, and plays no audio:
 
 ```sh
 scripts/build benchmark
 mkdir -p out/timings
-out/benchmark out/Thalassa.app/Contents/Resources out/timings
+out/benchmark out/Thalassa.app/Contents/Resources out/timings  # macOS
+out/benchmark out/thalassa-assets out/timings                  # Linux or Windows
 ```
 
 At 1920×1080 and 1280×720, the benchmark warms each of six fixed views once and records 12 frames per view in `out/timings/bench.csv`:
@@ -187,13 +206,13 @@ The six 1080p BGRA8 captures are written separately. Because shadows can stay ca
 ## Browser WebGPU
 
 With [the Wasm toolchain and a shader archive or Slang](getting-started.md#4-browser-webassembly--webgpu-builds-optional),
-build `out/r3d_web.wasm`, `out/velox.wasm` and their `out/*.shaders.gz` files together.
+build `out/r3d_web.wasm`, `out/velox.wasm`, `out/feature_lab.wasm` and their `out/*.shaders.gz` files together.
 
 ```sh
 BLOOD_CC=clang BLOOD_WASM_LD=wasm-ld scripts/build web
 ```
 
-The [Blood test runner](../tools/web_test/) serves the examples over loopback,
+The [Blood test runner](../tools/web_test/) serves retained 3D and Velox over loopback,
 launches installed Google Chrome and waits for each GPU readback.
 
 ```sh
@@ -208,4 +227,5 @@ port 8080 using a static file server.
 - [Retained 3D](http://127.0.0.1:8080/examples/r3d_web/) checks colour and reversed depth as a red diamond moves between sides of the image, then compares the restored view with the first frame.
 - [Velox](http://127.0.0.1:8080/examples/velox/) checks the red panel, sky, ocean reflections, cached output, resize and restoration, direct and indirect light, and shadow invalidation.
 
-Each page reports `data-result="pass"` or `data-result="fail"` on its root element.
+Both readback pages report `data-result="pass"` or `data-result="fail"` on their root element.
+Open [Feature Lab](http://127.0.0.1:8080/examples/feature_lab/web/) to explore the interactive courtyard.

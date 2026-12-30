@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Thalassa Sanctum, Copyright (c) 2026 Steve Pryde. See LICENSE-Thalassa.
-namespace demo
+namespace velox_demo
 
-/// One record per GLB primitive. Vertex and index ranges follow file order.
-@repr(C) @derive(Copy)
-pub struct Primitive {
-    pub model: u32
-    pub vertices: u32
-    pub indices: u32
-    pub base: u32
-    pub normal: u32
-    pub orm: u32
-    pub variant: u32
-    pub cutoff: f32
+// The converter writes little-endian position, normal, UV, tangent and RGBA16.
+priv fn vertex(bytes: [u8]) -> sgl.velox.Vertex {
+    let f: [f32; 12] = [0.0; 12]
+    for i in 0..12 { f[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+    let color: [u16; 4] = [0; 4]
+    for i in 0..4 { color[i] = std.bytes.load_u16_le(bytes, 48 + i * 2) }
+    sgl.velox.Vertex {
+        position: [f[0], f[1], f[2]], normal: [f[3], f[4], f[5]], uv: [f[6], f[7]]
+        tangent: [f[8], f[9], f[10], f[11]], color
+    }
 }
 
-priv fn island_meshes(mut scene: sgl.velox.Scene, vertices: [sgl.velox.Vertex],
-                      indices: [u32], primitives: [Primitive], maps: [u64]) -> bool {
+priv fn island_meshes(mut scene: sgl.velox.Scene, vertices: [u8],
+                      indices: [u8], primitives: [u8], maps: [u64]) -> bool {
+    if primitives.len() % 32 != 0 { return false }
     let v = 0u64
     let i = 0u64
-    for p in primitives {
-        let model = p.model.to_u64()
+    for index in 0..primitives.len() / 32 {
+        let p = primitives[index * 32..index * 32 + 32]
+        let model = std.bytes.load_u32_le(p, 0).to_u64()
         if model == scene.batches.len() {
             let reef = model == KELP || model == FAN || model == ANEMONE
             scene.batches.push(sgl.velox.Batch {
@@ -31,19 +32,36 @@ priv fn island_meshes(mut scene: sgl.velox.Scene, vertices: [sgl.velox.Vertex],
                 max_displacement: if model == FALLS { 0.12 } else { 0.0 }
             })
         }
-        let end_v = v + p.vertices.to_u64()
-        let end_i = i + p.indices.to_u64()
+        let count = std.bytes.load_u32_le(p, 4).to_u64()
+        let total = std.bytes.load_u32_le(p, 8).to_u64()
+        let end_v = v + count * 56
+        let end_i = i + total * 4
         if model + 1 != scene.batches.len() || end_v > vertices.len() || end_i > indices.len() { return false }
-        let names = [p.base.to_u64(), p.normal.to_u64(), p.orm.to_u64()]
-        for id in names { if id >= maps.len() { return false } }
+        let textures: [u64; 3] = [0; 3]
+        for j in 0..3 {
+            let id = std.bytes.load_u32_le(p, 12 + j * 4).to_u64()
+            if id >= maps.len() { return false }
+            textures[j] = maps[id]
+        }
         let mesh = sgl.velox.Mesh {
-            vertices: vertices[v..end_v].to_vec()
-            indices: indices[i..end_i].to_vec()
-            textures: [maps[names[0]], maps[names[1]], maps[names[2]]]
+            vertices: Vec.with_capacity(count)
+            indices: Vec.with_capacity(total)
+            textures
             material: sgl.velox.Material {
-                variant: p.variant.to_u16(), alpha_cutoff: p.cutoff
+                variant: std.bytes.load_u32_le(p, 24).to_u16()
+                alpha_cutoff: std.f32.from_bits(std.bytes.load_u32_le(p, 28))
                 parameters: [if model == DRAPE || model == SEDGE { 1.0 } else { 0.0 }, 0.0]
             }
+        }
+        while v < end_v {
+            mesh.vertices.push(vertex(vertices[v..v + 56]))
+            v += 56
+        }
+        while i < end_i {
+            let idx = std.bytes.load_u32_le(indices, i)
+            if idx.to_u64() >= count { return false }
+            mesh.indices.push(idx)
+            i += 4
         }
         if model == KELP {
             let bound = scene.batches[model].max_displacement
@@ -51,16 +69,14 @@ priv fn island_meshes(mut scene: sgl.velox.Scene, vertices: [sgl.velox.Vertex],
             scene.batches[model].max_displacement = bound
         }
         scene.batches[model].meshes.push(move mesh)
-        v = end_v
-        i = end_i
     }
     scene.batches.len() == WISTARIA + 1 && v == vertices.len() && i == indices.len()
 }
 
-@export("demo_tour_create")
 pub fn tour_create(device: u64, queue: u64, coast: u64, width: u32, height: u32,
-                   vertices: [sgl.velox.Vertex], indices: [u32], primitives: [Primitive],
-                   maps: [u64], mut shoreline: [u8], mut counts: [u32]) -> u64 needs { sgl.gpu.Driver } {
+                   vertices: [u8], indices: [u8], primitives: [u8],
+                   maps: [u64], mut shoreline: Vec<u8>, mut counts: [u32; 3])
+                   -> Window needs { sgl.gpu.Driver } fails { sgl.velox.Error } {
     let scene = sgl.velox.Scene {
         sun: sgl.velox.Sun { direction: [-0.56, 0.65, -0.94], color: [1.0, 0.77, 0.49], intensity: 24.3 }
         spot: .Some(sgl.velox.SpotLight {
@@ -70,16 +86,16 @@ pub fn tour_create(device: u64, queue: u64, coast: u64, width: u32, height: u32,
         water: .Some(sgl.velox.Water { coast, origin: [-48.0, -88.0] })
         style: .Some(THALASSA)
     }
-    if !island_meshes(mut scene, vertices, indices, primitives, maps) { return 0 }
+    if !island_meshes(mut scene, vertices, indices, primitives, maps) {
+        fail sgl.velox.Error.InvalidInput { message: "Malformed Thalassa mesh data" }
+    }
     let ground = build_ground(scene.batches[SANCTUM].meshes)
     populate(mut scene, ground)
-    let pixels = coast_map(ground)
-    if shoreline.len() != pixels.len() || counts.len() != 3 { return 0 }
-    for i in 0..pixels.len() { shoreline[i] = pixels[i] }
+    shoreline = coast_map(ground)
     let total = 0u64
     for batch in scene.batches { total += batch.instances.len() }
     counts[0] = total.to_u32()
     counts[1] = scene.lights.len().to_u32()
     counts[2] = scene.emitters.len().to_u32()
-    new_window(device, queue, width, height, scene, true)
+    new_window(device, queue, width, height, scene, true)?
 }
