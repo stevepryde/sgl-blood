@@ -199,8 +199,8 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  let v=normalize(world.eye.xyz-position);
  let n=receiver.normal;
  let nv=clamp(dot(n,v),0.,1.);
- // Mirror rays have a deterministic direction and unit PDF. Open the
- // reuse cone only where world_reflection_ggx starts sampling the lobe.
+ // Mirror rays trace a deterministic direction. Open the reuse cone only
+ // where world_reflection_ggx starts sampling the lobe.
  let spatial=lerp(RESOLVE_SPATIAL_SIZE_MIN_MAX.x,RESOLVE_SPATIAL_SIZE_MIN_MAX.y,
   saturate((receiver.roughness-WORLD_MIRROR_ROUGHNESS)/(.2-WORLD_MIRROR_ROUGHNESS)));
  var result=float4(0.);

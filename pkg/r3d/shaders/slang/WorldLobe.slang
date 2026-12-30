@@ -84,8 +84,10 @@ float4 world_sample_visible_ggx(float2 disk,float roughness,float3 v) {
  h=normalize(float3(alpha*h.xy,max(0.,h.z)));
  return float4(h,world_reflected_pdf(alpha*alpha,v.z,h));
 }
-// The ray's direction and its density: a mirror's own direction at density
-// 1 at or below perceptual roughness 0.05, where the lobe is not sampled.
+// The ray's direction and its density: a mirror's own direction with the
+// clamped lobe's peak density at or below perceptual roughness 0.05, where
+// the lobe is not sampled, keeping spatial reuse weights continuous across
+// WORLD_MIRROR_ROUGHNESS.
 float4 world_reflection_ggx(float3 v,float3 n,float roughness_in,float2 random) {
  let roughness=clamp(roughness_in,WORLD_MIN_ROUGHNESS,1.);
  if (roughness>WORLD_MIRROR_ROUGHNESS) {
@@ -96,5 +98,6 @@ float4 world_reflection_ggx(float3 v,float3 n,float roughness_in,float2 random) 
   let h=world_sample_visible_ggx(world_sample_disk(xi),roughness,tangent_v);
   return float4(reflect(-v,mul(h.xyz,basis)),h.w);
  }
- return float4(reflect(-v,n),1.);
+ let alpha=roughness*roughness;
+ return float4(reflect(-v,n),world_reflected_pdf(alpha*alpha,dot(n,v),float3(0.,0.,1.)));
 }
