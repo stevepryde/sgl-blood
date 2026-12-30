@@ -108,7 +108,7 @@ while a state waits. States due together coalesce.
 
 Native DNS, TCP connection and HTTP upgrade share a deadline of at most
 10 seconds. IP literals skip DNS. A late lookup returns Timeout even on
-resolver failure. Blood 0.0.27 exposes only synchronous DNS. Its live
+resolver failure. Blood 0.0.28 exposes only synchronous DNS. Its live
 resolver blocks in `getaddrinfo`, which cancellation cannot interrupt.
 Scoped tasks join on exit, so a hostname lookup can delay the return past
 the deadline. Use a numeric address for a strict time bound. The client

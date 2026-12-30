@@ -119,7 +119,7 @@ own the final pipelines and release them with their device resources.
 
 ## Headless GPU Testing (`sgl.gpu_mock`)
 
-Because Blood `0.0.27` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
+Because Blood `0.0.28` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
 
 For actual pixel and depth readback, use the [native GPU scenarios](examples.md#native-3d-examples)
 or [WebGPU examples](examples.md#browser-webgpu).
@@ -147,5 +147,5 @@ covers rigid geometry outside the TLAS, including on WebGPU and devices
 without ray queries. See the [renderer contract](../specs/r3d.md#platform-limits).
 
 For glTF files, use `sgl.r3d.asset.load_slice` with self-contained assets or protect
-the asset directory against concurrent changes. Blood `0.0.27` lacks
+the asset directory against concurrent changes. Blood `0.0.28` lacks
 descriptor-relative `openat` in `std.sys.Fs` ([#6](https://github.com/stevepryde/sgl-blood/issues/6)).
