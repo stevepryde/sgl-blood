@@ -34,7 +34,7 @@ pose.joint_matrices(rig,mut palette)?
 - `add` and `add_masked` take a source and reference pose and allow signed
   weights. To reuse deltas, call `source.convert_to_additive(reference)`
   once, then `pose.add_additive(source,weight)` or
-  `pose.add_additive_masked(source,mask,weight)`. Blood 0.0.26 flags
+  `pose.add_additive_masked(source,mask,weight)`. Blood 0.0.27 flags
   `make_additive` as a constructor name, so the in-place conversion uses
   `convert_to_additive`.
 - `node_global` queries asset space. `solve_two_bone_ik` takes a
