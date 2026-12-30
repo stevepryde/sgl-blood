@@ -124,8 +124,11 @@ float4 transmission_frame_sample(float2 uv,float lod,float viewDepth,float2 frag
  let size=float2(textureDimensions(blended_scene_depth));
  let inv_size=1./size;
  if (!transmission_perimeter_clear(uv,(2.*exp2(coarse))*inv_size,cutoff)) {
-  if (coarse>0. && transmission_perimeter_clear(uv,2.*inv_size,cutoff)) {
-   return bicubic(uv,float4(inv_size,size),0.);
+  for (var level=int(coarse)-1;level>=0;level--) {
+   if (transmission_perimeter_clear(uv,(2.*exp2(float(level)))*inv_size,cutoff)) {
+    let mSize=float2(textureDimensions(blended_transmission,uint(level)));
+    return bicubic(uv,float4(1./mSize,mSize),float(level));
+   }
   }
   return transmission_masked(uv,size,cutoff,fragCoord);
  }

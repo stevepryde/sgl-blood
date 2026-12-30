@@ -24,9 +24,10 @@
 // record's infinite one; the result carries the share of the light behind the
 // surface that its transmission passes, by channel and as their mean
 // (TransmittedLight), which the surface's fog and the blend take; and an
-// exit point that does not project in front of the eye, or that projects
-// onto an opaque surface nearer than the fragment, reads the frame at the
-// fragment instead (transmission_coordinates; D-116).
+// exit point that does not project in front of the eye reads the frame at
+// the fragment. As the exit ray approaches an opaque surface nearer than
+// the fragment, its offset tapers smoothly toward the fragment
+// (transmission_coordinates; D-116).
 
 // Whether a blended pipeline compiles transmission in: while the scene holds
 // a transmissive material (view::pipelines::PipelineKey), so that blended
@@ -103,18 +104,38 @@ float2 transmission_coordinates(float3 refractedRayExit,float2 fragCoord,float v
  let exitCoord=clamp(fragCoord+delta*scale,lo,hi);
  // Changed: the copy holds the nearest opaque surface at each texel, the
  // fragment's own surroundings in front of it included, which light
- // through the fragment never crossed. Where the one at the exit point's
- // texel lies in front of the fragment, the frame behind the fragment is
- // read unrefracted, as Godot b130438 falls back to its screen UV where
- // the depth at its refraction offset is not behind the fragment
- // (scene/resources/material.cpp 1805-1812; it fades over the first metre
- // behind, which would unbend what lies just behind a pane), and at the
- // fragment itself nothing opaque lies in front: the blended draws test
- // the same depth.
- if (transmission_frame_depth(exitCoord)<viewDepth*(1.-TRANSMISSION_FOREGROUND)) {
-  return fragCoord;
+ // through the fragment never crossed. Where a foreground surface lies
+ // within two refraction steps ahead (inside the frame), bisect to the
+ // clear boundary and compress with the same C1 cubic over R=2 so the
+ // offset tapers monotonically (d(exit)/d(frag) >= 1/4) without a
+ // shifted silhouette jump or clamped texel smearing, while keeping the
+ // fragment itself as a guaranteed-clear lower bound.
+ let step=exitCoord-fragCoord;
+ let cutoff=viewDepth*(1.-TRANSMISSION_FOREGROUND);
+ let occ1=transmission_frame_depth(exitCoord)<cutoff;
+ let probe2=fragCoord+step*2.;
+ let occ2=all(probe2>=lo) && all(probe2<=hi) && transmission_frame_depth(probe2)<cutoff;
+ if (!occ1 && !occ2) {
+  return exitCoord;
  }
- return exitCoord;
+ var lo_t=select(occ1, 0., 1.);
+ var hi_t=select(occ1, 1., 2.);
+ for (var k=0;k<5;k++) {
+  let mid=.5*(lo_t+hi_t);
+  let p=fragCoord+step*mid;
+  if (all(p>=lo) && all(p<=hi) && transmission_frame_depth(p)<cutoff) {
+   hi_t=mid;
+  } else {
+   lo_t=mid;
+  }
+ }
+ let s_fg=.5*lo_t;
+ let fg_scale=.5*s_fg*(3.-s_fg*s_fg);
+ let candidate=clamp(fragCoord+step*fg_scale,lo,hi);
+ if (transmission_frame_depth(candidate)<cutoff) {
+  return clamp(fragCoord+step*lo_t,lo,hi);
+ }
+ return candidate;
 }
 // What getIBLVolumeRefraction gives: the light transmitted through the
 // surface, (1 - F) times the transmittance times the frame's light behind
