@@ -9,8 +9,8 @@
 // Denoises world-space reflection rays: Wicked Engine's (revision
 // 2ff1d9e7b36091d6edf9f823af77e6bc9af20e3b, MIT, see LICENSE-wicked.txt)
 // shaders/ssr_resolveCS.hlsl (BRDF-weighted spatial ray reuse),
-// ssr_temporalCS.hlsl (its colour accumulation in temporal_reprojection.wgsl,
-// its variance here) and ssr_upsampleCS.hlsl (bilateral upsample), with D_GGX
+// ssr_temporalCS.hlsl (dual reprojection in TemporalReprojection.slang)
+// and ssr_upsampleCS.hlsl (bilateral upsample), with D_GGX
 // and V_SmithGGXCorrelated from brdf.hlsli, as Wicked's RT reflections run
 // them. Modified: translated to WGSL; alpha carries the share of rays that hit
 // (premultiplied radiance), weighted like colour, by the resolve's tone map
@@ -64,13 +64,8 @@
 // at their selected pixels, and Wicked's passes mix them: its resolve
 // reuses any neighbour of depth above 0, and its upsample reads the four
 // texels by the filter alone, so the farther surface's pixels took up to
-// 0.72 of the nearer one's reflection (#815). The resolve now weighs a
-// reused ray by Godot's depth term too (world_same_depth), with no load
-// more, the BRDF weight it already takes standing for the normal at a
-// crease; FidelityFX SSSR's denoiser weighs its prefilter's neighbours by
-// normal and linear depth (ffx_denoiser_reflections_prefilter.h, sigmas 512
-// and 4 at c6efa6b) but compares full-resolution pixels, and the texels'
-// weight keeps one owner, Godot's. The upsample reads a window by Godot's
+// 0.72 of the nearer one's reflection (#815). The resolve now compares
+// tangent planes, normals and roughness. The upsample reads a window by Godot's
 // half-resolution resolve weights (world_same_surface against the reading
 // pixel's surface, renormalised) where the temporal pass records an edge
 // or a texel without rays in it, and Wicked's hardware read elsewhere.
@@ -129,16 +124,16 @@ int2 world_receiver_pixel(int2 p) {
 [[vk::binding(20, 0)]] [format("rgba16f")] WTexture2D<float4> resolve_output;
 [[vk::binding(21, 0)]] [format("r32f")] WTexture2D<float4> resolve_variance_output;
 [[vk::binding(22, 0)]] [format("r32f")] WTexture2D<float4> reprojection_output;
-// The side, in tracing texels, of the square the resolve scatters its reused
-// rays over, at perceptual roughness 0 and from 0.2. Wicked's is 2 to 8
-// (ssr_resolveCS.hlsl 16, "good to have a min size as downsample scale"),
-// which reads a mirror's neighbours' rays into it; from 0, as DiligentFX's
-// spatial reconstruction takes its radius (lerp(0.0, SpatialReconstructionRadius,
-// saturate(5 * Roughness)), SSR_ComputeSpatialReconstruction.fx 137-138 at
-// f26cfe5b901bf180c4a3c9bbd4d5df0b96536d4b, Apache-2.0), a footprint under
-// one texel (roughness under 0.025) holds the texel's own ray alone (D-119).
+// Spatial reuse in tracing texels, from the mirror threshold to roughness 0.2.
 static const float2 RESOLVE_SPATIAL_SIZE_MIN_MAX=float2(0.,8.);
-static const uint RESOLVE_SPATIAL_RECONSTRUCTION_COUNT=4u;
+// Crystal's Gaussian disk, rotated per texel instead of per frame.
+static const float3 RESOLVE_DISK[9]={
+ float3(0.,0.,1.),
+ float3(-.5,0.,.856996894),float3(.5,0.,.856996894),
+ float3(0.,-.5,.856996894),float3(0.,.5,.856996894),
+ float3(-.60104076,-.60104076,.640191674),float3(.60104076,-.60104076,.640191674),
+ float3(-.60104076,.60104076,.640191674),float3(.60104076,.60104076,.640191674)
+};
 // The weight a ray of unit direction `l`, drawn with density `pdf`, takes
 // in the resolve of a receiver of view `v`, normal `n`, perceptual
 // `roughness` and clamped n.v `nv`: the receiver's BRDF for it times n.l,
@@ -158,21 +153,23 @@ float world_ray_weight(float3 l,float pdf,float3 v,float3 n,float roughness,floa
 }
 float world_resolve_weight(int2 neighbor,float3 v,float3 n,float roughness,float nv) {
  let direction_pdf=ray_direction_pdf[neighbor];
- if (direction_pdf.w<=0.) {
-  return 0.;
- }
  return world_ray_weight(normalize(direction_pdf.xyz),direction_pdf.w,v,n,roughness,nv);
 }
-// Hammersley with a random shift (Wicked ssr_resolveCS.hlsl).
-float2 world_hammersley(uint index,uint count,uint2 random) {
- var bits=index;
- bits=(bits<<16u)|(bits>>16u);
- bits=((bits&0x55555555u)<<1u)|((bits&0xAAAAAAAAu)>>1u);
- bits=((bits&0x33333333u)<<2u)|((bits&0xCCCCCCCCu)>>2u);
- bits=((bits&0x0F0F0F0Fu)<<4u)|((bits&0xF0F0F0F0u)>>4u);
- bits=((bits&0x00FF00FFu)<<8u)|((bits&0xFF00FF00u)>>8u);
- let radical=float(bits^random.y)*2.3283064365386963e-10;
- return float2(frac(float(index)/float(count)+float(random.x&0xffffu)/65536.),radical);
+// Coverage is a fraction even when the premultiplied radiance is HDR.
+static const float4 WORLD_SAMPLE_MAX=float4(float3(WORLD_HALF_MAX),1.);
+float4 world_karis(float4 c) {
+ let safe=clamp(c,float4(0.),WORLD_SAMPLE_MAX);
+ return safe/(1.+luminance(safe.rgb));
+}
+float4 world_inverse_karis(float4 k) {
+ let denom=max(1.-luminance(k.rgb),1./WORLD_HALF_MAX);
+ return min(max(k,float4(0.))/denom,WORLD_SAMPLE_MAX);
+}
+// A miss is a real sample. Only an empty footprint has negative variance.
+void world_empty_resolve(int2 p) {
+ resolve_output.Store(p,float4(0.));
+ resolve_variance_output.Store(p,float4(-1.));
+ reprojection_output.Store(p,float4(0.));
 }
 // A workgroup a listed tile; a retiring tile's texels cleared.
 [shader("compute")]
@@ -185,59 +182,71 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  }
  let p=int2(id);
  if ((entry&WORLD_TILE_RETIRES)!=0u) {
-  resolve_output.Store(p, float4(0.));
-  resolve_variance_output.Store(p, float4(0.));
-  reprojection_output.Store(p, float4(0.));
+  world_empty_resolve(p);
   return;
  }
- let receiver=world_receiver(world_receiver_pixel(p));
+ let receiver_pixel=world_receiver_pixel(p);
+ let receiver=world_receiver(receiver_pixel);
  if (!receiver.traced) {
-  resolve_output.Store(p, ray_indirect[p]);
-  resolve_variance_output.Store(p, float4(0.));
-  reprojection_output.Store(p, float4(0.));
+  world_empty_resolve(p);
   return;
  }
- // Reconstruct at the reduced texel centre, where temporal_accumulate
- // reprojects the virtual point, independent of the ray's sampling jitter.
+ // Reconstruct at the reduced texel centre used for virtual reprojection.
  let uv=(float2(id)+.5)*world.reduced.zw;
  let position=world_position(uv,receiver.depth);
+ // Anchor the tangent plane where the receiver depth was sampled.
+ let plane_pos=world_position((float2(receiver_pixel)+.5)*world.full.zw,receiver.depth);
  let v=normalize(world.eye.xyz-position);
  let n=receiver.normal;
  let nv=clamp(dot(n,v),0.,1.);
- // Roughness 0.2 is the destination.
- let spatial=lerp(RESOLVE_SPATIAL_SIZE_MIN_MAX.x,RESOLVE_SPATIAL_SIZE_MIN_MAX.y,clamp(receiver.roughness*5.,0.,1.));
+ // Mirror rays have a deterministic direction and unit PDF. Open the
+ // reuse cone only where world_reflection_ggx starts sampling the lobe.
+ let spatial=lerp(RESOLVE_SPATIAL_SIZE_MIN_MAX.x,RESOLVE_SPATIAL_SIZE_MIN_MAX.y,
+  saturate((receiver.roughness-WORLD_MIRROR_ROUGHNESS)/(.2-WORLD_MIRROR_ROUGHNESS)));
  var result=float4(0.);
  var weight_sum=0.;
  var mean=0.;
  var s=0.;
  var closest_length=0.;
- let random=world_random_bits(id,world.resolve_sequence);
- for(var i=0u;i<RESOLVE_SPATIAL_RECONSTRUCTION_COUNT;i++) {
-  // The first tap is the texel's own ray, the one drawn for this receiver;
-  // the others scatter about the texel's centre, so a footprint under one
-  // texel reads no other and a wider one reaches as far each way. Wicked
-  // scatters all four about the texel's corner (ssr_resolveCS.hlsl
-  // 126-128), half a texel up and left of it (D-119).
-  var offset=float2(0.);
-  if (i>0u) {
-   offset=(world_hammersley(i,RESOLVE_SPATIAL_RECONSTRUCTION_COUNT,random)-float2(.5))*spatial;
-  }
+ let eye_dist=distance(world.eye.xyz,position);
+ let plane_scale=max(.02*eye_dist,1e-4);
+ var cone_scale=1.;
+ if (ray_indirect[p].a>0. && ray_direction_pdf[p].w>0.) {
+  let center_hit=ray_length[p].x;
+  cone_scale=saturate(2.*center_hit/max(center_hit+eye_dist,1e-5));
+ }
+ let radius=.5*spatial*cone_scale;
+ let tap_count=select(radius>0.,9u,1u);
+ let angle=(2.*WORLD_PI/4096.)*float(world_hilbert_index(id));
+ let c=cos(angle);
+ let sn=sin(angle);
+ for(var i=0u;i<tap_count;i++) {
+  let tap=RESOLVE_DISK[i];
+  let offset=float2(c*tap.x-sn*tap.y,sn*tap.x+c*tap.y)*(2.*radius);
   let neighbor=int2(floor(float2(p)+.5+offset));
   if (!world_in_grid(neighbor,world.reduced)) {
    continue;
   }
-  let neighbor_depth=world_depth[world_receiver_pixel(neighbor)];
-  if (neighbor_depth<=0.) {
+  let neighbor_pixel=world_receiver_pixel(neighbor);
+  let neighbor_rec=world_receiver(neighbor_pixel);
+  if (!neighbor_rec.traced || ray_direction_pdf[neighbor].w<=0.) {
    continue;
   }
-  let weight=world_resolve_weight(neighbor,v,n,receiver.roughness,nv)*world_same_depth(neighbor_depth,receiver.depth);
+  let neighbor_uv=(float2(neighbor_pixel)+.5)*world.full.zw;
+  let neighbor_pos=world_position(neighbor_uv,neighbor_rec.depth);
+  let plane_dist=abs(dot(neighbor_pos-plane_pos,n));
+  let surface_weight=exp(-plane_dist/plane_scale-world_normal_exponent(n,neighbor_rec.normal)
+   -world_roughness_exponent(receiver.roughness,neighbor_rec.roughness));
+  if (surface_weight<=1e-6) {
+   continue;
+  }
+  let weight=tap.z*surface_weight*world_resolve_weight(neighbor,v,n,receiver.roughness,nv);
   // Tone mapped whole: the share of rays that hit takes the weight its
   // premultiplied radiance takes, where Wicked's takes colour alone
   // (ssr_resolveCS.hlsl 136 and 152), so the round trip is an average of
   // whole samples weighted by 1 / (1 + luminance) and a bright hit counts
   // for as little of the coverage as of the radiance (D-119).
-  var color=min(ray_indirect[neighbor],float4(WORLD_HALF_MAX));
-  color/=1.+luminance(color.rgb);
+  let color=world_karis(ray_indirect[neighbor]);
   result+=color*weight;
   weight_sum+=weight;
   // Weighted incremental variance.
@@ -247,19 +256,19 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
    mean+=weight/weight_sum*(sample_luminance-old);
    s+=weight*(sample_luminance-old)*(sample_luminance-mean);
   }
-  if (weight>.001) {
+  // Miss rays carry an endpoint but no virtual surface (DFX-56).
+  if (color.a>0. && weight>1e-6) {
    closest_length=max(closest_length,ray_length[neighbor].x);
   }
  }
- var variance=0.;
- if (weight_sum>0.) {
-  result/=weight_sum;
-  result/=1.-luminance(result.rgb);
-  variance=s/weight_sum;
+ if (weight_sum<=0.) {
+  world_empty_resolve(p);
+  return;
  }
- // Post-projection depth of the reflected point, for hit reprojection.
- let reprojection=reflection_virtual_depth(receiver.depth,distance(world.eye.xyz,position),closest_length);
- resolve_output.Store(p, clamp(result,float4(.00001),float4(WORLD_HALF_MAX)));
+ result=world_inverse_karis(result/weight_sum);
+ let variance=max(s/weight_sum,0.);
+ let reprojection=reflection_virtual_depth(receiver.depth,eye_dist,closest_length);
+ resolve_output.Store(p,result);
  resolve_variance_output.Store(p, float4(variance));
  reprojection_output.Store(p, float4(reprojection));
 }
@@ -273,12 +282,39 @@ void world_resolve(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
 [[vk::binding(35, 0)]] Texture2D<float4> world_motion;
 [[vk::binding(36, 0)]] Texture2D<float4> temporal_depth_history;
 [[vk::binding(40, 0)]] [format("rgba16f")] WTexture2D<float4> temporal_output;
-// x variance, y zero without rays, otherwise 1 + roughness (negative at
-// an edge), zw octahedral world normal. Keep the previous lobe in the
-// existing history pair, with the sign carrying the upsample's edge bit.
+// x Karis variance, y signed sample count and roughness (0 without rays),
+// zw octahedral world normal. Only x may be filtered.
 [[vk::binding(41, 0)]] [format("rgba16f")] WTexture2D<float4> temporal_variance_output;
 [[vk::binding(42, 0)]] [format("r32f")] WTexture2D<float4> temporal_depth_output;
-static const float VARIANCE_TEMPORAL_RESPONSE=.9;
+static const float WORLD_MAX_HISTORY_SAMPLES=64.;
+static const float WORLD_MOTION_HISTORY_SAMPLES=12.;
+
+// Use 16 normal binary16 exponent bins and all 1024 mantissas in each.
+// Powers of two preserve every bit of the 6-bit count and 8-bit roughness.
+float world_pack_record(float sample_count,float roughness,bool edge) {
+ let n_bits=uint(clamp(floor(sample_count+.5),1.,WORLD_MAX_HISTORY_SAMPLES))-1u;
+ let r_bits=uint(clamp(floor(saturate(roughness)*255.+.5),0.,255.));
+ let code=(n_bits<<8u)|r_bits;
+ let e=code>>10u;
+ var scale=select((e&1u)!=0u,2.,1.);
+ if ((e&2u)!=0u) { scale*=4.; }
+ if ((e&4u)!=0u) { scale*=16.; }
+ if ((e&8u)!=0u) { scale*=256.; }
+ let mag=(1.+float(code&1023u)*(1./1024.))*scale;
+ return select(edge,-mag,mag);
+}
+float2 world_unpack_record(float y) {
+ var mant=abs(y);
+ if (mant<1.) { return float2(0.); }
+ var e=0u;
+ if (mant>=256.) { e+=8u; mant*=1./256.; }
+ if (mant>=16.) { e+=4u; mant*=1./16.; }
+ if (mant>=4.) { e+=2u; mant*=1./4.; }
+ if (mant>=2.) { e+=1u; mant*=.5; }
+ let m=min(uint(floor((mant-1.)*1024.+.5)),1023u);
+ let code=(e<<10u)|m;
+ return float2(float((code>>8u)+1u),float(code&255u)*(1./255.));
+}
 // The temporal pass's tile: its workgroup's texels and the texel beyond
 // each side of them (not the corners, which no texel's neighbours reach), in
 // a square of TEMPORAL_TILE, at their selected pixels: xyz
@@ -375,27 +411,74 @@ bool world_texel_edge(int2 p,uint2 at) {
  let texel=world_tile(at);
  return world_axis_edge(p,at,texel,int2(1,0)) || world_axis_edge(p,at,texel,int2(0,1));
 }
+// Snap sub-texel roundoff on each axis before deciding which history
+// taps contribute. An integer colour load must never need a neighbour.
+static const float WORLD_HISTORY_TOLERANCE=1e-3;
+float2 world_history_position(float2 uv) {
+ let raw_pos=uv*world.reduced.xy-.5;
+ let nearest=round(raw_pos);
+ return select(abs(raw_pos-nearest)<float2(WORLD_HISTORY_TOLERANCE),nearest,raw_pos);
+}
 // FidelityFX reflections (c6efa6b, ffx_denoiser_reflections_reproject.h,
 // PickReprojection) compares previous normals and roughness. Apply our
 // spatial lobe criterion to every contributing colour tap after the depth
 // search, so neither a fallback nor a filtered read can cross a crease.
 bool world_history_matches(float2 uv,WorldSurface surface) {
- let pos=uv*world.reduced.xy-.5;
+ let pos=world_history_position(uv);
  let base=int2(floor(pos));
  let f=frac(pos);
  for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
   let offset=world_block_offset(i);
-  if (any((offset!=uint2(0u)) & (f==float2(0.)))) {
+  if (any((offset!=uint2(0u)) & (f<=float2(0.)))) {
    continue;
   }
   let q=world_texel_clamped(base+int2(offset));
   let tap=temporal_variance_history[q];
-  let previous=WorldSurface(0.,octahedral_decode(tap.zw),abs(tap.y)-1.);
-  if (tap.y==0. || world_surface_edge(0.,surface,previous)) {
+  let unpacked=world_unpack_record(tap.y);
+  let previous=WorldSurface(0.,octahedral_decode(tap.zw),unpacked.y);
+  if (unpacked.x<=0. || world_surface_edge(0.,surface,previous)) {
    return false;
   }
  }
  return true;
+}
+// All contributing taps passed world_history_matches. Interpolate counts
+// only after decoding each record, since its exponent also carries data.
+float world_history_sample_count(float2 uv) {
+ let pos=world_history_position(uv);
+ let base=int2(floor(pos));
+ let f=frac(pos);
+ var samples=0.;
+ for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+  let offset=world_block_offset(i);
+  let w=select(offset!=uint2(0u),f,1.-f);
+  let q=world_texel_clamped(base+int2(offset));
+  samples+=w.x*w.y*world_unpack_record(temporal_variance_history[q].y).x;
+ }
+ return samples;
+}
+float4 world_history_color(int2 p,float2 uv,float2 candidate_uv) {
+ if (all(abs(candidate_uv-uv)*world.reduced.xy<float2(WORLD_HISTORY_TOLERANCE))) {
+  return temporal_history[p];
+ }
+ return temporal_history.SampleLevel(linear_sampler,candidate_uv,0.);
+}
+// As in temporal_accumulate, compare the two on-screen candidates to
+// the local mean, then check depth in the previous camera.
+TemporalHistory world_previous(TemporalView view,int2 p,float2 uv,float2 by_velocity,float2 by_hit,
+ float previous_depth,float4 mean) {
+ let velocity_inside=temporal_saturated(by_velocity);
+ let hit_inside=temporal_saturated(by_hit);
+ if (!velocity_inside && !hit_inside) {
+  return TemporalHistory(float4(0.),0.,float2(-1.));
+ }
+ let velocity=world_history_color(p,uv,by_velocity);
+ let hit=world_history_color(p,uv,by_hit);
+ let distance_velocity=abs(luminance(velocity.rgb)-luminance(mean.rgb));
+ let distance_hit=abs(luminance(hit.rgb)-luminance(mean.rgb));
+ let use_velocity=!hit_inside || (velocity_inside && distance_velocity<distance_hit);
+ return temporal_previous_color(view,select(use_velocity,by_velocity,by_hit),
+  select(use_velocity,velocity,hit),previous_depth);
 }
 // A workgroup a listed tile; a retiring tile's texels cleared, its depth
 // the sky's, which disocclusion rejects.
@@ -441,39 +524,91 @@ void world_temporal(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  let zy=world_aligned_depth(pixel,receiver.depth,int2(pixel.x,first.y));
  let aligned=zx+(zy-receiver.depth);
  let depth=select(aligned>0., aligned, receiver.depth);
- temporal_depth_output.Store(p, float4(select(covered, 0., depth)));
- let current=temporal_current[p];
- let holds_rays=receiver.traced && !covered;
- var record=float3(0.);
- if (holds_rays) {
-  let sign=select(world_texel_edge(p,local.xy+uint2(1u)), -1., 1.);
-  record=float3(sign*(1.+receiver.roughness),octahedral_encode(receiver.normal));
- }
- if (world.frame==0u) {
-  temporal_output.Store(p, current);
-  temporal_variance_output.Store(p, float4(temporal_variance_current[p].x,record));
-  return;
- }
+ let raw_variance=temporal_variance_current[p].x;
+ let holds_rays=receiver.traced && !covered && raw_variance>=0.;
+ temporal_depth_output.Store(p,float4(select(holds_rays,depth,0.)));
  if (!holds_rays) {
-  temporal_output.Store(p, current);
-  temporal_variance_output.Store(p, float4(0.,record));
+  temporal_output.Store(p,float4(0.));
+  temporal_variance_output.Store(p,float4(0.));
   return;
+ }
+ let current=temporal_current[p];
+ let is_edge=world_texel_edge(p,local.xy+uint2(1u));
+ let enc_normal=octahedral_encode(receiver.normal);
+ let first_record=world_pack_record(1.,receiver.roughness,is_edge);
+ if (world.frame==0u) {
+  temporal_output.Store(p,current);
+  temporal_variance_output.Store(p,float4(raw_variance,first_record,enc_normal));
+  return;
+ }
+ // Exclude empty footprints from both the reprojection reference and
+ // the Karis moments. The centre contributes at least one observation.
+ var mean=float4(0.);
+ var m1_k=float4(0.);
+ var m2_k=float4(0.);
+ var spatial_var_sum=0.;
+ var count=0.;
+ for(var y=-1;y<=1;y++) {
+  for(var x=-1;x<=1;x++) {
+   let q=world_texel_clamped(p+int2(x,y));
+   let variance=temporal_variance_current[q].x;
+   if (variance<0.) { continue; }
+   let sample_value=temporal_current[q];
+   let k=world_karis(sample_value);
+   mean+=sample_value;
+   m1_k+=k;
+   m2_k+=k*k;
+   spatial_var_sum+=variance;
+   count+=1.;
+  }
  }
  let view=TemporalView(world.reprojection,world.reduced,world.previous_near,world.eye.w,world.jitter_delta);
  let motion=world_motion[pixel];
- let accumulated=temporal_accumulate(view,p,current,motion,temporal_reprojection[p].x,depth);
- if (accumulated.disocclusion<=DISOCCLUSION_THRESHOLD || !temporal_saturated(accumulated.uv) ||
-    !world_history_matches(accumulated.uv,world_surface(receiver))) {
-  // White variance on disocclusion hides temporal artifacts.
-  temporal_output.Store(p, current);
-  temporal_variance_output.Store(p, float4(1.,record));
+ let previous_depth=linear_depth(view.near,depth)+motion.z;
+ let uv=(float2(p)+.5)*world.reduced.zw;
+ let by_velocity=uv-motion.xy;
+ let by_hit=temporal_reprojection_uv(view,uv,temporal_reprojection[p].x);
+ var previous=TemporalHistory(float4(0.),0.,float2(-1.));
+ if (motion.w>0. && previous_depth>view.previous_near) {
+  previous=world_previous(view,p,uv,by_velocity,by_hit,previous_depth,mean/count);
+ }
+ if (previous.disocclusion<=DISOCCLUSION_THRESHOLD || !temporal_saturated(previous.uv) ||
+    !world_history_matches(previous.uv,world_surface(receiver))) {
+  temporal_output.Store(p,current);
+  temporal_variance_output.Store(p,float4(1.,first_record,enc_normal));
   return;
  }
- let current_variance=temporal_variance_current[p].x;
- let previous_variance=temporal_variance_history.SampleLevel(linear_sampler, accumulated.uv, 0.).x;
- let variance=lerp(current_variance,previous_variance,VARIANCE_TEMPORAL_RESPONSE);
- temporal_output.Store(p, max(float4(0.),accumulated.color));
- temporal_variance_output.Store(p, float4(max(0.,variance),record));
+ // Combine variation between resolved texels with variation among the
+ // rays within them. Drop the old variance quickly when a source leaves.
+ let mean_k=m1_k/count;
+ let var_3x3=max(m2_k/count-mean_k*mean_k,float4(0.));
+ let luma_var_3x3=luminance(var_3x3.rgb);
+ let mean_spatial_var=spatial_var_sum/count;
+ let prev_variance=max(temporal_variance_history.SampleLevel(linear_sampler,previous.uv,0.).x,0.);
+ let var_blend=select(luma_var_3x3+mean_spatial_var<prev_variance*.25,.20,.85);
+ let filtered_var=lerp(mean_spatial_var,prev_variance,var_blend);
+ let std_total=sqrt(var_3x3+float4(filtered_var));
+ // Intersect the segment from the mean to history with the variance box.
+ // Moving all channels together preserves luminance(k.rgb) + k.a <= 1.
+ let extent=TEMPORAL_SCALE*std_total;
+ let prev_k=world_karis(previous.color);
+ let delta_k=prev_k-mean_k;
+ let ratio=select(abs(delta_k)>extent,extent/max(abs(delta_k),float4(1e-20)),float4(1.));
+ let clip_t=min(min(ratio.x,ratio.y),min(ratio.z,ratio.w));
+ let clamped_k=mean_k+delta_k*clip_t;
+ // Preserve exact linear HDR history unless the compressed clamp moved it.
+ let clamped_history=select(clip_t<1.,world_inverse_karis(clamped_k),clamp(previous.color,float4(0.),WORLD_SAMPLE_MAX));
+ let shift_px=length((previous.uv-uv)*world.reduced.xy);
+ let disagree_px=select(temporal_saturated(by_velocity) && temporal_saturated(by_hit),
+  length((by_velocity-by_hit)*world.reduced.xy),0.);
+ let motion_t=saturate(max(shift_px*.25,disagree_px*.15));
+ let max_samples=lerp(WORLD_MAX_HISTORY_SAMPLES,WORLD_MOTION_HISTORY_SAMPLES,motion_t);
+ let prev_samples=world_history_sample_count(previous.uv);
+ let samples=clamp(prev_samples*clip_t+1.,1.,max_samples);
+ let alpha=1./samples;
+ let output_color=clamp(lerp(clamped_history,current,alpha),float4(0.),WORLD_SAMPLE_MAX);
+ temporal_output.Store(p,output_color);
+ temporal_variance_output.Store(p,float4(max(0.,filtered_var),world_pack_record(samples,receiver.roughness,is_edge),enc_normal));
 }
 
 // Upsample.
@@ -623,33 +758,45 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  let uv=(float2(id)+.5)*world.full.zw;
  var output=float4(0.);
  var variance=0.;
+ var sample_count=1.;
  if (whole) {
-  output=upsample_temporal.SampleLevel(linear_sampler, uv, 0.);
-  variance=upsample_variance.SampleLevel(linear_sampler, uv, 0.).x;
+  output=upsample_temporal.SampleLevel(linear_sampler,uv,0.);
+  variance=upsample_variance.SampleLevel(linear_sampler,uv,0.).x;
+  let center_texel=world_texel_clamped(int2(floor(uv*world.reduced.xy)));
+  sample_count=max(world_unpack_record(upsample_variance[center_texel].y).x,1.);
  } else {
   let footprint=world_footprint(uv,world_surface(receiver));
   output=world_upsample_read(upsample_temporal,uv,footprint);
   variance=world_upsample_read(upsample_variance,uv,footprint).x;
+  let total=dot(footprint.weights,float4(1.));
+  if (total>0.) {
+   var samples=0.;
+   for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+    let t=world_texel_clamped(footprint.texel+int2(world_block_offset(i)));
+    samples+=footprint.weights[i]*world_unpack_record(upsample_variance[t].y).x;
+   }
+   sample_count=max(samples/total,1.);
+  }
  }
- // Roughness 0.125 is the destination.
- let radius=lerp(0.,select(variance>UPSAMPLE_VARIANCE_ESTIMATE_THRESHOLD, UPSAMPLE_RADIUS_MAX, 0.),clamp(receiver.roughness*8.,0.,1.));
+ // Blur according to uncertainty in the accumulated estimate, keeping mirrors crisp.
+ let post_variance=variance/sample_count;
+ let variance_factor=smoothstep(UPSAMPLE_VARIANCE_EXIT_THRESHOLD,UPSAMPLE_VARIANCE_ESTIMATE_THRESHOLD,post_variance);
+ let rough_factor=saturate((receiver.roughness-WORLD_MIRROR_ROUGHNESS)/(.125-WORLD_MIRROR_ROUGHNESS));
+ let radius=UPSAMPLE_RADIUS_MAX*variance_factor*rough_factor;
  let sigma=radius*UPSAMPLE_BILATERAL_SIGMA;
- // At most the largest radius, so the loop ends whatever the inputs hold.
- let effective=clamp(int(min(sigma*2.,radius)),0,int(UPSAMPLE_RADIUS_MAX));
- if (variance>UPSAMPLE_VARIANCE_EXIT_THRESHOLD && effective>0) {
+ let effective=clamp(int(sigma*3.),0,int(UPSAMPLE_RADIUS_MAX));
+ if (effective>0) {
   let position=world_position(uv,receiver.depth);
   var result=float4(0.);
   var weight_sum=0.;
-  for(var d=0;d<2;d++) {
-   let direction=select(d<1, int2(1,0), int2(0,1));
-   for(var r=-effective;r<=effective;r++) {
-    // The centre, read above, counts at weight 1 on each axis.
-    if (r==0) {
+  for(var dy=-effective;dy<=effective;dy++) {
+   for(var dx=-effective;dx<=effective;dx++) {
+    if (dx==0 && dy==0) {
      result+=output;
      weight_sum+=1.;
      continue;
     }
-    let q=p+direction*r;
+    let q=p+int2(dx,dy);
     if (!world_in_grid(q,world.full)) {
      continue;
     }
@@ -671,18 +818,14 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
     let depth_weight=exp(-(plane/linear_depth)*(plane/linear_depth)*UPSAMPLE_DEPTH_THRESHOLD);
     let normal_error=pow(clamp(dot(sampleValue.normal,n),0.,1.),4.);
     let normal_weight=clamp(1.-(1.-normal_error)*UPSAMPLE_NORMAL_THRESHOLD,0.,1.);
-    let gaussian=exp(-(float(r)/sigma)*(float(r)/sigma));
+    let dist2=float(dx*dx+dy*dy);
+    let gaussian=exp(-dist2/(sigma*sigma));
     let weight=gaussian*depth_weight*normal_weight;
     result+=color*weight;
     weight_sum+=weight;
    }
   }
   output=result/weight_sum;
- }
- // Direct rays replace the screen method. Fade their premultiplied
- // radiance and coverage together so probes take the remaining share.
- if (world.direct!=0u) {
-  output*=specular_trace_fade(receiver.roughness,sqrt(world.traced),world.fade);
  }
  upsample_output.Store(p, output);
 }

@@ -360,3 +360,189 @@ fn reflection_pan_wall(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
     }
     true
 }
+
+priv fn reflection_hdr(plane: CapturePlane, x: u64, y: u64) -> f32 {
+    0.2126*plane.pixel(x,y)+0.7152*plane.pixel(x,y,1)+0.0722*plane.pixel(x,y,2)
+}
+
+fn reflection_world_settle(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let m = mirror()
+    m.base = [0.9,0.9,0.9,1.0]
+    m.roughness = 0.14
+    let floor = material(mut scene,m)?
+    let lamp = material(mut scene,emitter([14.0,12.0,8.0]))?
+    let dark = material(mut scene,emitter([0.0625;3]))?
+    let _ = quad(mut scene,floor,math.Vec3.Z.scale(-8.0),math.Vec3.X.scale(12.0),math.Vec3.NEG_Z.scale(10.0))?
+    let lamp_id = quad(mut scene,lamp,math.Vec3.new(0.0,1.0,-6.0),math.Vec3.X.scale(4.0),math.Vec3.Y.scale(0.5))?
+    // The foreground card covers only the left half of the source. All
+    // reflected rays start beyond the card. At 146.44 px focal length the
+    // virtual strip spans columns 55..200 and rows 107..125, centred at 116.6.
+    let _ = quad(mut scene,dark,math.Vec3.new(-0.6,1.0,0.0),math.Vec3.X.scale(0.6),math.Vec3.Y.scale(0.24))?
+    reflection_pose(mut r,math.Vec3.new(0.0,1.0,2.0),0.0,1.6)
+    r.views[0].input.environment = reflection_sky(mut scene,[0x2c00,0x2c00,0x2c00,0x3c00])?
+    r.views[0].input.backdrop = .Color([0.0625;3])
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.screen_space_reflections = .Half
+    r.views[0].settings.reflection_method = .Crystal
+    r.views[0].settings.world_space_reflections = .All
+    r.views[0].settings.hardware_ray_tracing = false
+    r.views[0].settings.sharpening = .On
+    r.views[0].settings.sharpness = 0.8
+    r.resize([256,160])?
+    for _ in 0..64 { r.draw(mut scene,.Warmup)? }
+    let a = CaptureSet.new([.Display,.Antialiased])
+    let samples = Vec.filled(40*26,[0.0f32;16])
+    let low = Vec.filled(samples.len(),[255u8;3])
+    let high = Vec.filled(samples.len(),[0u8;3])
+    let seam = std.f32.MAX
+    for phase in 0..16 {
+        a.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != .Taa { std.sys.Stdio.eprintln("TAA fell back"); return false }
+        for x in 104..152 {
+            let v = reflection_hdr(a.planes[1],x,116)
+            if !v.is_finite() { return false }
+            seam = std.f32.min(seam,v)
+        }
+        for i in 0..samples.len() {
+            let x = 72+i%40
+            let y = 104+i/40
+            let v = reflection_hdr(a.planes[1],x,y)
+            if !v.is_finite() { return false }
+            samples[i][phase] = v
+            for c in 0..3 {
+                let code = a.planes[0].code(x,y,c)
+                low[i][c] = std.num.min(low[i][c],code)
+                high[i][c] = std.num.max(high[i][c],code)
+            }
+        }
+    }
+    scene.remove_instance(lamp_id)?
+    for _ in 0..5 { r.draw(mut scene,.Warmup)? }
+    a.draw(mut r,mut scene)?
+    let ranges = Vec.new<u8>()
+    let variance = 0.0f32
+    let lit = 0.0f32
+    let residual = 0.0f32
+    for i in 0..samples.len() {
+        let mean = 0.0f32
+        let bounded = 0.0f32
+        for v in samples[i] {
+            mean += v/16.0
+            bounded += v/(1.0+v)/16.0
+        }
+        if mean <= 0.35 { continue }
+        for v in samples[i] {
+            let d = v/(1.0+v)-bounded
+            variance += d*d/16.0
+        }
+        let peak = 0u8
+        for c in 0..3 { peak = std.num.max(peak,high[i][c]-low[i][c]) }
+        ranges.push(peak)
+        lit += mean-0.0625
+        let after = reflection_hdr(a.planes[1],72+i%40,104+i/40)
+        if !after.is_finite() { return false }
+        residual += std.f32.max(0.0,after-0.0625)
+    }
+    let count = ranges.len()
+    if count == 0 { std.sys.Stdio.eprintln("Missing world reflection"); return false }
+    ranges.sort()
+    let rms = within("world bounded HDR RMS",std.f32.sqrt(variance/count.to_f32()),0.0,0.025)
+    let peak = within("world display peak",ranges[count-1].to_f32(),0.0,8.0)
+    let p95 = within("world display p95",ranges[(95*count-1)/100].to_f32(),0.0,5.0)
+    let handoff = within("hybrid seam",seam,0.30,std.f32.MAX)
+    let departed = within("departed strip excess",residual/lit,0.0,0.20)
+    rms && peak && p95 && handoff && departed
+}
+
+fn reflection_world_chroma(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // Two panels behind the eye meet at the centre of the mirror. On the
+    // switch, a 3x3 neighbourhood at the join sees two columns of one blue
+    // and one of the other. No source in either frame exceeds 16 per channel.
+    let _ = wall(mut scene,mirror())?
+    let warm = emitter([15.3442,8.1278,9.0966])
+    let left = material(mut scene,warm)?
+    let right = material(mut scene,warm)?
+    for (id,x) in [(left,-2.0f32),(right,2.0)] {
+        let _ = quad(mut scene,id,math.Vec3.new(x,0.0,1.0),math.Vec3.X.scale(2.0),math.Vec3.NEG_Y.scale(4.0))?
+    }
+    r.views[0].settings.screen_space_reflections = .Half
+    r.views[0].settings.world_space_reflections = .All
+    reflection_settle(mut r,mut scene,63)?
+    if !within("warm reflection",r.mean(64,64),14.0,16.0) { return false }
+    scene.set_material(left,sgl.r3d.asset.Material.default(),emitter([0.6896,1.4986,10.8966]),[])?
+    scene.set_material(right,sgl.r3d.asset.Material.default(),emitter([3.9686,0.1955,13.2660]),[])?
+    r.draw(mut scene)?
+    for y in 48..80 {
+        for x in 60..68 {
+            for c in 0..3 {
+                if !within("colour switch at ${x},${y} channel ${c}",r.pixel(x,y,c),0.0,16.0) { return false }
+            }
+        }
+    }
+    within("blue reflection",r.mean(72,64,2),12.0,14.0)
+}
+
+fn reflection_world_seam(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    // A polished floor meets glossy tiles at column 120. The foreground
+    // card hides the left half of a two-tone strip from screen rays. Its
+    // reflected colour boundary crosses row 116.5 (80 + 80*3.65/8), so
+    // camera jitter alternates which tone the mirror ray sees at the join.
+    let polished = material(mut scene,mirror())?
+    let m = mirror()
+    m.roughness = 0.14
+    let glossy = material(mut scene,m)?
+    for (id,x) in [(polished,-6.0f32),(glossy,6.0)] {
+        let _ = quad(mut scene,id,math.Vec3.new(x,0.0,-8.0),math.Vec3.X.scale(6.0),math.Vec3.NEG_Z.scale(10.0))?
+    }
+    for (level,y) in [(0.5f32,2.15f32),(1.5,3.15)] {
+        let light = material(mut scene,emitter([level;3]))?
+        let _ = quad(mut scene,light,math.Vec3.new(0.0,y,-6.0),math.Vec3.X.scale(6.0),math.Vec3.Y.scale(0.5))?
+    }
+    let dark = material(mut scene,emitter([0.0625;3]))?
+    let _ = quad(mut scene,dark,math.Vec3.new(-0.75,1.4125,0.0),math.Vec3.X.scale(0.75),math.Vec3.Y.scale(0.35))?
+    r.views[0].input = camera(math.Vec3.new(0.0,1.0,2.0))
+    r.views[0].input.camera.projection = sgl.r3d.perspective(std.f32.PI*0.5,1.5,NEAR)
+    r.views[0].settings.antialiasing = .Taa
+    r.views[0].settings.screen_space_reflections = .Half
+    r.views[0].settings.reflection_method = .Crystal
+    r.views[0].settings.world_space_reflections = .All
+    r.views[0].settings.hardware_ray_tracing = false
+    r.views[0].settings.sharpening = .On
+    r.views[0].settings.sharpness = 0.8
+    r.resize([240,160])?
+    for _ in 0..64 { r.draw(mut scene,.Warmup)? }
+    // Measure the last mirror block before TAA can mask history rejection,
+    // and the same pixels after sharpening and display encoding.
+    let a = CaptureSet.new([.Composite,.Display])
+    let sum = [0.0f32;4]
+    let squares = [0.0f32;4]
+    let low = [255u8;4]
+    let high = [0u8;4]
+    for _ in 0..16 {
+        a.draw(mut r,mut scene)?
+        if r.views[0].view.stats().antialiasing != .Taa { std.sys.Stdio.eprintln("TAA fell back"); return false }
+        for i in 0..4 {
+            let x = 118+i%2
+            let y = 116+i/2
+            let v = reflection_hdr(a.planes[0],x,y)
+            if !within("lit mirror seam",v,0.30,1.51) { return false }
+            let bounded = v/(1.0+v)
+            sum[i] += bounded/16.0
+            squares[i] += bounded*bounded/16.0
+            let code = a.planes[1].code(x,y)
+            low[i] = std.num.min(low[i],code)
+            high[i] = std.num.max(high[i],code)
+        }
+    }
+    let variance = 0.0f32
+    let peak = 0u8
+    for i in 0..4 {
+        variance += std.f32.max(0.0,squares[i]-sum[i]*sum[i])/4.0
+        peak = std.num.max(peak,high[i]-low[i])
+    }
+    let rms = within("handoff bounded HDR RMS",std.f32.sqrt(variance),0.0,0.025)
+    within("handoff display peak",peak.to_f32(),0.0,8.0) && rms
+}

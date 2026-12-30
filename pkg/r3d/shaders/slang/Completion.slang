@@ -358,10 +358,14 @@ float4 compose_screen_space(float4 position : SV_Position) : SV_Target0 {
  let response=specular_traced_response(gbuffer_base_normal(normals),gbuffer_coat_normal(normals),view,f0.rgb,material.f90,material.roughness,material.coat,material.coat_roughness,source_lookup_tables,environment_sampler);
  let roughness=gbuffer_traced_roughness(material,true);
  let fade=specular_trace_fade(roughness,sqrt(env.traced),env.fade);
- // specular_traced with the fallback's response and fog already applied.
- let share=specular_fallback_share(reflected.a,fade);
- let traced=response*fallback.a*(reflected.rgb*fade+world_hit.rgb*share);
- return float4(traced+fallback.rgb*(share*(1.-world_hit.a)),0.);
+ // Both traces share the roughness fade. Their RGB already includes
+ // coverage, so only the remaining environment share needs both alphas.
+ let screen_a=saturate(reflected.a);
+ let world_a=saturate(world_hit.a);
+ let world_share=specular_world_share(screen_a,fade);
+ let traced=response*fallback.a*(reflected.rgb*fade+world_hit.rgb*world_share);
+ let env_share=max(0.,1.-screen_a*fade-world_a*world_share);
+ return float4(traced+fallback.rgb*env_share,0.);
 }
 
 FogLayout sourceFogLayout() {

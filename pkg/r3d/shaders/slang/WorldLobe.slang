@@ -11,8 +11,7 @@
 
 // Bias used on the GGX importance sample when denoising, to remove part of the
 // tail that creates much more noise.
-static const float WORLD_GGX_IMPORTANCE_SAMPLE_BIAS=0.1;
-static const float WORLD_MIRROR_ROUGHNESS=.05;
+static const float WORLD_GGX_IMPORTANCE_SAMPLE_BIAS=0.3;
 
 // Wicked adds GGX alpha (perceptual roughness squared) to a pixel cone.
 // Start at zero instead and subtract the mirror threshold's alpha so the

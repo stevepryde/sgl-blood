@@ -368,7 +368,7 @@ Reconstruction Reconstruct(int2 PixelCoord, float Roughness)
     Output.ResolvedRadiance = PixelAreaStat.ColorSum * InvWeightSum;
     // DFX-16: undo the tone mapping. DFX-46: at most HALF_MAX, which rounding
     // past it near luminance 1 would carry to +infinity in the RGBA16F target.
-    Output.ResolvedRadiance = min(Output.ResolvedRadiance / (1.0 - Luminance(Output.ResolvedRadiance.rgb)), float4(HALF_MAX));
+    Output.ResolvedRadiance = min(Output.ResolvedRadiance / (1.0 - Luminance(Output.ResolvedRadiance.rgb)), float4(float3(HALF_MAX), 1.0));
     // The contributors are the same BRDF-, luminance- and confidence-weighted
     // taps as optical reconstruction. A black hit is measured; a miss adds no weight.
     var RelativeDisagreement = 0.0;

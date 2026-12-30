@@ -18,10 +18,8 @@
 // ray a tracing pixel (the trace already runs at a reduced resolution), so
 // no samples per quad, no variance-guided tracing and no environment
 // fallback, which composition supplies; a pixel needs a ray where
-// world_trace_ray would trace one (its receiver traced, its
-// fallback taking a share of it, as composition gives the fallback what
-// the screen-space method's confidence times the roughness fade leaves,
-// not under a blended receiver); unlisted
+// its traced lobe has a share left after screen-space confidence and
+// roughness fade, unless under a blended receiver; unlisted
 // pixels' trace targets are cleared to a miss here while listed pixels
 // overwrite all three targets in world_trace; the ray list is
 // a texture and its count reaches the trace through WorldParams (world.rs),
@@ -69,7 +67,7 @@ bool world_needs_ray(int2 pixel) {
   confidence=world_screen_space[pixel].a;
  }
  let fade=specular_trace_fade(roughness,sqrt(world.traced),world.fade);
- if (specular_fallback_share(confidence,fade)<=0.001) {
+ if (specular_world_share(confidence,fade)<=0.001) {
   return false;
  }
  let depth=world_depth[pixel];

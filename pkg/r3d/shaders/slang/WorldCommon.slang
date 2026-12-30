@@ -4,7 +4,7 @@
 // the receiver G-buffer, the reduced tracing grid and camera
 // reconstruction, as Wicked Engine's RT reflection passes read them
 // (world_reflections.wgsl header), and the one owner of the tracing grid's
-// jitter and the ray list's packing.
+// pixel selection and the ray list's packing.
 struct WorldParams {
  // The camera as it rasterized, with the frame's jitter: the depth
  // buffer's.
@@ -35,9 +35,8 @@ struct WorldParams {
  // Previous-minus-current raster jitter in +y-down UV space, aligning the
  // depth disocclusion lookup with the previous frame's jittered depth grid.
  float2 jitter_delta;
- // The frame's sequence terms (world.rs FrameSequence, world_random): the
- // preferred pixel of each block, then the Sobol points the rays' lobe
- // and the resolve's scatter take.
+ // Only the ray lobe varies over time. Retain both unused sequence
+ // fields for the 240-byte uniform layout.
  uint2 jitter;
  uint2 ray_sequence;
  uint2 resolve_sequence;
@@ -73,6 +72,7 @@ static const float WORLD_PI=3.14159265359;
 static const float WORLD_HALF_MAX=65504.;
 // Wicked surfaceHF.hlsli min_roughness.
 static const float WORLD_MIN_ROUGHNESS=0.045;
+static const float WORLD_MIRROR_ROUGHNESS=.05;
 
 // The lobe SSR traces (the coat of a coated receiver, else the base): its
 // normal, perceptual roughness, and whether the screen-space method traces it.
@@ -205,13 +205,12 @@ uint world_hilbert_index(uint2 p) {
  }
  return d;
 }
-// Pixel `p`'s bits of the frame's `sequence` point (world.ray_sequence or
-// world.resolve_sequence).
+// Pixel `p`'s bits of the ray sequence point.
 uint2 world_random_bits(uint2 p,uint2 sequence) {
  return world_hilbert_index(p)*WORLD_R2_STEP+sequence;
 }
 
-// A block's four candidates, starting at the frame's jitter. Clamp for a
+// A block's four candidates, starting at a fixed offset. Clamp for a
 // one-pixel side, whose reduced grid still has one texel.
 static const uint WORLD_BLOCK_PIXELS=WORLD_DOWNSCALE*WORLD_DOWNSCALE;
 uint world_block_index(uint2 offset) {
@@ -220,8 +219,15 @@ uint world_block_index(uint2 offset) {
 uint2 world_block_offset(uint index) {
  return uint2(index%WORLD_DOWNSCALE,index/WORLD_DOWNSCALE);
 }
+// Crystal's 4x4 Latin square gives every row and column each offset
+// once without changing which normal a stationary block samples.
+uint world_preferred_pixel(uint2 tracing) {
+ let packed=1320229860u;
+ let idx=((tracing.x&3u)<<3u)+((tracing.y&3u)<<1u);
+ return (packed>>idx)&3u;
+}
 int2 world_traced_pixel(uint2 tracing,uint attempt) {
- let preferred=world_block_index(world.jitter);
+ let preferred=world_preferred_pixel(tracing);
  let offset=world_block_offset((preferred+attempt)%WORLD_BLOCK_PIXELS);
  return world_clamped(int2(tracing*WORLD_DOWNSCALE+offset));
 }

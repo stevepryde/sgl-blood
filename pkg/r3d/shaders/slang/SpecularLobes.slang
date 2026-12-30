@@ -136,5 +136,9 @@ float specular_trace_fade(float roughness,float cutoff,float fade) {
 // The share of the traced lobe specular_traced gives its fallback where the
 // method's result holds `confidence` and the lobe takes `fade` of it.
 float specular_fallback_share(float confidence,float fade) {
- return 1.-confidence*fade;
+ return 1.-saturate(confidence)*saturate(fade);
+}
+// World rays fill the screen-space misses within the traced lobe.
+float specular_world_share(float confidence,float fade) {
+ return (1.-saturate(confidence))*saturate(fade);
 }
