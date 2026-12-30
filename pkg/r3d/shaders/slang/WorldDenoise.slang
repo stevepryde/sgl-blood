@@ -110,13 +110,17 @@ uint world_denoise_entry(uint2 group,uint per) {
 }
 // Read classification's choice even for neighbours across tile boundaries.
 int2 world_receiver_pixel(int2 p) {
+ let d=world_downscale();
+ if (d==1u) {
+  return p;
+ }
  let block=uint2(p);
  let tile=world_tile_index(block/WORLD_TILE);
  let local=block%WORLD_TILE;
  let lane=local.y*WORLD_TILE+local.x;
  let word=denoise_tiles[tile].offsets[lane/WORLD_BLOCKS_PER_WORD];
- let offset=(word>>world_offset_shift(lane))%WORLD_BLOCK_PIXELS;
- return int2(block*WORLD_DOWNSCALE+world_block_offset(offset));
+ let offset=(word>>world_offset_shift(lane))%WORLD_MAX_BLOCK_PIXELS;
+ return int2(block*d+world_block_offset(offset));
 }
 [[vk::binding(10, 0)]] Texture2D<float4> ray_indirect;
 [[vk::binding(11, 0)]] Texture2D<float4> ray_direction_pdf;
@@ -171,20 +175,21 @@ void world_empty_resolve(int2 p) {
  resolve_variance_output.Store(p,float4(-1.));
  reprojection_output.Store(p,float4(0.));
 }
-// The reduced grid contains whole 2x2 blocks on axes >= 2, and a 1x1 block
-// on a 1-pixel axis. On an odd axis >= 3 its last texel centre is one full
-// pixel farther from the far edge of the view.
+// Both grids place tracing texels at the first pixel centre in each block.
 float2 world_block_step() {
- return min(world.full.xy,float2(WORLD_DOWNSCALE));
+ return min(world.full.xy,float2(float(world_downscale())));
 }
 float2 world_reduced_uv_scale() {
  return world.full.xy*world.reduced.zw/world_block_step();
 }
 float2 world_block_full_uv(int2 p) {
- return (float2(p)+.5)*world_block_step()*world.full.zw;
+ return (float2(p)*world_block_step()+.5)*world.full.zw;
+}
+float2 world_reduced_coord(float2 uv) {
+ return (uv*world.full.xy-.5)/world_block_step();
 }
 float2 world_full_to_reduced_uv(float2 full_uv) {
- return full_uv*world_reduced_uv_scale();
+ return (world_reduced_coord(full_uv)+.5)*world.reduced.zw;
 }
 // A workgroup a listed tile; a retiring tile's texels cleared.
 [shader("compute")]
@@ -452,8 +457,8 @@ bool world_history_matches(float2 uv,WorldSurface surface) {
  let pos=world_history_position(uv);
  let base=int2(floor(pos));
  let f=frac(pos);
- for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
-  let offset=world_block_offset(i);
+ for(var i=0u;i<WORLD_QUAD_TAPS;i++) {
+  let offset=world_quad_offset(i);
   if (any((offset!=uint2(0u)) & (f<=float2(0.)))) {
    continue;
   }
@@ -474,8 +479,8 @@ float world_history_sample_count(float2 uv) {
  let base=int2(floor(pos));
  let f=frac(pos);
  var samples=0.;
- for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
-  let offset=world_block_offset(i);
+ for(var i=0u;i<WORLD_QUAD_TAPS;i++) {
+  let offset=world_quad_offset(i);
   let w=select(offset!=uint2(0u),f,1.-f);
   let q=world_texel_clamped(base+int2(offset));
   samples+=w.x*w.y*world_unpack_record(temporal_variance_history[q].y).x;
@@ -544,7 +549,7 @@ void world_temporal(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  // the chosen pixel but evaluate the plane at the same point every frame.
  // Align the two axes separately: even a corner block has an extension
  // on each axis where the diagonal can run off both sides of the screen.
- let first=p*int(WORLD_DOWNSCALE);
+ let first=p*int(world_downscale());
  let zx=world_aligned_depth(pixel,receiver.depth,int2(first.x,pixel.y));
  let zy=world_aligned_depth(pixel,receiver.depth,int2(pixel.x,first.y));
  let aligned=zx+(zy-receiver.depth);
@@ -604,11 +609,12 @@ void world_temporal(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  let motion=world_motion[pixel];
  let previous_depth=linear_depth(view.near,depth)+motion.z;
  let uv=(float2(p)+.5)*world.reduced.zw;
- let by_velocity=uv-motion.xy*scale_uv;
+ let full_velocity=full_uv-motion.xy;
+ let by_velocity=select(temporal_saturated(full_velocity),saturate(world_full_to_reduced_uv(full_velocity)),float2(-1.));
  let raw_hit=temporal_reprojection_uv(view,full_uv,hit_z);
- let by_hit=select(raw_hit.x>=0.,raw_hit*scale_uv,float2(-1.));
+ let by_hit=select(temporal_saturated(raw_hit),saturate(world_full_to_reduced_uv(raw_hit)),float2(-1.));
  let raw_static=temporal_reprojection_uv(view,full_uv,depth);
- let static_uv=select(raw_static.x>=0.,raw_static*scale_uv,float2(-1.));
+ let static_uv=select(temporal_saturated(raw_static),saturate(world_full_to_reduced_uv(raw_static)),float2(-1.));
  let static_receiver=temporal_saturated(static_uv) && length((by_velocity-static_uv)*world.reduced.xy)<.5;
  let parallax_apart=temporal_saturated(by_hit) && length((by_velocity-by_hit)*world.reduced.xy)>1.;
  var previous=TemporalHistory(float4(0.),0.,float2(-1.));
@@ -674,16 +680,10 @@ static const float UPSAMPLE_BILATERAL_SIGMA=.9;
 // once, a texel a thread. Their pixels and blur taps span the group and
 // UPSAMPLE_RADIUS_MAX pixels each side, 12 in all, whose bilinear reads take
 // 8 texels on each axis where the reduced grid has at most half the pixels,
-// so the window is the group's size. Four to a denoiser tile, whose side
-// is twice the group's.
+// so the window is the group's size. Full resolution reads texels directly.
 static const uint UPSAMPLE_GROUP=8u;
 // Not 0 where a texel of the window holds no rays or is at an edge.
 groupshared Atomic<uint> upsample_edge;
-// The reduced grid's texel coordinates at full-resolution `uv`, as the
-// bilinear filter places its texel centres.
-float2 world_reduced_coord(float2 uv) {
- return uv*(world.full.xy/world_block_step())-.5;
-}
 // The first texel of the window of the workgroup over the square `group`
 // of the full grid's UPSAMPLE_GROUP-pixel squares: the first that the read
 // at its first blur tap takes.
@@ -760,19 +760,20 @@ float4 world_upsample_read(Texture2D<float4> reduced,float2 uv,WorldFootprint fo
   +reduced[clamp(t+int2(0,1),int2(0),last)]*w.z
   +reduced[clamp(t+int2(1,1),int2(0),last)]*w.w)/total;
 }
-// Four workgroups a listed tile, a quarter each; a retiring tile's pixels
-// cleared.
+// Clear retiring tiles. Each tile covers one full-resolution group or four at half resolution.
 [shader("compute")]
 [numthreads(UPSAMPLE_GROUP,UPSAMPLE_GROUP,1)]
 void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
+ let d=world_downscale();
+ let per=world_block_pixels();
  if (all(local.xy==uint2(0))) { upsample_edge.store(0u); }
  GroupMemoryBarrierWithGroupSync();
- let entry=world_denoise_entry(group.xy,4u);
+ let entry=world_denoise_entry(group.xy,per);
  if (entry==WORLD_TILE_NONE) {
   return;
  }
- let quarter=(group.y*WORLD_GROUP_ROW+group.x)%4u;
- let square=world_unpack_tile(entry)*2u+uint2(quarter%2u,quarter/2u);
+ let sub=(group.y*WORLD_GROUP_ROW+group.x)%per;
+ let square=world_unpack_tile(entry)*d+uint2(sub%d,sub/d);
  let id=square*UPSAMPLE_GROUP+local.xy;
  if ((entry&WORLD_TILE_RETIRES)!=0u) {
   if (world_in_grid(int2(id),world.full)) {
@@ -780,13 +781,13 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
   }
   return;
  }
- let texel=world_texel_clamped(world_window_first(square)+int2(local.xy));
- if (upsample_variance[texel].y<=0.) {
-  upsample_edge.or(1u);
+ if (d>1u) {
+  let texel=world_texel_clamped(world_window_first(square)+int2(local.xy));
+  if (upsample_variance[texel].y<=0.) {
+   upsample_edge.or(1u);
+  }
  }
  GroupMemoryBarrierWithGroupSync();
- // Every texel of the window holds rays and none is at an edge: every read
- // is the hardware's, as Wicked's.
  let whole=upsample_edge.load()==0u;
  if (!world_in_grid(int2(id),world.full)) {
   return;
@@ -803,7 +804,16 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
  var output=float4(0.);
  var variance=0.;
  var sample_count=1.;
- if (whole) {
+ if (d==1u) {
+  let var_texel=upsample_variance[p];
+  if (var_texel.y==0.) {
+   upsample_output.Store(p, float4(0.));
+   return;
+  }
+  output=upsample_temporal[p];
+  variance=var_texel.x;
+  sample_count=max(world_unpack_record(var_texel.y).x,1.);
+ } else if (whole) {
   let red_uv=world_full_to_reduced_uv(uv);
   output=upsample_temporal.SampleLevel(linear_sampler,red_uv,0.);
   variance=upsample_variance.SampleLevel(linear_sampler,red_uv,0.).x;
@@ -816,8 +826,8 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
   let total=dot(footprint.weights,float4(1.));
   if (total>0.) {
    var samples=0.;
-   for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
-    let t=world_texel_clamped(footprint.texel+int2(world_block_offset(i)));
+   for(var i=0u;i<WORLD_QUAD_TAPS;i++) {
+    let t=world_texel_clamped(footprint.texel+int2(world_quad_offset(i)));
     samples+=footprint.weights[i]*world_unpack_record(upsample_variance[t].y).x;
    }
    sample_count=max(samples/total,1.);
@@ -853,7 +863,12 @@ void world_upsample(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID) {
     }
     let sample_uv=(float2(q)+.5)*world.full.zw;
     var color=float4(0.);
-    if (whole) {
+    if (d==1u) {
+     if (upsample_variance[q].y==0.) {
+      continue;
+     }
+     color=upsample_temporal[q];
+    } else if (whole) {
      color=upsample_temporal.SampleLevel(linear_sampler, world_full_to_reduced_uv(sample_uv), 0.);
     } else {
      color=world_upsample_read(upsample_temporal,sample_uv,world_footprint(sample_uv,world_surface(sampleValue)));

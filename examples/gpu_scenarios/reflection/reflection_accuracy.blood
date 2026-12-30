@@ -135,11 +135,13 @@ fn reflection_plane_accuracy(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
     r.views[0].settings.antialiasing = .Taa
     r.views[0].settings.hardware_ray_tracing = false
     r.resize(size)?
+    let passed = true
     for (label,resolution,method,world) in [
         ("Crystal full",sgl.r3d.ScreenSpaceReflections.Full,sgl.r3d.ReflectionMethod.Crystal,false),
-        ("Crystal half",.Half,.Crystal,false),("Velvet half",.Half,.Velvet,false),("Portable",.Full,.Crystal,true)
+        ("Crystal half",.Half,.Crystal,false),("Velvet half",.Half,.Velvet,false),
+        ("Portable half",.Half,.Crystal,true),("Portable full",.Full,.Crystal,true)
     ] {
-        if world {
+        if world && !backings.is_empty() {
             // Portable rays require screen tracing to be enabled. Remove
             // the bars and their screen-space backing frames from the camera
             // image while keeping the emitter bars in the BVH.
@@ -149,6 +151,7 @@ fn reflection_plane_accuracy(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
                 scene.set_instance(id,state)?
             }
             for id in backings { scene.remove_instance(id)? }
+            backings.clear()
         }
         r.views[0].settings.screen_space_reflections = resolution
         r.views[0].settings.reflection_method = method
@@ -172,12 +175,200 @@ fn reflection_plane_accuracy(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
         for _ in 0..79 { r.draw(mut scene,.Warmup)? }
         r.draw(mut scene,.Antialiased)?
         let velvet = method == .Velvet
-        let windowed = world || (!velvet && resolution == .Half)
-        let mean = if windowed { 0.22f32 } else if velvet { 0.25 } else { 0.12 }
-        let peak = if windowed { 1.05f32 } else if velvet { 0.40 } else { 0.25 }
-        if !check_calibration(r,bars,n,label,[0.0;2],mean,peak,0.10,windowed) { return false }
+        let windowed = !velvet && !world && resolution == .Half
+        let mean = if windowed { 0.22f32 } else if resolution == .Half { 0.25 } else { 0.12 }
+        let peak = if windowed { 1.05f32 } else if velvet { 0.40 } else if resolution == .Half { 0.45 } else { 0.25 }
+        if !check_calibration(r,bars,n,label,[0.0;2],mean,peak,0.10,windowed) { passed = false }
     }
-    true
+    passed
+}
+
+priv const CHROME_RADIUS: f32 = 0.72
+priv const DOME_RADIUS: f32 = 4.2
+priv const DOME_CENTER_Z: f32 = -3.0
+priv const BAND_TOP: f32 = 1.18
+priv const BAND_BOTTOM: f32 = -0.92
+
+priv fn curved_mirror_mesh(mat: sgl.r3d.MaterialId, center: math.Vec3, sphere_radius: f32) -> sgl.r3d.ModelMesh {
+    let mesh = sgl.r3d.ModelMesh {material:mat,vertices:[],indices:[],deformation:sgl.r3d.asset.MeshDeformation.default()}
+    for j in 0..=64u32 {
+        let v = j.to_f32()/64.0
+        let latitude = std.f32.PI*(v-0.5)
+        let ring = std.f32.cos(latitude)
+        for i in 0..=96u32 {
+            let u = i.to_f32()/96.0
+            let angle = 2.0*std.f32.PI*u
+            let c = std.f32.cos(angle)
+            let s = std.f32.sin(angle)
+            let n = math.Vec3.new(c*ring,std.f32.sin(latitude),-s*ring)
+            let p = center.add(n.scale(sphere_radius))
+            mesh.vertices.push(sgl.r3d.asset.Vertex {
+                position:[p.x,p.y,p.z],normal:[n.x,n.y,n.z],tangent:[-s,0.0,-c,1.0],
+                uv:[u,v],uv1:[0.0;2],color:[1.0;4]
+            })
+            if i < 96 && j < 64 {
+                let a = j*97+i
+                let b = a+97
+                if j > 0 { for k in [a,a+1,b] { mesh.indices.push(k) } }
+                if j < 63 { for k in [b,a+1,b+1] { mesh.indices.push(k) } }
+            }
+        }
+    }
+    move mesh
+}
+
+// Intersect the camera ray with the ideal sphere at the origin, then the
+// reflected ray with horizontal line Y = wall_y on the z = 6 rear wall.
+priv fn chrome_edge_row(x: u64, wall_y: f32) -> f32 {
+    let eye = math.Vec3.Z.scale(2.2)
+    let focal = 96.0/std.f32.tan(0.4)
+    let lo = 80.0f32
+    let hi = 110.0f32
+    for _ in 0..24 {
+        let y = 0.5*(lo+hi)
+        let d = math.Vec3.new(x.to_f32()+0.5-128.0,96.0-y,-focal).normalize_or_zero()
+        let b = -eye.dot(d)
+        let t = b-std.f32.sqrt(b*b-eye.dot(eye)+CHROME_RADIUS*CHROME_RADIUS)
+        let p = eye.add(d.scale(t))
+        let n = p.scale(1.0/CHROME_RADIUS)
+        let reflected = d.sub(n.scale(2.0*d.dot(n)))
+        let hit_y = p.y+reflected.y*(6.0-p.z)/reflected.z
+        if hit_y > wall_y { lo = y } else { hi = y }
+    }
+    0.5*(lo+hi)
+}
+
+priv fn dome_intermediate(r: Rig) -> Option<u32> needs { std.sys.Stdio } {
+    let count = 0u32
+    for x in 96..160 {
+        let bright = column_light(r,x,90,94).energy/4.0
+        if !within("dome bright plateau",bright,3.5,4.1) { return .None }
+        for y in 58..128 {
+            let value = reflection_luma(r,x,y)/bright
+            if value > 0.15 && value < 0.85 { count += 1 }
+        }
+    }
+    .Some(count)
+}
+
+@derive(Copy)
+priv struct ChromeEdge {
+    intermediate: u32 = 0, spread: f32 = 0.0, second: f32 = 0.0,
+    bias: f32 = 0.0, peak: f32 = 0.0, mean: f32 = 0.0
+}
+
+priv fn chrome_band(r: Rig) -> Option<ChromeEdge> needs { std.sys.Stdio } {
+    let edge = ChromeEdge {}
+    let phases = [0.0f32;4]
+    let centers = [0.0f32;64]
+    for x in 96..160 {
+        let bright = column_light(r,x,93,97).energy/4.0
+        if !within("chrome bright plateau",bright,3.5,4.1) { return .None }
+        for y in 80..110 {
+            let value = reflection_luma(r,x,y)/bright
+            if value > 0.15 && value < 0.85 { edge.intermediate += 1 }
+        }
+        let center = column_light(r,x,80,110).centroid
+        let i = x-96
+        centers[i] = center
+        if i >= 2 {
+            edge.second = std.num.max(edge.second,std.f32.abs(center-2.0*centers[i-1]+centers[i-2]))
+        }
+        let exact = 0.5*(chrome_edge_row(x,BAND_TOP)+chrome_edge_row(x,BAND_BOTTOM))
+        let error = center-exact
+        phases[x%4] += error/16.0
+        edge.bias += error/64.0
+        edge.peak = std.num.max(edge.peak,std.f32.abs(error))
+        edge.mean += std.f32.abs(error)/64.0
+    }
+    let low = phases[0]
+    let high = phases[0]
+    for phase in phases {
+        low = std.num.min(low,phase)
+        high = std.num.max(high,phase)
+    }
+    edge.spread = high-low
+    .Some(edge)
+}
+
+fn reflection_curved_world(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
+    needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let chrome = material(mut scene,conductor(0.045))?
+    // Symmetric emitter band and black absorbers face -Z behind the eye, outside SSR.
+    let white = material(mut scene,emitter([4.0;3]))?
+    let black = material(mut scene,diffuse([0.0;3]))?
+    let axis = math.Vec3.NEG_X.scale(16.0)
+    let band_half = 0.5*(BAND_TOP-BAND_BOTTOM)
+    let band_mid = 0.5*(BAND_TOP+BAND_BOTTOM)
+    let _ = quad(mut scene,white,math.Vec3.new(0.0,band_mid,6.0),axis,math.Vec3.Y.scale(band_half))?
+    let _ = quad(mut scene,black,math.Vec3.new(0.0,BAND_TOP+8.0,6.0),axis,math.Vec3.Y.scale(8.0))?
+    let _ = quad(mut scene,black,math.Vec3.new(0.0,BAND_BOTTOM-8.0,6.0),axis,math.Vec3.Y.scale(8.0))?
+    r.views[0].input = camera(math.Vec3.Z.scale(2.2))
+    r.views[0].input.camera.projection = sgl.r3d.perspective(0.80,4.0/3.0,NEAR)
+    r.views[0].input.diffuse_environment.intensity = 0.0
+    r.views[0].input.reflection_environment.intensity = 0.0
+    r.views[0].settings.hardware_ray_tracing = false
+    r.views[0].settings.world_space_reflections = .All
+    r.views[0].settings.reflection_method = .Crystal
+    r.resize([256,192])?
+
+    // 1. Gentle curved dome stays within WORLD_MIRROR_ROUGHNESS after geometric
+    // specular AA, isolating direct 1:1 full-res WSR vs 2x bilinear half-res WSR.
+    let dome_model = scene.add_model(sgl.r3d.PreparedModel.new([
+        curved_mirror_mesh(chrome,math.Vec3.Z.scale(DOME_CENTER_Z),DOME_RADIUS)
+    ])?)?
+    let dome = scene.add_instance(sgl.r3d.InstanceState.new(dome_model),.Static)?
+    r.views[0].settings.antialiasing = .Off
+    for resolution in [sgl.r3d.ScreenSpaceReflections.Half,.Full] {
+        r.views[0].settings.screen_space_reflections = resolution
+        r.views[0].view.reset_history()
+        r.draw(mut scene,.Composite)?
+        let .Some(raw) = dome_intermediate(r) else { return false }
+        if resolution == .Full {
+            if !within("Dome full intermediate pixels",raw.to_f32(),0.0,0.0) { return false }
+        } else if !(raw >= 64) {
+            std.sys.Stdio.eprintln("Dome half expected >= 64 bilinear pixels, got ${raw}")
+            return false
+        }
+    }
+    scene.remove_instance(dome)?
+
+    // 2. Tight Feature Lab chrome sphere exercises curved specular-AA WSR under
+    // TAA, with both band edges in the former 4x4 Latin-square parity row (ty % 4 == 3).
+    let sphere_model = scene.add_model(sgl.r3d.PreparedModel.new([
+        curved_mirror_mesh(chrome,math.Vec3.ZERO,CHROME_RADIUS)
+    ])?)?
+    let _ = scene.add_instance(sgl.r3d.InstanceState.new(sphere_model),.Static)?
+    r.views[0].settings.antialiasing = .Taa
+    let half_count = 0u32
+    let passed = true
+    for resolution in [sgl.r3d.ScreenSpaceReflections.Half,.Full] {
+        let full = resolution == .Full
+        let label = if full { "Chrome full" } else { "Chrome half" }
+        r.views[0].settings.screen_space_reflections = resolution
+        r.views[0].view.reset_history()
+        for _ in 0..63 { r.draw(mut scene,.Warmup)? }
+        r.draw(mut scene,.Antialiased)?
+        let .Some(edge) = chrome_band(r) else { return false }
+        if full {
+            if edge.intermediate*4 >= half_count*3 {
+                std.sys.Stdio.eprintln("${label} settled intermediate ${edge.intermediate} not sharper than half ${half_count}")
+                passed = false
+            }
+        } else {
+            if edge.intermediate < 160 {
+                std.sys.Stdio.eprintln("${label} expected >= 160 intermediate pixels across both edges, got ${edge.intermediate}")
+                passed = false
+            }
+            half_count = edge.intermediate
+        }
+        if !within("${label} spread",edge.spread,0.0,if full { 0.05 } else { 0.08 }) ||
+            !within("${label} second difference",edge.second,0.0,if full { 0.20 } else { 0.28 }) ||
+            !within("${label} absolute bias",std.f32.abs(edge.bias),0.0,if full { 0.06 } else { 0.10 }) ||
+            !within("${label} peak",edge.peak,0.0,if full { 0.25 } else { 0.50 }) ||
+            !within("${label} mean",edge.mean,0.0,if full { 0.10 } else { 0.20 }) { passed = false }
+    }
+    passed
 }
 
 priv fn seam_profile(mut r: Rig, mut scene: sgl.r3d.Scene) -> Vec<ColumnLight>
@@ -232,6 +423,7 @@ fn reflection_hybrid_seam(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
     let hw = reflection_has_hardware(r,scene)
     for roughness in [0.0f32,0.08] {
         scene.set_material(floor,sgl.r3d.asset.Material.default(),conductor(roughness),[])?
+        let full_reference = Vec.new<ColumnLight>()
         for quality in [sgl.r3d.ScreenSpaceReflections.Full,.Half] {
             let half = quality == .Half
             let glossy = roughness > 0.0
@@ -239,6 +431,7 @@ fn reflection_hybrid_seam(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
             r.views[0].settings.world_space_reflections = .Off
             r.views[0].settings.hardware_ray_tracing = false
             let reference = seam_profile(mut r,mut scene)?
+            if !half { full_reference = reference.clone() }
             let card = quad(mut scene,black,math.Vec3.new(-1.0,1.1,-1.6),math.Vec3.X,math.Vec3.Y.scale(0.4))?
             let portable = Vec.new<ColumnLight>()
             for hardware in [false,true] {
@@ -254,7 +447,18 @@ fn reflection_hybrid_seam(mut r: Rig, mut scene: sgl.r3d.Scene) -> bool
                 for i in 0..profile.len() {
                     let x = 68+i
                     let p = profile[i]
-                    if !within("${label} x ${x} centroid delta",p.centroid-reference[i].centroid,-1.05,1.05) { return false }
+                    // Compare WSR columns (x < 120) and Full against full-resolution
+                    // ground truth; on the unoccluded Crystal Half side (x >= 120),
+                    // compare against the Crystal Half control which shares its 4x4 pattern.
+                    let target_centroid = if half && x >= 120 { reference[i].centroid } else { full_reference[i].centroid }
+                    let col_limit = if !half {
+                        if glossy { 0.65f32 } else { 0.45 }
+                    } else if x < 120 {
+                        if glossy { 0.80f32 } else { 0.70 }
+                    } else {
+                        1.05f32
+                    }
+                    if !within("${label} x ${x} centroid delta",p.centroid-target_centroid,-col_limit,col_limit) { return false }
                     if hardware && (!within("${label} x ${x} portable centroid delta",p.centroid-portable[i].centroid,-0.05,0.05) ||
                         !within("${label} x ${x} portable energy",p.energy/portable[i].energy,0.985,1.015)) { return false }
                 }

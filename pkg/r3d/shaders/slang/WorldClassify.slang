@@ -15,7 +15,7 @@
 // the rays compacted into the ray list with one count increment a
 // workgroup, and the trace's indirect arguments from the count. Modified:
 // translated to WGSL; workgroup atomics in place of wave intrinsics; one
-// ray a tracing pixel (the trace already runs at a reduced resolution), so
+// ray a tracing pixel, so
 // no samples per quad, no variance-guided tracing and no environment
 // fallback, which composition supplies; a pixel needs a ray where
 // its traced lobe has a share left after screen-space confidence and
@@ -42,7 +42,7 @@
 // The rays listed, cleared each frame before the classification (world.rs),
 // and the trace's indirect arguments.
 // The denoiser's tiles listed and the indirect dispatches over them: a
-// workgroup a tile for the resolve and the temporal pass, four for the
+// workgroup a tile for the resolve and the temporal pass, one or four for the
 // upsample.
 struct WorldRayCount {
  Atomic<uint> rays;
@@ -99,7 +99,11 @@ void world_classify(uint3 id : SV_DispatchThreadID,uint3 group : SV_GroupID,uint
  if (all(tracing<uint2(world.reduced.xy))) {
   // Try at most the four pixels in this block. On exhaustion leave the miss and the
   // zero offset (the first pixel for unlisted reconstruction, R-30).
-  for(var i=0u;i<WORLD_BLOCK_PIXELS;i++) {
+  let candidates=world_block_pixels();
+  for(var i=0u;i<WORLD_MAX_BLOCK_PIXELS;i++) {
+   if (i>=candidates) {
+    break;
+   }
    let candidate=world_traced_pixel(tracing,i);
    if (world_needs_ray(candidate)) {
     pixel=uint2(candidate);
@@ -117,7 +121,8 @@ void world_classify(uint3 id : SV_DispatchThreadID,uint3 group : SV_GroupID,uint
  var slot=0u;
  if (needs_ray) {
   slot=tile_rays.add(1u);
-  let bits=world_block_index(pixel%WORLD_DOWNSCALE);
+  let d=world_downscale();
+  let bits=world_block_index(pixel%d);
   tile_offsets[lane/WORLD_BLOCKS_PER_WORD].or(bits<<world_offset_shift(lane));
  }
  GroupMemoryBarrierWithGroupSync();
@@ -212,7 +217,7 @@ uint[3] world_rows(uint groups) {
 }
 // The trace's indirect dispatch, a workgroup each WORLD_TRACE_THREADS
 // listed rays, and the denoise passes', a workgroup a listed tile for the
-// resolve and the temporal pass and four for the upsample, each in rows of
+// resolve and the temporal pass and one or four for the upsample, each in rows of
 // WORLD_GROUP_ROW; the tile list's end marked to the end of its last row
 // (world_denoise_entry), at most a row's entries (AR-12).
 [shader("compute")]
@@ -223,7 +228,7 @@ void world_prepare_rays() {
  let grid=world_tile_grid();
  let tiles=min(world_ray_count[0].tiles.load(),grid.x*grid.y);
  world_ray_count[0].tile_groups=world_rows(tiles);
- world_ray_count[0].upsample_groups=world_rows(tiles*4u);
+ world_ray_count[0].upsample_groups=world_rows(tiles*world_block_pixels());
  let end=min(tiles+WORLD_GROUP_ROW,world_tile_capacity());
  for(var entry=tiles;entry<end;entry++) {
   world_denoise_tiles[entry].entry=WORLD_TILE_NONE;

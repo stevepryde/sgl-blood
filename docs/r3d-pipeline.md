@@ -622,8 +622,10 @@ render size and active methods as it records the frame.
    a power-of-two grid and cannot supply those samples.
    Planar pictures overlay the result in place.
    World reflections need a source-ID attachment and the `ray_lit` group.
-   They classify tiles, trace the scene and denoise the hits before
-   opaque composition. With `observe`, copy the stage's `observation`
+   They trace and denoise at the resolved `screen_space_reflections`
+   resolution (`.Half` or `.Full`) before opaque composition. Committing
+   a resolution switch resets world reflection history. Discarding it
+   restores the previous history. With `observe`, copy the stage's `observation`
    totals after resolving. The returned view feeds transparent receivers.
 4. Call `settle(submitted)` on the stage, post effects and view history.
    Velvet, World and Crystal retain the last submitted history when a

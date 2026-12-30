@@ -217,7 +217,7 @@ void world_trace_group(uint3 group,uint lane) {
   return;
  }
  let pixel=world_unpack_ray(world_rays[world_ray_texel(index)].x);
- let tracing=pixel/WORLD_DOWNSCALE;
+ let tracing=pixel/world_downscale();
  let ray=world_trace_ray(tracing,int2(pixel));
  world_indirect.Store(tracing, ray.indirect);
  world_direction_pdf.Store(tracing, ray.direction_pdf);

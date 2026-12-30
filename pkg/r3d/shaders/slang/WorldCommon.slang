@@ -35,9 +35,8 @@ struct WorldParams {
  // Previous-minus-current raster jitter in +y-down UV space, aligning the
  // depth disocclusion lookup with the previous frame's jittered depth grid.
  float2 jitter_delta;
- // Only the ray lobe varies over time. Retain both unused sequence
- // fields for the 240-byte uniform layout.
- uint2 jitter;
+ // Full-resolution pixels per tracing pixel on each axis (1 or 2), and its square (1 or 4).
+ uint2 downscale;
  uint2 ray_sequence;
  uint2 resolve_sequence;
  // The half of the history pair this frame writes.
@@ -54,9 +53,9 @@ struct WorldParams {
 // which the classification, the temporal pass and the upsample read.
 [[vk::binding(7, 3)]] DepthTexture2D world_surface_depth;
 
-// Full-resolution pixels per tracing pixel on each axis (world.rs
-// DOWNSCALE).
-static const uint WORLD_DOWNSCALE=2u;
+static const uint WORLD_MAX_DOWNSCALE=2u;
+static const uint WORLD_MAX_BLOCK_PIXELS=WORLD_MAX_DOWNSCALE*WORLD_MAX_DOWNSCALE;
+static const uint WORLD_QUAD_TAPS=4u;
 // The classification's workgroups: tiles of WORLD_TILE squared tracing
 // pixels (world.rs classify::TILE).
 static const uint WORLD_TILE=8u;
@@ -210,33 +209,31 @@ uint2 world_random_bits(uint2 p,uint2 sequence) {
  return world_hilbert_index(p)*WORLD_R2_STEP+sequence;
 }
 
-// A block's four candidates, starting at a fixed offset. Clamp for a
-// one-pixel side, whose reduced grid still has one texel.
-static const uint WORLD_BLOCK_PIXELS=WORLD_DOWNSCALE*WORLD_DOWNSCALE;
+uint world_downscale() {
+ return clamp(world.downscale.x,1u,WORLD_MAX_DOWNSCALE);
+}
+uint world_block_pixels() {
+ return clamp(world.downscale.y,1u,WORLD_MAX_BLOCK_PIXELS);
+}
+uint2 world_quad_offset(uint index) {
+ return uint2(index&1u,index>>1u);
+}
 uint world_block_index(uint2 offset) {
- return offset.y*WORLD_DOWNSCALE+offset.x;
+ let d=world_downscale();
+ return offset.y*d+offset.x;
 }
 uint2 world_block_offset(uint index) {
- return uint2(index%WORLD_DOWNSCALE,index/WORLD_DOWNSCALE);
+ let d=world_downscale();
+ return uint2(index%d,index/d);
 }
-// Crystal's 4x4 Latin square gives every row and column each offset
-// once without changing which normal a stationary block samples.
-uint world_preferred_pixel(uint2 tracing) {
- let packed=1320229860u;
- let idx=((tracing.x&3u)<<3u)+((tracing.y&3u)<<1u);
- return (packed>>idx)&3u;
-}
+// Start at the first pixel of every block. Fall back only for missing receivers.
 int2 world_traced_pixel(uint2 tracing,uint attempt) {
- let preferred=world_preferred_pixel(tracing);
- let offset=world_block_offset((preferred+attempt)%WORLD_BLOCK_PIXELS);
- return world_clamped(int2(tracing*WORLD_DOWNSCALE+offset));
+ let d=world_downscale();
+ let offset=world_block_offset(attempt);
+ return world_clamped(int2(tracing*d+offset));
 }
-// The denoiser's tiles: squares of WORLD_TILE tracing pixels, the
-// classification's workgroups and the resolve's and temporal pass's, 2 by 2
-// of the upsample's, over the full-resolution frame, whose last column or
-// row on an odd side holds no tracing pixel but lies in a tile.
 uint2 world_tile_grid() {
- let side=WORLD_TILE*WORLD_DOWNSCALE;
+ let side=WORLD_TILE*world_downscale();
  return (uint2(world.full.xy)+uint2(side-1u))/side;
 }
 // The compact list indexes entries by dispatch order. The ray count and

@@ -60,10 +60,28 @@ test "reflection stages bound probe buckets and world tile storage and roll back
             sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i)
             assert (try world_targets_new(gpu,[65,33])) is .Err(.GpuAllocation)
             sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i)
+            assert (try world_targets_new(gpu,[65,33],false)) is .Err(.GpuAllocation)
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i)
             assert (try velvet_targets_new(gpu,[65,33],true)) is .Err(.GpuAllocation)
         }
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+11)
         assert (try reflection_source_new(gpu,[65,33],SourceVariant {incident:true,composition:true,deferred:true,capture:true})) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "full world targets fit odd frames and the 8192 square dispatch limit" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(33554432)
+        let gpu = sgl.r3d.UploadContext {device:1,queue:1}
+        let t = world_targets_new(gpu,[65,33],false)?
+        assert t.size == [65,33] && t.grid == [9,5]
+        handles_release(mut t.owned)
+        // Four upsample groups per tile would incorrectly need 65536 rows.
+        sgl.gpu_mock.Record.limit(0,8192)
+        sgl.gpu_mock.Record.limit(8,65535)
+        let large = world_targets_new(gpu,[8192;2],false)?
+        handles_release(mut large.owned)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
@@ -207,17 +225,20 @@ test "discarding disabled methods, full Velvet, or resized targets preserves bot
         let post: Option<PostFx> = .None
         let velvet = 0u64
         let world = 0u64
-        for i in 0..8 {
+        // Discard the first switch to full, then commit full and return to half.
+        for i in 0..13 {
             let size = if i == 5 {[32u32,24]} else {[65u32,33]}
             t.resize(gpu,stage_sizes(size),TargetOptions {layout:sgl.r3d.GBufferTargets {coated:true,anisotropy:true,source_id:i != 7}})?
             let f = test_frame_bindings(buffer,t.color.view_id)
             let lit = bindings.frame(1,s.layouts,s.samplers,f,true,0)?
             let c = EffectiveConfig.for_scene(sgl.r3d.Settings.default(),input,s,ViewCapabilities {})
-            c.screen_space = if i == 1 {.Off} else if i == 3 {.Full} else {.Half}
+            c.screen_space = if i == 1 {.Off} else if i == 3 || (i >= 8 && i < 12) {.Full} else {.Half}
             c.reflection_method = .Velvet
             c.world_space = if i == 1 {.Off} else {.All}
             c.deferred_gi = false
             let frame = frame_context_prepare(mut history,input,move c,size,size,[0.0;3],Jitter {},0.0,.None,VoxelGiUniform {})
+            let heap = std.perf.heap_allocs()
+            let created = sgl.gpu_mock.Record.resources()
             stage.complete(s,1,frame,input,t,f,ReflectionOptions {ray_lit:lit})?
             let start = sgl.gpu_mock.Record.dispatches()
             if i == 7 {
@@ -227,8 +248,22 @@ test "discarding disabled methods, full Velvet, or resized targets preserves bot
                 let output = stage.resolve(s,1,frame,input,t,f,mut post,[],stage.empty)?
                 assert output.is_none() == (i == 1)
             }
-            let submit = i%2 == 0
-            if submit {
+            if i == 11 { assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == created }
+            let submit = i%2 == 0 || i >= 8
+            if i == 0 || i == 3 || i >= 8 {
+                let end = sgl.gpu_mock.Record.dispatches()
+                let classify = stage_dispatch(end-7)
+                let params = sgl.gpu_mock.Record.bound(stage_dispatch(end-4).group3,4)
+                let scale = [sgl.gpu_mock.Record.word(params,52),sgl.gpu_mock.Record.word(params,53)]
+                if i == 0 || i == 12 {
+                    assert classify.x == 5 && classify.y == 3 && scale == [2,4]
+                } else {
+                    assert classify.x == 9 && classify.y == 5 && scale == [1,1]
+                }
+                let count = sgl.gpu_mock.Record.word(params,44)
+                if i >= 8 && i < 12 { assert count == i.to_u32()-8 } else { assert count == 0 }
+            }
+            if submit && i < 8 {
                 let temporal = stage_dispatch(start+4)
                 let denoise = stage_dispatch(sgl.gpu_mock.Record.dispatches()-2)
                 if i != 0 {
@@ -278,7 +313,10 @@ test "reflection stages compact World rays, reduce observed work and preserve su
             t.resize(gpu,stage_sizes(size),TargetOptions {layout:sgl.r3d.GBufferTargets {coated:true,anisotropy:true,source_id:true}})?
             let f = test_frame_bindings(buffer,t.color.view_id)
             let lit = bindings.frame(1,s.layouts,s.samplers,f,true,0)?
-            let c = EffectiveConfig.for_scene(sgl.r3d.Settings.default(),input,s,ViewCapabilities {})
+            let settings = sgl.r3d.Settings.default()
+            settings.screen_space_reflections = .Full
+            let c = EffectiveConfig.for_scene(settings,input,s,ViewCapabilities {})
+            // Direct tracing suppresses the screen pass after resolving quality.
             c.screen_space = .Off
             c.world_space = if i == 2 {.Moving} else {.All}
             c.deferred_gi = false
@@ -301,7 +339,7 @@ test "reflection stages compact World rays, reduce observed work and preserve su
             if i == 5 { assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == created }
             assert sgl.gpu_mock.Record.dispatches()-start == (if o.observe {8} else {7})
             let classify = stage_dispatch(start)
-            if i == 0 { assert classify.x == 5 && classify.y == 3 }
+            if i == 0 { assert classify.x == 9 && classify.y == 5 }
             let count = sgl.gpu_mock.Record.bound(classify.group,14)
             let trace = stage_dispatch(start+3)
             // Observed, ordinary, Moving, ordinary, observed, ordinary.
@@ -316,6 +354,7 @@ test "reflection stages compact World rays, reduce observed work and preserve su
             sgl.gpu_mock.Record.copy_region(copy,mut transfer)
             assert transfer.src == count && transfer.dst == params && transfer.dst_offset == 180 && transfer.size == 4
             assert sgl.gpu_mock.Record.word(params,44) == [0u32,1,0,1,2,3,0,0][i]
+            assert sgl.gpu_mock.Record.word(params,52) == 1 && sgl.gpu_mock.Record.word(params,53) == 1
             assert sgl.gpu_mock.Record.word(params,59) == 1
             for j in 0..4 {
                 let command = stage_dispatch(start+3+j.to_u32())

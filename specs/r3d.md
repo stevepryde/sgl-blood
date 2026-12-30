@@ -178,6 +178,12 @@ combine lit voxel radiance with the sky visible along the reflected
 direction. Apply local occlusion once to that sum and the probes. Never
 attenuate a resolved reflection or apply directional sky visibility to probes.
 
+World-space reflections trace and denoise at the resolved
+`screen_space_reflections` resolution (`.Half` or `.Full`), including
+when hardware rays replace the screen trace. A committed resolution
+switch resets world reflection history. Discarding the switch restores
+the previous history.
+
 A transmitting mirror can use its picture in the incident source before
 the screen trace. With deferred GI, both transparent draws may reuse
 diffuse voxel transport on continuous 2×2 patches of the front receiver.
