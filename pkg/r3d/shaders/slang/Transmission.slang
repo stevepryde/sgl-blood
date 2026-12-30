@@ -87,16 +87,19 @@ float2 transmission_coordinates(float3 refractedRayExit,float2 fragCoord,float v
  let half_px=.5/max(transmission_frame_size(),float2(1.));
  let lo=half_px;
  let hi=float2(1.)-half_px;
- let room_x=select(delta.x>=0.,hi.x-fragCoord.x,fragCoord.x-lo.x);
- let room_y=select(delta.y>=0.,hi.y-fragCoord.y,fragCoord.y-lo.y);
- // Keep the direction, easing to full displacement at three offsets
- // from the edge. s*(2-s) uses at most two thirds of the room and
- // has zero slope at s=1. Keep both select operands finite at rest.
+ let room=select(delta>=float2(0.),hi-fragCoord,fragCoord-lo);
+ // Taper each axis independently so a bottom-edge clamp never shears
+ // inward lateral offsets. 0.5*s*(3-s*s) is C1 at s=1 with zero second
+ // derivative at s=0, and the smooth L4 span transitions from 10*|delta|
+ // for fine ripples to a ~0.30 border margin bounded below by 3.5*|delta|
+ // (d(exit)/d(frag) >= 4/7). Keep both select operands finite at rest.
  let ad=abs(delta);
- let span=3.*max(ad,float2(1e-6));
- let sx=select(ad.x>1e-6,saturate(max(room_x,0.)/span.x),1.);
- let sy=select(ad.y>1e-6,saturate(max(room_y,0.)/span.y),1.);
- let scale=min(sx*(2.-sx),sy*(2.-sy));
+ let ka=10.*ad;
+ let ka2=ka*ka;
+ let span=ad*sqrt(sqrt(float2(150.0625)+81./(float2(.0081)+ka2*ka2)));
+ let safe_span=max(span,float2(1e-6));
+ let s=select(ad>float2(1e-6),saturate(max(room,float2(0.))/safe_span),float2(1.));
+ let scale=.5*s*(float2(3.)-s*s);
  let exitCoord=clamp(fragCoord+delta*scale,lo,hi);
  // Changed: the copy holds the nearest opaque surface at each texel, the
  // fragment's own surroundings in front of it included, which light
