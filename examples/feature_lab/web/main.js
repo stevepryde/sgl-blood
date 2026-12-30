@@ -25,7 +25,61 @@ const PRESET_IDS = {
   sky: 9,
 };
 const AA_MODES = { taa: 0, smaa: 1, fsr3: 2, off: 3 };
+const FSR_QUALITIES = { native_aa: 0, quality: 1, balanced: 2, performance: 3 };
+const SCENE_RESOLUTIONS = { native: 0, "1080p": 1, three_quarter: 2, half: 3 };
 const TONE_MODES = { aces: 0, agx: 1, neutral: 2 };
+const SSR_MODES = { off: 0, half: 1, full: 2 };
+const SSR_METHODS = { crystal: 0, velvet: 1 };
+const WSR_MODES = { off: 0, moving: 1, all: 2 };
+const PLANAR_MODES = { off: 0, quarter: 1, half: 2, full: 3 };
+const GI_QUALITIES = { off: 0, low: 1, medium: 2, high: 3 };
+const AO_QUALITIES = { off: 0, low: 1, medium: 2, high: 3, ultra: 4 };
+const SHADOW_MODES = { off: 0, low: 1, high: 2 };
+const CONTACT_MODES = { off: 0, short: 1, medium: 2, long: 3 };
+const CAUSTICS_MODES = { off: 0, low: 1, high: 2 };
+const FOG_MODES = { off: 0, low: 1, high: 2 };
+
+const QUALITY_PRESETS = {
+  balanced: {
+    scene_resolution: "1080p",
+    ssr: "half",
+    ssr_method: "crystal",
+    wsr: "moving",
+    planar: "half",
+    dynamic_gi: "medium",
+    ambient_occlusion: "medium",
+    shadows: "low",
+    contact_shadows: "off",
+    water_caustics: "low",
+    atmosphere: "low",
+  },
+  high: {
+    scene_resolution: "1080p",
+    ssr: "half",
+    ssr_method: "crystal",
+    wsr: "all",
+    planar: "half",
+    dynamic_gi: "high",
+    ambient_occlusion: "high",
+    shadows: "high",
+    contact_shadows: "short",
+    water_caustics: "high",
+    atmosphere: "high",
+  },
+  ultra: {
+    scene_resolution: "native",
+    ssr: "full",
+    ssr_method: "crystal",
+    wsr: "all",
+    planar: "full",
+    dynamic_gi: "high",
+    ambient_occlusion: "ultra",
+    shadows: "high",
+    contact_shadows: "long",
+    water_caustics: "high",
+    atmosphere: "high",
+  },
+};
 const FORMAT_CODES = {
   rgba8unorm: 1,
   "rgba8unorm-srgb": 2,
@@ -76,25 +130,71 @@ function nextFrame() {
   return new Promise(resolve => requestAnimationFrame(() => resolve()));
 }
 
-function configure() {
-  if (!app) return;
+function applyQualityPreset(name) {
+  const preset = QUALITY_PRESETS[name];
+  if (!preset) return;
   const el = panel.elements;
+  for (const [key, value] of Object.entries(preset)) {
+    if (el[key]) el[key].value = value;
+  }
+}
+
+function matchingQualityPreset() {
+  const el = panel.elements;
+  for (const [name, preset] of Object.entries(QUALITY_PRESETS)) {
+    if (Object.entries(preset).every(([key, value]) => el[key]?.value === value)) {
+      return name;
+    }
+  }
+  return "custom";
+}
+
+function syncControlStates() {
+  const el = panel.elements;
+  const ssrOff = el.ssr.value === "off";
+  el.fsr_quality.disabled = el.antialiasing.value !== "fsr3";
+  el.ssr_method.disabled = ssrOff;
+  el.wsr.disabled = ssrOff;
+  el.contact_shadows.disabled = el.shadows.value === "off";
+  const matched = matchingQualityPreset();
+  el.quality.value = matched;
+  const customOpt = el.quality.querySelector('option[value="custom"]');
+  if (customOpt) customOpt.hidden = matched !== "custom";
+}
+
+function configure(event) {
+  const el = panel.elements;
+  if (event?.target === el.quality) {
+    applyQualityPreset(el.quality.value);
+  }
+  syncControlStates();
+  $("output").value = sun.value + "°";
+  if (!app) return;
+  resize();
   const autoOrbit = orbit.getAttribute("aria-pressed") === "true";
   let flags = 0;
-  if (el.dynamic_gi.checked) flags |= 1;
-  if (el.ambient_occlusion.checked) flags |= 2;
-  if (el.reflections.checked) flags |= 4;
-  if (el.water_caustics.checked) flags |= 8;
-  if (el.atmosphere.checked) flags |= 16;
-  if (el.bloom.checked) flags |= 32;
-  if (el.shadows.checked) flags |= 64;
-  if (el.stylized.checked) flags |= 128;
-  if (autoOrbit) flags |= 256;
-  const aaMode = AA_MODES[el.antialiasing.value] ?? 0;
-  const toneMode = TONE_MODES[el.tone_mapping.value] ?? 0;
-  const sunElevation = sun.valueAsNumber;
-  $("output").value = sun.value + "°";
-  app.exports.feature_lab_configure(app.handle, flags, aaMode, toneMode, sunElevation);
+  if (el.bloom.checked) flags |= 1;
+  if (el.stylized.checked) flags |= 2;
+  if (autoOrbit) flags |= 4;
+  app.exports.feature_lab_configure(
+    app.handle,
+    flags,
+    AA_MODES[el.antialiasing.value] ?? 0,
+    FSR_QUALITIES[el.fsr_quality.value] ?? 0,
+    SCENE_RESOLUTIONS[el.scene_resolution.value] ?? 1,
+    TONE_MODES[el.tone_mapping.value] ?? 0,
+    SSR_MODES[el.ssr.value] ?? 1,
+    SSR_METHODS[el.ssr_method.value] ?? 0,
+    WSR_MODES[el.wsr.value] ?? 2,
+    PLANAR_MODES[el.planar.value] ?? 2,
+    GI_QUALITIES[el.dynamic_gi.value] ?? 3,
+    AO_QUALITIES[el.ambient_occlusion.value] ?? 3,
+    SHADOW_MODES[el.shadows.value] ?? 2,
+    CONTACT_MODES[el.contact_shadows.value] ?? 1,
+    CAUSTICS_MODES[el.water_caustics.value] ?? 2,
+    FOG_MODES[el.atmosphere.value] ?? 2,
+    sun.valueAsNumber,
+  );
 }
 
 function select(button) {
@@ -172,7 +272,10 @@ function bindControls() {
 
 function resize() {
   const { clientWidth: w, clientHeight: h } = $("main");
-  const scale = Math.min(devicePixelRatio, 1920 / Math.max(1, w), 1080 / Math.max(1, h));
+  const native = panel.elements.scene_resolution?.value === "native";
+  const maxW = native ? 3840 : 1920;
+  const maxH = native ? 2160 : 1080;
+  const scale = Math.min(devicePixelRatio, maxW / Math.max(1, w), maxH / Math.max(1, h));
   const width = Math.max(1, Math.round(w * scale));
   const height = Math.max(1, Math.round(h * scale));
   if (canvas.width !== width || canvas.height !== height) {
@@ -246,6 +349,7 @@ function frame(now) {
     if (fsrFallback) {
       panel.elements.antialiasing.value = "smaa";
       $('[value="fsr3"]').disabled = true;
+      syncControlStates();
     }
     requestAnimationFrame(frame);
   } catch (error) {
@@ -379,6 +483,16 @@ async function start() {
     dummyTexture.destroy();
   }
   if (app.failure) throw app.failure;
+
+  const requestedQuality = params.get("quality");
+  if (requestedQuality && QUALITY_PRESETS[requestedQuality]) {
+    applyQualityPreset(requestedQuality);
+  }
+  const requestedAa = params.get("aa");
+  if (requestedAa && requestedAa in AA_MODES) {
+    panel.elements.antialiasing.value = requestedAa;
+  }
+  syncControlStates();
 
   setProgress(1, "Ready");
   window.addEventListener("pagehide", destroyApp);
