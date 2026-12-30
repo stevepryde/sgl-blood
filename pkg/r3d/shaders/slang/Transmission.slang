@@ -25,23 +25,38 @@
 // surface that its transmission passes, by channel and as their mean
 // (TransmittedLight), which the surface's fog and the blend take; and an
 // exit point that does not project in front of the eye reads the frame at
-// the fragment. As the exit ray approaches an opaque surface nearer than
-// the fragment, its offset tapers smoothly toward the fragment
-// (transmission_coordinates; D-116).
+// the fragment.
+// Open sheets measure deflection from their undisturbed surface and
+// stop at the opaque scene. Reject exits onto foreground geometry.
 
 // Whether a blended pipeline compiles transmission in: while the scene holds
 // a transmissive material (view::pipelines::PipelineKey), so that blended
 // surfaces pay nothing for it otherwise, as films_enabled spares lit
 // fragments a film.
 [[vk::constant_id(122)]] const bool transmission_enabled = true;
-float3 getVolumeTransmissionRay(float3 n,float3 v,float thickness,float ior,float4x4 modelMatrix) {
- // Direction of refracted light.
- let refractionVector=refract(-v,normalize(n),transmission_eta(ior));
- // Compute rotation-independent scaling of the model matrix
- // (transmission_model_scale, vertex.wgsl).
+struct TransmissionPath {
+ float3 exit_point;
+ float distance;
+};
+// Convert the axial depth difference to distance along the viewing ray.
+float transmission_depth_behind(float3 v,float2 fragCoord,float viewDepth) {
+ let backward=float3(view.view[0].z,view.view[1].z,view.view[2].z);
+ let axial=max(transmission_frame_depth(fragCoord)-viewDepth,0.);
+ return min(axial/max(dot(v,backward),1e-6),SCENE_DEPTH_FAR);
+}
+TransmissionPath getTransmissionPath(bool surface_mode,float3 n,float3 n_rest,float3 v,float thickness,float ior,float4x4 modelMatrix,float3 position,float rayBehind) {
+ let eta=transmission_eta(ior);
  let modelScale=transmission_model_scale(modelMatrix);
- // The thickness is specified in local space.
- return normalize(refractionVector)*thickness*modelScale;
+ let r=normalize(refract(-v,normalize(n),eta));
+ if (!surface_mode) {
+  let ray=r*(thickness*modelScale);
+  return TransmissionPath(position+ray,length(ray));
+ }
+ // A calm sheet follows the viewing ray, preserving the projected floor.
+ let r0=normalize(refract(-v,normalize(n_rest),eta));
+ let maxDistance=length(r0*(thickness*modelScale));
+ let distance=min(rayBehind,maxDistance);
+ return TransmissionPath(position+distance*(-v+(r-r0)),distance);
 }
 // Scale roughness with IOR so that an IOR of 1.0 results in no microfacet
 // refraction and an IOR of 1.5 results in the default amount of microfacet
@@ -89,53 +104,16 @@ float2 transmission_coordinates(float3 refractedRayExit,float2 fragCoord,float v
  let lo=half_px;
  let hi=float2(1.)-half_px;
  let room=select(delta>=float2(0.),hi-fragCoord,fragCoord-lo);
- // Taper each axis independently so a bottom-edge clamp never shears
- // inward lateral offsets. 0.5*s*(3-s*s) is C1 at s=1 with zero second
- // derivative at s=0, and the smooth L4 span transitions from 10*|delta|
- // for fine ripples to a ~0.30 border margin bounded below by 3.5*|delta|
- // (d(exit)/d(frag) >= 4/7). Keep both select operands finite at rest.
+ // Taper each axis independently, joining the full offset with zero
+ // slope at three offset lengths from the edge.
  let ad=abs(delta);
- let ka=10.*ad;
- let ka2=ka*ka;
- let span=ad*sqrt(sqrt(float2(150.0625)+81./(float2(.0081)+ka2*ka2)));
- let safe_span=max(span,float2(1e-6));
- let s=select(ad>float2(1e-6),saturate(max(room,float2(0.))/safe_span),float2(1.));
- let scale=.5*s*(float2(3.)-s*s);
- let exitCoord=clamp(fragCoord+delta*scale,lo,hi);
- // Changed: the copy holds the nearest opaque surface at each texel, the
- // fragment's own surroundings in front of it included, which light
- // through the fragment never crossed. Where a foreground surface lies
- // within two refraction steps ahead (inside the frame), bisect to the
- // clear boundary and compress with the same C1 cubic over R=2 so the
- // offset tapers monotonically (d(exit)/d(frag) >= 1/4) without a
- // shifted silhouette jump or clamped texel smearing, while keeping the
- // fragment itself as a guaranteed-clear lower bound.
- let step=exitCoord-fragCoord;
- let cutoff=viewDepth*(1.-TRANSMISSION_FOREGROUND);
- let occ1=transmission_frame_depth(exitCoord)<cutoff;
- let probe2=fragCoord+step*2.;
- let occ2=all(probe2>=lo) && all(probe2<=hi) && transmission_frame_depth(probe2)<cutoff;
- if (!occ1 && !occ2) {
-  return exitCoord;
+ let span=max(3.*ad,float2(1e-6));
+ let s=select(ad>float2(1e-6),saturate(max(room,float2(0.))/span),float2(1.));
+ let exitCoord=clamp(fragCoord+delta*(.5*s*(float2(3.)-s*s)),lo,hi);
+ if (transmission_frame_depth(exitCoord)<viewDepth*(1.-TRANSMISSION_FOREGROUND)) {
+  return fragCoord;
  }
- var lo_t=select(occ1, 0., 1.);
- var hi_t=select(occ1, 1., 2.);
- for (var k=0;k<5;k++) {
-  let mid=.5*(lo_t+hi_t);
-  let p=fragCoord+step*mid;
-  if (all(p>=lo) && all(p<=hi) && transmission_frame_depth(p)<cutoff) {
-   hi_t=mid;
-  } else {
-   lo_t=mid;
-  }
- }
- let s_fg=.5*lo_t;
- let fg_scale=.5*s_fg*(3.-s_fg*s_fg);
- let candidate=clamp(fragCoord+step*fg_scale,lo,hi);
- if (transmission_frame_depth(candidate)<cutoff) {
-  return clamp(fragCoord+step*lo_t,lo,hi);
- }
- return candidate;
+ return exitCoord;
 }
 // What getIBLVolumeRefraction gives: the light transmitted through the
 // surface, (1 - F) times the transmittance times the frame's light behind
@@ -153,8 +131,9 @@ struct TransmittedLight {
 };
 // Dispersion refracts each colour channel apart: one ray per channel.
 static const int TRANSMISSION_DISPERSION_CHANNELS=3;
-TransmittedLight getIBLVolumeRefraction(float3 n,float3 v,float roughness,float3 diffuseColor,float3 specularColor,float specularF90,float3 position,float4x4 modelMatrix,float ior,float thickness,float3 attenuation,float dispersion,float2 fragCoord,float viewDepth) {
+TransmittedLight getIBLVolumeRefraction(bool surface_mode,float3 n,float3 n_rest,float3 v,float roughness,float3 diffuseColor,float3 specularColor,float specularF90,float3 position,float4x4 modelMatrix,float ior,float thickness,float3 attenuation,float dispersion,float2 fragCoord,float viewDepth) {
  let held=transmission_frame_held();
+ let rayBehind=surface_mode ? transmission_depth_behind(v,fragCoord,viewDepth) : 0.;
  var transmittedLight=float3(0.);
  var transmittance=float3(0.);
  if (dispersion>0. && ior>0.) {
@@ -162,23 +141,21 @@ TransmittedLight getIBLVolumeRefraction(float3 n,float3 v,float roughness,float3
   let iors=max(float3(ior-halfSpread,ior,ior+halfSpread),float3(1.));
   // A ray, sample and transmittance for each channel.
   for (var i=0;i<TRANSMISSION_DISPERSION_CHANNELS;i++) {
-   let transmissionRay=getVolumeTransmissionRay(n,v,thickness,iors[i],modelMatrix);
-   let refractedRayExit=position+transmissionRay;
+   let path=getTransmissionPath(surface_mode,n,n_rest,v,thickness,iors[i],modelMatrix,position,rayBehind);
    if (held) {
     // Sample framebuffer to get pixel the refracted ray hits.
-    let transmissionSample=getTransmissionSample(refractedRayExit,roughness,iors[i],viewDepth,fragCoord);
+    let transmissionSample=getTransmissionSample(path.exit_point,roughness,iors[i],viewDepth,fragCoord);
     transmittedLight[i]=transmissionSample[i];
    }
-   transmittance[i]=diffuseColor[i]*volumeAttenuation(length(transmissionRay),attenuation)[i];
+   transmittance[i]=diffuseColor[i]*volumeAttenuation(path.distance,attenuation)[i];
   }
  } else {
-  let transmissionRay=getVolumeTransmissionRay(n,v,thickness,ior,modelMatrix);
-  let refractedRayExit=position+transmissionRay;
+  let path=getTransmissionPath(surface_mode,n,n_rest,v,thickness,ior,modelMatrix,position,rayBehind);
   if (held) {
    // Sample framebuffer to get pixel the refracted ray hits.
-   transmittedLight=getTransmissionSample(refractedRayExit,roughness,ior,viewDepth,fragCoord).rgb;
+   transmittedLight=getTransmissionSample(path.exit_point,roughness,ior,viewDepth,fragCoord).rgb;
   }
-  transmittance=diffuseColor*volumeAttenuation(length(transmissionRay),attenuation);
+  transmittance=diffuseColor*volumeAttenuation(path.distance,attenuation);
  }
  let attenuatedColor=transmittance*transmittedLight;
  // Get the specular component.

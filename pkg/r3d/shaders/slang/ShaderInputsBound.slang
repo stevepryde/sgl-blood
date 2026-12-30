@@ -35,11 +35,14 @@ struct Fragment {
  float2 uv1 : TEXCOORD8;
  float4 custom : TEXCOORD9;
  nointerpolation float4 instance : TEXCOORD10;
+ float3 rest_normal : TEXCOORD11;
 };
 float4 fragment_custom(Fragment i) { return i.custom; }
 float4 fragment_instance(Fragment i) { return i.instance; }
-void fragment_set_shader_inputs(inout Fragment o,float4 custom,float4 instance) {
+float3 fragment_rest_normal(Fragment i) { return i.rest_normal; }
+void fragment_set_shader_inputs(inout Fragment o,float4 custom,float4 instance,float3 rest_normal) {
  o.custom=custom;
  o.instance=instance;
+ o.rest_normal=rest_normal;
 }
 #include "ShaderSceneDepth.slang"

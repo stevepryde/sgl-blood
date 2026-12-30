@@ -47,6 +47,7 @@ float4 fragment_custom(Fragment i) {
 float4 fragment_instance(Fragment i) {
  return float4(0.);
 }
+float3 fragment_rest_normal(Fragment i) { return i.normal; }
 // Sets them on `o`: nothing to carry.
-void fragment_set_shader_inputs(inout Fragment o,float4 custom,float4 instance) {
+void fragment_set_shader_inputs(inout Fragment o,float4 custom,float4 instance,float3 rest_normal) {
 }

@@ -44,7 +44,7 @@ bool scene_exit_ahead(float z,float opaque,float nearest,float slope) {
  return z>opaque && projected_view_depth(view.projection,z,slope)<nearest;
 }
 VolumePath scene_volume_path(SurfaceContext ctx) {
- if (blended_trace.volumes==0u) {
+ if (blended_trace.volumes==0u || (material.flags&MATERIAL_SURFACE_REFRACTION)!=0u) {
   return VolumePath(0.,VOLUME_NONE);
  }
  let texel=scene_depth_texel(ctx.pixel);

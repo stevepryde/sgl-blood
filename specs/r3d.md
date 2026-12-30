@@ -205,6 +205,21 @@ dirty. Scene lighting, sky parameters, static or GI edits and origin changes
 invalidate captures. Local lights affect direct lighting even when
 `emits_into_gi` is false. Signal frame-input changes with `invalidate_live_probes()`.
 
+## Refraction
+
+`SurfaceMaterial.refraction` defaults to `.Volume`. Closed dielectrics use
+the Snell ray through the authored `KHR_materials_volume` thickness, scaled
+by the model. Use `.Surface` for open water and single-interface sheets.
+These retain the material's sidedness and skip closed-volume exit layers.
+
+For each refractive index, add the difference between the shaded and rest
+Snell directions to the incident view ray. The rest normal is the mesh
+normal before the material vertex callback, transformed into world space.
+Limit travel along the view ray by the opaque depth behind the fragment and
+the model-scaled thickness along the rest Snell direction. Use this same
+distance for attenuation. A surface at rest preserves the projected
+background. The Basic binding tier blends through without a frame copy.
+
 ## Water appearance
 
 `WaterMedium.style` defaults to realistic. A preset supplies a surface

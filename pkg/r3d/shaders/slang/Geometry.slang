@@ -416,6 +416,13 @@ struct BlendedColor {
  // Its coverage (the transparency and composition mask).
  float coverage;
 };
+float3 surface_rest_normal(Fragment i,bool front,float3 v) {
+ let raw=fragment_rest_normal(i);
+ let len2=dot(raw,raw);
+ let n=select(len2>1e-30,raw*rsqrt(max(len2,1e-30))*select(front,1.,-1.),v);
+ let nv=dot(n,v);
+ return select(nv<1e-4,normalize(n+v*(1e-4-nv)),n);
+}
 BlendedColor blended_color(Fragment i,bool raster_front,uint samples) {
  let front=object_front_face(i,raster_front);
  var clusters=ClusterRange(0u,0u,0u);
@@ -446,7 +453,7 @@ BlendedColor blended_color(Fragment i,bool raster_front,uint samples) {
   let model=raster_object(fragment_object(i)).model;
   // The fragment on the frame the copy holds, and its linear view depth.
   let depth=-(mul(float4(s.position,1.),view.view)).z;
-  transmitted=getIBLVolumeRefraction(s.normal,s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion,i.clip.xy/view.viewport,depth);
+  transmitted=getIBLVolumeRefraction((material.flags&MATERIAL_SURFACE_REFRACTION)!=0u,s.normal,surface_rest_normal(i,front,s.view),s.view,s.roughness,s.base.rgb*(1.-s.metallic),surface_f0(s),surface_f90(s),s.position,model,m.ior,m.thickness,m.attenuation,m.dispersion,i.clip.xy/view.viewport,depth);
   through=s.transmission*surface_sheen_scaling(s)*select(clearcoat_enabled, 1.-pbr_coat_fresnel(s.coat_normal,s.view,s.coat), 1.);
   own_share=coverage*(1.-through*transmitted.share);
  }

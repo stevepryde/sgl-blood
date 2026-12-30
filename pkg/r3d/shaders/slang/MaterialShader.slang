@@ -61,7 +61,7 @@ Fragment vertex(uint object,MaterialVertex rest,float2 uv1,float3 previous_posit
  o.uv=v.uv;
  o.uv1=uv1;
  o.color=v.color;
- fragment_set_shader_inputs(o,v.custom,material_instance(object,false));
+ fragment_set_shader_inputs(o,v.custom,material_instance(object,false),object_normal(model,rest.normal,mirrored));
  let current=mul(p,view.stable_view_projection);
  o.current_clip=current.xyw;
  var previous=rest;

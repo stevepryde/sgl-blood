@@ -109,7 +109,14 @@ absolute f64 positions.
 ### Water surfaces
 
 Use a lit transmissive surface with blended alpha that receives screen-space
-reflections. Give the basin its minimum and maximum corners in render metres.
+reflections. Set `SurfaceMaterial.refraction` to `.Surface` for open water or
+another single-interface sheet. Ripples bend the view relative to the rest
+normal, so calm water leaves the floor in place. Opaque geometry behind
+the sheet limits the path to at most the material's `thickness`. Keep the
+default `.Volume` for closed dielectrics that refract across their authored
+`KHR_materials_volume` thickness.
+
+Give the basin its minimum and maximum corners in render metres.
 The maximum Y is the still water level. This example sets the synthwave grid
 to 30 degrees and half speed.
 

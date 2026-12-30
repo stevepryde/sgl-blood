@@ -80,7 +80,7 @@ float shaded_caster_coverage(ShadedMaskedCaster caster,bool raster_front) {
  i.uv=caster.uv;
  i.uv1=caster.uv1;
  i.color=caster.color;
- fragment_set_shader_inputs(i,caster.custom,caster.instance);
+ fragment_set_shader_inputs(i,caster.custom,caster.instance,caster.normal);
  i.source_id=uint2(caster.object+1u,0u);
  return raster_material(i,object_front(caster.object,raster_front)).base_color.a;
 }

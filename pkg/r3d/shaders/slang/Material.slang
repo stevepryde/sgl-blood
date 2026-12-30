@@ -101,6 +101,7 @@ static const uint MATERIAL_KEEPS_SPECULAR=1024u;
 // A transmissive material (SurfaceMaterial::transmission above 0), drawn
 // with the blended surfaces whatever its alpha mode, which rays pass through.
 static const uint MATERIAL_TRANSMISSIVE=2048u;
+static const uint MATERIAL_SURFACE_REFRACTION=8192u;
 
 // Its maps in effect (shading::bind::group2::MaterialMap::bit): those it
 // was added with whose binding the device binds, a bump map only without a
