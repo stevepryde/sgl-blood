@@ -38,12 +38,10 @@
 // - A tile's planes are widened by CULL_GUARD_PIXELS and take the frame's
 //   jitter off its raster pixels, so the frustum holds every point a pixel
 //   of the tile shades.
-// - A spot's sphere is the smaller of its range's and Wicked's sphere about
-//   its cone (view/clusters/volumes.rs light_sphere), and its second list
-//   also takes Wronski's cone test ("Cull that cone", 2016) against the
-//   sphere about the tile's box; a rectangle's leaves a box behind its
-//   face. Wicked tests a spot by its cone's sphere alone and a rectangle by
-//   its range.
+// - Spots use the minimum enclosing sphere of their spherical sector.
+//   Cone and rectangle support refine the frustum list. For opaque pixels,
+//   restrict the box to overlapping occupied slices before Wronski's
+//   cone test ("Cull that cone", 2016) and the axial plane test.
 // - A decal is its own box (the separating axis test of two boxes,
 //   Gottschalk, Lin and Manocha's OBBTree; Ericson, Real-Time Collision
 //   Detection 4.4.1, 5.2.3), against each plane of the tile's frustum and
@@ -136,6 +134,13 @@ struct CullTile {
  bool opaque;
  float3 box_center;
  float3 box_half;
+ float3 near_low;
+ float3 near_high;
+ float3 far_low;
+ float3 far_high;
+ float inv_extent;
+ float inv_scale;
+ float spare;
  float near;
  float scale;
  uint occupancy;
@@ -165,17 +170,7 @@ bool cull_sphere_frustum(CullTile tile,float3 center,float radius) {
  }
  return inside;
 }
-// Whether a view-space sphere reaches the tile's box and an occupied slice
-// (Wicked's SphereIntersectsAABB and ConstructEntityMask).
-bool cull_sphere_box(CullTile tile,float3 center,float radius) {
- let outside=max(abs(center-tile.box_center)-tile.box_half,float3(0.));
- return tile.opaque && dot(outside,outside)<=radius*radius
-  && (cull_slices(tile,-center.z-radius,-center.z+radius)&tile.occupancy)!=0u;
-}
-// A light's reach: its sphere (view/clusters/volumes.rs light_sphere) in
-// the frustum, and in the box and slices, where a spot's cone reaches the
-// sphere about the box and a rectangle's face does not turn its back on
-// the box. A light past the scene's records is listed.
+// A light past the scene's records is listed.
 CullReach cull_light(CullTile tile,uint index) {
  if (index>=lightsCount()) {
   return CullReach(true,true);
@@ -184,33 +179,70 @@ CullReach cull_light(CullTile tile,uint index) {
  let spot=light.shape==LIGHT_PUNCTUAL && light.spot_scale>0.;
  // Filament's spot offset is -cos(outer) times its scale.
  let outer_cos=select(spot, -light.spot_offset/max(light.spot_scale,1e-30), 0.);
+ let outer_sin=sqrt(max(1.-outer_cos*outer_cos,0.));
  var center=light.position;
  var radius=light.range;
- let cone_radius=.5*light.range/(outer_cos*outer_cos);
- if (spot && cone_radius<light.range) {
-  center+=light.direction*cone_radius;
-  radius=cone_radius;
+ // Match light_coverage on the host. Above 45 degrees the rim alone
+ // determines the sphere, otherwise the apex is on it as well.
+ if (spot && outer_cos>=0.70710678) {
+  radius=.5*light.range/outer_cos;
+  center+=light.direction*radius;
+ } else if (spot && outer_cos>0.) {
+  center+=light.direction*(light.range*outer_cos);
+  radius=light.range*outer_sin;
  }
- let view_center=(mul(float4(center,1.), view.view)).xyz;
+ let view_center=(mul(float4(center,1.),view.view)).xyz;
  radius+=CULL_MARGIN*(length(view_center)+radius);
  if (!cull_sphere_frustum(tile,view_center,radius)) {
   return CullReach(false,false);
  }
- var masked=cull_sphere_box(tile,view_center,radius);
- let apex=(mul(float4(light.position,1.), view.view)).xyz;
- let axis=(mul(float4(light.direction,0.), view.view)).xyz;
- let box_radius=length(tile.box_half);
- let toward=tile.box_center-apex;
- let along=dot(toward,axis);
- if (masked && spot) {
-  // Wronski's cone against the box's sphere.
-  let outer_sin=sqrt(max(1.-outer_cos*outer_cos,0.));
-  let closest=outer_cos*sqrt(max(dot(toward,toward)-along*along,0.))-along*outer_sin;
-  masked=closest<=box_radius && along<=box_radius+light.range && along>=-box_radius;
+ let shaped=spot || light.shape==LIGHT_RECT;
+ var apex=float3(0.);
+ var axis=float3(0.);
+ var cone_margin=0.;
+ if (shaped) {
+  apex=(mul(float4(light.position,1.),view.view)).xyz;
+  axis=normalize((mul(float4(light.direction,0.),view.view)).xyz);
+  cone_margin=CULL_MARGIN*(length(apex)+light.range);
+  let c=select(spot,outer_cos,0.);
+  let s=select(spot,outer_sin,1.);
+  for(var plane=0u;plane<4u;plane++) {
+   let n=tile.planes[plane].xyz;
+   let d=dot(axis,n);
+   let support=select(d>=c,1.,max(0.,d*c+sqrt(max(1.-d*d,0.))*s));
+   if (dot(n,apex)+tile.planes[plane].w+light.range*support<=-cone_margin) {
+    return CullReach(false,false);
+   }
+  }
  }
- if (masked && light.shape==LIGHT_RECT) {
-  // The box lies wholly behind the face where its nearest corner does.
-  masked=along+dot(abs(axis),tile.box_half)>0.;
+ if (!tile.opaque) { return CullReach(true,false); }
+ let occ=cull_slices(tile,-view_center.z-radius,-view_center.z+radius)&tile.occupancy;
+ if (occ==0u) { return CullReach(true,false); }
+ let s0=float(firstbitlow(occ));
+ let s1=float(uint(firstbithigh(occ))+1u);
+ let t0=saturate((s0*tile.inv_scale-tile.spare)*tile.inv_extent);
+ let t1=saturate((s1*tile.inv_scale+tile.spare)*tile.inv_extent);
+ let low0=lerp(tile.near_low,tile.far_low,t0);
+ let low1=lerp(tile.near_low,tile.far_low,t1);
+ let high0=lerp(tile.near_high,tile.far_high,t0);
+ let high1=lerp(tile.near_high,tile.far_high,t1);
+ let sub_low=min(low0,low1);
+ let sub_high=max(high0,high1);
+ let sub_center=(sub_low+sub_high)*.5;
+ let sub_half=(sub_high-sub_low)*.5;
+ let outside=max(abs(view_center-sub_center)-sub_half,float3(0.));
+ var masked=dot(outside,outside)<=radius*radius;
+ if (masked && shaped) {
+  let toward=sub_center-apex;
+  let along=dot(toward,axis);
+  if ((spot && outer_cos>=0.) || light.shape==LIGHT_RECT) {
+   masked=along+dot(abs(axis),sub_half)>-cone_margin;
+  }
+  if (masked && spot) {
+   let sub_radius=length(sub_half)+cone_margin;
+   let closest=outer_cos*sqrt(max(dot(toward,toward)-along*along,0.))-along*outer_sin;
+   masked=closest<=sub_radius && along<=sub_radius+light.range && along>=-sub_radius;
+  }
  }
  return CullReach(true,masked);
 }
@@ -366,14 +398,20 @@ void cull(uint3 group : SV_GroupID,uint3 local : SV_GroupThreadID,uint index : S
  tile.planes[1]=cull_plane(0u,high_ndc.x,-1.);
  tile.planes[2]=cull_plane(1u,high_ndc.y,1.);
  tile.planes[3]=cull_plane(1u,low_ndc.y,-1.);
- var box_low=float3(3.4e38);
- var box_high=float3(-3.4e38);
- for(var corner=0u;corner<8u;corner++) {
-  let ndc=float2(select((corner&1u)!=0u, high_ndc.x, low_ndc.x),select((corner&2u)!=0u, high_ndc.y, low_ndc.y));
-  let pointValue=cull_view_point(ndc,select((corner&4u)!=0u, tile.near+extent, tile.near));
-  box_low=min(box_low,pointValue);
-  box_high=max(box_high,pointValue);
- }
+ tile.inv_extent=1./extent;
+ tile.inv_scale=extent/float(CLUSTER_TILE_SLICES);
+ tile.spare=spare;
+ // With no xy skew, opposite corners give both extrema on each plane.
+ let near_a=cull_view_point(low_ndc,tile.near);
+ let near_b=cull_view_point(high_ndc,tile.near);
+ let far_a=cull_view_point(low_ndc,tile.near+extent);
+ let far_b=cull_view_point(high_ndc,tile.near+extent);
+ tile.near_low=min(near_a,near_b);
+ tile.near_high=max(near_a,near_b);
+ tile.far_low=min(far_a,far_b);
+ tile.far_high=max(far_a,far_b);
+ let box_low=min(tile.near_low,tile.far_low);
+ let box_high=max(tile.near_high,tile.far_high);
  tile.box_center=(box_low+box_high)*.5;
  tile.box_half=(box_high-box_low)*.5;
  GroupMemoryBarrierWithGroupSync();

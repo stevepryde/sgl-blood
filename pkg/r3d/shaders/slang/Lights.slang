@@ -63,7 +63,8 @@ LightSample scene_light_sample_at(uint index,float3 position,float3 normal,float
   return unreached;
  }
  let to_light=light.position-position;
- let front=!transmits || select(reach.rect, rect_light_faces(light,to_light,normal,coat_normal), light_faces(normal,coat_normal,reach.direction,reach.size));
+ let facing_size=select(light.specular>0.,reach.size,0.);
+ let front=!transmits || select(reach.rect, rect_light_faces(light,to_light,normal,coat_normal), light_faces(normal,coat_normal,reach.direction,facing_size));
  let behind=transmits && select(reach.rect, rect_light_rises(to_light,light.half_width,light_rect_half_height(light),-normal), dot(normal,reach.direction)<0.);
  if (!front && !behind) {
   return unreached;
@@ -73,6 +74,8 @@ LightSample scene_light_sample_at(uint index,float3 position,float3 normal,float
   return unreached;
  }
  let radiance=light.color*reach.attenuation*cookie;
+ // Recover only the dimensionless window. Both sides share it, independent of the cookie.
+ let atten_window=select(reach.rect,1.,saturate(reach.attenuation*max(dot(to_light,to_light)+distance_bias_square,.0001)));
  var visibility=select(front, 1., 0.);
  var transmitted=select(behind, 1., 0.);
  // The
@@ -85,12 +88,12 @@ LightSample scene_light_sample_at(uint index,float3 position,float3 normal,float
     shadow=camera_shadow_mask(index,pixel);
    }
    if (shadow<0.) {
-    shadow=local_shadow_visibility(index,light.position,light.radius,light.range,position,geometry_normal,shadow_pixel,receiver);
+    shadow=local_shadow_visibility(index,light.position,light.radius,light.range,position,geometry_normal,shadow_pixel,receiver,atten_window);
    }
    visibility=shadow_opacity_visibility(shadow,light.shadow_opacity);
   }
   if (behind) {
-   let shadow=local_shadow_visibility(index,light.position,light.radius,light.range,back,-geometry_normal,shadow_pixel,receiver);
+   let shadow=local_shadow_visibility(index,light.position,light.radius,light.range,back,-geometry_normal,shadow_pixel,receiver,atten_window);
    transmitted=shadow_opacity_visibility(shadow,light.shadow_opacity);
   }
  }

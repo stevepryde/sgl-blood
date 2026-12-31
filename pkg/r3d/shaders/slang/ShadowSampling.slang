@@ -268,12 +268,13 @@ static const float SOFT_SHADOW_WIDE_FULL_TEXELS=12.0;
 // offsets `uv_offset_scale` long in UV, each tap compared at the depth the
 // receiver's plane has there (`slope`, receiver_plane_depth). Loop bound
 // SOFT_SHADOW_TAPS is a compile-time constant (AR-12).
-float sample_shadow_map_vogel_rotated_sized(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation_matrix,float2 uv_offset_scale,float2 shadow_map_size) {
+float sample_shadow_map_vogel_rotated_sized(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation_matrix,float2 uv_offset_scale,float2 shadow_map_size,float max_wide_texels) {
  let scaled=float2x2(rotation_matrix[0]*uv_offset_scale,rotation_matrix[1]*uv_offset_scale);
  let radius_texels=max(uv_offset_scale.x*shadow_map_size.x,uv_offset_scale.y*shadow_map_size.y);
+ let wide_metric=min(radius_texels,max_wide_texels);
  var sum=0.0;
- if (radius_texels>SOFT_SHADOW_WIDE_START_TEXELS) {
-  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,radius_texels);
+ if (wide_metric>SOFT_SHADOW_WIDE_START_TEXELS) {
+  let w_wide=smoothstep(SOFT_SHADOW_WIDE_START_TEXELS,SOFT_SHADOW_WIDE_FULL_TEXELS,wide_metric);
   var sum_wide=0.0;
   for(var tap=0u;tap<SOFT_SHADOW_TAPS;tap++) {
    let sample_offset=mul(vogel_offset(tap),scaled);
@@ -309,14 +310,14 @@ float sample_shadow_map(DepthTexture2DArray shadow_map,SamplerComparisonState co
 // Castano '13's static Gaussian kernel; above it, take the frame-independent
 // Vogel disc at `soft_shadow_radius(fixed, penumbra)` along the receiver's
 // plane (`slope`).
-float sample_shadow_map_soft_sized(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation_matrix,float2 fixed,float2 penumbra,float2 shadow_map_size,float2 inv_shadow_map_size) {
+float sample_shadow_map_soft_sized(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation_matrix,float2 fixed,float2 penumbra,float2 shadow_map_size,float2 inv_shadow_map_size,float max_wide_texels=3.4e38) {
  if (frame.shadow_softness<=0.0) {
   return sample_shadow_map_hardware(shadow_map,comparison,light_local,depth,array_index,bounds);
  }
  if (all(penumbra<=fixed)) {
   return sample_shadow_map_castano_thirteen_sized(shadow_map,comparison,light_local,depth,array_index,bounds,shadow_map_size,inv_shadow_map_size);
  }
- return sample_shadow_map_vogel_rotated_sized(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation_matrix,soft_shadow_radius(fixed,penumbra),shadow_map_size);
+ return sample_shadow_map_vogel_rotated_sized(shadow_map,comparison,light_local,depth,slope,array_index,bounds,rotation_matrix,soft_shadow_radius(fixed,penumbra),shadow_map_size,max_wide_texels);
 }
 
 // The soft filter's radius: the penumbra's, never below the fixed
@@ -421,7 +422,6 @@ float sample_shadow_map_plane_blocker(DepthTexture2DArray shadow_map,SamplerComp
 // that needs the full blocker search and Vogel PCF filter.
 static const float SOFT_SHADOW_OUTER_PROBE=0.985;
 static const float SOFT_SHADOW_OUTER_DIAG=0.69650018; // 0.985 * sqrt(0.5)
-static const uint SOFT_SHADOW_CARDINAL_PROBES=4u;
 float shadow_soft_precheck_probes(DepthTexture2DArray shadow_map,SamplerComparisonState comparison,float2 light_local,float depth,float2 slope,int array_index,float4 bounds,float2x2 rotation,float2 search,bool diagonals) {
  // The four reads are independent. Issue them together before
  // checking for an edge instead of serializing each on the last.

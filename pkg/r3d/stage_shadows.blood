@@ -48,7 +48,7 @@ priv struct LocalShadowSlot {
     priv local_static_drawn: DrawInstances = DrawInstances {}, priv local_frame_drawn: DrawInstances = DrawInstances {},
     priv owned: Handles = Handles {}, records: Mirror = Mirror {},
     priv target: LocalAtlas = LocalAtlas {}, priv previous: Option<LocalAtlas> = .None,
-    priv shared: ShadowPrograms, priv edge: u32, priv active: bool = false,
+    priv shared: ShadowPrograms, priv edge: u32, priv active: bool = false, priv softness: f32 = 0.0,
     priv frustums: Vec<Frustum> = [], priv key: LocalShadowGroupKey = LocalShadowGroupKey {}
 }
 @derive(Copy)
@@ -359,6 +359,12 @@ priv fn shadow_faces(light: sgl.r3d.Light) -> u32 {
     }
     mask
 }
+priv fn shadow_face_count(faces: u32) -> u32 {
+    let m = faces
+    let n = 0u32
+    while m != 0 { n += 1; m &= m-1 }
+    n
+}
 // The spatial list depends on the sphere, mask and prepared tree, not
 // on per-frame shader input. Keep the last submitted list through retries.
 priv struct ReachList {
@@ -437,7 +443,7 @@ priv fn scatter_key(scene: sgl.r3d.Scene, mask: u32, inputs: LocalShadowInputs, 
 priv fn local_shadow_slot_local(mut s: LocalShadowSlot, scene: sgl.r3d.Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines, mask: u32, eye: math.Vec3) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let unused = sgl.r3d.GpuTiming.default()
     let attempt = std.sync.next_unique_id()
-    let inputs = LocalShadowInputs {time:attempt,sun:attempt,maps:attempt,attempt}
+    let inputs = LocalShadowInputs {time:attempt,sun:attempt,maps:attempt,attempt,softness:1.0}
     local_shadow_slot_local_casters_impl(mut s,scene,encoder,frame_buffer,mut pipelines,mask,eye,true,inputs,mut unused)?
 }
 priv fn local_shadow_slot_local_casters(mut s: LocalShadowSlot, scene: sgl.r3d.Scene, encoder: u64, frame_buffer: u64, mut pipelines: GeometryPipelines,
@@ -451,12 +457,14 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
     let lights = scene.lights.slots
     let count = 0u32
     s.masks.clear()
-    for light in lights.values {
+    for dense in 0..slots_len(lights) {
+        let light = lights.values[dense]
         let faces = shadow_faces(light)
-        if faces != 0 && !s.frustums.is_empty() && !reaches_light(s.frustums,light) { faces = 0 }
+        if faces != 0 && !s.frustums.is_empty() &&
+            !reaches_light(s.frustums,light,scene.lights.cones[lights.keys[dense].index.to_u64()]) { faces = 0 }
         s.masks.push(faces)
         if faces == 0 { continue }
-        count += if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u32} else {6u32}
+        count += shadow_face_count(s.masks[dense])
     }
     s.active = count != 0
     if s.active && s.target.edge != s.edge {
@@ -482,13 +490,16 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
         if i >= lights.locations.len() || lights.locations[i].generation == 0 { continue }
         let dense = lights.locations[i].dense
         if s.masks[dense] == 0 { continue }
-        let light = lights.values[dense]
-        let n = if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u64} else {6u64}
+        let n = shadow_face_count(s.masks[dense]).to_u64()
         let owner = light_owner_key(i,lights.locations[i].generation)
         if !grid_changed && find_owner_run(s.next_slot_owners,owner,n) is .Some(first) {
+            for slot_owner in mut s.next_slot_owners { if slot_owner == owner { slot_owner = 0 } }
             s.base_slots[i] = first.to_u32()
-            for j in 0..n { s.kept[first+j] = true }
+            for j in 0..n { s.next_slot_owners[first+j] = owner; s.kept[first+j] = true }
         } else {
+            if !grid_changed {
+                for slot_owner in mut s.next_slot_owners { if slot_owner == owner { slot_owner = 0 } }
+            }
             s.needs_alloc.push((i,owner,n))
         }
     }
@@ -514,8 +525,7 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
             if i >= lights.locations.len() || lights.locations[i].generation == 0 { continue }
             let dense = lights.locations[i].dense
             if s.masks[dense] == 0 { continue }
-            let light = lights.values[dense]
-            let n = if light.shape is .Spot {outer_angle,..} && outer_angle <= 0.7853982 {1u64} else {6u64}
+            let n = shadow_face_count(s.masks[dense]).to_u64()
             let owner = light_owner_key(i,lights.locations[i].generation)
             s.base_slots[i] = cursor
             for j in 0..n { s.next_slot_owners[cursor.to_u64()+j] = owner }
@@ -556,20 +566,32 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
                 rec.size = side.to_f32()/s.edge.to_f32()
                 rec.texel_scale = 2.0/side.to_f32()
                 rec.layers = 1
-                let n = 6u64
+                let loop_faces = 6u64
                 let spot_dir = math.Vec3.ZERO
                 let spot_angle = 0.0f32
                 if light.shape is .Spot {direction,outer_angle,..} && outer_angle <= 0.7853982 {
-                    n = 1
+                    loop_faces = 1
                     rec.kind = LOCAL_SHADOW_SPOT
                     rec.texel_scale *= std.f32.tan(outer_angle)
                     spot_dir = direction.normalize_or_zero()
                     spot_angle = outer_angle
                 }
+                let single_spot = loop_faces == 1
+                let cone = scene.lights.cones[i]
+                let check_cone = !(light.shape is .Point {..}) && loop_faces == 6
+                // Pad for receiver bias and the wider of the fixed and soft filters.
+                // ShadowReach stays independent of atlas resolution and softness.
+                let pad = if check_cone {
+                    let max_texel_m = rec.texel_scale*light.range
+                    let r_src = if light.shape is .Spot {radius,..} { radius } else { 0.0f32 }
+                    math.Vec3.splat(2.55*max_texel_m+std.num.max(2.25*max_texel_m,2.25*r_src*inputs.softness))
+                } else { math.Vec3.ZERO }
                 s.nearby.clear()
                 if !light_moved {
                     for c in s.moving_casters {
-                        if within_light(c.bounds,light.position,light.range) { s.nearby.push(c) }
+                        if !within_light(c.bounds,light.position,light.range) { continue }
+                        if check_cone && !light_reaches_aabb(light,cone,c.bounds[0].sub(pad),c.bounds[1].add(pad)) { continue }
+                        s.nearby.push(c)
                     }
                 }
                 let base = s.base_slots[i]
@@ -577,11 +599,13 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
                 s.light_reaches[i].prepare(scene.shadows,mask,stamp,light)
                 let reach = shadow_reach_current(s.light_reaches[i])
                 let population = s.population(scene,reach,light)
-                for j in 0..n {
-                    let index = base+j.to_u32()
+                let tile_offset = 0u32
+                for j in 0..loop_faces {
+                    if (rec.faces & (1u32 << j.to_u32())) == 0 { continue }
+                    let index = base+tile_offset
+                    tile_offset += 1
                     let origin = [index%across*side,index/across*side]
                     for k in 0..2 { rec.corners[j/2][j%2*2+k] = origin[k].to_f32()/s.edge.to_f32() }
-                    if (rec.faces & (1u32 << j.to_u32())) == 0 { continue }
                     let tile = index.to_u64()
                     let fkey = FaceCacheKey {
                         valid:true,side,mask,scene:scene.identity,origin:scene.instances.origin.revision,
@@ -592,11 +616,16 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
                     }
                     let reuse = !light_moved && s.next_static_faces[tile].population == population && s.next_static_faces[tile].key == fkey
                     // A spot also needs its projection in the lighting record.
-                    if n == 6 && reuse && !scatter_enabled && s.nearby.is_empty() &&
-                        s.next_frame_faces[tile] == fkey && s.next_frame_mov[tile] == 0 { continue }
-                    let view = if n == 1 { ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range) }
+                    if reuse && !scatter_enabled && s.nearby.is_empty() &&
+                        s.next_frame_faces[tile] == fkey && s.next_frame_mov[tile] == 0 {
+                        if single_spot {
+                            rec.clip_from_world = ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range).uniform.view_projection
+                        }
+                        continue
+                    }
+                    let view = if single_spot { ViewData.spot_shadow(light.position,spot_dir,spot_angle,light.range) }
                         else { ViewData.local_shadow_face(j.to_u32(),light.position,light.range) }
-                    if n == 1 { rec.clip_from_world = view.uniform.view_projection }
+                    if single_spot { rec.clip_from_world = view.uniform.view_projection }
                     let frustum = view_data_frustum(view,math.Mat4.IDENTITY)
                     if scatter_enabled { fkey.scatter = scatter_key(scene,mask,inputs,eye,frustum,light)? }
                     if !reuse || fkey.scatter != 0 {
@@ -709,14 +738,12 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
         for fi in 0..s.faces.len() {
             if !s.faces[fi].static_miss { continue }
             let origin = s.faces[fi].origin
+            sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
+            sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
             if load_static {
-                sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
-                sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
                 if binder.bind(DrawBinding {pipeline:s.shared.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
             }
             if s.static_lists[fi].batches.is_empty() && !scatter_enabled { continue }
-            sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
-            sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
             let us = s.faces[fi].uniform_slot
             let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,VIEW_UNIFORM_BYTES,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}
@@ -741,21 +768,17 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
         let binder = Binder.new(pass)
         for fi in 0..s.faces.len() {
             let origin = s.faces[fi].origin
+            sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
+            sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
             if !s.faces[fi].direct_all {
-                sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
-                sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
                 if binder.bind(DrawBinding {pipeline:s.shared.copy_pipeline,groups:[s.target.copy_group,0,0,0]}) {
                     sgl.gpu.Driver.draw_vertices(pass,0,3)
                 }
             } else if load_frame {
-                sgl.gpu.Driver.set_viewport(pass,0.0,0.0,s.edge.to_f32(),s.edge.to_f32(),0.0,1.0)
-                sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
                 if binder.bind(DrawBinding {pipeline:s.shared.clear_pipeline}) { sgl.gpu.Driver.draw_vertices(pass,0,3) }
             }
             let scatter = s.faces[fi].direct_all && scatter_enabled
             if s.frame_lists[fi].batches.is_empty() && !scatter { continue }
-            sgl.gpu.Driver.set_viewport(pass,origin[0].to_f32(),origin[1].to_f32(),side.to_f32(),side.to_f32(),0.0,1.0)
-            sgl.gpu.Driver.set_scissor(pass,origin[0],origin[1],side,side)
             let us = s.faces[fi].uniform_slot
             let frame = s.face_groups[us].get(gpu.device,scene.layouts.shadow,[GROUP0_VIEW.to_u64(),1,s.face_camera_buf,us*stride,VIEW_UNIFORM_BYTES,GROUP0_FRAME.to_u64(),1,frame_buffer,0,0])?
             let draws = RasterDraws {pass:.LocalShadow,frame}

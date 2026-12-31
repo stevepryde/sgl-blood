@@ -109,7 +109,8 @@ LightReach light_reach(Light light,float3 position,float3 normal,float3 coat_nor
   return LightReach(direction,light_range_window(distance_square,light.inverse_square_range),true,0.);
  }
  let size=light.radius*inv_distance;
- if (!both_sides && !light_faces(normal,coat_normal,direction,size)) {
+ let facing_size=select(light.specular>0.,size,0.);
+ if (!both_sides && !light_faces(normal,coat_normal,direction,facing_size)) {
   return unreached;
  }
  var attenuation=light_distance_attenuation(distance_square,light.inverse_square_range,distance_bias_square);
