@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d.low_level
+
+// The forward transform, capture flags, overrides and deformation streams
+// live in ObjectUniform at the same stable index as this inverse record.
+priv fn pack_ray_record(mut record: Vec<u8>, objects: Slots<Instance>, models: Slots<Model>, index: u64) fails { sgl.r3d.SceneError } {
+    if index >= objects.locations.len() || objects.locations[index].generation == 0 {
+        record.resize_u8(record.len()+80,0)
+        return
+    }
+    let item = objects.values[objects.locations[index].dense]
+    let .Some(j) = slots_find(models,item.model.index,item.model.generation) else { fail .UnknownModel }
+    let model = models.values[j]
+    let (ray,_) = instance_ray_geometry(item,model)
+    let .Some(inverse) = item.pose.try_inverse() else { fail .InvalidPose }
+    let root = if model.deforms() { 0u32 } else { ray.bvh_root }
+    for column in matrix_columns(inverse) { write_floats(mut record,column) }
+    record.push_u32_le(ray.mesh_word)
+    record.push_u32_le(root)
+    record.push_u32_le(model.geometry_map)
+    record.push_u32_le(0)
+}
+
+priv fn publish_ray_record(mut instances: Mirror, mut interiors: u64, offset: u64, full: bool, record: [u8]) {
+    if !full && ray_interior(std.bytes.load_u32_le(instances.bytes,offset+68)) { interiors -= 1 }
+    if ray_interior(std.bytes.load_u32_le(record,68)) { interiors += 1 }
+    mirror_write(mut instances,offset,record)
+}
+
+priv struct RayRecordBatch {
+    queue: view std.sync.Mutex<ChunkQueue<InstanceRecordChunk>>, objects: view Slots<Instance>
+    models: view Slots<Model>, edits: [u32], full: bool, count: u64
+}
+impl SceneWorker for RayRecordBatch {
+    fn run(batch: RayRecordBatch) {
+        pack_record_chunks(batch.queue,batch.count) { mut bytes,i =>
+            let index = if batch.full { i } else { batch.edits[i].to_u64() }
+            try pack_ray_record(mut bytes,batch.objects,batch.models,index)
+        }
+    }
+}
+priv fn ray_source_write_records(mut rays: RaySource, objects: Slots<Instance>, models: Slots<Model>,
+    edits: [u32], key: [u64;2], count: u64) needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    let full = rays.record_key != .Some(key)
+    let len = if full { count } else { edits.len() }
+    let n = instance_record_chunks(mut rays.record_chunks,mut rays.record,len,80)
+    if n > 0 {
+        let queue = chunk_queue(mut rays.record_chunks,n)
+        scene_workers(RayRecordBatch {queue,objects,models,edits,full,count:len},n)
+        rays.record_chunks = std.sync.Mutex.into_inner(move queue).chunks
+        instance_record_errors(mut rays.record_chunks[..n])?
+    }
+    if full { rays.interiors = 0 }
+    for i in 0..len {
+        let index = if full { i } else { edits[i].to_u64() }
+        // Removal already cleared sparse holes, including retired tail slots.
+        if !full && (index >= objects.locations.len() || objects.locations[index].generation == 0) { continue }
+        let offset = rays.entries.start*4+index*80
+        let bytes = if n == 0 {
+            rays.record.clear()
+            pack_ray_record(mut rays.record,objects,models,index)?
+            rays.record.view_of()
+        } else { instance_record_bytes(rays.record_chunks,i,80) }
+        publish_ray_record(mut rays.instances.mirror,mut rays.interiors,offset,full,bytes)
+    }
+    rays.record_key = .Some(key)
+}

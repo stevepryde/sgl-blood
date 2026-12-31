@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d.low_level
+
+pub fn trial_coverage_count(trial: Footprints) -> u64 {
+    let count = 0u64
+    for i in 0..trial.active { count += trial.chunks[i].trial.len() }
+    count
+}
+
+priv fn compare_coverage(a: Footprints, b: Footprints) {
+    assert a.overflowed == b.overflowed && a.triangles == b.triangles
+    assert a.departures == b.departures && a.stands.len() == b.stands.len()
+    for i in 0..a.stands.len() {
+        assert a.stands[i].id == b.stands[i].id && a.stands[i].mesh == b.stands[i].mesh
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn retry_coverage(mut f: Footprints, s: sgl.r3d.Scene) needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    f.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+    compare_coverage(s.footprints,f)
+    f.finish_frame()
+}
+
+test "parallel footprints merge incremental outline edits and publish unsorted slots" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, std.tasks.PoolTasks } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = sgl.r3d.Scene.new(sgl.r3d.UploadContext {device:1,queue:1},sgl.r3d.SceneOptions {})?
+        errdefer sgl.r3d.Scene.release(move s)
+        let a = sgl.r3d.asset.Material.default()
+        let surface = sgl.r3d.SurfaceMaterial.authored(a)
+        surface.outline = .Some(sgl.r3d.asset.MaterialOutline.default())
+        let mat = s.add_material(a,surface,[])?
+        let model = s.add_model(prepare_triangle(mat,true)?)?
+        let ids = Vec.new<sgl.r3d.InstanceId>()
+        let state = sgl.r3d.InstanceState.new(model)
+        let parallel = Footprints.new()
+        // Changing capture visibility along with pose requires old and
+        // new outline bounds, exhausting the draw budget across chunks.
+        for initial in [true,false] {
+            state.capture_visible = initial
+            for i in 0..513 {
+                state.pose = math.Mat4.from_translation(math.Vec3.new(i.to_f32(),if initial { 0.0 } else { 3.0 },0.0))
+                if initial { ids.push(s.add_instance(state,.Moving)?) }
+                else { s.set_instance(ids[i],state)? }
+            }
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            parallel.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+            compare_coverage(s.footprints,parallel)
+            if !initial {
+                assert parallel.overflowed && parallel.departures.len() == 1024 && parallel.stands.len() == 512
+            }
+            parallel.finish_frame()
+            assert s.finish_frame(frame)
+            assert parallel.submitted == s.footprints.submitted
+        }
+
+        // Prepare directly before the scene sorts edits. The highest new
+        // slot arrives in the first chunk, followed by lower removals.
+        state.pose = math.Mat4.from_translation(math.Vec3.Y)
+        let added = s.add_instance(state,.Moving)?
+        for id in ids { s.remove_instance(id)? }
+        let last = s.begin_frame()
+        parallel.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+        s.prepare_frame()?
+        assert parallel.departures.len() == 514 && parallel.stands.len() == 1 && parallel.stands[0].id == added
+        parallel.finish_frame()
+        assert s.finish_frame(last)
+        assert parallel.submitted == s.footprints.submitted
+        sgl.r3d.Scene.release(move s)
+    }
+}
+
+test "parallel footprints retain moving poses through overflow, discard, removals and scatter" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, std.tasks.PoolTasks } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let s = sgl.r3d.Scene.new(sgl.r3d.UploadContext {device:1,queue:1},sgl.r3d.SceneOptions {})?
+        errdefer sgl.r3d.Scene.release(move s)
+        let a = sgl.r3d.asset.Material.default()
+        let mat = s.add_material(a,sgl.r3d.SurfaceMaterial.authored(a),[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let ids = Vec.new<sgl.r3d.InstanceId>()
+        let state = sgl.r3d.InstanceState.new(model)
+        for i in 0..1025 {
+            state.pose = math.Mat4.from_translation(math.Vec3.X.scale(i.to_f32()))
+            ids.push(s.add_instance(state,.Moving)?)
+        }
+        let pop = s.add_scatter(model,[sgl.r3d.ScatterInstance.new(math.Mat4.from_translation(math.Vec3.Y))])?
+        let parallel = Footprints.new()
+        let first = s.begin_frame()
+        s.prepare_frame()?
+        parallel.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+        compare_coverage(s.footprints,parallel)
+        assert parallel.overflowed && parallel.stands.len() == 1024
+        parallel.finish_frame()
+        assert s.finish_frame(first)
+        assert parallel.submitted == s.footprints.submitted && parallel.populations == s.footprints.populations
+
+        // Edit alternate slots backwards. Motion changes the snapshot without draws.
+        for i in 0..513 {
+            let j = ids.len()-1-i*2
+            state.pose = math.Mat4.from_translation(math.Vec3.X.scale(j.to_f32()+1.0))
+            s.set_instance(ids[j],state)?
+        }
+        for retry in [false,true] {
+            let frame = s.begin_frame()
+            s.prepare_frame()?
+            assert s.footprints.departures.is_empty() && s.footprints.stands.is_empty()
+            if !retry {
+                parallel.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+                compare_coverage(s.footprints,parallel)
+                parallel.discard_frame()
+                assert s.discard_frame(frame)
+                assert parallel.submitted[512][0].mark.pose.w_axis.x == 512.0
+            } else {
+                retry_coverage(mut parallel,s)?
+                assert s.finish_frame(frame)
+                assert parallel.submitted == s.footprints.submitted
+                assert parallel.submitted[511][0].mark.pose.w_axis.x == 511.0
+            }
+        }
+
+        s.remove_instance(ids[1024])?
+        s.remove_instance(ids[512])?
+        s.remove_scatter(pop)?
+        let last = s.begin_frame()
+        s.prepare_frame()?
+        parallel.prepare_frame_parallel(s.instances,s.models,s.materials,s.sources,s.resources,s.scatter)?
+        compare_coverage(s.footprints,parallel)
+        assert parallel.departures.len() == 3
+        assert parallel.departures[0].pose.w_axis.x == 513.0 && parallel.departures[1].pose.w_axis.x == 1025.0
+        assert parallel.departures[2].bounds[0].y == 1.0
+        parallel.finish_frame()
+        assert s.finish_frame(last)
+        assert parallel.submitted == s.footprints.submitted && parallel.populations.is_empty()
+        assert parallel.submitted[512].is_empty() && parallel.submitted[1024].is_empty()
+        sgl.r3d.Scene.release(move s)
+    }
+}

@@ -196,8 +196,7 @@ extern "C" uint64_t sgl_host_gpu_open_win32(void *hinst, void *hwnd) {
     return d3d_handle(create_host(static_cast<HWND>(hwnd)));
 }
 
-static bool drain_queue(SglD3dQueue *q) {
-    const uint64_t value = q->last_submitted;
+static bool drain_queue(SglD3dQueue *q, uint64_t value) {
     if (q->fence->GetCompletedValue() >= value) return true;
     if (q->signal_pending) {
         // A later marker also covers the previously submitted, unfenced list.
@@ -319,7 +318,7 @@ extern "C" void sgl_host_gpu_close(uint64_t h) {
     if (host->frame_active) sgl_host_surface_end_frame(h, 0, nullptr, nullptr, nullptr);
     if (q && q->fence) {
         sgl_d3d_queue_flush_uploads(q);
-        if (!drain_queue(q)) {
+        if (!drain_queue(q, q->last_submitted)) {
             // A live device rejected both signals. We cannot safely release
             // any GPU dependencies, or wait on a marker that was never queued.
             if (dev->info_queue) dev->info_queue->UnregisterMessageCallback(dev->validation_cookie);
@@ -393,7 +392,7 @@ extern "C" void sgl_host_gpu_poll(uint64_t h, int32_t wait) {
     if (!host) return;
     if (wait) {
         sgl_d3d_queue_flush_uploads(host->queue);
-        drain_queue(host->queue);
+        drain_queue(host->queue, host->queue->last_submitted);
     }
     sgl_d3d_queue_reclaim(host->queue);
 }
@@ -496,6 +495,10 @@ extern "C" int32_t sgl_host_read_buffer(uint64_t h, uint64_t buf_h, uint64_t siz
 extern "C" int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
     auto *host = d3d_obj<SglD3dHost>(h);
     if (!host || !cap || !host->dev->has_timestamps) return 0;
+    // Command lists borrow the ring's heap and readback until the queue drains.
+    if (host->timing_capacity) sgl_host_gpu_poll(h, 1);
+    if (sgl_host_gpu_error(h)) return 0;
+    host->timing_first = host->timing_busy = host->timing_capacity = 0;
     for (int i = 0; i < SGL_HOST_TIMING_SLOTS; ++i) {
         com_release(host->ring[i].heap);
         com_release(host->ring[i].readback);
@@ -520,12 +523,22 @@ extern "C" int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
                                                               IID_PPV_ARGS(&host->ring[i].readback))))
             return static_cast<int32_t>(sgl_d3d_fail(host->dev, "timestamp readback failed"));
     }
-    host->timing_first = host->timing_busy = 0;
     host->timing_capacity = cap;
     return 1;
 }
 
-extern "C" int32_t sgl_host_timing_poll(uint64_t h) { return !sgl_host_gpu_error(h); }
+extern "C" int32_t sgl_host_timing_poll(uint64_t h) {
+    sgl_host_gpu_poll(h, 0);
+    return !sgl_host_gpu_error(h);
+}
+
+extern "C" int32_t sgl_host_timing_wait(uint64_t h) {
+    auto *host = d3d_obj<SglD3dHost>(h);
+    if (sgl_host_gpu_error(h) || !host->timing_busy) return 0;
+    if (!drain_queue(host->queue, host->ring[host->timing_first].submitted_fence)) return 0;
+    sgl_d3d_queue_reclaim(host->queue);
+    return !sgl_host_gpu_error(h);
+}
 
 extern "C" uint64_t sgl_host_timing_acquire(uint64_t h, uint32_t *out_slot) {
     auto *host = d3d_obj<SglD3dHost>(h);
@@ -550,17 +563,23 @@ extern "C" uint32_t sgl_host_timing_read(uint64_t h, uint32_t *out_slot, uint64_
     auto *host = d3d_obj<SglD3dHost>(h);
     if (!host || !host->timing_busy) return 0;
     SglD3dTimingSlot &slot = host->ring[host->timing_first];
-    if (host->queue->fence->GetCompletedValue() < slot.submitted_fence) return 0;
+    uint64_t done = host->queue->fence->GetCompletedValue();
+    if (done < slot.submitted_fence) return 0;
     uint32_t idx = host->timing_first;
     uint32_t n = slot.count;
     host->timing_busy--;
     host->timing_first = (idx + 1) % SGL_HOST_TIMING_SLOTS;
     slot.submitted_fence = 0;
     if (out_slot) *out_slot = idx;
-    if (!ticks || max_ticks < n) return 0;
+    if (done == UINT64_MAX)
+        return static_cast<uint32_t>(sgl_d3d_fail(host->dev, "device removed before timestamp readback"));
+    if (sgl_host_gpu_error(h) || !ticks || max_ticks < n) return 0;
     void *mapped = nullptr;
     D3D12_RANGE range{0, static_cast<SIZE_T>(n) * sizeof(uint64_t)};
-    if (FAILED(slot.readback->Map(0, &range, &mapped))) return 0;
+    if (FAILED(slot.readback->Map(0, &range, &mapped))) {
+        sgl_d3d_fail(host->dev, "timestamp readback Map failed");
+        return 0;
+    }
     std::memcpy(ticks, mapped, static_cast<size_t>(n) * sizeof(uint64_t));
     D3D12_RANGE empty{0, 0};
     slot.readback->Unmap(0, &empty);

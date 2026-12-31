@@ -319,6 +319,18 @@ int32_t sgl_host_timing_poll(uint64_t h) {
     return !sgl_host_gpu_error(h);
 }
 
+int32_t sgl_host_timing_wait(uint64_t h) {
+    @autoreleasepool {
+        SglHost *host = HOST(h);
+        if (sgl_host_gpu_error(h) || !host->busy)
+            return 0;
+        id<MTLCommandBuffer> command = host->ring[host->first].submitted;
+        [command waitUntilCompleted];
+        sgl_metal_reclaim_uploads(host->queue);
+        return command.status == MTLCommandBufferStatusCompleted && !sgl_host_gpu_error(h);
+    }
+}
+
 uint64_t sgl_host_timing_acquire(uint64_t h, uint32_t *out) {
     SglHost *host = HOST(h);
     if (!host || !host->capacity || host->busy == SGL_HOST_TIMING_SLOTS)

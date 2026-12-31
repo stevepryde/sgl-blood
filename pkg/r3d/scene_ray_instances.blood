@@ -15,52 +15,30 @@ priv fn instance_ray_visible(item: Instance, model: Model, mats: Materials, mask
     false
 }
 priv fn ray_interior(root: u32) -> bool { root != 0 && (root & SCENE_BVH_LEAF_BIT) == 0 }
-priv fn Instance.ray_geometry(item: Instance, model: Model) -> (RayModel,[math.Vec3;2]) {
+priv fn instance_ray_geometry(item: Instance, model: Model) -> (RayModel,[math.Vec3;2]) {
     if item.displaced is .Some(d) && d.selection == .Active { return (d.ray,d.bounds) }
     (model.ray,model.bounds)
-}
-priv fn ray_source_remove_interior(mut rays: RaySource, offset: u64) {
-    if ray_interior(std.bytes.load_u32_le(rays.instances.mirror.bytes,offset+68)) { rays.interiors -= 1 }
 }
 priv fn ray_source_clear_record(mut rays: RaySource, index: u32) {
     let at = index.to_u64()*80
     if at >= upload_span_len(rays.entries)*4 { return }
     let offset = rays.entries.start*4+at
-    ray_source_remove_interior(mut rays,offset)
-    mirror_write(mut rays.instances.mirror,offset,[0u8;80])
+    publish_ray_record(mut rays.instances.mirror,mut rays.interiors,offset,false,[0u8;80])
 }
-// The forward transform, capture flags, overrides and deformation streams
-// live in ObjectUniform at the same stable index as this inverse record.
-priv fn ray_source_write_record(mut rays: RaySource, objects: Slots<Instance>, models: Slots<Model>,
-    index: u64, full: bool) fails { sgl.r3d.SceneError } {
-    let offset = rays.entries.start*4+index*80
-    if index >= objects.locations.len() || objects.locations[index].generation == 0 {
-        if full { mirror_write(mut rays.instances.mirror,offset,[0u8;80]) }
-        return
-    }
-    let item = objects.values[objects.locations[index].dense]
+priv fn ray_instance_bounds(item: Instance, models: Slots<Model>, mats: Materials, mask: u32) -> Option<[math.Vec3;2]> fails { sgl.r3d.SceneError } {
     let .Some(j) = slots_find(models,item.model.index,item.model.generation) else { fail .UnknownModel }
     let model = models.values[j]
-    let (ray,_) = item.ray_geometry(model)
-    let .Some(inverse) = item.pose.try_inverse() else { fail .InvalidPose }
-    let root = if model.deforms() { 0u32 } else { ray.bvh_root }
-    let record = std.mem.replace(mut rays.record,[])
-    defer rays.record = move record
-    record.clear()
-    for column in matrix_columns(inverse) { write_floats(mut record,column) }
-    record.push_u32_le(ray.mesh_word)
-    record.push_u32_le(root)
-    record.push_u32_le(model.geometry_map)
-    record.push_u32_le(0)
-    if !full { ray_source_remove_interior(mut rays,offset) }
-    if ray_interior(root) { rays.interiors += 1 }
-    mirror_write(mut rays.instances.mirror,offset,record)
+    let (ray,bounds) = instance_ray_geometry(item,model)
+    if ray.bvh_root == 0 || !instance_ray_candidate(item,model,mats,mask)? { return .None }
+    // The instance already holds these posed bounds for ordinary rigid geometry.
+    let placed = if item.displacement == 0.0 && item.local_bounds == bounds { item.bounds } else { posed_bounds(bounds,item.pose) }
+    if !placed[0].is_finite() || !placed[1].is_finite() { fail .InvalidPose }
+    .Some(placed)
 }
-priv fn ray_tree_rebuild(mut tree: RayTree, mut primitives: Vec<RayPrimitive>, objects: Slots<Instance>,
-    movers: Set<u32>, moving: bool, models: Slots<Model>, mats: Materials, covered: [bool], mask: u32) fails { sgl.r3d.SceneError } {
+priv fn ray_tree_rebuild(mut tree: RayTree, mut primitives: Vec<RayPrimitive>, mut branches: Vec<RayBranch>, objects: Slots<Instance>,
+    movers: Set<u32>, moving: bool, models: Slots<Model>, mats: Materials, covered: [bool], mask: u32)
+    needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
     primitives.clear()
-    tree.nodes.clear()
-    tree.leaves.clear()
     let count = if moving { movers.len() } else { slots_len(objects) }
     for i in 0..count {
         let dense = if moving { objects.locations[movers.items_view()[i].to_u64()].dense } else { i }
@@ -68,20 +46,11 @@ priv fn ray_tree_rebuild(mut tree: RayTree, mut primitives: Vec<RayPrimitive>, o
         if !moving && item.mobility != .Static { continue }
         let index = objects.keys[dense].index
         if index.to_u64() < covered.len() && covered[index.to_u64()] { continue }
-        let .Some(j) = slots_find(models,item.model.index,item.model.generation) else { fail .UnknownModel }
-        let model = models.values[j]
-        let (ray,bounds) = item.ray_geometry(model)
-        if ray.bvh_root == 0 || !instance_ray_candidate(item,model,mats,mask)? { continue }
-        let placed = posed_bounds(bounds,item.pose)
-        if !placed[0].is_finite() || !placed[1].is_finite() { fail .InvalidPose }
-        primitives.push(RayPrimitive {bounds:placed,index})
+        if (ray_instance_bounds(item,models,mats,mask)?) is .Some(bounds) { primitives.push(RayPrimitive {bounds,index}) }
     }
-    if !primitives.is_empty() {
-        let part = ray_part(primitives,0,primitives.len())
-        tree.root = ray_tree_build(mut tree,mut primitives,[],part,0,false)?
-    }
+    ray_tree_build_instances(mut tree,mut primitives,mut branches)?
 }
-priv fn ray_source_prepare(mut rays: RaySource, instances: Instances, models: Slots<Model>, mats: Materials, limit: u64, key: [u64;5]) fails { sgl.r3d.SceneError } {
+priv fn ray_source_prepare(mut rays: RaySource, instances: Instances, models: Slots<Model>, mats: Materials, limit: u64, key: [u64;5]) needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
     let moving_key = [instances.changes.moving,key[1],key[2],key[3],key[4]]
     let record_key = [key[1],key[3]]
     let rebuild = rays.static_key != .Some(key)
@@ -91,11 +60,23 @@ priv fn ray_source_prepare(mut rays: RaySource, instances: Instances, models: Sl
     let stride = SCENE_INSTANCE_WORDS.to_u64()
     let count = slots_record_count(objects)*stride
     let _ = checked_count(count,4,limit)?
-    if rebuild {
-        ray_tree_rebuild(mut rays.static_tree,mut rays.static_primitives,objects,instances.movers,false,models,mats,rays.accel.covered,rays.header.visibility_mask)?
+    // Rebuilding and refitting mutate reusable CPU state before reservation
+    // and record validation. Never reuse a partial result on retry.
+    errdefer {
+        if moving { rays.moving_key = .None }
+        if rebuild { rays.static_key = .None }
     }
-    if moving {
-        ray_tree_rebuild(mut rays.tree,mut rays.primitives,objects,instances.movers,true,models,mats,rays.accel.covered,rays.header.visibility_mask)?
+    if rebuild {
+        ray_tree_rebuild(mut rays.static_tree,mut rays.static_primitives,mut rays.branches,objects,instances.movers,false,models,mats,rays.accel.covered,rays.header.visibility_mask)?
+    }
+    // Static edits alone do not invalidate the moving tree. Require the
+    // same origin, material and model revisions, and visibility mask.
+    let refit = false
+    if moving && rays.moving_key is .Some(old) && old == [old[0],key[1],key[2],key[3],key[4]] {
+        refit = ray_refit_update(mut rays.refit,mut rays.tree,rays.moving.start,instances,models,mats,rays.accel.covered,rays.header.visibility_mask)?
+    }
+    if moving && !refit {
+        ray_tree_rebuild(mut rays.tree,mut rays.primitives,mut rays.branches,objects,instances.movers,true,models,mats,rays.accel.covered,rays.header.visibility_mask)?
     }
     // Reserve all changed spans before publishing addresses. A device-limit
     // retry may evict private trees to make room for mandatory records.
@@ -125,19 +106,21 @@ priv fn ray_source_prepare(mut rays: RaySource, instances: Instances, models: Sl
         mirror_trim(mut rays.instances.mirror,ranges.end*4)
         rays.instances.ranges = move ranges
     }
-    if rays.record_key != .Some(record_key) {
-        rays.interiors = 0
-        for i in 0..count/stride { ray_source_write_record(mut rays,objects,models,i,true)? }
-        rays.record_key = .Some(record_key)
-    } else {
-        for index in instances.changes.slots { ray_source_write_record(mut rays,objects,models,index.to_u64(),false)? }
-    }
+    ray_source_write_records(mut rays,objects,models,instances.changes.slots,record_key,count/stride)?
     if rebuild {
         rays.header.static_root = ray_tree_write_tree(mut rays.static_tree,mut rays.instances.mirror,rays.statics)
         rays.static_key = .Some(key)
     }
     if moving {
-        rays.header.moving_root = ray_tree_write_tree(mut rays.tree,mut rays.instances.mirror,rays.moving)
+        if refit {
+            for i in rays.refit.dirty {
+                let at = i*16
+                mirror_write_words(mut rays.instances.mirror,rays.moving.start+at,rays.tree.nodes[at..at+16])
+            }
+        } else {
+            rays.header.moving_root = ray_tree_write_tree(mut rays.tree,mut rays.instances.mirror,rays.moving)
+            ray_refit_index(mut rays.refit,rays.tree,rays.moving.start,rays.primitives,objects)
+        }
         rays.moving_key = .Some(moving_key)
     }
     rays.has_interiors = rays.interiors != 0 || ray_interior(rays.header.static_root) || ray_interior(rays.header.moving_root)

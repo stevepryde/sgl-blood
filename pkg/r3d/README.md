@@ -106,6 +106,28 @@ absolute f64 positions.
   Call `begin_frame` before recording and `decode` with resolved ticks
   and the device timestamp period before reusing that timing slot.
 
+### Parallel CPU preparation
+
+Native apps can grant `.Scheduler` to the app and provide a shared task pool,
+as in [Lighting](../../examples/lighting/main.blood). For many local transforms,
+reuse a list of `(InstanceId, math.Mat4)` pairs. Either call works independently.
+
+```blood
+provide { std.tasks.PoolTasks } {
+    scene.set_transforms_parallel(edits)?
+    renderer.render_parallel(mut scene,encoder,mut views)?
+}
+```
+
+Edits preserve placement metadata and apply in order. An invalid edit leaves
+earlier edits applied. Workers prepare bounds, instance and ray records,
+large ray tree branches and temporal coverage. GPU calls and frame settlement
+stay on the caller. The scene retains scratch space at its high-water mark.
+Pool jobs fit Blood 0.0.28's inline storage, so dispatch needs no heap
+allocation once the pool is warm. Small batches run serially. Both paths
+refit moving ray trees. Use `render` and individual transform updates
+without a scheduler.
+
 ### Water surfaces
 
 Use a lit transmissive surface with blended alpha that receives screen-space

@@ -10,7 +10,7 @@ priv fn RayPrimitive.center(p: RayPrimitive, axis: u64) -> f32 {
 }
 @derive(Copy)
 priv struct RayBin { bounds: [math.Vec3;2] = [math.Vec3.ZERO;2], count: u64 = 0 }
-priv fn RayBin.include(mut b: RayBin, bounds: [math.Vec3;2], n: u64) {
+priv fn ray_bin_include(mut b: RayBin, bounds: [math.Vec3;2], n: u64) {
     if n == 0 { return }
     b.bounds = if b.count == 0 { bounds } else { union_bounds(b.bounds,bounds) }
     b.count += n
@@ -79,17 +79,17 @@ priv fn ray_split(mut items: Vec<RayPrimitive>, part: RayPart, sah: bool) -> u64
         let bins = [RayBin {};16]
         for i in part.start..part.end {
             let j = ray_bin(items[i].center(a),low,scale)
-            bins[j].include(items[i].bounds,1)
+            ray_bin_include(mut bins[j],items[i].bounds,1)
         }
         let left = [RayBin {};16]
         for j in 1..16 {
             left[j] = left[j-1]
-            left[j].include(bins[j-1].bounds,bins[j-1].count)
+            ray_bin_include(mut left[j],bins[j-1].bounds,bins[j-1].count)
         }
         let right = RayBin {}
         for k in 1..16 {
             let j = 16-k
-            right.include(bins[j].bounds,bins[j].count)
+            ray_bin_include(mut right,bins[j].bounds,bins[j].count)
             if left[j].count == 0 || right.count == 0 { continue }
             let cost = left[j].count.to_f32()*ray_area(left[j].bounds)+right.count.to_f32()*ray_area(right.bounds)
             if cost < best { best = cost; axis = a; split = j; origin = low; factor = scale }
@@ -165,9 +165,17 @@ priv fn ray_partition(mut items: Vec<RayPrimitive>, mut parts: [RayPart;4], dept
     n
 }
 
+@derive(Default)
 priv struct RayTree {
     nodes: Vec<u32> = [], leaves: Vec<u32> = [], root: u32 = 0
     inverse: Vec<u32> = []
+}
+priv fn ray_tree_node(mut t: RayTree, parts: [RayPart]) -> u32 fails { sgl.r3d.SceneError } {
+    let at = t.nodes.len()
+    let offset = checked_count(at,1,2147483647)?
+    for i in 0..16 { t.nodes.push(0) }
+    for axis in 0..3 { ray_quantize(mut t.nodes,at,axis,parts)? }
+    offset
 }
 priv fn ray_tree_build(mut t: RayTree, mut items: Vec<RayPrimitive>, payload: [u32], part: RayPart, depth: u64, sah: bool) -> u32 fails { sgl.r3d.SceneError } {
     if part.end-part.start <= SCENE_BVH_LEAF_PRIMITIVES.to_u64() {
@@ -187,9 +195,7 @@ priv fn ray_tree_build(mut t: RayTree, mut items: Vec<RayPrimitive>, payload: [u
     let parts = [part;4]
     let n = ray_partition(mut items,mut parts,depth,sah)
     let at = t.nodes.len()
-    let offset = checked_count(at,1,2147483647)?
-    for i in 0..16 { t.nodes.push(0) }
-    for axis in 0..3 { ray_quantize(mut t.nodes,at,axis,parts[0..n])? }
+    let offset = ray_tree_node(mut t,parts[0..n])?
     for i in 0..n {
         let child = ray_tree_build(mut t,mut items,payload,parts[i],depth+1,sah)?
         t.nodes[at+12+i] = child
@@ -213,6 +219,14 @@ priv fn ray_tree_write_tree(mut t: RayTree, mut mirror: Mirror, span: UploadSpan
     if upload_span_len(span) == 0 { return 0 }
     let base = span.start.to_u32()
     let leaf = base+t.nodes.len().to_u32()
+    ray_tree_relocate(mut t,base,leaf)
+    for v in mut t.inverse { v += leaf }
+    mirror_write_words(mut mirror,span.start,t.nodes)
+    mirror_write_words(mut mirror,leaf.to_u64(),t.leaves)
+    mirror_write_words(mut mirror,span.end-t.inverse.len(),t.inverse)
+    if t.nodes.is_empty() { t.root+leaf } else { base }
+}
+priv fn ray_tree_relocate(mut t: RayTree, base: u32, leaf: u32) {
     for i in 0..t.nodes.len()/16 {
         let at = i*16
         t.nodes[at+7] += base
@@ -221,9 +235,62 @@ priv fn ray_tree_write_tree(mut t: RayTree, mut mirror: Mirror, span: UploadSpan
             if child != 0 { t.nodes[j] += if (child & SCENE_BVH_LEAF_BIT) != 0 { leaf } else { base } }
         }
     }
-    for v in mut t.inverse { v += leaf }
-    mirror_write_words(mut mirror,span.start,t.nodes)
-    mirror_write_words(mut mirror,leaf.to_u64(),t.leaves)
-    mirror_write_words(mut mirror,span.end-t.inverse.len(),t.inverse)
-    if t.nodes.is_empty() { t.root+leaf } else { base }
+}
+
+// Each root child owns its partition and a local zero-based tree. The
+// serial partition order differs from the order of ranges in 'items'.
+@derive(Default)
+priv struct RayBranch {
+    items: Vec<RayPrimitive> = [], tree: RayTree = RayTree {}
+    error: Option<sgl.r3d.SceneError> = .None
+}
+priv fn RayBranch.build(mut b: RayBranch, source: [RayPrimitive], part: RayPart) {
+    b.items.clear()
+    for i in part.start..part.end { b.items.push(source[i]) }
+    b.tree.nodes.clear()
+    b.tree.leaves.clear()
+    let local = RayPart {start:0,end:b.items.len(),bounds:part.bounds}
+    b.error = match try ray_tree_build(mut b.tree,mut b.items,[],local,1,false) {
+        .Ok(_) => .None
+        .Err(e) => .Some(move e)
+    }
+}
+priv struct BranchBatch {
+    queue: view std.sync.Mutex<ChunkQueue<RayBranch>>, source: [RayPrimitive], parts: [RayPart]
+}
+impl SceneWorker for BranchBatch {
+    fn run(batch: BranchBatch) {
+        process_chunks(batch.queue) { i,mut branch => branch.build(batch.source,batch.parts[i]) }
+    }
+}
+priv fn ray_tree_build_instances(mut t: RayTree, mut items: Vec<RayPrimitive>, mut branches: Vec<RayBranch>)
+    needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    t.nodes.clear()
+    t.leaves.clear()
+    t.root = 0
+    if items.is_empty() { return }
+    let part = ray_part(items,0,items.len())
+    if items.len() < 1024 || std.tasks.Tasks.width() == 1 {
+        t.root = ray_tree_build(mut t,mut items,[],part,0,false)?
+        return
+    }
+    // At this size each of the four branches starts at an interior node.
+    let parts = [part;4]
+    let n = ray_partition(mut items,mut parts,0,false)
+    t.root = ray_tree_node(mut t,parts[..n])?
+    for _ in branches.len()..n { branches.push(RayBranch {}) }
+    let queue = chunk_queue(mut branches,n)
+    scene_workers(BranchBatch {queue,source:items.view_of(),parts:parts[..n]},n)
+    branches = std.sync.Mutex.into_inner(move queue).chunks
+    for i in 0..n {
+        if branches[i].error.take() is .Some(e) { fail move e }
+        let tree = branches[i].tree
+        let end = checked_count(t.nodes.len()+tree.nodes.len(),1,2147483647)?
+        let _ = checked_count(t.leaves.len()+tree.leaves.len(),1,2147483647)?
+        t.nodes[12+i] = t.nodes.len().to_u32()
+        ray_tree_relocate(mut branches[i].tree,t.nodes[12+i],t.leaves.len().to_u32())
+        for word in branches[i].tree.nodes { t.nodes.push(word) }
+        for word in branches[i].tree.leaves { t.leaves.push(word) }
+        t.nodes[7] = end
+    }
 }

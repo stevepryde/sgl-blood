@@ -124,14 +124,15 @@ fn add_pass_value(mut groups: Vec<PassGroup>, name: str, ms: f64) {
 }
 
 fn drain_timings(host: sgl.host.Gpu, timing_cap: u32, mut slot_timings: [sgl.r3d.GpuTiming; 4],
-    mut last_tick: u64, mut frames: Vec<sgl.r3d.FrameTime>) needs { sgl.host.Native } {
-    let _ = host.poll_timings()
+    mut last_tick: u64, mut frames: Vec<sgl.r3d.FrameTime>) -> bool needs { sgl.host.Native } {
+    if !host.poll_timings() { return false }
     while host.read_timing(timing_cap) is .Some(sample) {
         if slot_timings[sample.slot.to_u64()].decode(sample.ticks, sample.period_ns.to_f64(), last_tick) is .Some(ft) {
             last_tick = ft.last
             frames.push(move ft)
         }
     }
+    !host.has_error()
 }
 
 fn format_issues_json(issues: [str]) -> str {
@@ -207,7 +208,7 @@ fn abort_writer(move opt: Option<sgl.capture.VideoWriter>) needs { std.sys.Fs, s
     if move opt is .Some(w) { sgl.capture.VideoWriter.abort(move w) }
 }
 
-fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn run(options: Options) -> u8 needs { std.tasks.Tasks, sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let host = sgl.host.Gpu.open_headless() ?? {
         std.sys.Stdio.eprintln("lighting: failed to open headless GPU")
         return 1
@@ -292,15 +293,28 @@ fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.
         let last_tick = 0u64
 
         for frame in 0..FRAMES {
-            if options.timing {
-                drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
-                // Match the 3D benchmark's two submissions in flight.
-                while host.busy_timings() >= 2 {
-                    host.poll(true)
-                    drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
+            let timing_slot: Option<sgl.host.TimingSlot> = if options.timing {
+                if !drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames) {
+                    std.sys.Stdio.eprintln("lighting: GPU timing poll failed on ${label} frame ${frame}")
+                    return 1
                 }
+                // Keep up to two submissions in flight without waiting for the newer one.
+                if host.busy_timings() >= 2 {
+                    if !host.wait_timing() ||
+                        !drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames) ||
+                        host.busy_timings() >= 2 {
+                        std.sys.Stdio.eprintln("lighting: GPU timing wait failed on ${label} frame ${frame}")
+                        return 1
+                    }
+                }
+                let .Some(slot) = host.acquire_timing() else {
+                    std.sys.Stdio.eprintln("lighting: no timing slot on ${label} frame ${frame}")
+                    return 1
+                }
+                .Some(slot)
+            } else {
+                .None
             }
-            let timing_slot = if options.timing { host.acquire_timing() } else { Option<sgl.host.TimingSlot>.None }
             let want_video = options.capture
             let want_measure = !options.timing && (checkpoint(route, frame) || !options.capture || frame % 8 == 0)
 
@@ -319,11 +333,13 @@ fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.
                 return 1
             }
 
-            if options.timing {
-                if timing_slot is .Some(ts) && q_count > 0 {
-                    slot_timings[ts.slot.to_u64()] = stage.views[0].timing.clone()
-                    host.submit_timing(ts.slot, q_count)
+            if timing_slot is .Some(ts) {
+                if q_count == 0 {
+                    std.sys.Stdio.eprintln("lighting: no timing queries on ${label} frame ${frame}")
+                    return 1
                 }
+                slot_timings[ts.slot.to_u64()] = stage.views[0].timing.clone()
+                host.submit_timing(ts.slot, q_count)
                 continue
             }
 
@@ -366,10 +382,10 @@ fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.
 
         let json_text = ""
         if options.timing {
-            for _ in 0..8 {
-                host.poll(true)
-                drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames)
-                if host.busy_timings() == 0 { break }
+            host.poll(true)
+            if !drain_timings(host, timing_cap, mut slot_timings, mut last_tick, mut timed_frames) || host.busy_timings() != 0 {
+                std.sys.Stdio.eprintln("lighting: failed to drain GPU timings for ${label}")
+                return 1
             }
             if timed_frames.is_empty() {
                 std.sys.Stdio.eprintln("lighting: no GPU timestamps returned for ${label}")
@@ -409,7 +425,7 @@ fn run(options: Options) -> u8 needs { sgl.host.Native, sgl.gpu.Driver, std.sys.
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { sgl.host.Native, sgl.gpu.Driver } {
+    provide { sgl.host.Native, sgl.gpu.Driver, std.tasks.PoolTasks } {
         let options = match parse_options(std.os.args()) {
             .Ok(o) => move o
             .Err(err) => {

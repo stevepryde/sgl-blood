@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d.low_level
+
+@budget(max_heap_allocs: 0)
+priv fn repeat_ray_build(mut t: RayTree, mut items: Vec<RayPrimitive>, mut branches: Vec<RayBranch>)
+    needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    ray_tree_build_instances(mut t,mut items,mut branches)?
+}
+
+test "portable ray parallel branches match the serial builder including escapes and leaves" {
+    provide { std.tasks.PoolTasks } {
+        let items = Vec.new<RayPrimitive>()
+        for i in 0..8193 {
+            let lo = math.Vec3.new((i%41).to_f32(),(i%103).to_f32(),(i%17).to_f32())
+            items.push(RayPrimitive {bounds:[lo,lo.add(math.Vec3.ONE)],index:i.to_u32()})
+        }
+        let branches = Vec.new<RayBranch>()
+        let t = RayTree {}
+        ray_tree_build_instances(mut t,mut items,mut branches)?
+        let same = items.clone()
+        let serial = build_ray_tree(mut same,[],false,false)?
+        repeat_ray_build(mut t,mut items,mut branches)?
+        assert t.nodes == serial.nodes && t.leaves == serial.leaves
+    }
+}
+
+priv fn moving_grid_point(i: u64) -> math.Vec3 {
+    math.Vec3.new((i%32).to_f32()*3.0,(i/32).to_f32()*3.0,0.0)
+}
+priv fn grid_hit(s: sgl.r3d.Scene, point: math.Vec3, id: sgl.r3d.InstanceId) -> u64 {
+    let ray = ProbeRay {origin:point.add(math.Vec3.new(0.125,0.125,1.0)),dir:math.Vec3.NEG_Z}
+    let hit = trace_packed(s,ray)
+    assert hit.instance == id.index && hit.t == 1.0
+    hit.visits
+}
+// A rebuild would regroup the mover across the root split. Stale or
+// inward bounds would leave the packed ray unable to reach it.
+priv fn check_grid_refit(mut s: sgl.r3d.Scene, camera: sgl.r3d.Camera, leaves: Vec<u32>,
+    id: sgl.r3d.InstanceId, point: math.Vec3) needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    let state = sgl.r3d.InstanceState.new(s.instance(id)?.model)
+    state.pose = math.Mat4.from_translation(point)
+    s.set_instance(id,state)?
+    let frame = s.begin_frame()
+    s.prepare_view_parallel(camera,[1,1])?
+    let _ = grid_hit(s,point,id)
+    assert s.models.geometry.rays.tree.leaves == leaves
+    assert s.finish_frame(frame)
+}
+test "portable ray refit preserves packed hits on sparse motion and regroups dispersed movers" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, std.tasks.PoolTasks } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let s = sgl.r3d.Scene.new(sgl.r3d.UploadContext {device:1,queue:1},sgl.r3d.SceneOptions {})?
+        errdefer sgl.r3d.Scene.release(move s)
+        let mat = s.add_material(sgl.r3d.asset.Material.default(),sgl.r3d.SurfaceMaterial.default(),[])?
+        let model = s.add_model(prepare_triangle(mat,false)?)?
+        let ids = Vec.new<sgl.r3d.InstanceId>()
+        let camera = sgl.r3d.Camera {view:math.Mat4.IDENTITY,projection:math.Mat4.IDENTITY,eye:math.Vec3.ZERO}
+        let state = sgl.r3d.InstanceState.new(model)
+        for i in 0..1024 {
+            state.pose = math.Mat4.from_translation(moving_grid_point(i))
+            ids.push(s.add_instance(state,.Moving)?)
+        }
+        let fixed_pose = math.Mat4.from_translation(math.Vec3.new(-10.0,0.0,0.0))
+        state.pose = fixed_pose
+        let fixed = s.add_instance(state,.Static)?
+        let first = s.begin_frame()
+        s.prepare_view_parallel(camera,[1,1])?
+        assert s.finish_frame(first)
+        let baseline = 0u64
+        for i in 0..ids.len() { baseline += grid_hit(s,moving_grid_point(i),ids[i]) }
+        let leaves = s.models.geometry.rays.tree.leaves.clone()
+        // Non-members can extend the slot table and later leave holes
+        // both inside and beyond the original refit index.
+        state.pose = math.Mat4.from_translation(math.Vec3.new(-20.0,0.0,0.0))
+        let prop = s.add_instance(state,.Static)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,9.0,0.0))?
+        state.pose = math.Mat4.from_translation(math.Vec3.new(-30.0,0.0,0.0))
+        s.set_instance(prop,state)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,18.0,0.0))?
+        let hidden = s.add_instance(sgl.r3d.InstanceState {capture_visible:false,..state},.Moving)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,27.0,0.0))?
+        s.remove_instance(fixed)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,36.0,0.0))?
+        s.remove_instance(prop)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,45.0,0.0))?
+        s.remove_instance(hidden)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.new(102.0,54.0,0.0))?
+        // The traversal baseline includes one static root visit per ray.
+        state.pose = fixed_pose
+        let _ = s.add_instance(state,.Static)?
+        check_grid_refit(mut s,camera,leaves,ids[0],math.Vec3.ZERO)?
+        // Translate the whole tree through two quantization ranges. Warm
+        // the dense update once and check allocation on the return trip.
+        for offset in [math.Vec3.new(2.0,3.0,4.0),math.Vec3.ZERO] {
+            for i in 0..ids.len() {
+                state.pose = math.Mat4.from_translation(moving_grid_point(i).add(offset))
+                s.set_instance(ids[i],state)?
+            }
+            let frame = s.begin_frame()
+            let heap = std.perf.heap_allocs()
+            s.prepare_view_parallel(camera,[1,1])?
+            if offset == math.Vec3.ZERO { assert std.perf.heap_allocs() == heap }
+            for i in 0..ids.len() { let _ = grid_hit(s,moving_grid_point(i).add(offset),ids[i]) }
+            assert s.finish_frame(frame)
+        }
+        // Scatter every old leaf across the grid without changing the
+        // occupied points. A fresh construction provides the quality target.
+        for i in 0..ids.len() {
+            state.pose = math.Mat4.from_translation(moving_grid_point((i*337)%1024))
+            s.set_instance(ids[i],state)?
+        }
+        let frame = s.begin_frame()
+        s.prepare_view_parallel(camera,[1,1])?
+        let visits = 0u64
+        for i in 0..ids.len() { visits += grid_hit(s,moving_grid_point((i*337)%1024),ids[i]) }
+        assert visits == baseline
+        assert s.finish_frame(frame)
+        sgl.r3d.Scene.release(move s)
+    }
+}

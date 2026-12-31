@@ -71,6 +71,12 @@ renders without opening a window:
   `acquire_timing`, `submit_timing`, `read_timing`) for GPU pass timings
   when the adapter supports timestamps.
 
+Call `submit_timing` immediately after submitting the matching encoder.
+`Gpu.wait_timing()` waits for the oldest marked submission and leaves its
+sample for `read_timing` or `read_timing_into`. It returns false on an empty
+ring or GPU error. Use `Gpu.poll(true)` to flush uploads and wait for the
+entire queue.
+
 ## Building native binaries
 
 Add `Dep { name: "sgl.host", allow_ffi: true }` to your app's `package.blood`.

@@ -16,6 +16,10 @@ out/lighting --timing --output out/lighting               # 1080p GPU timestamps
 
 Filter one scene with `--route door|floors|tunnel|demolition|streaming`.
 
+Timing runs keep up to two frames in flight. When both are pending, the
+replay waits for the older frame before recording another. It drains the
+queue at the end of each route.
+
 ## Regression oracles
 
 Measurement code: [`measure.blood`](measure.blood). Checks linear pre-tone-map RGB, exposure, AO visibility, reflections, and surface coverage:

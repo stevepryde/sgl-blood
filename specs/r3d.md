@@ -39,6 +39,14 @@ layouts and upload scratch remain private.
   belongs to its creating renderer. Each camera needs its own view and
   temporal history. A Blood `ViewFrame` owns the view and borrows the
   external output through handles. Keep these owners alive across frames.
+- `Renderer.render_parallel` and `Scene.prepare_view_parallel` accept caller
+  tasks for CPU preparation. Workers read stable inputs and write disjoint
+  scratch. The caller merges records and coverage in order and owns every
+  driver call. Coverage history advances only on submission. Serial entry
+  points require no scheduler.
+- `Scene.set_transforms_parallel` applies local matrices in input order,
+  including repeated handles. Preserve placement metadata and stop at the
+  first invalid edit, retaining the successful prefix.
 - Check positive dimensions against the device limits. A view has output,
   scene and render sizes. FSR and opt-in MetalFX use `fsr_quality` to set
   the render size below or equal to the scene size. MetalFX requires a
@@ -322,4 +330,7 @@ Build the TLAS after deformation. Commit BLAS builds and coverage counts
 only on submission. Keep using the original BLAS until its compacted copy
 finishes on the GPU. The portable BVHs cover rigid geometry outside the
 TLAS and remain available to software views in a mixed submission.
+When moving membership and layout are unchanged, refit affected leaves
+and ancestors from exact bounds. Rebuild on invalidation or when the
+surface-area estimate exceeds twice its value at the last build.
 Disable ray data consistently on both scene and models to omit them.

@@ -81,6 +81,8 @@ static inline uint64_t sgl_qpc_ns(uint64_t ticks, uint64_t hz) {
 
 int32_t sgl_host_timing_init(uint64_t host, uint32_t query_capacity);
 int32_t sgl_host_timing_poll(uint64_t host);
+// Wait for the oldest marked submission without consuming it. Zero on empty or error.
+int32_t sgl_host_timing_wait(uint64_t host);
 uint64_t sgl_host_timing_acquire(uint64_t host, uint32_t *out_slot);
 void sgl_host_timing_mark_submitted(uint64_t host, uint32_t slot, uint32_t count);
 uint32_t sgl_host_timing_read(uint64_t host, uint32_t *out_slot, uint64_t *out_ticks, size_t max_ticks);

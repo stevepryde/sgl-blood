@@ -219,6 +219,57 @@ static void test_compute_and_timings(void) {
     puts("PASS compute dispatch + GPU timestamp ring");
 }
 
+static uint32_t submit_timing(void) {
+    uint32_t slot;
+    uint64_t pool = sgl_host_timing_acquire(host, &slot);
+    assert(pool);
+    uint64_t enc = sgl_host_encoder_new(host);
+    uint64_t pass = sgl_begin_compute(enc, pool, 0, 1);
+    assert(pass);
+    sgl_end_compute(pass);
+    assert(sgl_host_encoder_submit_tracked(host, enc));
+    sgl_host_timing_mark_submitted(host, slot, 2);
+    return slot;
+}
+
+static void test_timing_wait(void) {
+    if (!sgl_host_gpu_has_timestamps(host)) return;
+    SglVkQueue *q = VK_OBJ(SglVkQueue, queue);
+    assert(sgl_host_timing_init(host, 2));
+    submit_timing();
+    // Replacing a live ring must retire the commands borrowing its queries.
+    assert(sgl_host_timing_init(host, 8));
+    assert(!atomic_load(&q->in_flight) && !sgl_host_timing_wait(host));
+
+    uint32_t slots[2];
+    for (unsigned i = 0; i < COUNT(slots); ++i) slots[i] = submit_timing();
+    assert(sgl_host_timing_busy(host) == 2 && slots[0] != slots[1]);
+    // A full queue poll would also flush this later upload.
+    uint64_t buf = sgl_buffer(device, sizeof(slots), CopyDst);
+    assert(buf);
+    sgl_write(queue, buf, (const uint8_t *)slots, sizeof(slots));
+    uint64_t ticks[2];
+    for (unsigned i = 0; i < COUNT(slots); ++i) {
+        uint32_t slot = UINT32_MAX;
+        assert(sgl_host_timing_wait(host));
+        assert(sgl_host_timing_read(host, &slot, ticks, COUNT(ticks)) == 2);
+        assert(slot == slots[i] && ticks[1] && ticks[1] >= ticks[0]);
+    }
+    assert(q->upload_cmd && !sgl_host_timing_busy(host));
+    sgl_release(1, buf);
+
+    // A completed slot must retire without yielding ticks on a failed device.
+    submit_timing();
+    assert(sgl_host_timing_wait(host));
+    atomic_store(&q->dev->failed, true);
+    assert(!sgl_host_timing_poll(host) && !sgl_host_timing_wait(host));
+    assert(!sgl_host_timing_init(host, 2) && sgl_host_timing_busy(host) == 1);
+    assert(!sgl_host_timing_read(host, NULL, ticks, COUNT(ticks)));
+    assert(!sgl_host_timing_busy(host));
+    sgl_host_gpu_clear_error(host);
+    puts("PASS timing FIFO, ring replacement and failed device readback");
+}
+
 static void test_rolling_timings(void) {
     if (!sgl_host_gpu_has_timestamps(host)) return;
     assert(sgl_host_timing_init(host, 2));
@@ -351,6 +402,7 @@ int main(void) {
     test_render_and_winding();
     test_diagnostic_readback(host, device, queue);
     test_compute_and_timings();
+    test_timing_wait();
     test_rolling_timings();
     test_embedded_slang_spv();
     test_slang_runtime();

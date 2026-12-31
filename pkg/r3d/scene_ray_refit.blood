@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.r3d.low_level
+
+// Keep exact primitive and interior bounds. A leaf has at most four
+// primitives, so we can recover its exact union from the packed slot IDs.
+// Each slot points directly to the node that quantizes its leaf.
+@derive(Copy)
+priv struct RayRefitSlot {
+    bounds: [math.Vec3;2] = [math.Vec3.ZERO;2], parent: u64 = 0
+    generation: u64 = 0, model: u64 = 0, displaced: bool = false
+}
+@derive(Copy)
+priv struct RayRefitNode {
+    bounds: [math.Vec3;2] = [math.Vec3.ZERO;2], parent: u64 = 0
+    cost: f64 = 0.0, marked: bool = false
+}
+priv struct RayRefit {
+    slots: Vec<RayRefitSlot> = [], nodes: Vec<RayRefitNode> = []
+    dirty: Vec<u64> = [], build_cost: f64 = 0.0
+}
+
+// Surface-area heuristic: an interior visit costs one, a leaf costs
+// its instance count. Keep unnormalised subtree sums for sparse edits.
+priv fn ray_refit_cost(root: RayRefitNode) -> f64 {
+    let area = ray_area(root.bounds).to_f64()
+    if area > 0.0 { root.cost/area } else { 0.0 }
+}
+priv fn ray_refit_node(mut f: RayRefit, t: RayTree, base: u64, i: u64, link: bool, mut parts: [RayPart;4]) -> u64 {
+    let bounds = RayBin {}
+    let cost = 0.0f64
+    for lane in 0..4 {
+        let child = t.nodes[i*16+12+lane]
+        if child == 0 { break }
+        if ray_interior(child) {
+            let j = (child.to_u64()-base)/16
+            if link { f.nodes[j].parent = i }
+            parts[lane].bounds = f.nodes[j].bounds
+            cost += f.nodes[j].cost
+        } else {
+            let at = (child ^ SCENE_BVH_LEAF_BIT).to_u64()-base-t.nodes.len()
+            let leaf = RayBin {}
+            for k in 0..t.leaves[at].to_u64() {
+                let slot = t.leaves[at+1+k].to_u64()
+                if link { f.slots[slot].parent = i }
+                ray_bin_include(mut leaf,f.slots[slot].bounds,1)
+            }
+            parts[lane].bounds = leaf.bounds
+            cost += ray_area(leaf.bounds).to_f64()*leaf.count.to_f64()
+        }
+        ray_bin_include(mut bounds,parts[lane].bounds,1)
+    }
+    f.nodes[i].bounds = bounds.bounds
+    f.nodes[i].cost = cost+ray_area(bounds.bounds).to_f64()
+    bounds.count
+}
+priv fn ray_refit_index(mut f: RayRefit, t: RayTree, base: u64, primitives: [RayPrimitive], objects: Slots<Instance>) {
+    f.slots.clear()
+    f.nodes.clear()
+    f.dirty.clear()
+    if t.nodes.is_empty() { return }
+    for _ in 0..objects.locations.len() { f.slots.push(RayRefitSlot {}) }
+    for p in primitives {
+        let slot = p.index.to_u64()
+        let loc = objects.locations[slot]
+        let item = objects.values[loc.dense]
+        f.slots[slot] = RayRefitSlot {bounds:p.bounds,generation:loc.generation,model:item.model.generation,
+            displaced:item.displaced is .Some(d) && d.selection == .Active}
+    }
+    let count = t.nodes.len()/16
+    f.dirty.reserve(count)
+    for _ in 0..count { f.nodes.push(RayRefitNode {}) }
+    let parts = [RayPart {start:0,end:0,bounds:[math.Vec3.ZERO;2]};4]
+    for j in 0..count { let _ = ray_refit_node(mut f,t,base,count-1-j,true,mut parts) }
+    f.build_cost = ray_refit_cost(f.nodes[0])
+}
+
+priv fn ray_refit_update(mut f: RayRefit, mut t: RayTree, base: u64, instances: Instances, models: Slots<Model>,
+    mats: Materials, covered: [bool], mask: u32) -> bool fails { sgl.r3d.SceneError } {
+    if t.nodes.is_empty() { return false }
+    f.dirty.clear()
+    let objects = instances.slots
+    for index in instances.changes.slots {
+        let slot = index.to_u64()
+        // Slots created since the last build had no moving leaf. Holes
+        // only invalidate the tree if they used to hold a member.
+        let old = if slot < f.slots.len() { f.slots[slot] } else { RayRefitSlot {} }
+        if slot >= objects.locations.len() || objects.locations[slot].generation == 0 {
+            if old.generation != 0 { return false }
+            continue
+        }
+        let loc = objects.locations[slot]
+        let item = objects.values[loc.dense]
+        if item.mobility == .Static || (slot < covered.len() && covered[slot]) {
+            if old.generation != 0 { return false }
+            continue
+        }
+        let .Some(bounds) = ray_instance_bounds(item,models,mats,mask)? else {
+            if old.generation != 0 { return false }
+            continue
+        }
+        let displaced = item.displaced is .Some(d) && d.selection == .Active
+        if slot >= f.slots.len() || old.generation != loc.generation ||
+            old.model != item.model.generation || old.displaced != displaced { return false }
+        if bounds == old.bounds { continue }
+        f.slots[slot].bounds = bounds
+        let i = old.parent
+        while !f.nodes[i].marked {
+            f.nodes[i].marked = true
+            f.dirty.push(i)
+            i = f.nodes[i].parent
+        }
+    }
+    // Depth-first indices put every descendant after its parent. Reset
+    // only the OR-packed words, preserving absolute escape and child links.
+    f.dirty.sort_unstable()
+    let parts = [RayPart {start:0,end:0,bounds:[math.Vec3.ZERO;2]};4]
+    for j in 0..f.dirty.len() {
+        let i = f.dirty[f.dirty.len()-1-j]
+        f.nodes[i].marked = false
+        let n = ray_refit_node(mut f,t,base,i,false,mut parts)
+        let at = i*16
+        t.nodes[at+3] = 0
+        for axis in 0..3 {
+            t.nodes[at+4+axis] = 0
+            t.nodes[at+8+axis] = 0
+            ray_quantize(mut t.nodes,at,axis,parts[..n])?
+        }
+    }
+    // Regroup dispersed instances if expected traversal work has doubled.
+    ray_refit_cost(f.nodes[0]) <= 2.0*f.build_cost
+}

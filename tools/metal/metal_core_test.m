@@ -544,6 +544,39 @@ static void traceStorage(void) {
 }
 @end
 
+static void waitOldestTiming(void) {
+    assert(sgl_host_timing_init(host, 2));
+    assert(!sgl_host_timing_wait(host));
+    id<MTLSharedEvent> gate = [SGL_OBJECT(SglDevice *, device)->metal newSharedEvent];
+    assert(gate);
+    uint32_t slots[2];
+    for (unsigned i = 0; i < 2; i++) {
+        uint64_t query = sgl_host_timing_acquire(host, &slots[i]);
+        assert(query);
+        uint64_t enc = sgl_host_encoder_new(host);
+        if (i == 1)
+            [SGL_OBJECT(SglEncoder *, enc)->command encodeWaitForEvent:gate value:1];
+        sgl_end_compute(sgl_begin_compute(enc, query, 0, 1));
+        assert(sgl_host_encoder_submit(host, enc));
+        sgl_host_timing_mark_submitted(host, slots[i], 2);
+    }
+    // Release the second command even if a regression waits for the whole queue.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        if (!gate.signaledValue) gate.signaledValue = 1;
+    });
+    uint32_t slot;
+    uint64_t ticks[2];
+    assert(sgl_host_timing_wait(host) && !gate.signaledValue);
+    assert(sgl_host_timing_read(host, &slot, ticks, 2) == 2 && slot == slots[0]);
+    assert(!sgl_host_timing_read(host, &slot, ticks, 2));
+    gate.signaledValue = 1;
+    assert(sgl_host_timing_wait(host));
+    assert(sgl_host_timing_read(host, &slot, ticks, 2) == 2 && slot == slots[1]);
+    assert(!sgl_host_timing_busy(host));
+    puts("PASS wait for oldest timing while later submission is blocked");
+}
+
 static void computeAndTiming(void) {
     static const char source[] =
         "//sgl:slang metal\n"
@@ -765,6 +798,7 @@ int main(void) {
         offlineSizes();
         traceStorage();
         stencilClear();
+        waitOldestTiming();
         computeAndTiming();
         slang();
         assert(!sgl_host_gpu_error(host));

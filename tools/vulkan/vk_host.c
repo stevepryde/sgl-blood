@@ -951,6 +951,7 @@ int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
     if (!host || !cap || !host->dev->has_timestamps) return 0;
     SglVkDevice *dev = host->dev;
     if (host->timing_capacity) sgl_host_gpu_poll(h, 1);
+    if (sgl_host_gpu_error(h)) return 0;
     host->timing_first = host->timing_busy = 0;
     host->timing_capacity = 0;
     free(host->timing_results);
@@ -976,6 +977,25 @@ int32_t sgl_host_timing_init(uint64_t h, uint32_t cap) {
 int32_t sgl_host_timing_poll(uint64_t h) {
     sgl_host_gpu_poll(h, 0);
     return !sgl_host_gpu_error(h);
+}
+
+int32_t sgl_host_timing_wait(uint64_t h) {
+    SglVkHost *host = VK_OBJ(SglVkHost, h);
+    if (sgl_host_gpu_error(h) || !host->timing_busy) return 0;
+    SglVkQueue *q = host->queue;
+    uint64_t target = host->ring[host->timing_first].submission;
+    if (target <= q->completed) return 1;
+    // Each submission (including uploads) owns a fence until reclaimed in order.
+    SglVkRetired *r = q->retired_head;
+    for (uint64_t serial = q->completed + 1; r && serial < target; ++serial)
+        r = r->next;
+    if (!r) return sgl_vk_fail(host->dev, "missing timing submission fence");
+    // Vulkan fence signal order includes earlier fence signals on this queue,
+    // so waiting for the target also covers all preceding upload fences.
+    if (host->dev->vk.WaitForFences(host->dev->device, 1, &r->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        return sgl_vk_fail(host->dev, "vkWaitForFences failed for timing submission");
+    sgl_vk_queue_reclaim(q);
+    return target <= q->completed && !sgl_host_gpu_error(h);
 }
 
 uint64_t sgl_host_timing_acquire(uint64_t h, uint32_t *out_slot) {
@@ -1011,12 +1031,13 @@ uint32_t sgl_host_timing_read(uint64_t h, uint32_t *out_slot, uint64_t *ticks, s
     host->timing_busy--;
     host->timing_first = (idx + 1) % SGL_HOST_TIMING_SLOTS;
     if (out_slot) *out_slot = idx;
-    if (!ticks || max_ticks < n) return 0;
+    if (sgl_host_gpu_error(h) || !ticks || max_ticks < n) return 0;
     VkResult vr = host->dev->vk.GetQueryPoolResults(
         host->dev->device, slot->pool, 0, n, n * sizeof(*host->timing_results),
         host->timing_results, sizeof(*host->timing_results),
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    if (vr != VK_SUCCESS && vr != VK_NOT_READY) return 0;
+    if (vr != VK_SUCCESS && vr != VK_NOT_READY)
+        return sgl_vk_fail(host->dev, "vkGetQueryPoolResults failed for timing submission");
     // The fence has signalled. An unavailable timestamp belongs to a skipped pass.
     for (uint32_t i = 0; i < n; ++i)
         ticks[i] = host->timing_results[i][1] ? host->timing_results[i][0] : 0;

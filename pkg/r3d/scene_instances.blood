@@ -18,6 +18,7 @@ pub struct Instance {
     priv frame_revision: u64 = 0, priv frame_positions: u32 = 0
 }
 pub struct Objects {
+    priv record_chunks: Vec<InstanceRecordChunk> = []
     priv packer: BytePacker = BytePacker {},
     priv records: Mirror = Mirror {}, priv shader_data: Mirror = Mirror {}
     group: u64 = 0, priv bound: [u64;4] = [0;4]
@@ -95,18 +96,86 @@ priv fn Instance.record(instance: Instance, origin: sgl.r3d.RenderOrigin) -> Obj
         override_tint:[over.tint[0],over.tint[1],over.tint[2],over.applied_alpha()],override_emission:over.emissive,
         effect_mask:p.effect_mask.to_u32()}
 }
-priv fn Objects.write(mut objects: Objects, index: u32, instance: Instance, origin: sgl.r3d.RenderOrigin) fails { sgl.r3d.SceneError } {
+// Bound each chunk's output to 52 KiB for objects or 20 KiB for rays.
+// Allocate full chunks on the caller so a growing tail never allocates in a worker.
+priv const INSTANCE_RECORDS_PER_CHUNK: u64 = 256
+@derive(Default)
+priv struct InstanceRecordChunk {
+    bytes: Vec<u8>, error: Option<sgl.r3d.SceneError> = .None
+}
+priv fn instance_record_chunks(mut chunks: Vec<InstanceRecordChunk>, mut serial: Vec<u8>, count: u64, stride: u64) -> u64 needs { std.tasks.Tasks } {
+    if count == 0 { return 0 }
+    // A sparse frame can follow a dense first upload.
+    serial.clear()
+    serial.reserve_u8(stride)
+    if count < 2*INSTANCE_RECORDS_PER_CHUNK || std.tasks.Tasks.width() <= 1 { return 0 }
+    let n = (count+INSTANCE_RECORDS_PER_CHUNK-1)/INSTANCE_RECORDS_PER_CHUNK
+    while chunks.len() < n {
+        chunks.push(InstanceRecordChunk {bytes:Vec.with_capacity<u8>(INSTANCE_RECORDS_PER_CHUNK*stride)})
+    }
+    n
+}
+priv fn instance_record_errors(mut active: [InstanceRecordChunk]) fails { sgl.r3d.SceneError } {
+    // Report the first failure in input order before publishing any chunk.
+    for chunk in mut active { if chunk.error.take() is .Some(e) { fail move e } }
+}
+priv fn instance_record_bytes(chunks: [InstanceRecordChunk], i: u64, stride: u64) -> [u8] {
+    let start = (i%INSTANCE_RECORDS_PER_CHUNK)*stride
+    chunks[i/INSTANCE_RECORDS_PER_CHUNK].bytes[start..start+stride]
+}
+priv fn pack_instance_record(mut data: Vec<u8>, slots: Slots<Instance>, id: sgl.r3d.InstanceId, origin: sgl.r3d.RenderOrigin) fails { sgl.r3d.SceneError } {
+    let .Some(i) = slots_find(slots,id.index,id.generation) else { fail .UnknownInstance }
+    let instance = slots.values[i]
     let record = instance.record(origin)?
-    let data = std.mem.replace(mut objects.packer.buf,[])
-    defer objects.packer.buf = move data
-    data.clear()
     write_object_uniform(record,mut data)
-    mirror_write(mut objects.records,index.to_u64()*OBJECT_UNIFORM_BYTES,data)
-    data.clear()
     write_floats(mut data,instance.placement.shader_data)
     if instance.drawn is .Some(p) { write_floats(mut data,p.shader_data) }
     else { write_floats(mut data,instance.placement.shader_data) }
-    mirror_write(mut objects.shader_data,index.to_u64()*32,data)
+}
+priv fn pack_record_chunks(queue: view std.sync.Mutex<ChunkQueue<InstanceRecordChunk>>, count: u64,
+    pack: (mut Vec<u8>,u64) -> Result<(),sgl.r3d.SceneError>) {
+    process_chunks(queue) { c,mut chunk =>
+        chunk.bytes.clear()
+        chunk.error = .None
+        let first = c*INSTANCE_RECORDS_PER_CHUNK
+        for i in first..std.num.min(count,first+INSTANCE_RECORDS_PER_CHUNK) {
+            if pack(mut chunk.bytes,i) is .Err(e) {
+                chunk.error = .Some(move e)
+                break
+            }
+        }
+    }
+}
+priv struct InstanceRecordBatch {
+    queue: view std.sync.Mutex<ChunkQueue<InstanceRecordChunk>>, slots: view Slots<Instance>
+    ids: [sgl.r3d.InstanceId], origin: sgl.r3d.RenderOrigin
+}
+impl SceneWorker for InstanceRecordBatch {
+    fn run(batch: InstanceRecordBatch) {
+        pack_record_chunks(batch.queue,batch.ids.len()) { mut bytes,i =>
+            try pack_instance_record(mut bytes,batch.slots,batch.ids[i],batch.origin)
+        }
+    }
+}
+priv fn Objects.write(mut objects: Objects, slots: Slots<Instance>, ids: [sgl.r3d.InstanceId], origin: sgl.r3d.RenderOrigin) needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    let stride = OBJECT_UNIFORM_BYTES+32
+    let n = instance_record_chunks(mut objects.record_chunks,mut objects.packer.buf,ids.len(),stride)
+    if n > 0 {
+        let queue = chunk_queue(mut objects.record_chunks,n)
+        scene_workers(InstanceRecordBatch {queue,slots,ids,origin},n)
+        objects.record_chunks = std.sync.Mutex.into_inner(move queue).chunks
+        instance_record_errors(mut objects.record_chunks[..n])?
+    }
+    for i in 0..ids.len() {
+        let index = ids[i].index.to_u64()
+        let bytes = if n == 0 {
+            objects.packer.buf.clear()
+            pack_instance_record(mut objects.packer.buf,slots,ids[i],origin)?
+            objects.packer.buf.view_of()
+        } else { instance_record_bytes(objects.record_chunks,i,stride) }
+        mirror_write(mut objects.records,index*OBJECT_UNIFORM_BYTES,bytes[0..OBJECT_UNIFORM_BYTES])
+        mirror_write(mut objects.shader_data,index*32,bytes[OBJECT_UNIFORM_BYTES..stride])
+    }
 }
 // Unlike motion history, these edits only need one submission. Retain
 // indices (including holes) across discarded attempts and slot reuse.
@@ -131,6 +200,7 @@ priv fn InstanceChanges.finish(mut edits: InstanceChanges) {
     edits.slots.clear()
 }
 pub struct Instances {
+    priv transforms: Vec<Vec<Result<PreparedTransform,sgl.r3d.SceneError>>> = []
     priv changes: InstanceChanges = InstanceChanges {}, priv movers: Set<u32> = Set.new<u32>()
     priv posed: PosedMeshes = PosedMeshes {}
     priv displaced_ids: Vec<u64> = []
@@ -249,6 +319,61 @@ pub fn Instances.set_transform(mut t: Instances, id: sgl.r3d.InstanceId, models:
     p.world = sgl.r3d.WorldPlacement.local(t.origin,p.pose).world
     t.set(id,models,mats,move p)?
 }
+priv struct PreparedTransform { dense: u64, pose: math.Mat4, bounds: [math.Vec3;2] }
+priv fn instance_bounds(item: Instance, pose: math.Mat4) -> [math.Vec3;2] fails { sgl.r3d.SceneError } {
+    let bounds = posed_bounds(grown(item.local_bounds,item.displacement),pose)
+    if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidPose }
+    bounds
+}
+priv fn prepare_transform(slots: Slots<Instance>, origin: sgl.r3d.RenderOrigin, id: sgl.r3d.InstanceId, transform: math.Mat4)
+    -> PreparedTransform fails { sgl.r3d.SceneError } {
+    let .Some(dense) = slots_find(slots,id.index,id.generation) else { fail .UnknownInstance }
+    let pose = world_placement_relative(sgl.r3d.WorldPlacement.local(origin,transform),origin)?
+    PreparedTransform {dense,pose,bounds:instance_bounds(slots.values[dense],pose)?}
+}
+priv struct TransformBatch {
+    queue: view std.sync.Mutex<ChunkQueue<Vec<Result<PreparedTransform,sgl.r3d.SceneError>>>>
+    slots: view Slots<Instance>, origin: sgl.r3d.RenderOrigin, edits: [(sgl.r3d.InstanceId,math.Mat4)]
+}
+impl SceneWorker for TransformBatch {
+    fn run(batch: TransformBatch) {
+        process_chunks(batch.queue) { c,mut chunk =>
+            chunk.clear()
+            let first = c*INSTANCE_RECORDS_PER_CHUNK
+            for i in first..std.num.min(batch.edits.len(),first+INSTANCE_RECORDS_PER_CHUNK) {
+                let edit = batch.edits[i]
+                chunk.push(try prepare_transform(batch.slots,batch.origin,edit.0,edit.1))
+            }
+        }
+    }
+}
+// A transform edit changes neither the slot mapping nor the local bounds.
+// Publish sequentially so repeated IDs and errors behave like set_transform.
+pub fn Instances.set_transforms_parallel(mut t: Instances, models: Models, mats: Materials, edits: [(sgl.r3d.InstanceId,math.Mat4)])
+    needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    if edits.len() < 2*INSTANCE_RECORDS_PER_CHUNK || std.tasks.Tasks.width() <= 1 {
+        for edit in edits { t.set_transform(edit.0,models,mats,edit.1)? }
+        return
+    }
+    let n = (edits.len()-1)/INSTANCE_RECORDS_PER_CHUNK+1
+    while t.transforms.len() < n {
+        t.transforms.push(Vec.with_capacity<Result<PreparedTransform,sgl.r3d.SceneError>>(INSTANCE_RECORDS_PER_CHUNK))
+    }
+    let queue = chunk_queue(mut t.transforms,n)
+    scene_workers(TransformBatch {queue,slots:t.slots,origin:t.origin,edits},n)
+    let prepared = std.sync.Mutex.into_inner(move queue).chunks
+    defer t.transforms = move prepared
+    for j in 0..edits.len() {
+        let result = prepared[j/INSTANCE_RECORDS_PER_CHUNK][j%INSTANCE_RECORDS_PER_CHUNK]
+        let value = match result { .Ok(v) => v, .Err(e) => fail e.clone() }
+        let p = t.slots.values[value.dense].placement.clone()
+        p.pose = edits[j].1
+        p.world = sgl.r3d.WorldPlacement.local(t.origin,p.pose).world
+        if t.slots.values[value.dense].placement != p {
+            t.commit_spatial(value.dense,models,mats,move p,value.pose,value.bounds)?
+        }
+    }
+}
 pub fn Instances.set(mut t: Instances, id: sgl.r3d.InstanceId, models: Models, mats: Materials, move p: sgl.r3d.WorldPlacement) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let i = instances_resolve(t,id)?
     let pose = world_placement_relative(p,t.origin)?
@@ -263,8 +388,12 @@ pub fn Instances.set(mut t: Instances, id: sgl.r3d.InstanceId, models: Models, m
         t.touch_surface_data(i)
         return
     }
-    let bounds = posed_bounds(grown(t.slots.values[i].local_bounds,t.slots.values[i].displacement),pose)
-    if !bounds[0].is_finite() || !bounds[1].is_finite() { fail .InvalidPose }
+    let bounds = instance_bounds(t.slots.values[i],pose)?
+    t.commit_spatial(i,models,mats,move p,pose,bounds)?
+}
+priv fn Instances.commit_spatial(mut t: Instances, i: u64, models: Models, mats: Materials, move p: sgl.r3d.WorldPlacement,
+    pose: math.Mat4, bounds: [math.Vec3;2]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let old = t.slots.values[i].placement
     if old.visible != p.visible || old.capture_visible != p.capture_visible || old.casts_shadows != p.casts_shadows ||
         old.visibility_group != p.visibility_group || old.lod_bias != p.lod_bias || old.material_override != p.material_override ||
         (t.slots.values[i].pose.determinant() < 0.0) != (pose.determinant() < 0.0) {
@@ -399,6 +528,9 @@ priv fn rebase_edits(mut edits: Vec<Edit>, old: sgl.r3d.RenderOrigin, next: sgl.
 }
 
 pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: Materials, gpu: sgl.r3d.UploadContext) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    provide { std.tasks.Tasks.Deterministic } { t.prepare_frame_parallel(mut models,materials,gpu)? }
+}
+pub fn Instances.prepare_frame_parallel(mut t: Instances, mut models: Models, materials: Materials, gpu: sgl.r3d.UploadContext) needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
     t.frame_ids.clear()
     t.frame_origin = t.origin.revision
     t.frame_static = t.static_edits.revision
@@ -457,10 +589,7 @@ pub fn Instances.prepare_frame(mut t: Instances, mut models: Models, materials: 
     mirror_write(mut t.work.dispatches,0,bytes)
     mirror_upload(mut t.work.dispatches,gpu,128,DEFORM_HEADER_BYTES+DEFORM_DISPATCH_BYTES)?
     candidates_upload(mut t.candidates,gpu)?
-    for id in t.dirty.items_view() {
-        let i = instances_resolve(t,id)?
-        t.objects.write(id.index,t.slots.values[i],t.origin)?
-    }
+    t.objects.write(t.slots,t.dirty.items_view(),t.origin)?
     mirror_upload(mut t.objects.records,gpu,128,OBJECT_UNIFORM_BYTES)?
     mirror_upload(mut t.objects.shader_data,gpu,128,32)?
     for id in t.dirty.items_view() {
@@ -592,8 +721,11 @@ pub fn Instances.discard_frame(mut instances: Instances) {
 }
 
 pub fn Instances.prepare_view(mut instances: Instances, mut models: Models, materials: Materials, options: sgl.r3d.SceneOptions, layouts: BindLayouts, gpu: sgl.r3d.UploadContext, camera: sgl.r3d.Camera) -> [u64;4] needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    provide { std.tasks.Tasks.Deterministic } { instances.prepare_view_parallel(mut models,materials,options,layouts,gpu,camera)? }
+}
+pub fn Instances.prepare_view_parallel(mut instances: Instances, mut models: Models, materials: Materials, options: sgl.r3d.SceneOptions, layouts: BindLayouts, gpu: sgl.r3d.UploadContext, camera: sgl.r3d.Camera) -> [u64;4] needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
     models.set_ray_eye(camera.eye)
-    instances.prepare_frame(mut models,materials,gpu)?
+    instances.prepare_frame_parallel(mut models,materials,gpu)?
     let ray_buffer = if options.ray_data == .Enabled { models.geometry.ray_instances_buffer() } else { models.geometry.source_buffer() }
     instances.objects.bind(gpu.device,layouts,models.geometry,ray_buffer)?
     instances.objects.buffers(models.geometry,ray_buffer)

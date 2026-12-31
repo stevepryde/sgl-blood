@@ -15,6 +15,19 @@ priv struct Coverage {
 // replacement for a removal. Only finish publishes the staged coverage.
 @derive(Copy)
 priv struct CoveragePatch { index: u64, start: u64, end: u64 }
+// Keep draw decisions in encounter order. Only the caller can tell when a
+// previous chunk has exhausted the shared draw or triangle budget.
+@derive(Copy)
+priv enum CoverageEdit {
+    Previous { slot: u64, at: u64 },
+    Current(u64),
+    Stand { at: u64, triangles: u64, shader: Option<sgl.r3d.ShaderId> }
+}
+@derive(Default)
+priv struct CoverageChunk {
+    trial: Vec<Coverage> = [], patches: Vec<CoveragePatch> = []
+    edits: Vec<CoverageEdit> = [], error: Option<sgl.r3d.SceneError> = .None
+}
 @derive(Eq)
 priv struct DepartureKey { bytes: [u8;92] }
 impl Hash for DepartureKey {
@@ -23,8 +36,9 @@ impl Hash for DepartureKey {
     }
 }
 pub struct Footprints {
-    priv submitted: Vec<Vec<Coverage>> = [], priv trial: Vec<Coverage> = []
-    priv patches: Vec<CoveragePatch> = [], priv populations: Vec<Coverage> = []
+    priv submitted: Vec<Vec<Coverage>> = [], priv pending_slots: u64 = 0
+    priv chunks: Vec<CoverageChunk> = [], priv active: u64 = 0
+    priv populations: Vec<Coverage> = []
     priv key: Option<[u64;4]> = .None, priv pending: Option<[u64;4]> = .None
     priv scatter_start: Option<u64> = .None
     priv departed: Map<DepartureKey,u64> = Map.new<DepartureKey,u64>()
@@ -33,30 +47,33 @@ pub struct Footprints {
 }
 priv fn footprints_clear_attempt(mut f: Footprints) {
     f.pending = .None
+    f.pending_slots = 0
     f.scatter_start = .None
-    f.patches.clear()
+    f.active = 0
     f.departed.clear()
-    f.trial.clear()
     f.stands.clear()
     f.departures.clear()
     f.overflowed = false
     f.triangles = 0
 }
 priv fn footprints_finish(mut f: Footprints) {
-    if !f.patches.is_empty() {
-        let need = f.patches[f.patches.len()-1].index+1
-        if need > f.submitted.len() {
-            f.submitted.reserve(need-f.submitted.len())
-            while f.submitted.len() < need { f.submitted.push([]) }
+    if f.active > 0 {
+        if f.pending_slots > f.submitted.len() {
+            f.submitted.reserve(f.pending_slots-f.submitted.len())
+            while f.submitted.len() < f.pending_slots { f.submitted.push([]) }
         }
-    }
-    for patch in f.patches {
-        f.submitted[patch.index].clear()
-        for i in patch.start..patch.end { f.submitted[patch.index].push(f.trial[i].clone()) }
-    }
-    if f.scatter_start is .Some(start) {
-        f.populations.clear()
-        for i in start..f.trial.len() { f.populations.push(f.trial[i].clone()) }
+        for c in 0..f.active {
+            let chunk = f.chunks[c]
+            for patch in chunk.patches {
+                f.submitted[patch.index].clear()
+                for i in patch.start..patch.end { f.submitted[patch.index].push(chunk.trial[i].clone()) }
+            }
+        }
+        if f.scatter_start is .Some(start) {
+            let last = f.chunks[f.active-1]
+            f.populations.clear()
+            for i in start..last.trial.len() { f.populations.push(last.trial[i].clone()) }
+        }
     }
     f.key = f.pending
     footprints_clear_attempt(mut f)
@@ -76,7 +93,6 @@ priv fn Departure.key(mark: Departure) -> DepartureKey {
     DepartureKey {bytes}
 }
 priv fn Footprints.depart(mut f: Footprints, move mark: Departure) {
-    if f.overflowed { return }
     let key = mark.key()
     if f.departed.get_cloned(key) is .Some(i) {
         f.departures[i].reach = std.num.max(f.departures[i].reach,mark.reach)
@@ -88,7 +104,7 @@ priv fn Footprints.depart(mut f: Footprints, move mark: Departure) {
 }
 // Merge the submitted and trial lists in (kind, slot index, mesh) order.
 // Compare generations too when deciding whether coverage is unchanged.
-priv fn capture_footprint(mut f: Footprints, submitted: [Coverage], mut cursor: u64, move next: Coverage, moving: bool,
+priv fn capture_footprint(mut f: CoverageChunk, submitted: [Coverage], mut cursor: u64, move next: Coverage, moving: bool,
     lost: bool, displaced: bool = false, deforming: bool = false) -> bool {
     let changed = true
     while cursor < submitted.len() {
@@ -108,12 +124,12 @@ priv fn capture_footprint(mut f: Footprints, submitted: [Coverage], mut cursor: 
         // The composition pass marks today's geometry. Overwriting a
         // submitted vertex input also loses its previous position, so
         // cover the old bound without requesting a full-view reset.
-        if changed || lost { f.depart(old.mark.clone()) }
+        if changed || lost { f.edits.push(.Previous {slot:old.slot.index.to_u64(),at:cursor-1}) }
         if same { break }
     }
     // The stand pass pulls base vertices without the material's displacement
     // program. Mark the current expanded bound instead for displaced meshes.
-    if changed && (next.scatter || displaced || next.mark.reach > 0.0) { f.depart(next.mark.clone()) }
+    if changed && (next.scatter || displaced || next.mark.reach > 0.0) { f.edits.push(.Current(f.trial.len())) }
     f.trial.push(move next)
     changed
 }
@@ -135,7 +151,7 @@ priv fn Shaders.any_lost_displacement(shaders: Shaders, r: ShaderResources) -> b
     }
     false
 }
-priv fn Footprints.patch(mut f: Footprints, index: u64, submitted: [Coverage], instances: Instances,
+priv fn CoverageChunk.patch(mut f: CoverageChunk, index: u64, submitted: [Coverage], instances: Instances,
     models: Models, materials: Materials, shaders: Shaders, resources: ShaderResources, check_loss: bool) fails { sgl.r3d.SceneError } {
     let start = f.trial.len()
     let cursor = 0u64
@@ -143,7 +159,6 @@ priv fn Footprints.patch(mut f: Footprints, index: u64, submitted: [Coverage], i
     if slot.generation != 0 && instances.slots.values[slot.dense].placement.visible {
         let item = instances.slots.values[slot.dense]
         let key = instances.slots.keys[slot.dense]
-        let id = sgl.r3d.InstanceId.from_slot(key)
         let model = models.get_view(item.model)?
         for i in 0..model.meshes.len() {
             let mesh = model.meshes[i]
@@ -161,41 +176,59 @@ priv fn Footprints.patch(mut f: Footprints, index: u64, submitted: [Coverage], i
             let lost = check_loss && shaders.lost_displacement(resources,mesh.material,v)?
             let displaced = displacement > 0.0
             let changed = capture_footprint(mut f,submitted,mut cursor,move next,item.mobility.is_moving(),lost,displaced,model.deforms())
-            if !changed || displaced || f.overflowed { continue }
-            if (!v.unlit && mat.coverage_moves) || (v.shader is .Some(shader) && shaders_get_view(shaders,shader.shader)?.validated.reads_time) { continue }
-            let triangles = upload_span_len(mesh.indices)/3
-            if f.stands.len() >= MAX_FOOTPRINT_DRAWS || f.triangles+triangles > MAX_FOOTPRINT_TRIANGLES {
-                f.overflowed = true
-            } else {
-                f.stands.push(Stand {id,mesh:i})
-                f.triangles += triangles
+            if !changed || displaced || (!v.unlit && mat.coverage_moves) { continue }
+            let shader: Option<sgl.r3d.ShaderId> = .None
+            if v.shader is .Some(s) { shader = .Some(s.shader) }
+            f.edits.push(.Stand {at:f.trial.len()-1,triangles:upload_span_len(mesh.indices)/3,shader})
+        }
+    }
+    for i in cursor..submitted.len() { f.edits.push(.Previous {slot:index,at:i}) }
+    f.patches.push(CoveragePatch {index,start,end:f.trial.len()})
+}
+priv fn CoverageChunk.prepare(mut chunk: CoverageChunk, first: u64, end: u64, full: bool, loss: bool,
+    prior: [Vec<Coverage>], instances: Instances, models: Models, materials: Materials,
+    shaders: Shaders, resources: ShaderResources) {
+    chunk.trial.clear()
+    chunk.patches.clear()
+    chunk.edits.clear()
+    chunk.error = .None
+    for j in first..end {
+        let index = if full { j } else { instances.changes.slots[j].to_u64() }
+        let old: [Coverage] = if index < prior.len() { prior[index].view_of() } else { [] }
+        if (try chunk.patch(index,old,instances,models,materials,shaders,resources,loss)) is .Err(e) {
+            chunk.error = .Some(move e)
+            break
+        }
+    }
+}
+priv fn Footprints.merge(mut f: Footprints, mut chunk: CoverageChunk, shaders: Shaders, scatter: bool) fails { sgl.r3d.SceneError } {
+    for edit in chunk.edits {
+        if f.overflowed { break }
+        match edit {
+            .Previous {slot,at} => {
+                if scatter { f.depart(f.populations[at].mark.clone()) }
+                else { f.depart(f.submitted[slot][at].mark.clone()) }
+            }
+            .Current(at) => f.depart(chunk.trial[at].mark.clone())
+            .Stand {at,triangles,shader} => {
+                // In the serial walk this lookup is skipped after overflow.
+                if shader is .Some(id) && shaders_get_view(shaders,id)?.validated.reads_time { continue }
+                if f.stands.len() >= MAX_FOOTPRINT_DRAWS || f.triangles+triangles > MAX_FOOTPRINT_TRIANGLES {
+                    f.overflowed = true
+                } else {
+                    let item = chunk.trial[at]
+                    f.stands.push(Stand {id:sgl.r3d.InstanceId.from_slot(item.slot),mesh:item.mesh})
+                    f.triangles += triangles
+                }
             }
         }
     }
-    for i in cursor..submitted.len() { f.depart(submitted[i].mark.clone()) }
-    f.patches.push(CoveragePatch {index,start,end:f.trial.len()})
+    // A stand shader lookup above can precede a later mesh lookup failure.
+    if chunk.error.take() is .Some(e) { fail move e }
+    chunk.edits.clear()
 }
-priv fn footprints_prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials,
-    shaders: Shaders, resources: ShaderResources, scatter: Scatter) fails { sgl.r3d.SceneError } {
-    footprints_clear_attempt(mut f)
-    let key = [models.revision,materials.revision,instances.origin.revision,scatter.revision]
-    f.pending = .Some(key)
-    let loss = shaders.any_lost_displacement(resources)
-    let full = loss || f.key != f.pending
-    let changed = instances.changes.slots
-    if !full && changed.is_empty() { return }
-    let prior = std.mem.replace(mut f.submitted,[])
-    defer f.submitted = move prior
-    let count = if full { instances.slots.locations.len() } else { changed.len() }
-    for j in 0..count {
-        let index = if full { j } else { changed[j].to_u64() }
-        let old: [Coverage] = if index < prior.len() { prior[index].view_of() } else { [] }
-        f.patch(index,old,instances,models,materials,shaders,resources,loss)?
-    }
-    if !full { return }
-    f.scatter_start = .Some(f.trial.len())
-    let submitted = std.mem.replace(mut f.populations,[])
-    defer f.populations = move submitted
+priv fn CoverageChunk.scatter(mut f: CoverageChunk, submitted: [Coverage], scatter: Scatter, models: Models,
+    materials: Materials, shaders: Shaders, resources: ShaderResources) fails { sgl.r3d.SceneError } {
     let cursor = 0u64
     for slot in scatter.slots.locations {
         if slot.generation == 0 { continue }
@@ -212,9 +245,61 @@ priv fn footprints_prepare(mut f: Footprints, instances: Instances, models: Mode
         }
     }
     while cursor < submitted.len() {
-        f.depart(submitted[cursor].mark.clone())
+        f.edits.push(.Previous {slot:submitted[cursor].slot.index.to_u64(),at:cursor})
         cursor += 1
     }
+}
+
+priv const COVERAGE_SLOTS_PER_CHUNK: u64 = 256
+priv struct CoverageBatch {
+    queue: view std.sync.Mutex<ChunkQueue<CoverageChunk>>, count: u64, full: bool, loss: bool
+    prior: [Vec<Coverage>], instances: view Instances, models: view Models, materials: view Materials
+    shaders: view Shaders, resources: view ShaderResources
+}
+impl SceneWorker for CoverageBatch {
+    fn run(batch: CoverageBatch) {
+        process_chunks(batch.queue) { c,mut chunk =>
+            let first = c*COVERAGE_SLOTS_PER_CHUNK
+            chunk.prepare(first,std.num.min(first+COVERAGE_SLOTS_PER_CHUNK,batch.count),batch.full,batch.loss,
+                batch.prior,batch.instances,batch.models,batch.materials,batch.shaders,batch.resources)
+        }
+    }
+}
+priv fn footprints_prepare(mut f: Footprints, instances: Instances, models: Models, materials: Materials,
+    shaders: Shaders, resources: ShaderResources, scatter: Scatter) needs { std.tasks.Tasks } fails { sgl.r3d.SceneError } {
+    footprints_clear_attempt(mut f)
+    errdefer footprints_clear_attempt(mut f)
+    f.pending = .Some([models.revision,materials.revision,instances.origin.revision,scatter.revision])
+    let loss = shaders.any_lost_displacement(resources)
+    let full = loss || f.key != f.pending
+    let count = if full { instances.slots.locations.len() } else { instances.changes.slots.len() }
+    if !full && count == 0 { return }
+    let parallel = count >= 2*COVERAGE_SLOTS_PER_CHUNK && std.tasks.Tasks.width() > 1
+    let n = if parallel { (count-1)/COVERAGE_SLOTS_PER_CHUNK+1 } else { 1u64 }
+    let chunks = std.mem.replace(mut f.chunks,[])
+    defer f.chunks = move chunks
+    if chunks.len() < n {
+        chunks.reserve(n-chunks.len())
+        while chunks.len() < n { chunks.push(CoverageChunk {}) }
+    }
+    if parallel {
+        let queue = chunk_queue(mut chunks,n)
+        scene_workers(CoverageBatch {queue,count,full,loss,prior:f.submitted.view_of(),
+            instances,models,materials,shaders,resources},n)
+        chunks = std.sync.Mutex.into_inner(move queue).chunks
+    } else {
+        chunks[0].prepare(0,count,full,loss,f.submitted,instances,models,materials,shaders,resources)
+    }
+    for i in 0..n { f.merge(mut chunks[i],shaders,false)? }
+    if full {
+        f.scatter_start = .Some(chunks[n-1].trial.len())
+        chunks[n-1].scatter(f.populations,scatter,models,materials,shaders,resources)?
+        f.merge(mut chunks[n-1],shaders,true)?
+    }
+    // Low-level callers may prepare before instance edits are sorted, so
+    // the last patch need not be the highest slot in this attempt.
+    f.pending_slots = instances.slots.locations.len()
+    f.active = n
 }
 
 pub fn Footprints.new() -> Footprints { Footprints {} }
@@ -228,5 +313,11 @@ pub fn Footprints.finish_frame(mut footprints: Footprints) needs { sgl.gpu.Drive
 }
 
 pub fn Footprints.prepare_frame(mut footprints: Footprints, instances: Instances, models: Models, materials: Materials, sources: MaterialSources, resources: ShaderResources, scatter: Scatter) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        footprints.prepare_frame_parallel(instances,models,materials,sources,resources,scatter)?
+    }
+}
+
+pub fn Footprints.prepare_frame_parallel(mut footprints: Footprints, instances: Instances, models: Models, materials: Materials, sources: MaterialSources, resources: ShaderResources, scatter: Scatter) needs { sgl.gpu.Driver, std.tasks.Tasks } fails { sgl.r3d.SceneError } {
     footprints_prepare(mut footprints,instances,models,materials,sources.shaders,resources,scatter)?
 }
