@@ -141,7 +141,7 @@ float temporal_history_disocclusion(TemporalView view,float2 uv,float depth) {
 struct TemporalHistory { float4 color; float disocclusion; float2 uv;};
 // The history at `previous_uv`, whose colour `sampled` the caller has read
 // there.
-TemporalHistory temporal_previous_color(TemporalView view,float2 previous_uv,float4 sampled,float depth) {
+TemporalHistory temporal_previous_color(TemporalView view,float2 previous_uv,float4 sampled,float depth,bool bounded_search) {
  var uv=previous_uv;
  var color=sampled;
  var disocclusion=temporal_history_disocclusion(view,uv,depth);
@@ -158,7 +158,13 @@ TemporalHistory temporal_previous_color(TemporalView view,float2 previous_uv,flo
      continue;
     }
     let candidate=uv+float2(int2(x,y))*texel;
-    let weight=temporal_history_disocclusion(view,candidate,depth);
+    let q=int2(floor((candidate+view.jitter_delta)*view.size.xy));
+    var weight=0.;
+    if (bounded_search) {
+     weight=temporal_disocclusion(view,depth,temporal_history_depth_texel(view,q));
+    } else {
+     weight=temporal_history_disocclusion(view,candidate,depth);
+    }
     if (weight>disocclusion) {
      disocclusion=weight;
      uv=candidate;
@@ -166,6 +172,9 @@ TemporalHistory temporal_previous_color(TemporalView view,float2 previous_uv,flo
    }
   }
   color=temporal_history.SampleLevel(linear_sampler, uv, 0.);
+ }
+ if (bounded_search && disocclusion<.5) {
+  return TemporalHistory(color,0.,uv);
  }
  // Bilinear interpolation on fallback, near edges.
  if (disocclusion<DISOCCLUSION_THRESHOLD) {
@@ -239,7 +248,7 @@ TemporalHistory temporal_accumulate(TemporalView view,int2 p,float4 current,floa
  let hit_diff=length((by_velocity-by_hit)*view.size.xy);
  let static_parallax=hit_inside && abs(reprojection_depth-depth)>1e-5*depth && static_diff<.5 && hit_diff>1.;
  let use_velocity=!hit_inside || (!static_parallax && velocity_inside && distance_velocity<distance_hit);
- let previous=temporal_previous_color(view,select(use_velocity, by_velocity, by_hit),select(use_velocity, color_velocity, color_hit),previous_depth);
+ let previous=temporal_previous_color(view,select(use_velocity, by_velocity, by_hit),select(use_velocity, color_velocity, color_hit),previous_depth,true);
  // Intersect the segment from mean to history with the variance box so
  // Karis-encoded RGB and confidence stay inside luminance(rgb) + a <= 1.
  let extent=TEMPORAL_SCALE*stddev;

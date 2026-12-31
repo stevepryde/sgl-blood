@@ -265,7 +265,13 @@ texture uploads. Call `scene.estimate_decal_image_upload_bytes(id,data)?`
 with `false` for colour or a spot cookie and `true` for data maps. Detached
 tiles remain resident until removal or repacking. Read actual scene writes
 with `scene.frame_upload_bytes()` before finish or discard. Both reset the
-count, as does `scene.reset_upload_bytes()`.
+count, as does `scene.reset_upload_bytes()`. Atlas growth copies resident
+tiles on the GPU. Only new padded tile mips count toward the upload budget.
+
+Call `renderer.frame_pso_compiles()` after rendering to read successful
+geometry, screen and compute pipeline cache misses for the frame.
+To animate a fog field, reuse its texture and change `field.volume.uvw_offset` in normalized texture
+coordinates. Each moving axis wraps. Zero preserves the original sampling.
 
 `scene.set_world_instance_model(id,model,move placement)?` keeps the
 instance ID and reapplies compatible skin and morph poses.

@@ -6,13 +6,56 @@ priv fn effect_programs_soft_effects(mut h: EffectPrograms, scene: sgl.r3d.Scene
     let scale = if exposure == 0 { scene.sources.textures.white } else { exposure }
     effect_programs_effect_set(mut h,scene.gpu.device,2,[input_binding(1,11,depth),input_binding(2,10,scale)])?
 }
+priv fn glow_key(ctx: EffectContext, blended: bool) -> EffectKey {
+    EffectKey {root:.Glow,vs:"glow_vs",fs:if ctx.depth_only {"glow_depth_fs"} else if ctx.masks {"glow_soft_masked_fs"} else {"glow_soft_fs"},
+        constants:if ctx.depth_only {""} else if blended {"glow_blended=1\n"} else {"glow_blended=0\n"},wet:ctx.wet,write:ctx.depth_only,targets:effect_context_colors(ctx,if blended {3} else {5})}
+}
+priv fn mist_key(ctx: EffectContext) -> EffectKey {
+    let fs = if ctx.depth_only {"mist_depth_fs"} else if ctx.masks {"mist_masked_fs"} else {"mist_fs"}
+    EffectKey {root:.Mist,vs:"mist_vs",fs:move fs,targets:effect_context_colors(ctx,4),wet:ctx.wet,write:ctx.depth_only}
+}
+priv fn TransparentStage.prepare_noise(mut s: TransparentStage, gpu: sgl.r3d.UploadContext) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if s.noise[0] == 0 {
+        let owned = Handles {}
+        errdefer handles_release(mut owned)
+        let texture = handles_image(mut owned,gpu,512,512,1,1,7,6)?
+        sgl.gpu.Driver.write_texture(gpu.queue,texture,0,0,0,512,512,512,mist_table())
+        let sampled = handles_stage_view(mut owned,texture,1,1,0,1)?
+        let sampler = handles_keep(mut owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_ex(gpu.device,1,0,0,1,1,0,1))?
+        s.noise = [sampled,sampler]
+        for item in owned.entries { s.owned.entries.push(item) }
+    }
+}
+pub fn TransparentStage.warm(mut s: TransparentStage, scene: sgl.r3d.Scene, settings: sgl.r3d.Settings, views: FrameViews,
+    mut pipelines: GeometryPipelines, features: sgl.r3d.PipelineFeatures, masked: bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let d = scene.gpu.device
+    let frame = StageSet {layout:scene.layouts.unlit}
+    let soft = stage_layouts_intern(mut s.effects.layouts,d,2,[input_binding(1,11,0),input_binding(2,10,0)])?
+    let depth = StageSet {layout:s.effects.layouts.entries[soft].layout}
+    if masked {
+        let sets = [frame,StageSet {layout:scene.layouts.scene}]
+        effect_programs_bind(mut s.effects,scene,0,departed_key(),sets)?
+        effect_programs_bind(mut s.effects,scene,0,footprint_key(),sets)?
+    }
+    for masks in [false,true] {
+        let ctx = EffectContext {frame,masks}
+        for blend in [false,true] { effect_programs_bind(mut s.effects,scene,0,glow_key(ctx,blend),[frame,depth])? }
+        if settings.atmosphere {
+            s.prepare_noise(scene.gpu)?
+            let index = stage_layouts_intern(mut s.effects.layouts,d,2,[input_binding(0,5,0),input_binding(1,3,0)])?
+            let noise = StageSet {layout:s.effects.layouts.entries[index].layout}
+            effect_programs_bind(mut s.effects,scene,0,mist_key(ctx),[frame,noise])?
+        }
+        if masks && !masked { continue }
+        warm_blended(scene,views,mut pipelines,features,masks)?
+    }
+}
 priv fn effect_programs_glow(mut p: EffectPrograms, scene: sgl.r3d.Scene, pass: u64, index: u64, ctx: EffectContext) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let t = scene.transient
     let batch = t.batches[index]
     if batch.vertices.is_empty() { return }
     let blended = batch.blend == .Blended
-    let key = EffectKey {root:.Glow,vs:"glow_vs",fs:if ctx.depth_only {"glow_depth_fs"} else if ctx.masks {"glow_soft_masked_fs"} else {"glow_soft_fs"},
-        constants:if ctx.depth_only {""} else if blended {"glow_blended=1\n"} else {"glow_blended=0\n"},wet:ctx.wet,write:ctx.depth_only,targets:effect_context_colors(ctx,if blended {3} else {5})}
+    let key = glow_key(ctx,blended)
     let saved_layouts = stage_layouts_begin(mut p.layouts)
     errdefer stage_layouts_rollback(mut p.layouts,saved_layouts)
     let sets = [ctx.frame,ctx.soft,StageSet {},StageSet {}]
@@ -88,23 +131,13 @@ priv fn transparent_stage_mist(mut s: TransparentStage, scene: sgl.r3d.Scene, pa
     s.bytes.clear()
     for pair in order { write_mist_instance(MistInstance {center:array3(positions[pair.1]),index:pair.1.to_u32()},mut s.bytes) }
     let gpu = scene.gpu
-    if s.noise[0] == 0 {
-        let owned = Handles {}
-        errdefer handles_release(mut owned)
-        let texture = handles_image(mut owned,gpu,512,512,1,1,7,6)?
-        sgl.gpu.Driver.write_texture(gpu.queue,texture,0,0,0,512,512,512,mist_table())
-        let sampled = handles_stage_view(mut owned,texture,1,1,0,1)?
-        let sampler = handles_keep(mut owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_ex(gpu.device,1,0,0,1,1,0,1))?
-        s.noise = [sampled,sampler]
-        for item in owned.entries { s.owned.entries.push(item) }
-    }
+    s.prepare_noise(gpu)?
     mirror_replace_slice(mut s.mist_buffer,gpu,s.bytes,32,16)?
     let buffer = s.mist_buffer.buffer
     let saved_layouts = stage_layouts_begin(mut s.effects.layouts)
     errdefer stage_layouts_rollback(mut s.effects.layouts,saved_layouts)
     let noise = effect_programs_effect_set(mut s.effects,gpu.device,2,[input_binding(0,5,s.noise[0]),input_binding(1,3,s.noise[1])])?
-    let fs = if ctx.depth_only {"mist_depth_fs"} else if ctx.masks {"mist_masked_fs"} else {"mist_fs"}
-    effect_programs_bind(mut s.effects,scene,pass,EffectKey {root:.Mist,vs:"mist_vs",fs:move fs,targets:effect_context_colors(ctx,4),wet:ctx.wet,write:ctx.depth_only},[ctx.frame,noise])?
+    effect_programs_bind(mut s.effects,scene,pass,mist_key(ctx),[ctx.frame,noise])?
     sgl.gpu.Driver.vertex(pass,0,buffer)
     sgl.gpu.Driver.draw(pass,0,6,order.len().to_u32(),0)
 }

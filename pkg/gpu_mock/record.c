@@ -658,17 +658,31 @@ void sgl_clear_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64
     logbook.clear = grow_zero(logbook.clear, &logbook.clear_cap, idx + 1, sizeof *logbook.clear);
     logbook.clear[idx] = (Clear){buffer, offset, actual};
 }
-void sgl_copy_texture(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst,
-                      uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+static void copy_texture_at(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst,
+                      uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers,
+                      uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy) {
     (void)encoder;
     if (!w || !h || !layers) return;
     Resource *s = live(src,4), *d = live(dst,4);
     assert((s->usage & 1) && (d->usage & 2));
     if (sm >= s->mips || dm >= d->mips || sl > s->layers || layers > s->layers-sl ||
         dl > d->layers || layers > d->layers-dl) return;
+    uint32_t sw = s->width >> sm, sh = s->height >> sm, dw = d->width >> dm, dh = d->height >> dm;
+    assert((uint64_t)sx + w <= (sw ? sw : 1) && (uint64_t)sy + h <= (sh ? sh : 1));
+    assert((uint64_t)dx + w <= (dw ? dw : 1) && (uint64_t)dy + h <= (dh ? dh : 1));
     uint32_t idx = logbook.copies++;
     logbook.copy = grow_zero(logbook.copy, &logbook.copy_cap, idx + 1, sizeof *logbook.copy);
-    logbook.copy[idx] = (CopyRegion){.src=src,.dst=dst,.sm=sm,.sl=sl,.dm=dm,.dl=dl,.w=w,.h=h,.layers=layers};
+    logbook.copy[idx] = (CopyRegion){.src=src,.dst=dst,.sm=sm,.sl=sl,.dm=dm,.dl=dl,.x=sx,.y=sy,.w=w,.h=h,.layers=layers};
+}
+
+void sgl_copy_texture(uint64_t encoder, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst,
+                      uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+    copy_texture_at(encoder, src, sm, sl, dst, dm, dl, w, h, layers, 0, 0, 0, 0);
+}
+
+void sgl_copy_texture_region(uint64_t encoder, uint64_t src, uint64_t dst, uint32_t mip, uint32_t sx, uint32_t sy,
+                             uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    copy_texture_at(encoder, src, mip, 0, dst, mip, 0, w, h, 1, sx, sy, dx, dy);
 }
 
 void record_limit(uint32_t which, uint64_t value) {
@@ -822,6 +836,9 @@ void sgl_set_blend_constant(uint64_t pass, float r, float g, float b, float a) {
     memcpy(logbook.constant,(float[]){r,g,b,a},4*sizeof(float));
 }
 
+static _Thread_local uint64_t pipeline_creations;
+uint64_t sgl_pipeline_creations(void) { return pipeline_creations; }
+
 uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *entry, size_t entry_len, const uint8_t *overrides, size_t overrides_len) {
     (void)device;
     Override entries[32];
@@ -834,6 +851,7 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
         live(layouts[i],6);
         logbook.objects[id].bindings[i] = layouts[i];
     }
+    if (id) ++pipeline_creations;
     return id;
 }
 
@@ -854,6 +872,7 @@ uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layou
         logbook.objects[id].blend = targets[1];
         logbook.objects[id].mask = targets[2];
     }
+    if (id) ++pipeline_creations;
     return id;
 }
 

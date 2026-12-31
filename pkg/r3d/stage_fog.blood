@@ -6,8 +6,8 @@ namespace sgl.r3d.low_level
 priv struct FogTargets {
     owned: Handles = Handles {}, size: [u32;3] = [0;3], integrated: [u32;3] = [0;3],
     scatter: [u64;3] = [0;3], bounds: [u64;3] = [0;3], reach: u64 = 0, result: u64 = 0,
-    neutral: u64 = 0, params: u64 = 0, empty: StageSet = StageSet {}, fields: StageSet = StageSet {},
-    field_group: CachedGroup = CachedGroup {}, records: u64 = 0, reached: Mirror = Mirror {}
+    neutral: u64 = 0, params: u64 = 0,
+    repeat_sampler: u64 = 0, field_group: CachedGroup = CachedGroup {}, records: u64 = 0, reached: Mirror = Mirror {}
 }
 priv fn fog_targets_release(mut t: FogTargets) needs { sgl.gpu.Driver } { t.field_group.release(); mirror_release(mut t.reached); handles_release(mut t.owned) }
 priv fn handles_fog_map(mut h: Handles, d: u64, size: [u32;3]) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -23,8 +23,6 @@ priv fn fog_targets_new(gpu: sgl.r3d.UploadContext, size: [u32;3], integrated: [
     t.params = handles_stage_buffer(mut t.owned,d,288,72)?
     t.neutral = handles_fog_map(mut t.owned,d,[1;3])?
     t.result = handles_fog_map(mut t.owned,d,integrated)?
-    t.empty.layout = handles_keep(mut t.owned,sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(d,[]))?
-    t.empty.group = handles_keep(mut t.owned,sgl.gpu.GROUP,sgl.gpu.Driver.group_ex(d,t.empty.layout,[]))?
     let columns = [size[0],size[1]]
     t.reach = handles_stage_image(mut t.owned,gpu,columns,1,14)?
     for i in 0..3 {
@@ -32,10 +30,8 @@ priv fn fog_targets_new(gpu: sgl.r3d.UploadContext, size: [u32;3], integrated: [
         t.bounds[i] = handles_stage_image(mut t.owned,gpu,columns,1,14)?
     }
     if fields {
-        t.records = handles_stage_buffer(mut t.owned,d,160*MAX_FIELDS.to_u64(),72)?
-        let words = [0u32,4,1,0].to_vec()
-        for i in 0..MAX_FIELDS.to_u64() { words.push(i.to_u32()+1); words.push(4); words.push(18); words.push(0) }
-        t.fields.layout = handles_keep(mut t.owned,sgl.gpu.LAYOUT,sgl.gpu.Driver.layout_ex(d,words))?
+        t.repeat_sampler = handles_keep(mut t.owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_ex(d,1,0,0,1,1,1,1))?
+        t.records = handles_stage_buffer(mut t.owned,d,176*MAX_FIELDS.to_u64(),72)?
     }
     move t
 }
@@ -72,7 +68,7 @@ pub fn FogStage.prepare(mut s: FogStage, gpu: sgl.r3d.UploadContext, frame: Fram
     if s.targets.size == size && integrated == s.targets.integrated && fields == (s.targets.records != 0) { return }
     if s.old.is_some() { fail .InvalidFrame }
     let t = fog_targets_new(gpu,size,integrated,fields)?
-    stage_programs_release(mut s.programs)
+    stage_programs_forget(mut s.programs)
     s.old = .Some(std.mem.replace(mut s.targets,move t))
 }
 pub fn FogStage.settle(mut s: FogStage, submitted: bool) needs { sgl.gpu.Driver } {
@@ -86,7 +82,7 @@ priv fn fog_stage_settle_sample(mut s: FogStage, outcome: FrameSettlement) needs
     if commit { s.last = s.pending }
     s.pending = .None
     if s.old.take() is .Some(t) {
-        if submitted { fog_targets_release(mut t) } else { stage_programs_release(mut s.programs); fog_targets_release(mut s.targets); s.targets = move t }
+        if submitted { fog_targets_release(mut t) } else { stage_programs_forget(mut s.programs); fog_targets_release(mut s.targets); s.targets = move t }
     }
 }
 pub fn FogStage.release(mut s: FogStage) needs { sgl.gpu.Driver } {
@@ -94,6 +90,41 @@ pub fn FogStage.release(mut s: FogStage) needs { sgl.gpu.Driver } {
     fog_targets_release(mut s.targets)
     if s.old.take() is .Some(t) { fog_targets_release(mut t) }
     s = FogStage {}
+}
+// Keep layout identity independent of froxel dimensions and field presence.
+// Planning can select these kernels before any volume texture exists.
+priv fn fog_field_layout(mut layouts: StageLayouts, d: u64) -> StageSet needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let bindings = [input_binding(0,1,0);7]
+    bindings[6] = input_binding(6,3,0)
+    for i in 1..6 { bindings[i] = input_binding(i.to_u32(),18,0) }
+    let index = stage_layouts_intern(mut layouts,d,4,bindings)?
+    StageSet {layout:layouts.entries[index].layout}
+}
+pub fn FogStage.warm_fields(mut s: FogStage, scene: sgl.r3d.Scene, filter: bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let d = scene.gpu.device
+    let vacant = stage_layouts_bind(mut s.programs.layouts,d,4,[])?
+    let before = StageSet {layout:scene.layouts.lit}
+    let fields = fog_field_layout(mut s.programs.layouts,d)?
+    let params = input_binding(0,1,0)
+    for field in [false,true] {
+        let o = KernelOptions {before:vacant,constants:if field {"field_endpoints=1\n"} else {""}}
+        let _ = stage_programs_select(mut s.programs,d,.VolumetricFog,"bound_columns",[params,input_binding(14,11,0),output_binding(15,13,14,0)],o)?
+        let _ = stage_programs_select(mut s.programs,d,.VolumetricFog,"spread_bounds",[params,input_binding(16,12,0),output_binding(17,13,14,0)],o)?
+        let _ = stage_programs_select(mut s.programs,d,if field {.FogFields} else {.VolumetricFog},if field {"inject_fields"} else {"inject"},
+            [params,input_binding(1,18,0),input_binding(2,3,0),output_binding(3,25,5,0),
+             input_binding(6,2,0),input_binding(9,2,0),input_binding(12,12,0),input_binding(13,12,0)],
+            KernelOptions {before,after:if field {fields} else {StageSet {}}})?
+        let _ = stage_programs_select(mut s.programs,d,.VolumetricFog,"integrate",
+            [params,input_binding(4,18,0),output_binding(5,25,5,0),input_binding(10,18,0),input_binding(11,3,0),input_binding(12,12,0)],
+            KernelOptions {before:vacant,constants:if field {"fog_emission=1\n"} else {""}})?
+    }
+    if filter {
+        for axis in [0u32,1] {
+            let _ = stage_programs_select(mut s.programs,d,.VolumetricFog,"filter_froxels",
+                [params,input_binding(7,18,0),output_binding(8,25,5,0),input_binding(12,12,0)],
+                KernelOptions {before:vacant,constants:"filter_axis=$axis\n"})?
+        }
+    }
 }
 pub fn FogStage.encode(mut s: FogStage, scene: sgl.r3d.Scene, encoder: u64, frame: FrameContext, input: sgl.r3d.FrameInput,
     lit: u64, depth: u64, aerial: u64, plane: [f32;4]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -118,7 +149,8 @@ pub fn FogStage.encode(mut s: FogStage, scene: sgl.r3d.Scene, encoder: u64, fram
     let passes = ComputeGroups.new(encoder,time.query)
     defer passes.finish()
     let pass = passes.group(time.start,time.end)?
-    let empty = KernelOptions {before:t.empty}
+    let vacant = stage_layouts_bind(mut s.programs.layouts,d,4,[])?
+    let empty = KernelOptions {before:vacant}
     if frame.effective.fog.is_some() {
         f.size = t.size
         // Aerial slices and field layouts can change independently of the
@@ -142,7 +174,7 @@ pub fn FogStage.encode(mut s: FogStage, scene: sgl.r3d.Scene, encoder: u64, fram
                 scatter = old.scatter[src]
                 bounds = old.bounds[src]
             }
-            let o = KernelOptions {before:t.empty,constants:if layer == 0 {""} else {"field_endpoints=1\n"}}
+            let o = KernelOptions {before:vacant,constants:if layer == 0 {""} else {"field_endpoints=1\n"}}
             stage_programs_bind(mut s.programs,d,pass,.VolumetricFog,"bound_columns",[params,input_binding(14,11,depth),output_binding(15,13,14,t.reach)],o)?
             sgl.gpu.Driver.dispatch(pass,columns[0],columns[1],1)
             stage_programs_bind(mut s.programs,d,pass,.VolumetricFog,"spread_bounds",[params,input_binding(16,12,t.reach),output_binding(17,13,14,t.bounds[dst])],o)?
@@ -158,7 +190,8 @@ pub fn FogStage.encode(mut s: FogStage, scene: sgl.r3d.Scene, encoder: u64, fram
                     let field = list[if i < list.len() {i} else {0}]
                     group_entry(mut s.words_scratch,i.to_u32()+1,3,scene.resources.get_view(field.texture)?.handle)
                 }
-                after.layout = t.fields.layout
+                group_entry(mut s.words_scratch,6,2,t.repeat_sampler)
+                after = fog_field_layout(mut s.programs.layouts,d)?
                 after.group = t.field_group.get(d,after.layout,s.words_scratch)?
             }
             stage_programs_bind(mut s.programs,d,pass,if layer == 0 {.VolumetricFog} else {.FogFields},if layer == 0 {"inject"} else {"inject_fields"},
@@ -173,7 +206,7 @@ pub fn FogStage.encode(mut s: FogStage, scene: sgl.r3d.Scene, encoder: u64, fram
                 let from = if axis == 0 {t.scatter[source]} else {t.result}
                 let to = if axis == 0 {t.result} else {t.scatter[2]}
                 stage_programs_bind(mut s.programs,d,pass,.VolumetricFog,"filter_froxels",[params,input_binding(7,18,from),output_binding(8,25,5,to),input_binding(12,12,t.bounds[index])],
-                    KernelOptions {before:t.empty,constants:if axis == 0 {"filter_axis=0\n"} else {"filter_axis=1\n"}})?
+                    KernelOptions {before:vacant,constants:if axis == 0 {"filter_axis=0\n"} else {"filter_axis=1\n"}})?
                 sgl.gpu.Driver.dispatch(pass,if axis == 0 {(x+63)/64} else {columns[0]},if axis == 1 {(y+63)/64} else {columns[1]},z)
             }
             source = 2

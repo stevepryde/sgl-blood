@@ -87,8 +87,9 @@ void sgl_clear_buffer(uint64_t enc_h, uint64_t buf_h, uint64_t offset, uint64_t 
     sgl_vk_encoder_ref(enc, b);
 }
 
-void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
-                      uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+static void copy_texture_at(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
+                      uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers,
+                      uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy) {
     SglVkEncoder *enc = VK_OBJ(SglVkEncoder, enc_h);
     SglVkTexture *src = VK_OBJ(SglVkTexture, src_h);
     SglVkTexture *dst = VK_OBJ(SglVkTexture, dst_h);
@@ -97,9 +98,9 @@ void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
     if (same_mip && (sl < dl ? dl - sl : sl - dl) < layers) return;
     VkImageCopy region = {
         .srcSubresource = {src->full_aspect, sm, src->is_3d ? 0 : sl, src->is_3d ? 1 : layers},
-        .srcOffset = {0, 0, src->is_3d ? (int32_t)sl : 0},
+        .srcOffset = {(int32_t)sx, (int32_t)sy, src->is_3d ? (int32_t)sl : 0},
         .dstSubresource = {dst->full_aspect, dm, dst->is_3d ? 0 : dl, dst->is_3d ? 1 : layers},
-        .dstOffset = {0, 0, dst->is_3d ? (int32_t)dl : 0},
+        .dstOffset = {(int32_t)dx, (int32_t)dy, dst->is_3d ? (int32_t)dl : 0},
         .extent = {w, h, (src->is_3d || dst->is_3d) ? layers : 1},
     };
     VkImageSubresourceRange from = {src->full_aspect, sm, 1, region.srcSubresource.baseArrayLayer,
@@ -117,6 +118,16 @@ void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
     if (!shared) transition_range(enc->dev, enc->cmd, dst, write, dst->layout, to);
     sgl_vk_encoder_ref(enc, src);
     sgl_vk_encoder_ref(enc, dst);
+}
+
+void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
+                      uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+    copy_texture_at(enc_h, src_h, sm, sl, dst_h, dm, dl, w, h, layers, 0, 0, 0, 0);
+}
+
+void sgl_copy_texture_region(uint64_t encoder, uint64_t src, uint64_t dst, uint32_t mip, uint32_t sx, uint32_t sy,
+                             uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    copy_texture_at(encoder, src, mip, 0, dst, mip, 0, w, h, 1, sx, sy, dx, dy);
 }
 
 void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint32_t mip, uint32_t layer,

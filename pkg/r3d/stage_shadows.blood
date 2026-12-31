@@ -38,6 +38,7 @@ priv struct LocalShadowSlot {
     priv needs_alloc: Vec<(u64,u64,u64)> = [], priv faces: Vec<ShadowFace> = [], priv light_reaches: Vec<ShadowReach> = [],
     priv records_packer: BytePacker = BytePacker {}, priv cam_packer: BytePacker = BytePacker {},
     priv cached_grid: u32 = 0, priv next_grid: u32 = 0,
+    priv age: u64 = 0, priv used: Vec<u64> = []
     priv slot_owners: Vec<u64> = [], priv next_slot_owners: Vec<u64> = [],
     priv cached_static: Vec<CachedLayer> = [], priv next_static_faces: Vec<CachedLayer> = [],
     priv cached_frame: Vec<FaceCacheKey> = [], priv next_frame_faces: Vec<FaceCacheKey> = [],
@@ -308,17 +309,25 @@ priv fn find_owner_run(owners: [u64], key: u64, n: u64) -> Option<u64> {
     }
     .None
 }
-priv fn find_free_run(owners: [u64], kept: [bool], n: u64, prefer_empty: bool) -> Option<u64> {
-    if n == 0 || owners.len() < n { return .None }
+// Prefer a completely free run. Under pressure evict the run whose most
+// recently seen face is oldest. Only submitted views advance recency.
+priv fn find_free_run(owners: [u64], kept: [bool], used: [u64], n: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let oldest = std.u64.MAX
     let i = 0u64
     while i+n <= owners.len() {
+        let newest = 0u64
         let ok = true
-        for j in 0..n {
-            if kept[i+j] || (prefer_empty && owners[i+j] != 0) { ok = false; i += j+1; break }
+        for j in i..i+n {
+            if kept[j] { ok = false; i = j+1; break }
+            if owners[j] != 0 { newest = std.num.max(newest,used[j]) }
         }
-        if ok { return .Some(i) }
+        if !ok { continue }
+        if newest == 0 { return .Some(i) }
+        if newest < oldest { best = .Some(i); oldest = newest }
+        i += 1
     }
-    .None
+    best
 }
 // In face coordinates, fold the two transverse components into y >= z >= 0.
 // The nearest ray lies inside the pyramid, on a side, or on its corner.
@@ -456,10 +465,12 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
     let gpu = scene.gpu
     let lights = scene.lights.slots
     let count = 0u32
+    let capacity = 0u32
     s.masks.clear()
     for dense in 0..slots_len(lights) {
         let light = lights.values[dense]
         let faces = shadow_faces(light)
+        capacity += shadow_face_count(faces)
         if faces != 0 && !s.frustums.is_empty() &&
             !reaches_light(s.frustums,light,scene.lights.cones[lights.keys[dense].index.to_u64()]) { faces = 0 }
         s.masks.push(faces)
@@ -471,12 +482,13 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
         let next = LocalAtlas.new(gpu,s.edge,moving,s.shared.layout)?
         s.previous = .Some(std.mem.replace(mut s.target,move next))
     }
-    let min_across = 1u32
-    while min_across*min_across < count { min_across += 1 }
+    // Size for registered shadow faces, independent of the current frustum.
+    // Reserve enough contiguous slots to turn back without losing static tiles.
+    let across = std.num.max(s.cached_grid,if slots_len(lights) >= 16 {6u32} else {1u32})
+    while across*across < capacity { across += 1 }
     let record_count = slots_record_count(lights)
     s.base_slots.clear()
     for _ in 0..record_count { s.base_slots.push(std.u32.MAX) }
-    let across = if !s.frustums.is_empty() && min_across > 1 && s.cached_grid >= min_across && s.cached_grid <= min_across+2 { s.cached_grid } else { min_across }
     let grid_changed = s.previous.is_some() || s.cached_grid != across
     let total_tiles = (across*across).to_u64()
     s.next_slot_owners.clear()
@@ -505,20 +517,17 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
     }
     let overflow = for item in s.needs_alloc {
         let (li,owner,n) = item
-        let chosen = find_free_run(s.next_slot_owners,s.kept,n,true)
-        if chosen.is_none() { chosen = find_free_run(s.next_slot_owners,s.kept,n,false) }
+        let chosen = find_free_run(s.next_slot_owners,s.kept,s.used,n)
         if chosen is .Some(first) {
             s.base_slots[li] = first.to_u32()
             for j in 0..n { s.next_slot_owners[first+j] = owner; s.kept[first+j] = true }
         } else { break true }
     } else { false }
     if overflow {
-        across = min_across
-        if across == s.cached_grid { across += 1 }
+        // Fragmentation can require repacking, never a resolution change.
         grid_changed = true
-        total_tiles = (across*across).to_u64()
         s.next_slot_owners.clear()
-        for _ in 0..total_tiles { s.next_slot_owners.push(0) }
+        for i in 0..total_tiles { s.next_slot_owners.push(0); s.kept[i] = false }
         let cursor = 0u32
         for i in 0..record_count {
             s.base_slots[i] = std.u32.MAX
@@ -528,7 +537,7 @@ priv fn local_shadow_slot_local_casters_impl(mut s: LocalShadowSlot, scene: sgl.
             let n = shadow_face_count(s.masks[dense]).to_u64()
             let owner = light_owner_key(i,lights.locations[i].generation)
             s.base_slots[i] = cursor
-            for j in 0..n { s.next_slot_owners[cursor.to_u64()+j] = owner }
+            for j in cursor.to_u64()..cursor.to_u64()+n { s.next_slot_owners[j] = owner; s.kept[j] = true }
             cursor += n.to_u32()
         }
     }
@@ -990,6 +999,14 @@ priv fn local_shadow_slot_settle_sample(mut s: LocalShadowSlot, outcome: FrameSe
     }
     if commit && s.local_pending {
         s.refresh_atlas = false
+        s.age += 1
+        while s.used.len() < s.next_slot_owners.len() { s.used.push(0) }
+        // Cache hits have no redraw face. Repacked slots are either
+        // visible now or empty, so no old timestamp can survive a repack.
+        for slot in 0..s.kept.len() {
+            if s.kept[slot] { s.used[slot] = s.age }
+            else if s.next_slot_owners[slot] == 0 { s.used[slot] = 0 }
+        }
         s.cached_grid = s.next_grid
         std.mem.swap(mut s.slot_owners,mut s.next_slot_owners)
         std.mem.swap(mut s.cached_static,mut s.next_static_faces)

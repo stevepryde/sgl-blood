@@ -697,7 +697,7 @@ float local_shadow_cube_soft(LocalShadow shadow,float range,float3 frag_ls,float
 // layers, where it has them. The camera's soft filter widens to the
 // penumbra of any light of nonzero radius whose reach exceeds the fixed
 // filter's radius, across all atlas slot sizes (D-191).
-float local_shadow_visibility(uint index,float3 light_position,float light_radius,float range,float3 world,float3 normal,inout LocalShadowPixel shadow_pixel,uint receiver,float atten_window) {
+float local_shadow_visibility(uint index,float3 light_position,float light_radius,float range,float3 world,float3 normal,inout LocalShadowPixel shadow_pixel,uint receiver,float atten_window,bool faint) {
  if (index>=local_shadowsCount()) {
   return 1.;
  }
@@ -757,7 +757,7 @@ float local_shadow_visibility(uint index,float3 light_position,float light_radiu
    return local_shadow_spot_soft(shadow,range,lookup,local_shadow_spot_plane_slope(shadow,clip,receiver_plane_normal(normal,toward_light)),shadow_pixel,soft_radius,pixel_size);
   }
  }
- return sample_shadow_map_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,shadow_filtering,shadow_pixel.map_size,shadow_pixel.inv_map_size);
+ return sample_shadow_map_sized(local_shadow_atlas,shadow_sampler,lookup.uv,lookup.depth,0,lookup.bounds,select(faint,SHADOW_FILTER_HARDWARE_2X2,shadow_filtering),shadow_pixel.map_size,shadow_pixel.inv_map_size);
 }
 
 uint local_shadowsCount() {

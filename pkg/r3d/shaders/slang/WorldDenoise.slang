@@ -508,7 +508,7 @@ TemporalHistory world_previous(TemporalView view,int2 p,float2 uv,float2 by_velo
  let distance_hit=abs(luminance(hit.rgb)-luminance(current.rgb));
  let use_velocity=!hit_inside || (allow_velocity && velocity_inside && distance_velocity<distance_hit);
  return temporal_previous_color(view,select(use_velocity,by_velocity,by_hit),
-  select(use_velocity,velocity,hit),previous_depth);
+  select(use_velocity,velocity,hit),previous_depth,false);
 }
 // A workgroup a listed tile; a retiring tile's texels cleared, its depth
 // the sky's, which disocclusion rejects.

@@ -109,8 +109,9 @@ extern "C" void sgl_clear_buffer(uint64_t enc_h, uint64_t buf_h, uint64_t offset
     sgl_d3d_encoder_ref(enc, b);
 }
 
-extern "C" void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
-                                 uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+static void copy_texture_at(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
+                            uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers,
+                            uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy) {
     auto *enc = d3d_obj<SglD3dEncoder>(enc_h);
     auto *src = d3d_obj<SglD3dTexture>(src_h);
     auto *dst = d3d_obj<SglD3dTexture>(dst_h);
@@ -118,24 +119,34 @@ extern "C" void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, ui
         !src->contains(sm, sl, layers) || !dst->contains(dm, dl, layers) ||
         src->has_stencil() != dst->has_stencil()) return;
     const bool full = src->is_depth || dst->is_depth || src->samples > 1 || dst->samples > 1;
-    if (full && (w != std::max(1u, src->width >> sm) || h != std::max(1u, src->height >> sm))) return;
+    if (full && (sx || sy || dx || dy || w != std::max(1u, src->width >> sm) || h != std::max(1u, src->height >> sm))) return;
     for (uint32_t i = 0; i < layers; ++i) {
         D3D12_TEXTURE_COPY_LOCATION sloc{}, dloc{};
         sloc.pResource = src->res;
         sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dloc.pResource = dst->res;
         dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_BOX box{0, 0, src->is_3d ? (sl + i) : 0, w, h, src->is_3d ? (sl + i + 1) : 1};
+        D3D12_BOX box{sx, sy, src->is_3d ? (sl + i) : 0, sx + w, sy + h, src->is_3d ? (sl + i + 1) : 1};
         for (uint32_t plane = 0; plane < (src->has_stencil() ? 2u : 1u); ++plane) {
             sloc.SubresourceIndex = src->index(sm, sl + i, plane);
             dloc.SubresourceIndex = dst->index(dm, dl + i, plane);
             sgl_d3d_transition(enc, src, D3D12_RESOURCE_STATE_COPY_SOURCE, sloc.SubresourceIndex);
             sgl_d3d_transition(enc, dst, D3D12_RESOURCE_STATE_COPY_DEST, dloc.SubresourceIndex);
-            enc->list->CopyTextureRegion(&dloc, 0, 0, dst->is_3d ? (dl + i) : 0, &sloc, full ? nullptr : &box);
+            enc->list->CopyTextureRegion(&dloc, dx, dy, dst->is_3d ? (dl + i) : 0, &sloc, full ? nullptr : &box);
         }
     }
     sgl_d3d_encoder_ref(enc, src);
     sgl_d3d_encoder_ref(enc, dst);
+}
+
+extern "C" void sgl_copy_texture(uint64_t enc_h, uint64_t src_h, uint32_t sm, uint32_t sl,
+                                 uint64_t dst_h, uint32_t dm, uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+    copy_texture_at(enc_h, src_h, sm, sl, dst_h, dm, dl, w, h, layers, 0, 0, 0, 0);
+}
+
+extern "C" void sgl_copy_texture_region(uint64_t encoder, uint64_t src, uint64_t dst, uint32_t mip, uint32_t sx, uint32_t sy,
+                             uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    copy_texture_at(encoder, src, mip, 0, dst, mip, 0, w, h, 1, sx, sy, dx, dy);
 }
 
 extern "C" void sgl_copy_texture_to_buffer(uint64_t enc_h, uint64_t src_h, uint32_t mip, uint32_t layer,

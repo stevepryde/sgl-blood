@@ -426,7 +426,10 @@ static void retainLayouts(SglPipelineLayout *layout, SglShader *shader, const ui
         layout->layouts[i] = SGL_OBJECT(SglLayout *, handles[i]);
 }
 
-uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
+static _Thread_local uint64_t pipeline_creations;
+uint64_t sgl_pipeline_creations(void) { return pipeline_creations; }
+
+static uint64_t compute_pipeline_impl(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
                                  const uint8_t *entry, size_t len, const uint8_t *overrides, size_t bytes) {
     SglDevice *d = SGL_OBJECT(SglDevice *, device);
     if (!d)
@@ -475,10 +478,17 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     }
 }
 
+uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t count,
+                                 const uint8_t *entry, size_t len, const uint8_t *overrides, size_t bytes) {
+    uint64_t id = compute_pipeline_impl(device, shader, layouts, count, entry, len, overrides, bytes);
+    if (id) ++pipeline_creations;
+    return id;
+}
+
 uint64_t sgl_compute_pipeline(uint64_t d, uint64_t s, uint64_t l0, uint64_t l1, const uint8_t *entry,
                               size_t len, const uint8_t *overrides, size_t bytes) {
     uint64_t layouts[] = {l0, l1};
-    return sgl_compute_pipeline_ex(d, s, layouts, l1 ? 2 : !!l0, entry, len, overrides, bytes);
+    return compute_pipeline_impl(d, s, layouts, l1 ? 2 : !!l0, entry, len, overrides, bytes);
 }
 
 static void target(MTLRenderPipelineColorAttachmentDescriptor *a, uint32_t format, uint32_t blend,
@@ -659,8 +669,10 @@ uint64_t sgl_pipeline_3d(uint64_t d, uint64_t shader, const uint64_t *layouts, s
                          const uint32_t *attrs, size_t an) {
     if (sn != 10 || !state || (state[0] != 1 && state[0] != 4) || bytes > 8192)
         return 0;
-    return renderPipeline(d, shader, layouts, count, vs, vn, fs, fn, targets, tn, state, overrides, bytes,
+    uint64_t id = renderPipeline(d, shader, layouts, count, vs, vn, fs, fn, targets, tn, state, overrides, bytes,
                           attrs, an, true);
+    if (id) ++pipeline_creations;
+    return id;
 }
 
 uint64_t sgl_pipeline_ex(uint64_t d, uint64_t shader, uint64_t l0, uint64_t l1, const uint8_t *vs, size_t vn,

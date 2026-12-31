@@ -646,25 +646,24 @@ test "stage lighting cascades indexed casters local atlas contact and portable t
         s.set_light(id,light)?
         local_shadow_slot_local(mut local,s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
         local_shadow_slot_settle(mut local,true)
-        let before_shrink = sgl.gpu_mock.Record.passes()
+        let before_hide = sgl.gpu_mock.Record.passes()
+        let first_corner = sgl.gpu_mock.Record.word(local.records.buffer,16)
         light.intensity = 0.0
         s.set_light(second,light)?
         local_shadow_slot_local(mut local,s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
-        sgl.gpu_mock.Record.pass(before_shrink+1,mut p)
-        assert p.draws == 6 && sgl.gpu_mock.Record.word(local.records.buffer,16) == 0
+        assert sgl.gpu_mock.Record.passes() == before_hide && sgl.gpu_mock.Record.word(local.records.buffer,16) == first_corner
         local_shadow_slot_settle(mut local,false)
         light.intensity = 1.0
         s.set_light(second,light)?
         let retry_pass = sgl.gpu_mock.Record.passes()
         local_shadow_slot_local(mut local,s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
-        sgl.gpu_mock.Record.pass(retry_pass+1,mut p)
-        assert p.draws == 12 && sgl.gpu_mock.Record.word(local.records.buffer,LOCAL_SHADOW_RECORD_BYTES.to_u32()/4+16) == corner
+        assert sgl.gpu_mock.Record.passes() == retry_pass && sgl.gpu_mock.Record.word(local.records.buffer,LOCAL_SHADOW_RECORD_BYTES.to_u32()/4+16) == corner
         local_shadow_slot_settle(mut local,true)
         let warm = sgl.gpu_mock.Record.created()
         let heap = std.perf.heap_allocs()
         local_shadow_slot_local(mut local,s,1,views.frame.buffer,mut pipelines,input.visibility_mask,input.camera.eye)?
         local_shadow_slot_settle(mut local,true)
-        assert sgl.gpu_mock.Record.passes() == retry_pass+2
+        assert sgl.gpu_mock.Record.passes() == retry_pass
         assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.created() == warm
         s.remove_light(second)?
         let cascade_heap = std.perf.heap_allocs()
@@ -860,7 +859,7 @@ test "stage lighting local shadow atlas omits inactive and singular lights and m
         s.set_light(id,light)?
         local_shadow_slot_local(mut stage,s,1,0,mut pipelines,0,math.Vec3.ZERO)?
         assert sgl.gpu_mock.Record.word(stage.records.buffer,31) == LOCAL_SHADOW_SPOT
-        assert sgl.gpu_mock.Record.word(stage.records.buffer,28) == 1.0f32.to_bits()
+        assert sgl.gpu_mock.Record.word(stage.records.buffer,28) == (32.0f32/96.0).to_bits()
         local_shadow_slot_settle(mut stage,true)
         local_shadow_slot_release(mut stage)
         LocalShadowPool.release(mut pool)
@@ -996,6 +995,50 @@ test "stage lighting voxel GI reuses unchanged field and incrementally relights 
         dynamic_gi_stage_encode_frame(mut stage,s,1,move p3,f,input.visibility_mask,true)?
         assert stage.dirty_bricks == 16 && !stage.relight_all && stage.relight_bricks_count == 16
         stage.settle(true)
+        // Straddle the original 1 m snap boundary from the new side.
+        for x in [0.99f32,1.01,0.99] {
+            let held = stage.placement(s,math.Vec3.new(x,0.0,0.0))?
+            assert dynamic_gi_stage_prepare_plan(mut stage,s,held,input.visibility_mask).reuse
+            stage.settle(true)
+        }
+        // At walking speed only one level scrolls per frame. Check the
+        // actual dispatch lists, including the outer 16 m brick.
+        let seen = [false;4]
+        for step in 7..35 {
+            gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
+            let next = stage.placement(s,math.Vec3.X.scale(step.to_f32()*0.25))?
+            dynamic_gi_stage_encode_frame(mut stage,s,1,move next,f,input.visibility_mask,true)?
+            if !stage.reused {
+                assert !stage.relight_all && stage.dirty_bricks == 16 && stage.relight_bricks_count == 16
+                let cascade = std.bytes.load_u32_le(stage.dirty_scratch,12)
+                seen[cascade.to_u64()] = true
+                for j in 0..16 {
+                    assert std.bytes.load_u32_le(stage.relight_scratch,j*16+12) == cascade
+                    assert std.bytes.load_u32_le(stage.dirty_scratch,j*16+12) == cascade
+                }
+            }
+            stage.settle(true)
+        }
+        assert seen == [true;4]
+        // Travel two inner bricks per frame for more than an outer span.
+        // Each published field must still cover its inner neighbour.
+        for step in 1..21 {
+            let eye = 8.5f32+step.to_f32()*4.0
+            let next = stage.placement(s,math.Vec3.X.scale(eye))?
+            let lo = eye
+            let hi = eye
+            for i in 0..4 {
+                let c = next.uniform.cascades[i]
+                let end = c.origin[0]+next.uniform.n.to_f32()*c.cell
+                assert c.origin[0] <= lo && end >= hi
+                assert std.f32.abs(eye-(c.origin[0]+end)*0.5) < 6.0*c.cell
+                lo = c.origin[0]
+                hi = end
+            }
+            gi_lighting_key(mut stage.lighting_key_buf,s,input,true)
+            dynamic_gi_stage_encode_frame(mut stage,s,1,move next,f,input.visibility_mask,true)?
+            stage.settle(true)
+        }
         assert s.finish_frame(attempt)
         stage.release()
         handles_release(mut h)
@@ -1347,5 +1390,92 @@ test "local shadows retain settled props beside an animated actor and erase them
         light.position.x = 0.1
         s.set_light(lamp,light)?
         assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,6,1)
+    }
+}
+
+test "shadow grid preserves every submitted tile across visible square boundaries" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = sgl.r3d.UploadContext {device:1,queue:1}
+        let s = sgl.r3d.Scene.new(gpu,sgl.r3d.SceneOptions {})?
+        defer sgl.r3d.Scene.release(move s)
+        let pool = LocalShadowPool.new(gpu)?
+        defer LocalShadowPool.release(mut pool)
+        let stage = LocalShadowSlot {shared:pool.shared,edge:1024}
+        defer local_shadow_slot_release(mut stage)
+        let pipelines = GeometryPipelines.new()
+        defer pipelines.release()
+        let h = Handles {}
+        defer handles_release(mut h)
+        let frame = handles_stage_buffer(mut h,1,FRAME_UNIFORM_BYTES,72)?
+        let input = sgl.r3d.FrameInput.new(test_camera(math.Vec3.ZERO))
+        let light = sgl.r3d.Light.default()
+        light.casts_shadow = true
+        light.range = 1.0
+        light.shape = .Spot {direction:math.Vec3.NEG_Y,inner_angle:0.2,outer_angle:0.5,radius:0.1}
+        for i in 0..26 {
+            light.position = math.Vec3.new(4.0*i.to_f32(),0.0,-64.0)
+            let _ = s.add_light(light)?
+        }
+        assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (1,26,0)
+        for n in [9u32,10,9,16,17,16,25,26,25,0,26] {
+            let camera = test_camera(math.Vec3.new(4.0*n.to_f32()-66.0,0.0,0.0))
+            stage.frustums.clear()
+            stage.frustums.push(frustum_new(camera.view,camera.projection,math.Mat4.IDENTITY,[0.0;2]))
+            assert local_work(mut s,mut stage,mut pipelines,frame,input)? == (0,0,0)
+            let visible = 0u32
+            for mask in stage.masks { if mask != 0 { visible += 1 } }
+            assert visible == n
+        }
+    }
+}
+
+test "shadow eviction keeps a continuously visible cache hit over a newer offscreen light" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(16777216)
+        let gpu = sgl.r3d.UploadContext {device:1,queue:1}
+        let s = sgl.r3d.Scene.new(gpu,sgl.r3d.SceneOptions {})?
+        defer sgl.r3d.Scene.release(move s)
+        let pool = LocalShadowPool.new(gpu)?
+        defer LocalShadowPool.release(mut pool)
+        let stage = LocalShadowSlot {shared:pool.shared,edge:1024}
+        defer local_shadow_slot_release(mut stage)
+        let pipelines = GeometryPipelines.new()
+        defer pipelines.release()
+        let h = Handles {}
+        defer handles_release(mut h)
+        let frame = handles_stage_buffer(mut h,1,FRAME_UNIFORM_BYTES,72)?
+        let input = sgl.r3d.FrameInput.new(test_camera(math.Vec3.ZERO))
+        let light = sgl.r3d.Light.default()
+        light.casts_shadow = true
+        light.range = 1.0
+        light.shape = .Spot {direction:math.Vec3.NEG_Y,inner_angle:0.2,outer_angle:0.5,radius:0.1}
+        // A full 2x2 atlas. The origin lamp is visible from frame one.
+        for x in [0.0f32,-6.0,-8.0] {
+            light.position = math.Vec3.new(x,0.0,-10.0)
+            let _ = s.add_light(light)?
+        }
+        light.position.x = 5.0
+        let recent = s.add_light(light)?
+        for x in [-8.0f32,0.0,-8.0] {
+            let camera = test_camera(math.Vec3.X.scale(x))
+            stage.frustums.clear()
+            stage.frustums.push(frustum_new(camera.view,camera.projection,math.Mat4.IDENTITY,[0.0;2]))
+            let work = local_work(mut s,mut stage,mut pipelines,frame,input)?
+            if x == 0.0 { assert work == (1,1,0) }
+        }
+        assert stage.faces.is_empty()
+        // Both candidates now leave view. Replace the newer lamp and
+        // turn back. Losing the origin lamp would force a static redraw.
+        s.remove_light(recent)?
+        light.position.x = -16.0
+        let _ = s.add_light(light)?
+        for x in [-14.0f32,0.0] {
+            let camera = test_camera(math.Vec3.X.scale(x))
+            stage.frustums.clear()
+            stage.frustums.push(frustum_new(camera.view,camera.projection,math.Mat4.IDENTITY,[0.0;2]))
+            let work = local_work(mut s,mut stage,mut pipelines,frame,input)?
+            if x == 0.0 { assert work == (0,0,0) }
+        }
     }
 }

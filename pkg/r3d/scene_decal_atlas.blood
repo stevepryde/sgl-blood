@@ -5,6 +5,8 @@ priv struct AtlasImage {
     pixels: image.Image
     users: [u64;2] = [0;2]
     tiles: [Option<AtlasTile>;2] = [.None;2]
+    // A repacked tile still lives in its original texture until submission.
+    sources: [Option<(u64,AtlasTile)>;2] = [.None;2]
 }
 pub struct DecalAtlas {
     priv images: Slots<AtlasImage> = Slots {}
@@ -12,6 +14,7 @@ pub struct DecalAtlas {
     priv dirty: bool = true
     priv revision: u64 = 0
     priv texture: u64 = 0, priv width: u64 = 0, priv height: u64 = 0, priv limit: u64 = 0
+    priv retired: Handles = Handles {}
     priv free: Vec<AtlasTile> = [], priv written: u64 = 0
     priv sampled: u64 = 0
 }
@@ -54,8 +57,10 @@ priv fn DecalAtlas.plan(a: DecalAtlas, limit: u64, extra: Option<(u64,u64)>) -> 
                 let w = tile_side(item.pixels.w)
                 if w > limit || h > limit { fail .DeviceLimit }
                 if rebuild {
-                    while width < w { width = std.num.min(width*2,limit) }
-                    while height < h { height = std.num.min(height*2,limit) }
+                    // Size the first shelf to the aligned tile, including
+                    // gutters. A 1024px tile needs 1032px, not a 2048px slot.
+                    width = std.num.max(width,w)
+                    height = std.num.max(height,h)
                 }
                 order.push((h,w,a.images.keys[i].index,i))
                 break
@@ -94,8 +99,8 @@ pub fn DecalAtlas.estimate_decal_image_upload_bytes(atlas: DecalAtlas, id: sgl.r
     let c = if data {1u64} else {0}
     let item = a.images.values[i]
     if item.tiles[c].is_some() { return 0 }
-    let plan = a.plan(a.limit,.Some((i,c)))?
-    let area = if plan.rebuild { plan.width*plan.height } else { tile_side(item.pixels.w)*tile_side(item.pixels.h) }
+    let _ = a.plan(a.limit,.Some((i,c)))?
+    let area = tile_side(item.pixels.w)*tile_side(item.pixels.h)
     area*4+area+area/4
 }
 priv fn DecalAtlas.resolve(a: DecalAtlas, id: sgl.r3d.DecalImageId) -> u64 fails { sgl.r3d.SceneError } {
@@ -133,16 +138,35 @@ priv fn decal_atlas_replace(mut a: DecalAtlas, gpu: sgl.r3d.UploadContext, old: 
     a.limit = limit
     a.dirty = true
 }
-priv fn DecalAtlas.paint(a: DecalAtlas, place: AtlasPlace, mut base: image.Image, x0: u64, y0: u64) {
+// IEC 61966-2-1 transfer, rounded to linear UNORM8.
+priv const DECAL_LINEAR: [u8;256] = [
+    0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,
+    1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,
+    4,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,
+    8,8,8,8,9,9,9,10,10,10,11,11,12,12,12,13,
+    13,13,14,14,15,15,16,16,17,17,17,18,18,19,19,20,
+    20,21,22,22,23,23,24,24,25,25,26,27,27,28,29,29,
+    30,30,31,32,32,33,34,35,35,36,37,37,38,39,40,41,
+    41,42,43,44,45,45,46,47,48,49,50,51,51,52,53,54,
+    55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,
+    71,72,73,74,76,77,78,79,80,81,82,84,85,86,87,88,
+    90,91,92,93,95,96,97,99,100,101,103,104,105,107,108,109,
+    111,112,114,115,116,118,119,121,122,124,125,127,128,130,131,133,
+    134,136,138,139,141,142,144,146,147,149,151,152,154,156,157,159,
+    161,163,164,166,168,170,171,173,175,177,179,181,183,184,186,188,
+    190,192,194,196,198,200,202,204,206,208,210,212,214,216,218,220,
+    222,224,226,229,231,233,235,237,239,242,244,246,248,250,253,255
+]
+priv fn paint_decal(a: DecalAtlas, place: AtlasPlace, mut base: image.Image) {
     let p = a.images.values[place.image_index].pixels
     for y in 0..place.tile.h {
         let sy = std.num.min(std.num.max(y,4u64)-4,p.h.to_u64()-1)
         for x in 0..place.tile.w {
             let sx = std.num.min(std.num.max(x,4u64)-4,p.w.to_u64()-1)
-            let dest = ((y0+y)*base.w.to_u64()+x0+x)*4
+            let dest = (y*base.w.to_u64()+x)*4
             for c in 0..4 {
                 let v = p.pixels[(sy*p.w.to_u64()+sx)*4+c]
-                base.pixels[dest+c] = if place.channel == 0 && c < 3 { std.f32.round(sgl.r3d.asset.srgb_to_linear(v.to_f32()/255.0)*255.0).to_u8() } else { v }
+                base.pixels[dest+c] = if place.channel == 0 && c < 3 { DECAL_LINEAR[v.to_u64()] } else { v }
             }
         }
     }
@@ -160,21 +184,43 @@ priv fn write_atlas(gpu: sgl.r3d.UploadContext, texture: u64, x: u64, y: u64, mo
     }
     bytes
 }
+priv fn DecalAtlas.write_tile(mut a: DecalAtlas, gpu: sgl.r3d.UploadContext, texture: u64, p: AtlasPlace) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let t = p.tile
+    let base = image.Image {w:t.w.to_u32(),h:t.h.to_u32(),pixels:Vec.filled(t.w*t.h*4,0u8)}
+    paint_decal(a,p,mut base)
+    a.written += write_atlas(gpu,texture,t.x,t.y,move base)?
+}
 pub fn DecalAtlas.upload(mut a: DecalAtlas, gpu: sgl.r3d.UploadContext) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if !a.dirty { return }
     let limit = atlas_limit(gpu.device)
     let plan = a.plan(limit,.None)?
+    let owned = Handles {}
+    errdefer handles_release(mut owned)
+    let texture = a.texture
+    let sampled = a.sampled
     if plan.rebuild {
-        let owned = Handles {}
-        errdefer handles_release(mut owned)
-        let w = plan.width.to_u32()
-        let h = plan.height.to_u32()
-        let texture = handles_image(mut owned,gpu,w,h,1,3,1,6)?
-        let sampled = handles_sampled(mut owned,texture,1,1,3,0)?
-        let base = image.Image {w,h,pixels:Vec.filled(plan.width*plan.height*4,0u8)}
-        for p in plan.places { a.paint(p,mut base,p.tile.x,p.tile.y) }
-        a.written += write_atlas(gpu,texture,0,0,move base)?
-        for item in mut a.images.values { item.tiles = [.None;2] }
+        texture = handles_image(mut owned,gpu,plan.width.to_u32(),plan.height.to_u32(),1,3,1,7)?
+        sampled = handles_sampled(mut owned,texture,1,1,3,0)?
+    }
+    for p in plan.places {
+        if a.images.values[p.image_index].tiles[p.channel].is_none() { a.write_tile(gpu,texture,p)? }
+    }
+    if plan.rebuild {
+        let keep = false
+        for item in mut a.images.values {
+            for c in 0..2 {
+                if item.users[c] == 0 { item.sources[c] = .None }
+                else if item.sources[c].is_none() && item.tiles[c] is .Some(t) {
+                    item.sources[c] = .Some((a.texture,t))
+                    keep = true
+                }
+            }
+            item.tiles = [.None;2]
+        }
+        if keep {
+            sgl.gpu.Driver.retain(sgl.gpu.TEXTURE,a.texture)
+            a.retired.entries.push((sgl.gpu.TEXTURE,a.texture))
+        }
         handles_release(mut a.owned)
         a.owned = move owned
         a.texture = texture
@@ -182,19 +228,33 @@ pub fn DecalAtlas.upload(mut a: DecalAtlas, gpu: sgl.r3d.UploadContext) needs { 
         a.width = plan.width
         a.height = plan.height
         a.revision += 1
-    } else {
-        for p in plan.places {
-            let t = p.tile
-            let base = image.Image {w:t.w.to_u32(),h:t.h.to_u32(),pixels:Vec.filled(t.w*t.h*4,0u8)}
-            a.paint(p,mut base,0,0)
-            a.written += write_atlas(gpu,a.texture,t.x,t.y,move base)?
-        }
     }
     for p in plan.places { a.images.values[p.image_index].tiles[p.channel] = .Some(p.tile) }
     a.free = move plan.free
     a.limit = limit
     a.dirty = false
 }
+// Queue writes survive discard. Replay only the GPU transfers on the next
+// encoder, including after a disposable loading plan or another repack.
+pub fn DecalAtlas.transfer(a: DecalAtlas, encoder: u64) needs { sgl.gpu.Driver } {
+    if a.retired.entries.is_empty() { return }
+    for i in 0..slots_len(a.images) {
+        for c in 0..2 {
+            let .Some((src,old)) = a.images.values[i].sources[c] else { continue }
+            let .Some(t) = a.images.values[i].tiles[c] else { continue }
+            for mip in [0u32,1,2] {
+                sgl.gpu.Driver.copy_texture_region(encoder,src,a.texture,mip,old.x.to_u32()>>mip,old.y.to_u32()>>mip,
+                    t.x.to_u32()>>mip,t.y.to_u32()>>mip,t.w.to_u32()>>mip,t.h.to_u32()>>mip)
+            }
+        }
+    }
+}
+pub fn DecalAtlas.finish_frame(mut a: DecalAtlas) needs { sgl.gpu.Driver } {
+    if a.retired.entries.is_empty() { return }
+    for item in mut a.images.values { item.sources = [.None;2] }
+    handles_release(mut a.retired)
+}
+pub fn DecalAtlas.has_images(atlas: DecalAtlas) -> bool { slots_len(atlas.images) > 0 }
 pub fn DecalAtlas.add_decal_image(mut atlas: DecalAtlas, src: sgl.r3d.asset.Image) -> sgl.r3d.DecalImageId fails { sgl.r3d.SceneError } {
     if src is .Compressed(p) && !p.is_valid() { fail .InvalidCompressedImage }
     let .Some(pixels) = src.texels() else { fail .MissingDecodedImage }
@@ -213,5 +273,6 @@ pub fn DecalAtlas.remove_decal_image(mut atlas: DecalAtlas, id: sgl.r3d.DecalIma
 pub fn DecalAtlas.new() -> DecalAtlas { DecalAtlas {} }
 
 pub fn DecalAtlas.release(mut atlas: DecalAtlas) needs { sgl.gpu.Driver } {
+    handles_release(mut atlas.retired)
     handles_release(mut atlas.owned)
 }

@@ -81,19 +81,22 @@ LightSample scene_light_sample_at(uint index,float3 position,float3 normal,float
  // The
  // camera's surfaces take a light the ray-traced shadow mask holds from it
  // (camera_shadow_mask, whose provider the program composes).
- if ((light.flags&LIGHT_CASTS_SHADOW)!=0u && light.shadow_opacity>SHADOW_OPACITY_CUTOFF && max(radiance.r,max(radiance.g,radiance.b))>LIGHT_SHADOW_LEAST_RADIANCE) {
+ let peak=max(radiance.r,max(radiance.g,radiance.b));
+ if ((light.flags&LIGHT_CASTS_SHADOW)!=0u && light.shadow_opacity>SHADOW_OPACITY_CUTOFF && peak>LIGHT_SHADOW_LEAST_RADIANCE) {
+  // Faint receivers can simplify the hard fallback only. Keep soft penumbras and rim occlusion.
+  let faint=peak<5e-3;
   if (front) {
    var shadow=SHADOW_MASK_NO_SLOT;
    if (receiver==SHADOW_RECEIVER_CAMERA) {
     shadow=camera_shadow_mask(index,pixel);
    }
    if (shadow<0.) {
-    shadow=local_shadow_visibility(index,light.position,light.radius,light.range,position,geometry_normal,shadow_pixel,receiver,atten_window);
+    shadow=local_shadow_visibility(index,light.position,light.radius,light.range,position,geometry_normal,shadow_pixel,receiver,atten_window,faint);
    }
    visibility=shadow_opacity_visibility(shadow,light.shadow_opacity);
   }
   if (behind) {
-   let shadow=local_shadow_visibility(index,light.position,light.radius,light.range,back,-geometry_normal,shadow_pixel,receiver,atten_window);
+   let shadow=local_shadow_visibility(index,light.position,light.radius,light.range,back,-geometry_normal,shadow_pixel,receiver,atten_window,faint);
    transmitted=shadow_opacity_visibility(shadow,light.shadow_opacity);
   }
  }

@@ -503,12 +503,17 @@ static uint64_t render_pipeline(uint64_t device, uint64_t shader, const uint64_t
     return VK_HANDLE(rp);
 }
 
+static _Thread_local uint64_t pipeline_creations;
+uint64_t sgl_pipeline_creations(void) { return pipeline_creations; }
+
 uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
                          const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
                          const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len,
                          const uint8_t *ov, size_t ov_len, const uint32_t *attribs, size_t attribs_len) {
-    return render_pipeline(device, shader, layouts, layouts_len, vs, vs_len, fs, fs_len, targets, targets_len,
+    uint64_t id = render_pipeline(device, shader, layouts, layouts_len, vs, vs_len, fs, fs_len, targets, targets_len,
                            state, state_len, ov, ov_len, attribs, attribs_len, true);
+    if (id) ++pipeline_creations;
+    return id;
 }
 
 uint64_t sgl_pipeline_ex(uint64_t d, uint64_t sh, uint64_t l0, uint64_t l1,
@@ -557,7 +562,7 @@ static void destroy_compute_pipeline(void *p) {
     if (cp->layout) d->vk.DestroyPipelineLayout(d->device, cp->layout, NULL);
 }
 
-uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
+static uint64_t compute_pipeline_impl(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
                                  const uint8_t *entry, size_t entry_len, const uint8_t *ov, size_t ov_len) {
     SglVkDevice *d = VK_OBJ(SglVkDevice, device);
     SglVkShader *sh = VK_OBJ(SglVkShader, shader);
@@ -603,11 +608,18 @@ uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_
     return VK_HANDLE(cp);
 }
 
+uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len,
+                                 const uint8_t *entry, size_t entry_len, const uint8_t *ov, size_t ov_len) {
+    uint64_t id = compute_pipeline_impl(device, shader, layouts, layouts_len, entry, entry_len, ov, ov_len);
+    if (id) ++pipeline_creations;
+    return id;
+}
+
 uint64_t sgl_compute_pipeline(uint64_t d, uint64_t sh, uint64_t l0, uint64_t l1,
                               const uint8_t *entry, size_t entry_len, const uint8_t *ov, size_t ov_len) {
     uint64_t ls[2];
     size_t lc = 0;
     if (l0) ls[lc++] = l0;
     if (l1) ls[lc++] = l1;
-    return sgl_compute_pipeline_ex(d, sh, ls, lc, entry, entry_len, ov, ov_len);
+    return compute_pipeline_impl(d, sh, ls, lc, entry, entry_len, ov, ov_len);
 }

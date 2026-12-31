@@ -87,6 +87,9 @@ void sgl_set_compute_group_dynamic(uint64_t pass, uint32_t slot, uint64_t group,
 void sgl_dispatch(uint64_t pass, uint32_t x, uint32_t y, uint32_t z);
 void sgl_dispatch_indirect(uint64_t pass, uint64_t buffer, uint64_t offset);
 void sgl_end_compute(uint64_t pass);
+// Copy between single-layer 2D textures at the same mip level.
+void sgl_copy_texture_region(uint64_t encoder, uint64_t src, uint64_t dst, uint32_t mip, uint32_t sx, uint32_t sy,
+                             uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void sgl_copy_texture(uint64_t encoder, uint64_t src_tex, uint32_t src_mip, uint32_t src_layer, uint64_t dst_tex, uint32_t dst_mip, uint32_t dst_layer, uint32_t w, uint32_t h, uint32_t layers);
 void sgl_clear_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64_t size);
 
@@ -125,6 +128,7 @@ void sgl_vertex_ex(uint64_t pass, uint32_t slot, uint64_t buffer, uint64_t offse
 void sgl_set_stencil_ref(uint64_t pass, uint32_t ref_val);
 void sgl_set_blend_constant(uint64_t pass, float r, float g, float b, float a);
 uint64_t sgl_group_ex(uint64_t device, uint64_t layout, const uint64_t *words, size_t words_len);
+uint64_t sgl_pipeline_creations(void);
 uint64_t sgl_compute_pipeline_ex(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *entry, size_t entry_len, const uint8_t *overrides, size_t overrides_len);
 uint64_t sgl_pipeline_3d(uint64_t device, uint64_t shader, const uint64_t *layouts, size_t layouts_len, const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len, const uint32_t *targets, size_t targets_len, const uint32_t *state, size_t state_len, const uint8_t *overrides, size_t overrides_len, const uint32_t *attribs, size_t attribs_len);
 uint64_t sgl_begin_render_3d(uint64_t encoder, const uint64_t *views, size_t views_len, const uint64_t *resolves, size_t resolves_len, const uint32_t *ops, size_t ops_len, const float *clears, size_t clears_len, uint64_t depth_view, const uint32_t *depth_ops, size_t depth_ops_len, float depth_clear, uint32_t stencil_clear, uint64_t query, uint32_t start, uint32_t end);

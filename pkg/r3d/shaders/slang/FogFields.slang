@@ -16,6 +16,7 @@ struct LocalField {
  uint count;
  uint3 last;
  float3 emission;
+ float4 uvw_offset;
 };
 [[vk::binding(0, 2)]] ConstantBuffer<LocalField[FOG_FIELDS]> fields;
 [[vk::binding(1, 2)]] Texture3D<float4> field0;
@@ -23,15 +24,27 @@ struct LocalField {
 [[vk::binding(3, 2)]] Texture3D<float4> field2;
 [[vk::binding(4, 2)]] Texture3D<float4> field3;
 [[vk::binding(5, 2)]] Texture3D<float4> field4;
+[[vk::binding(6, 2)]] SamplerState field_repeat;
+
+float4 sample_volume(Texture3D<float4> tex,float3 uvw,float3 shift) {
+ if (all(shift==float3(0.))) {
+  return tex.SampleLevel(history_sampler,uvw,0.);
+ }
+ // Restrict stationary axes to the end texel centres. Moving axes
+ // interpolate across the tile boundary in the hardware sampler.
+ let half_texel=.5/float3(textureDimensions(tex));
+ let edge=clamp(uvw,half_texel,1.-half_texel);
+ return tex.SampleLevel(field_repeat,select(shift==float3(0.),edge,uvw+shift),0.);
+}
 
 // Ordinary bindings work on WebGPU without texture binding arrays.
-float4 field_sample(uint i,float3 uvw) {
+float4 field_sample(uint i,float3 uvw,float3 shift) {
  switch (i) {
-  case 0u: { return field0.SampleLevel(history_sampler, uvw, 0.); }
-  case 1u: { return field1.SampleLevel(history_sampler, uvw, 0.); }
-  case 2u: { return field2.SampleLevel(history_sampler, uvw, 0.); }
-  case 3u: { return field3.SampleLevel(history_sampler, uvw, 0.); }
-  default: { return field4.SampleLevel(history_sampler, uvw, 0.); }
+  case 0u: { return sample_volume(field0,uvw,shift); }
+  case 1u: { return sample_volume(field1,uvw,shift); }
+  case 2u: { return sample_volume(field2,uvw,shift); }
+  case 3u: { return sample_volume(field3,uvw,shift); }
+  default: { return sample_volume(field4,uvw,shift); }
  }
 }
 
@@ -117,7 +130,8 @@ void inject_fields(uint3 id : SV_DispatchThreadID) {
    let side=min(box.half_size.x,min(box.half_size.y,box.half_size.z));
    weight*=pow(clamp(min(face.x,min(face.y,face.z))/side,0.,1.),box.edge_fade);
   }
-  let sampleValue=field_sample(i,uvw);
+  let shift=fields[i].uvw_offset.xyz;
+  let sampleValue=field_sample(i,uvw,shift);
   if (!all_finite(sampleValue)) {
    continue;
   }

@@ -42,8 +42,9 @@ void sgl_clear_buffer(uint64_t enc, uint64_t buffer, uint64_t offset, uint64_t s
         [blit(enc) fillBuffer:b range:NSMakeRange(offset, size) value:0];
 }
 
-void sgl_copy_texture(uint64_t enc, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst, uint32_t dm,
-                      uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+static void copy_texture_at(uint64_t enc, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst, uint32_t dm,
+                      uint32_t dl, uint32_t w, uint32_t h, uint32_t layers,
+                      uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy) {
     if (!w || !h || !layers || !src || !dst)
         return;
     SglTexture a = SGL_OBJECT(SglTexture, src), b = SGL_OBJECT(SglTexture, dst);
@@ -53,13 +54,23 @@ void sgl_copy_texture(uint64_t enc, uint64_t src, uint32_t sm, uint32_t sl, uint
         [copy copyFromTexture:a
                   sourceSlice:av ? 0 : sl + i
                   sourceLevel:sm
-                 sourceOrigin:MTLOriginMake(0, 0, av ? sl + i : 0)
+                 sourceOrigin:MTLOriginMake(sx, sy, av ? sl + i : 0)
                    sourceSize:MTLSizeMake(w, h, 1)
                     toTexture:b
              destinationSlice:bv ? 0 : dl + i
              destinationLevel:dm
-            destinationOrigin:MTLOriginMake(0, 0, bv ? dl + i : 0)];
+            destinationOrigin:MTLOriginMake(dx, dy, bv ? dl + i : 0)];
     }
+}
+
+void sgl_copy_texture(uint64_t enc, uint64_t src, uint32_t sm, uint32_t sl, uint64_t dst, uint32_t dm,
+                      uint32_t dl, uint32_t w, uint32_t h, uint32_t layers) {
+    copy_texture_at(enc, src, sm, sl, dst, dm, dl, w, h, layers, 0, 0, 0, 0);
+}
+
+void sgl_copy_texture_region(uint64_t encoder, uint64_t src, uint64_t dst, uint32_t mip, uint32_t sx, uint32_t sy,
+                             uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    copy_texture_at(encoder, src, mip, 0, dst, mip, 0, w, h, 1, sx, sy, dx, dy);
 }
 
 void sgl_copy_texture_to_buffer(uint64_t enc, uint64_t src, uint32_t mip, uint32_t layer, uint32_t x,

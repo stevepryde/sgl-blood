@@ -28,6 +28,25 @@ function pipelines(device) {
   };
 }
 
+test("only successful extended compute and 3D raster requests count toward renderer misses", () => {
+  const calls = [];
+  const b = pipelines({
+    createComputePipeline(desc) { calls.push(desc); return {}; },
+    createRenderPipeline(desc) { calls.push(desc); return {}; },
+  });
+  const before = b.env.sgl_pipeline_creations();
+  b.render3d();
+  b.computeEx();
+  // Invalid sample count must be rejected before device creation.
+  new Uint32Array(b.memory.buffer, 40)[0] = 3;
+  assert.equal(b.render3d(), 0n);
+  assert.equal(calls.length, 2);
+  assert.equal(b.env.sgl_pipeline_creations() - before, BigInt(calls.length));
+  b.render();
+  b.compute();
+  assert.equal(b.env.sgl_pipeline_creations() - before, 2n);
+});
+
 test("identical shader sources share a device module with independent handle lifetimes", () => {
   const { memory, env, hold } = setup();
   const modules = [], used = [];
@@ -461,6 +480,13 @@ test("texture copies reuse descriptors, reset origins after readback and keep up
   new Uint8Array(memory.buffer, 8).set([255, 0, 0, 255]);
   env.sgl_write_texture(queue, dst, 5, 6, 0, 1, 1, 4, 8, 4);
   env.sgl_copy_texture(encoder, src, 0, 1, dst, 2, 0, 8, 4, 2);
+  env.sgl_copy_texture_region(encoder, src, dst, 1, 2, 3, 4, 5, 0, 7);
+  env.sgl_copy_texture_region(encoder, src, dst, 1, 2, 3, 4, 5, 6, 0);
+  env.sgl_copy_texture_region(encoder, src, dst, 1, 2, 3, 4, 5, 6, 7);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].src.origin, [2, 3, 0]);
+  assert.deepEqual(calls[2].dst.origin, [4, 5, 0]);
+  assert.deepEqual(calls[2].size, [6, 7, 1]);
   memory.grow(1);
   new Uint8Array(memory.buffer, 8).set([0, 0, 255, 255]);
   env.sgl_write_texture(queue, dst, 0, 0, 0, 1, 1, 4, 8, 4);

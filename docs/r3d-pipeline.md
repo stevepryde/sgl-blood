@@ -226,7 +226,7 @@ let ids = scene.add_asset(asset)?
 let instance = scene.add_instance(InstanceState.new(ids.model),.Static)?
 let light = scene.add_light(Light.default())?
 let attempt = scene.begin_frame()
-scene.prepare_view(camera,[width,height])?
+scene.prepare_view(camera,[width,height],encoder)?
 // Encode and submit the renderer's passes here.
 let committed = scene.finish_frame(attempt)
 Scene.release(move scene)
@@ -243,7 +243,10 @@ Scene.release(move scene)
   the open attempt again if the origin changed after preparation.
 - `begin_frame` returns a unique attempt. `prepare_view` uploads the scene
   using the primary camera for sprite order and ocean sampling.
-  `prepare_frame()` uses an identity view and a one-pixel viewport.
+  `prepare_frame(encoder)` uses an identity view and a one-pixel viewport.
+  Pass the drawing encoder to either method for GPU decal atlas transfers.
+  Upload-only preparation may omit it. Pending transfers then wait for
+  `encode_ray_updates(encoder)` or the next preparation with an encoder.
   `finish_frame(attempt)` commits only a prepared, matching attempt.
   `discard_frame(attempt)` drops staged history. Beginning another attempt
   discards any open one. Either close retires transient geometry and glow
@@ -573,7 +576,7 @@ bindings. No stage calls another stage.
 
 When modifying `Voxelize.slang` or `VoxelCones.slang`, preserve these geometric invariants:
 
-- **8-cell brick snapping (`VOXEL_BRICK = 8`):** Cascade origins snap to `8 * cell`, so `eye` can sit up to `4 * cell` off cascade center. Never treat `0.5 * n * cell` from `eye` as the cascade bound (which clamps border texels and pops across brick snaps), and avoid unconditionally subtracting `4 * cell` from `0.5 * n` (which evicts `.Low` `n = 32` rays early). Bound cascade reach with the triangle-inequality radius `|p - eye| + |eye - center|` plus lifted sample clearance and `0.5 * pitch` trilinear support: it stays strictly inside `[0.5, side - 0.5]`, is $C^0$-continuous across brick snaps, and preserves full centered reach.
+- **8-cell brick snapping (`VOXEL_BRICK = 8`):** Cascade origins snap to `8 * cell`. The nearest snap is at most four cells from the eye per axis. Hysteresis and staggered updates may hold a previous origin only while the eye remains less than six cells from its centre on that axis. Never treat `0.5 * n * cell` from `eye` as the cascade bound (which clamps border texels and pops across brick snaps), and avoid unconditionally subtracting `4 * cell` from `0.5 * n` (which evicts `.Low` `n = 32` rays early). Bound cascade reach with the triangle-inequality radius `|p - eye| + |eye - center|` plus lifted sample clearance and `0.5 * pitch` trilinear support: it stays strictly inside `[0.5, side - 0.5]`, is $C^0$-continuous across brick snaps, and preserves full centered reach.
 - **3D space-diagonal step suprema:** Euclidean stepping (`dist += s * step_pitch`) inside $L_\infty$ clipmap cubes takes up to $\sqrt{3}\times$ as many steps along 3D space diagonals as along axis-aligned chords when empty-brick skipping is blocked. Size cone loop caps from the 3D space-diagonal global supremum across the widest preset (e.g. `576` steps for `.High` `48³ × 4` at `s = 0.35`), not 1D or 2D chords.
 - **1-cell signed sheets, concave corners, and half-space clearance:** Single-sided geometry is a 1-texel impulse in its signed face channel. Hardware 3D trilinear smears a 1-cell wall into a 2-cell axial tent (critical step size $s^* = (4/75)^{1/3} \approx 0.376$ for $\le 1\%$ worst-case phase leak on solid walls) and dilutes 2-way/3-way concave corners to `0.50` / `0.375` peak opacity unless axial coverage is restored where tent peaks cannot align. Coarse-mip self-occlusion clearance (`1.5 * pitch`) also requires confining cone diameter to the receiver half-space so broad mips do not lift samples past nearby walls or ceilings.
 - **Falsifiable zero-skip tests:** Regression tests for voxel loop caps must place occupancy rails so every `8³` macro-brick along the ray is occupied in *every* traversed cascade (a rail whose transverse skew exceeds `8 * cell` leaves diagonal bricks empty, allowing `glossy_skip` to fire and false-pass an insufficient cap).

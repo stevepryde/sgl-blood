@@ -443,7 +443,9 @@ export function webGPU(memory, shaders = new Map()) {
     return constants;
   }
 
+  let pipelineCreations = 0n;
   const env = {
+    sgl_pipeline_creations() { return pipelineCreations; },
     sgl_limit(device, which) {
       if (features[which]) return BigInt(get(device).features.has(features[which]));
       return limits[which] ? BigInt(get(device).limits[limits[which]]) : 0n;
@@ -656,6 +658,16 @@ export function webGPU(memory, shaders = new Map()) {
         copySrc.texture = copyDst.texture = undefined;
       }
     },
+    sgl_copy_texture_region(encoder, src, dst, mip, sx, sy, dx, dy, w, h) {
+      if (!w || !h) return;
+      setTextureCopy(copySrc, get(src), mip, sx, sy, 0);
+      setTextureCopy(copyDst, get(dst), mip, dx, dy, 0);
+      try {
+        get(encoder).copyTextureToTexture(copySrc, copyDst, copySize(w, h, 1));
+      } finally {
+        copySrc.texture = copyDst.texture = undefined;
+      }
+    },
     sgl_clear_buffer(encoder, buffer, offset, size) {
       const len = BigInt.asUintN(64, size);
       if (len === 0n) return;
@@ -747,8 +759,10 @@ export function webGPU(memory, shaders = new Map()) {
       const bindGroupLayouts = layouts(lp,n), constants = parseOverrides(op,ol,true);
       if (!bindGroupLayouts || !constants || !len || (len>>>0)>256) return 0n;
       const gpu = get(device), entryPoint = text(entry,len);
-      return createPipeline(gpu, {label:entryPoint,layout:gpu.createPipelineLayout({bindGroupLayouts}),
+      const id = createPipeline(gpu, {label:entryPoint,layout:gpu.createPipelineLayout({bindGroupLayouts}),
         compute:{module:get(shader),entryPoint,constants}});
+      if (id) ++pipelineCreations;
+      return id;
     },
     sgl_pipeline_3d(device,shader,lp,n,vs,nv,fs,nf,tp,nt,sp,ns,op,ol,ap,na) {
       if (!nv || (nv>>>0)>256 || (nf>>>0)>256 || (nt>>>0)>24 || nt%3 || (nt && !nf) ||
@@ -764,7 +778,9 @@ export function webGPU(memory, shaders = new Map()) {
         if (!t[i] || t[i]===6 || t[i]>21 || t[i+1]>11 || t[i+2]>15) return 0n;
         targets.push({format:formats[t[i]],blend:blends[t[i+1]],writeMask:t[i+2]});
       }
-      return pipeline(device,shader,0n,0n,vs,nv,fs,nf,targets,s[0],0,constants,ap,na,groups,s);
+      const id = pipeline(device,shader,0n,0n,vs,nv,fs,nf,targets,s[0],0,constants,ap,na,groups,s);
+      if (id) ++pipelineCreations;
+      return id;
     },
     sgl_begin_render_3d(encoder,vp,n,rp,nr,op,no,cp,nc,depth,zp,nz,clear,stencil,query,start,end) {
       if ((n>>>0)>8 || (nr && nr!==n) || no!==n*2 || nc!==n*4 ||

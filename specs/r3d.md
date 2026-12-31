@@ -93,11 +93,15 @@ layouts and upload scratch remain private.
 - Decals and cookies share an atlas. Colour and data have separate tiles
   with four-texel gutters and four-texel alignment. Detaching the final
   user leaves a tile resident. Removing its image frees the slot. Preparation
-  writes only missing tiles unless space requires compaction or growth.
-  Rebuilds keep active tiles and publish only after texture and view creation.
+  writes only missing tiles. Compaction and growth copy active tiles on the
+  GPU at all three mips. Keep the source textures through discard and replay
+  their copies until submission.
   Sides are bounded by the device and 16,384. A failed rebuild is retryable.
   `estimate_decal_image_upload_bytes(id,data)` returns zero for a resident
-  tile, otherwise the three mip payloads for the tile or the whole rebuild.
+  tile, otherwise the three padded mip payloads for that tile.
+  Preload decal images and register representative light types before
+  compilation. Images enable decal sampling while registered. A scene
+  remembers rectangle lights, spotlights and cookies after their removal.
 - `frame_upload_bytes()` counts scene content queue writes after construction,
   including edits before frame preparation and writes made before an error.
   Read it before successful finish or discard, which reset the counter.
@@ -138,7 +142,9 @@ layouts and upload scratch remain private.
    transient content. Initial warmup keeps the pipelines used for temporal
    upscaling, reflections and visible mirrors without committing a sample
    or publishing a mirror. `Compilation.pipelines` counts cached geometry
-   pipelines.
+   pipelines. `frame_pso_compiles()` counts successful `pipeline_3d` and
+   `compute_pipeline_ex` requests during the latest render or compile,
+   including shared stages, mirrors and all cameras recorded on that thread.
 6. `Renderer.compile_step` runs a `CompilePlan` against the renderer's
    geometry cache outside a frame. The scene must use the renderer's device
    and queue. Each step spends at most its budget in pipeline misses.
@@ -192,9 +198,10 @@ when hardware rays replace the screen trace. A committed resolution
 switch resets world reflection history. Discarding the switch restores
 the previous history.
 
-A transmitting mirror can use its picture in the incident source before
-the screen trace. With deferred GI, both transparent draws may reuse
-diffuse voxel transport on continuous 2×2 patches of the front receiver.
+Screen reflection receivers supply depth and normals before tracing and
+shade only in the composite. Skip the transparent incident draw when no
+other surfaces or effects contribute. With deferred GI, the composite can
+reuse diffuse voxel transport on continuous 2×2 patches of the front receiver.
 Keep material response and local lighting per pixel. Reject incomplete
 patches, depth or normal discontinuities and mapped normals that need
 a different geometric origin. Trace sky visibility whenever uncovered

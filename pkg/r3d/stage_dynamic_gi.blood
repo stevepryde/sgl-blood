@@ -179,10 +179,40 @@ pub fn DynamicGiStage.atlas(s: DynamicGiStage) -> u64 {
     if s.committed is .Some(p) { return s.atlases[p.output].view_id }
     0
 }
+// A camera cut with no shared near cells needs a coherent new field.
+// Staggering this reset would sample the previous room's coarse lighting.
+priv fn gi_overlaps(a: VoxelPlacement, b: VoxelPlacement) -> bool {
+    let n = a.uniform.n.to_i64()
+    for axis in 0..3 {
+        let delta = a.cells[0][axis].saturating_sub(b.cells[0][axis])
+        if delta <= -n || delta >= n { return false }
+    }
+    true
+}
 pub fn DynamicGiStage.placement(s: DynamicGiStage, scene: sgl.r3d.Scene, eye: math.Vec3) -> VoxelPlacement fails { sgl.r3d.SceneError } {
     let origin = scene.render_origin()
     let world = [origin[0]+eye.x.to_f64(),origin[1]+eye.y.to_f64(),origin[2]+eye.z.to_f64()]
     let .Some(placement) = voxel_grid_placement(s.grid,world,origin) else { fail .InvalidFrame }
+    // Budget against submitted world cells, never an abandoned trial. Recompute
+    // local origins even for held cascades so render-origin rebases stay exact.
+    if s.structure_valid && s.committed is .Some(old) && gi_overlaps(placement,old.placement) {
+        let moved = false
+        for i in 0..s.grid.count.to_u64() {
+            let width = placement.uniform.cascades[i].cell.to_f64()
+            for axis in 0..3 {
+                let base = old.placement.cells[i][axis]
+                let center = (base+s.grid.n.to_i64()/2).to_f64()*width
+                // Stagger only inside the filter margin. Fast travel may
+                // require scrolling several levels in the same submission.
+                if (moved || i == 0) && std.f64.abs(world[axis]-center) < 0.75*width*VOXEL_BRICK.to_f64() {
+                    placement.cells[i][axis] = base
+                    placement.uniform.cascades[i].origin[axis] = (base.to_f64()*width-origin[axis]).to_f32()
+                    placement.uniform.cascades[i].wrap[axis] = old.placement.uniform.cascades[i].wrap[axis]
+                }
+            }
+            if placement.cells[i] != old.placement.cells[i] { moved = true }
+        }
+    }
     move placement
 }
 priv fn placement_cascades_equal(a: VoxelPlacement, b: VoxelPlacement) -> bool {
@@ -238,7 +268,7 @@ priv fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: sgl.r3d.Scene, placeme
     s.relight_scratch.clear()
     let side = (s.grid.n/VOXEL_BRICK).to_u64()
     let count = s.grid.count.to_u64()
-    let has_old = s.structure_valid && s.committed.is_some()
+    let has_old = s.structure_valid && (if s.committed is .Some(old) { gi_overlaps(placement,old.placement) } else { false })
     let same_mask = if s.committed is .Some(old) { old.mask == mask } else { false }
     let same_lighting = s.committed.is_some() && !s.lighting_key_buf.is_empty() && s.committed_key == s.lighting_key_buf
     let edits: Option<[Edit]> = if has_old && same_mask && s.committed is .Some(old) { gi_edits_since(scene.instances.gi_edits,old.revision) } else { .None }
@@ -250,7 +280,6 @@ priv fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: sgl.r3d.Scene, placeme
     }
     let base_global_relight = !has_old || !same_mask || !same_lighting || edits.is_none() || light_edits.is_none()
     let structural_dirty = false
-    let outer_scrolled = false
     let scrolled = 0u32
     let old_cells = if s.committed is .Some(old) { old.placement.cells } else { [[0i64;3];4] }
     for i in 0..count {
@@ -278,7 +307,6 @@ priv fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: sgl.r3d.Scene, placeme
             }
             if entering {
                 scrolled += 1
-                if i+1 == count { outer_scrolled = true }
             }
             let hit_structural = if edits.is_none() { true } else { mask_bit(structural_mask,j) }
             let hit_surface = if edits.is_none() { false } else { mask_bit(surface_mask,j) }
@@ -296,7 +324,7 @@ priv fn DynamicGiStage.plan(mut s: DynamicGiStage, scene: sgl.r3d.Scene, placeme
             }
         }
     }
-    let relight_all = base_global_relight || structural_dirty || outer_scrolled
+    let relight_all = base_global_relight || structural_dirty
     if relight_all { s.relight_scratch.clear() }
     let reuse = has_old && s.dirty_scratch.is_empty() && !relight_all && s.relight_scratch.is_empty() && same_mask && same_lighting &&
         (if s.committed is .Some(old) { placement_cascades_equal(placement,old.placement) } else { false })
