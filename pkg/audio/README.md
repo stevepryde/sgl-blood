@@ -18,11 +18,15 @@ name, but playback returns false. A failed `load_pcm` leaves the old clip
 intact. To play a portion, use `r#region: .Some(sgl.audio.ClipRegion.from_frames(start, end, rate))`
 in an `EmitterState` or `Oneshot` literal. The end frame is exclusive.
 
-Use `replace_clip_immediate(name, bytes)` or
-`replace_pcm_immediate(name, samples, channels, rate)` to keep the clip ID,
-cut its one-shots and fades, and restart retained emitters in place.
-Invalid PCM leaves playback unchanged. An undecodable WAV makes the clip
-unavailable.
+Immediate replacement keeps the clip ID, cuts its one-shots and fades,
+and restarts retained emitters in place.
+
+- `replace_wav_immediate(name, bytes)` decodes once and takes ownership of
+  the samples. Invalid WAV returns `.None` and leaves playback unchanged.
+- `replace_clip_immediate(name, bytes)` makes the clip unavailable if decoding fails.
+- `replace_pcm_immediate(name, samples, channels, rate)` borrows the samples.
+  Use `replace_decoded_immediate(name, move pcm)` to transfer an owned
+  `DecodedPcm` without copying. Both validate the PCM before changing playback.
 
 Call `stop_all_oneshots()` to cut one-shots and their reverb on the next
 `render_frames` call. Retained emitters continue at their current positions.

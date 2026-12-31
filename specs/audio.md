@@ -14,12 +14,15 @@ buffer. Both modes apply the listener pose and reap finished voices during
 Clip names map to stable IDs across replacement and removal. Loading WAV or
 PCM with `load_clip` or `load_pcm` crossfades rendered emitters over 5 ms.
 Active one-shots keep their old samples until they end.
-`replace_clip_immediate` and `replace_pcm_immediate` cut all one-shots and
-outgoing fades for that ID, restart retained emitters in place with the
-normal start ramp and release all superseded banks immediately. Removal stops
-playback and hides the ID from lookup until the name is loaded again.
-Invalid PCM preserves the previous registration. An undecodable encoded file
-registers an unavailable clip.
+`replace_clip_immediate`, `replace_wav_immediate`, `replace_pcm_immediate`
+and `replace_decoded_immediate` cut all one-shots and outgoing fades for that
+ID, restart retained emitters in place with the normal start ramp and release
+all superseded banks immediately. Removal stops playback and hides the ID from
+lookup until the name is loaded again. Invalid PCM preserves the previous
+registration. An undecodable encoded file registers an unavailable clip for
+`load_clip`, `replace_clip_immediate` and `load_native`;
+`replace_wav_immediate` returns `None` and leaves any previous registration
+unchanged.
 
 Raw PCM must have a positive sample rate, at least one whole mono or stereo
 frame and finite samples in [-1, 1]. RIFF/WAVE accepts unsigned 8-bit and
