@@ -748,7 +748,7 @@ struct SurfaceIrradiance {
 };
 SurfaceIrradiance surface_irradiance(Surface s,float3 normal,float coat_fresnel,bool deferred,float4 field,bool covered,float4 bounce) {
  // A mapped coat replaces the geometry normal in the G-buffer.
- if (deferred && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped)) {
+ if (deferred && (!clearcoat_enabled || !s.coat_normal_mapped)) {
   return SurfaceIrradiance(float3(0.),float3(0.),1.,true);
  }
  var sky=float4(normal,1.);
@@ -848,7 +848,7 @@ Shaded shade_visible(Surface s,ShadeContext context,SurfaceReflectance reflectan
  let multi=ibl.multi*base_share;
  var diffuse=ibl.diffuse*base_share+sheen;
  let reduced_ao=toon.enabled && !context.material_occlusion && toon.rim.w<1.;
- let deferred_candidate=deferred_gi_enabled && !s.moving && (!clearcoat_enabled || !s.coat_normal_mapped);
+ let deferred_candidate=deferred_gi_enabled && (!clearcoat_enabled || !s.coat_normal_mapped);
  // Grid visibility belongs to the receiver, independent of light direction.
  // Sample once per side for both indirect lighting and every sun. Keeping
  // the grid lookup out of the shadow loop also bounds Metal register pressure.
