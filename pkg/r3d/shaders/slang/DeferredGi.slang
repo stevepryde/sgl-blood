@@ -22,9 +22,10 @@
 // while source_gi_light_enabled; a stand-in otherwise.
 [[vk::binding(3, 1)]] [format("rgba32f")] WTexture2D<float4> source_gi_light;
 [[vk::constant_id(1)]] const bool source_gi_light_enabled = false;
+[[vk::constant_id(2)]] const bool source_gi_sky_enabled = true;
 
 bool source_needs_sky() {
- return gi_sky_active() || source_gi_light_enabled;
+ return source_gi_sky_enabled && (gi_sky_active() || source_gi_light_enabled);
 }
 float4 source_sky(float3 base,float3 geometry,float3 v,GBufferMaterial m,float4 aniso) {
  return specular_dominant_sky_direction(base,geometry,geometry,v,m.roughness,m.coat,m.coat_roughness,aniso);
@@ -132,7 +133,8 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
     if (all(home_q==id)) {
      let home_spec=float3(unpackHalf2(raw.z),unpackHalf2(raw.w).x);
      let home_vis=float(raw.y>>16u)*(1./65535.);
-     return GiTransport(half_light[home],select(need_sky, float4(home_spec,home_vis), float4(0.,0.,0.,1.)));
+     let b=half_light[home];
+     return GiTransport(b,select(need_sky, float4(home_spec,home_vis), float4(0.,0.,0.,select(source_gi_sky_enabled, 1., 1.-saturate(b.a)))));
     }
    }
   }
@@ -181,7 +183,7 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
   if (support>.01) {
    bounce=sum/support;
    if (!need_sky) {
-    return GiTransport(bounce,float4(0.,0.,0.,1.));
+    return GiTransport(bounce,float4(0.,0.,0.,select(source_gi_sky_enabled, 1., 1.-saturate(bounce.a))));
    }
    if (compatible>.01) {
     return GiTransport(bounce,float4(spec_sum/compatible,saturate(visibility/compatible)));
@@ -193,7 +195,7 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
  if (support<=.01) {
   bounce=voxel_diffuse(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,base,geometry);
  }
- if (!need_sky) { return GiTransport(bounce,float4(0.,0.,0.,1.)); }
+ if (!need_sky) { return GiTransport(bounce,float4(0.,0.,0.,select(source_gi_sky_enabled, 1., 1.-saturate(bounce.a)))); }
  return GiTransport(bounce,voxel_sky(dynamic_gi_atlas,linear_sampler,frame.dynamic_gi,world,geometry,sky));
 }
 ResolvedGi source_resolved_light(uint2 id,float3 world,float3 base,float3 geometry_normal,float3 v,GBufferMaterial material,float4 aniso,float environment_scale) {
