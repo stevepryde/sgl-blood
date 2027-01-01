@@ -32,32 +32,38 @@ outside the original failure.
 
 ### First-principles architecture & review workflow
 
-Default to **Direct Implementer + Single Fresh-Context Cross-Model Review** so
-routine and multi-phase work avoids unnecessary coordinator and design-gate hops
-while keeping strict architectural and adversarial verification:
+Protect output quality first—never weaken review rigor or reasoning effort in
+ways that cause extra rework rounds:
 
-1. **Direct Implementer (default — `gpt-6.3-astra` or `gemini-4-neon` at
-   `medium` effort; or `gpt-6.2-sol` at `medium` for tightly-scoped,
-   well-specified edits):** Read the owning spec and target files, state the
-   mathematical model and invariants up front, implement directly in one warm
-   context, and run the required shader-pack, Blood, and GPU suites. On any
-   unexpected failure, stop and report the exact measurement instead of
-   weakening assertions or improvising patches.
-2. **Fresh-Context Cross-Model Adversarial Review (at milestone/PR boundaries —
-   `high` effort):** Launch **one** zero-history reviewer on the opposite model
-   (`Astra` reviews `Neon`, `Neon` reviews `Astra`) with the `git diff` range,
-   invariants, and concrete attack vectors (Slang↔WGSL parity, fast-math /
-   precision edge cases, boundary clamping, loop/step suprema, steady-state
-   allocations, and regression test falsifiability). Fix localized blockers
-   directly in the primary thread; run a delta re-review only if a blocker
-   required substantial rework.
-3. **Targeted Escalation (`gemini-4-carbon` or `gpt-6.3-astra` at
-   `high`/`xhigh`):** Reserve pre-coding design gates, full `coordinator` loops,
-   and `gemini-4-carbon` passes strictly for genuinely novel GPU/shader math,
-   Metal AGX fast-math/precision mysteries, complex concurrency/ABI changes, or
-   unresolved failures—not routine package extraction, wiring, or feature-parity
-   phases. When escalating or delegating, pass file paths, issue links, and diff
-   ranges rather than pasting multi-thousand-token briefs verbatim.
+1. **Direct Implementer vs. Design Gate:**
+   - For **complex rendering, shader, GPU math, ABI, physics, or multi-subsystem
+     architecture**, run a pre-coding **Design Gate (`gemini-4-carbon` at `high`,
+     or `gpt-6.3-astra` at `high`/`xhigh`)** to pin down the mathematical model,
+     invariants, and a **numbered contract checklist (3–6 items per pass)**.
+   - For **routine package wiring, non-math plumbing, or well-specified fixes**,
+     implement directly in one warm session without an extra coordinator hop.
+   - Keep **`high` effort** for complex Blood renderer/shader/engine
+     implementation; use `medium` only for straightforward, well-specified
+     plumbing (or `gpt-6.2-sol` at `medium` for tightly-scoped mechanical
+     checklists), and escalate immediately to `high` on any non-obvious failure.
+2. **100% Verbatim Handover + Completion Matrix:**
+   - Save the architect's or reviewer's **exact, verbatim** contract, math, and
+     blockers to a `.md` file and pass that file path directly—**never summarize
+     or paraphrase**.
+   - Before declaring an implementation or remediation pass done, the implementer
+     must emit a **Completion Matrix** mapping every numbered requirement
+     `#1..#N` → exact `file:line` → exact test/assertion name (or `BLOCKED`), so
+     nothing is silently dropped before review.
+3. **Mandatory Fresh-Context Adversarial Review & Delta Re-Review until `APPROVE`:**
+   - For non-trivial rendering, shader, physics, netcode, or engine changes, run
+     a **fresh, zero-history adversarial reviewer at `high` effort** (`Carbon`
+     for core GPU/shader/math/ABI/parity work; cross-model `Astra` ↔ `Neon` for
+     non-math engine work) scoped to the exact diff range and target files—probing
+     Slang↔WGSL parity, fast-math/precision edge cases, boundary clamping,
+     loop/step suprema, steady-state allocations, and test falsifiability.
+   - After fixing any blockers, **always run a fresh delta re-review until
+     verdict is `APPROVE`**. On any unexpected failure, stop and report the exact
+     measurement instead of weakening assertions or improvising patches.
 
 ---
 
