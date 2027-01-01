@@ -8,7 +8,7 @@ This guide covers installing the required toolchains, running the workspace test
 
 ### 1. Blood Compiler (Required)
 
-The [Blood workspace](../workspace.blood) pins **Blood `0.0.29`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and ensure `blood` is on your `PATH`.
+The [Blood workspace](../workspace.blood) pins **Blood `0.0.30`**. Install the [matching compiler release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and ensure `blood` is on your `PATH`.
 
 ```sh
 blood --version
@@ -39,8 +39,8 @@ Choose the row for your [`sgl.host`](../pkg/host/README.md) executable.
 
 | Platform | Default backend | Build and runtime requirements |
 | --- | --- | --- |
-| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK. Generating libraries locally also needs the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` on Xcode versions that package it separately). |
-| Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Slang SDK, Vulkan headers, loader and driver. A window also requires X11. |
+| macOS 15+ | [Metal 3](../tools/metal/) | Xcode Command Line Tools and the Slang SDK. Apple Silicon also needs Apple Clang 17+ (Xcode 16.3+) or upstream Clang 18+. Generating libraries locally also needs the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` on Xcode versions that package it separately). |
+| Linux | [Vulkan 1.3](../tools/vulkan/) | `clang`, `clang++`, `ar`, Slang SDK, Vulkan headers, loader and driver. A window also requires X11. x86_64 keeps Clang 16+; arm64 needs Clang 18+ (`clang-19` and `lld-19` on Debian 12). |
 | Windows x64 | [Direct3D 12](../tools/d3d12/) | Native Windows Blood, PowerShell 7.4+, Visual Studio C++ Build Tools, Windows 11 SDK, LLVM on `PATH`, Slang SDK and SPIRV-Cross sources |
 
 On macOS and Linux, set `BLOOD_CC="$PWD/scripts/sgl-cc"` on the native build command.
@@ -55,7 +55,7 @@ See [native examples](examples.md#native-3d-examples) for commands and validatio
 
 The [Velox and Thalassa examples](examples.md#velox-interactive-ocean-window)
 use the same native host. Run `scripts/build native`, `window`, `thalassa` or
-`benchmark` from the checkout in a shell with Blood 0.0.29 on `PATH`.
+`benchmark` from the checkout in a shell with Blood 0.0.30 on `PATH`.
 The script looks in `.local/bin` last. Thalassa also requires the
 [local models and score](examples.md#first-time-asset-setup).
 

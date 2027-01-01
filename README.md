@@ -19,7 +19,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 - **Composable packages** — pick anything from deterministic fixed-step simulation and 2D/3D physics to a full PBR retained 3D renderer or standalone format parsers.
 - **Native and browser targets** — [`sgl.gpu`](pkg/gpu/README.md) exposes one driver interface for Metal 3, Vulkan 1.3, Direct3D 12 and browser WebGPU.
 - **Explicit contracts** — every major subsystem ships with a concise behavioral specification in [`specs/`](specs/README.md) covering ownership, determinism, wire formats, and resource lifetimes.
-- **Self-contained workspace** — builds with Blood `0.0.29` and the [shader tools](docs/getting-started.md#2-slang-shaders) for your target.
+- **Self-contained workspace** — builds with Blood `0.0.30` and the [shader tools](docs/getting-started.md#2-slang-shaders) for your target.
 
 ---
 
@@ -91,7 +91,7 @@ Pure Blood packages with zero FFI and no host capabilities required — usable o
 
 ## Quick Start
 
-Install **[Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29)** (pinned in [`workspace.blood`](workspace.blood)) and put `blood` on your `PATH`. Check the workspace and run the core tests without a GPU.
+Install **[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)** (pinned in [`workspace.blood`](workspace.blood)) and put `blood` on your `PATH`. Check the workspace and run the core tests without a GPU.
 
 ```sh
 blood pkg fetch

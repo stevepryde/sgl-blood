@@ -24,7 +24,7 @@ Use `clock.alpha` for drawing. Choose `FixedClock.with_catch_up` for bounded deb
 - [Hashing](hash.blood) uses `CanonicalWrite` for state and `Digest.hash_bytes` for raw bytes.
 - [Grid2](grid.blood) borrows rows and individual cells through `row` and `get_view`.
 - [Math](math.blood) provides integer vectors and forwards constructors for
-  Vec2, Vec3, Vec4, Mat3, Mat4, Quat, Transform, Aabb and Ray. Blood 0.0.29
+  Vec2, Vec3, Vec4, Mat3, Mat4, Quat, Transform, Aabb and Ray. Blood 0.0.30
   has no transparent aliases. Use inferred results or the original `math.*` types.
 - [FrameAnimation](anim.blood) takes fps. [AnimationSequence](sequence.blood)
   takes seconds. Add steps to `AnimationSequence.builder()`, call
