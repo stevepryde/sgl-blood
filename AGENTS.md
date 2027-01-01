@@ -65,7 +65,7 @@ roles when multi-model delegation is available:
 
 ## 1. Repository Layout
 
-`workspace.blood` pins **Blood `0.0.29`** and includes `pkg/*`, `examples/*` and `tools/notices`.
+`workspace.blood` pins **Blood `0.0.30`** and includes `pkg/*`, `examples/*` and `tools/notices`.
 
 | Path | Contents |
 | --- | --- |
@@ -159,7 +159,7 @@ MetalFX and hardware ray query cases can skip.
 `SGL_D3D12_WARP=1` forces software rendering. [Validation](docs/examples.md#native-3d-examples)
 requires the Khronos layer and debug utils for `SGL_VK_VALIDATION=1` or Windows Graphics Tools for `SGL_D3D12_VALIDATION=1`.
 
-For Blood 0.0.29 API & idiom introspection (prefer these over guessing syntax):
+For Blood 0.0.30 API & idiom introspection (prefer these over guessing syntax):
 
 ```sh
 blood guide list                # Language, ownership, effects, ffi, traps, std guides
@@ -218,7 +218,7 @@ mapping, SMAA, FSR 1, depth of field and motion blur.
 
 ---
 
-## 4. Core Conventions & Blood 0.0.29 Rules
+## 4. Core Conventions & Blood 0.0.30 Rules
 
 Keep these invariants in mind when reading or modifying code in this workspace:
 
@@ -226,11 +226,11 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 2. **Linear resource ownership.** Renderers, scenes, views, GPU registries, audio outputs, capture writers, and network handles are linear owners. Release them explicitly (`Type.release(move owner)` or `errdefer Type.release(move owner)`), including on error paths, and release dependents before their underlying device/sources.
 3. **Opaque `u64` GPU handles (`sgl.gpu.Driver`).** Handles cross a C FFI boundary natively (`uintptr_t`) or a `BigInt` handle table in Wasm (`pkg/gpu/web.mjs`). Never fabricate handles from data, mix devices, reuse released handles, or pass mismatched object types. `0` means absent/optional.
 4. **Frame settlement protocol.** Temporal and retained renderers (`sgl.r3d`, `sgl.post_fx`) distinguish recording from submission. Call `finish_frame` / `settle(true)` only after GPU submission; call `discard_frame` / `settle(false)` when dropping an encoder or rolling back an attempt.
-5. **Blood 0.0.29 language specifics.**
+5. **Blood 0.0.30 language specifics.**
    - Traits have pure methods (no effectful trait methods), so native FFI wrappers expose concrete types carrying `needs { ... }`.
    - Closures must be passed inline at the call site where required by Blood's effect/closure rules.
    - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
-   - `make_*` is treated as a constructor naming convention by Blood 0.0.29 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
+   - `make_*` is treated as a constructor naming convention by Blood 0.0.30 (e.g., `Pose.convert_to_additive` is used instead of `make_additive`).
    - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
    - In `match`, `is`, `let`, and `catch` patterns, `{ CONST }` always binds a local; write `{ CONST: CONST }` to match a const or unit variant.
    - Repeat-fill constructors (`std.Vec.filled` and the other `std` fill helpers) require `T: std.Clone`.
@@ -238,7 +238,8 @@ Keep these invariants in mind when reading or modifying code in this workspace:
    - `pub impl` is rejected. So is `priv impl` when the head names only public declarations; write a bare `impl`, or wrap a private target. Do not put `pub`/`priv` on `impl` methods or `layer` operations. Root-namespace test titles must not start with `~impl:`.
    - Native FFI manifests use `Ffi.links` with optional `target` selectors (`macos`, `linux`, `windows`, or omitted for all targets). Run `blood rewrite --pass ffi-links --apply` when migrating leftover OS sections.
    - `std.sys.Poller` is move-only (not `Clone` or `Shareable`). Move the owned handle; share wakeups with `Poller.waker` and `Waker.share`.
-   - TLS and crypto are capabilities (`needs { tls.Tls }`, `crypto.Crypto`). Provide a `tls.Tls` layer once at `main`/`test`. Blood 0.0.29 ships `tls.Disabled` (plaintext), `tls.awslc` (`tls.awslc.Sys` / `tls.awslc.Live`, AWS-LC), and `tls.Unaudited`. Any real TLS use goes through AWS-LC. `crypto.awslc` Dep and Grant entries need `caps: [.Random]` (`crypto.awslc.Live` does not add `std.sys.Random` to `needs`). This workspace does not perform TLS.
+   - Do not rebind a lent local while an inline slot borrow derived from it is still live, including across sibling call arguments. Returning or storing a `view buf<T>` formed from a lent local is rejected (`view_escapes`). Bind the replacement to a fresh local, finish the borrow before reassigning, or `.clone()` when the value must outlive the rebind.
+   - TLS and crypto are capabilities (`needs { tls.Tls }`, `crypto.Crypto`). Provide a `tls.Tls` layer once at `main`/`test`. Blood 0.0.30 ships `tls.Disabled` (plaintext), `tls.awslc` (`tls.awslc.Sys` / `tls.awslc.Live`, AWS-LC), and `tls.Unaudited`. Any real TLS use goes through AWS-LC. `crypto.awslc` Dep and Grant entries need `caps: [.Random]` (`crypto.awslc.Live` does not add `std.sys.Random` to `needs`). This workspace does not perform TLS.
 6. **Shader compilation.** Author game shaders in Slang. Use [the R3D compiler](tools/shader_tool/game.blood), [custom trace compiler](tools/shader_tool/trace.blood) or [Velox style compiler](tools/shader_tool/velox.blood). Keep built-in Slang and generator changes in Git. [Shader archives](docs/getting-started.md#building-a-game) and compiler caches belong in ignored `out/`. Use `out/sgl-shaders pack` with `metal`, `web` or `spirv` and add `--examples` for demos. Mock tests require no pack. WebGPU consumes compressed WGSL. Metal specializes precompiled libraries and compiles custom R3D passes on demand. Vulkan and D3D12 specialize Slang at pipeline creation via `tools/slang/`. D3D12 then uses SPIRV-Cross and DXC. Keep ABI changes synced across `pkg/gpu/driver.h`, the three native backends, `pkg/gpu/web.mjs`, `pkg/gpu_mock/` and Blood callers.
 7. **Licenses & provenance.** Do not move or remove per-package `LICENSE-*.txt` files or `PROVENANCE.md` files; `THIRD_PARTY_NOTICES.txt` and embedded shader/source comments reference them by path. Record copied code in `licenses/upstreams.json` and [regenerate source and distribution notices](docs/licensing.md#maintaining-the-repository) when changing ports or dependency pins.
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. Inside `sgl.r3d.low_level`, use the private `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
@@ -252,7 +253,8 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 
 - **Linux & Windows native gamepads (#4):** Implemented via Linux `evdev` + `FF_RUMBLE` (`pkg/input/linux.c`) and Windows XInput (`pkg/input/win32.c`).
 - **Linux & Windows native audio output (#5):** Implemented via Linux PulseAudio/PipeWire with ALSA fallback (`pkg/audio/linux.c`) and Windows WASAPI (`pkg/audio/win32.c`).
-- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.29` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `sgl.r3d.asset.load_slice`, a caller-controlled `load_with_reader`, or protected directories.
+- **External glTF directory traversal (symlink TOCTOU):** Blood `0.0.30` lacks descriptor-relative `openat` on `std.sys.Fs` (tracked upstream in `anomalyco/blood#6741`; `std.os.DirFd` / `open_dir_at_nofollow` exists behind `std.os.Libc`); tracked in [#6](https://github.com/stevepryde/sgl-blood/issues/6). Prefer `sgl.r3d.asset.load_slice`, a caller-controlled `load_with_reader`, or protected directories.
+- **Non-Windows AArch64 Clang floor:** Blood 0.0.30 requires Apple Clang 17+ or upstream Clang 18+ on macOS arm64 and Linux arm64. Windows and non-AArch64 keep Clang 16+. GitHub `macos-metal` (`macos-15`, default Xcode 16.4 / Apple Clang 17) meets this. GitHub `linux-vulkan` is x86_64. Debian 12 arm64 needs `clang-19` and `lld-19`.
 - **Hardware ray queries / BLAS+TLAS (#7)** depend on native adapter support. The [portable BVH](specs/r3d.md#platform-limits) covers rigid geometry outside the TLAS, including on WebGPU.
 
 ---
