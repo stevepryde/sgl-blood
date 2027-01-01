@@ -9,12 +9,12 @@
 [[vk::constant_id(211)]] const bool ray_bvh_interiors_enabled = true;
 #define INSTANCE_SIZE_INDEX 3
 #include "Trace.slang"
-#include "Depth.slang"
+#include <sgl/packing.slang>
 #include "RasterGbuffer.slang"
 [[vk::constant_id(201)]] const bool occlusion_specular_maps_enabled = true;
 #include "FogParameters.slang"
 #include "NormalTransform.slang"
-#include "Noise.slang"
+#include <sgl/packing.slang>
 
 #include "SceneRayCosts.slang"
 #include "ProbeSampling.slang"
@@ -41,11 +41,10 @@
 #include "SpecularLobes.slang"
 #include "RasterSpecularLobes.slang"
 
-#include "Luminance.slang"
+#include <sgl/color_space.slang>
 #include "Occlusion.slang"
 #include "RasterOcclusion.slang"
 
-#include "Octahedral.slang"
 #include "Gbuffer.slang"
 
 #include "LightSample.slang"

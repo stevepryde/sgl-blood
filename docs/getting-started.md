@@ -119,10 +119,11 @@ and select its subdirectory, for example `path: "pkg/r3d"`. Run
 `blood pkg lock` after adding or changing a pin. If your game
 imports `sgl.r3d` and `sgl.gpu` directly, Blood also needs these grants in
 the root `workspace.blood` (or the root `package.blood` for a single package)
-for R3D's two GPU dependencies.
+for R3D's three GPU dependencies.
 
 ```blood
 grants: [
+    Grant { via: ["sgl.r3d", "sgl.display"], allow_ffi: true }
     Grant { via: ["sgl.r3d", "sgl.post_fx"], allow_ffi: true }
     Grant { via: ["sgl.r3d", "sgl.fidelity"], allow_ffi: true }
 ]

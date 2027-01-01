@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 
 // The camera's depth pyramid (stages/cull/pyramid.rs): R32Float levels,
 // each texel the farthest depth (the minimum, in reversed-Z) of the

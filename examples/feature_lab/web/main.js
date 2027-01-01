@@ -426,6 +426,7 @@ async function start() {
     fetch(wasmUrl),
     loadShaderPacks(
       `${shaderBase}/r3d.shaders.gz`,
+      `${shaderBase}/display.shaders.gz`,
       `${shaderBase}/fidelity.shaders.gz`,
       `${shaderBase}/post_fx.shaders.gz`,
     ),

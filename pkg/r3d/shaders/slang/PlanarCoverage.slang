@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // The planar coverage mask (shading/planar_coverage.rs): per render pixel,
 // which planar reflector's surface is the surface there (the Surface
 // contract), as its place, from 1, among the reflectors the view shows this

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "FrameProbeStats.slang"
-#include "Finite.slang"
-#include "Dimensions.slang"
+#include <sgl/color_space.slang>
+#include <sgl/dimensions.slang>
 // Diagnostic only: classify raw IEEE values, never modify the rendered image.
 // RGB has three channels; every classification and save visits each once (AR-12).
 static const uint FRAME_PROBE_CHANNELS=3u;

@@ -12,6 +12,8 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | [audio.md](audio.md) | [`sgl.audio`](../pkg/audio/README.md) | Clocks, clip lifetimes, spatial/binaural mixing, room reverb and playback |
 | [capture.md](capture.md) | [`sgl.capture`](../pkg/capture/README.md) | Frame layout, FFmpeg encoder lifecycle and audio muxing |
 | [r2d.md](r2d.md) | [`sgl.r2d`](../pkg/r2d/README.md), [`sgl.r2d.fs`](../pkg/r2d_fs/README.md) | 2D canvas rendering, textures, text, lighting, shadows, UI, disk helpers and capture |
+| [shaders.md](shaders.md) | [`sgl.shaders`](../pkg/shaders/README.md) | Slang math, layouts, includes and compilation |
+| [display.md](display.md) | [`sgl.display`](../pkg/display/README.md) | Standalone camera and presentation passes |
 | [r3d.md](r3d.md) | [`sgl.r3d`](../pkg/r3d/README.md), [`sgl.r3d.asset`](../pkg/r3d_asset/README.md), [`sgl.r3d.fs`](../pkg/r3d_fs/README.md) | Retained 3D frame lifecycle, CPU asset import, `.Fs` loaders, multi-view ordering, probes, capture, readback and platform limits |
 | [post_fx.md](post_fx.md) | [`sgl.post_fx`](../pkg/post_fx/README.md) | Shared DiligentFX temporal middleware for SSR and TAA, camera layout, history and blue noise |
 | [fidelity.md](fidelity.md) | [`sgl.fidelity`](../pkg/fidelity/README.md) | Standalone AMD FSR 3.1.4 temporal upscaler inputs, history, shared views and dispatch |

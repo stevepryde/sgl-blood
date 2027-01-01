@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
+#include <sgl/packing.slang>
 // The frame's ambient visibility word (view/targets.rs
 // AMBIENT_VISIBILITY_FORMAT, R32Uint), which the opaque stage's ambient
 // occlusion accumulates and source completion and composition read:

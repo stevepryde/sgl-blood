@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.display
+
+@derive(Copy, Eq)
+pub enum DisplayError {
+    InvalidFrame
+    DeviceLimit
+    GpuAllocation
+    LookupDecode
+}
+
+@derive(Copy)
+pub struct UploadContext {
+    device: u64
+    queue: u64
+}
+
+@derive(Copy, Eq)
+pub struct Target {
+    texture: u64 = 0
+    view_id: u64 = 0
+    size: [u32; 2] = [0; 2]
+    format: sgl.gpu.TextureFormat = .Rgba16Float
+    samples: u32 = 1
+}
+
+@derive(Copy, Eq)
+pub struct Output {
+    target: Target
+    encodes_srgb: bool
+}
+pub fn Output.texture(target: Target) -> Output {
+    let linear = target.format is .Rgba16Float | .Rgba32Float | .Rg11b10Ufloat
+    Output { target, encodes_srgb: !linear && !(target.format is .Bgra8UnormSrgb | .Rgba8UnormSrgb) }
+}
+pub fn Output.surface(target: Target, linear: bool) -> Output fails { DisplayError } {
+    let srgb = target.format is .Bgra8UnormSrgb | .Rgba8UnormSrgb
+    if srgb && linear { fail .InvalidFrame }
+    Output { target, encodes_srgb: !srgb && !linear }
+}
+
+@derive(Copy, Eq)
+pub enum Settlement { Discard, Sample, Commit }
+
+// One host-owned query set per in-flight frame. Resolve only after the
+// submission completes on Metal. Recycle the slot after decoding.
+pub const MAX_TIMED_PASSES: u32 = 128
+@derive(Copy, Eq)
+pub struct TimestampPair { query: u64 = 0, start: u32 = std.u32.MAX, end: u32 = std.u32.MAX }
+pub fn TimestampPair.writes(t: TimestampPair) -> sgl.gpu.TimestampWrites {
+    sgl.gpu.TimestampWrites {query:t.query,start:t.start,end:t.end}
+}
+pub struct GpuTiming {
+    query: u64 = 0, capacity: u32 = 0, frame: u64 = 0, priv names: Vec<str> = [], priv newest: u64 = 0
+}
+pub struct PassTime { name: str, ms: f64, passes: u32 }
+pub struct FrameTime { frame: u64, total_ms: f64, last: u64, passes: Vec<PassTime> }
+pub fn GpuTiming.new(query: u64, capacity: u32) -> GpuTiming { GpuTiming { query, capacity } }
+pub fn GpuTiming.begin_frame(mut t: GpuTiming, frame: u64) { t.frame = frame; t.names.clear() }
+pub fn GpuTiming.query_count(t: GpuTiming) -> u32 { t.names.len().to_u32()*2 }
+pub fn GpuTiming.reserve(mut t: GpuTiming, name: str) -> TimestampPair {
+    let start = t.query_count()
+    if t.query == 0 || start+2 > t.capacity || start >= MAX_TIMED_PASSES*2 { return TimestampPair {} }
+    t.names.push(name.clone())
+    TimestampPair {query:t.query,start,end:start+1}
+}
+pub fn GpuTiming.decode(mut t: GpuTiming, ticks: [u64], period_ns: f64, previous: u64) -> Option<FrameTime> {
+    if ticks.len < t.query_count().to_u64() || !period_ns.is_finite() || period_ns <= 0.0 { return .None }
+    let frontier = previous
+    let first = 0u64
+    let groups = Vec.new<PassTime>()
+    for i in 0..t.names.len() {
+        let begin = ticks[2*i]
+        let end = ticks[2*i+1]
+        if begin <= t.newest || end < begin || (end-begin).to_f64()*period_ns > 1e9 { continue }
+        let start = std.num.max(begin,frontier)
+        if first == 0 { first = start }
+        frontier = std.num.max(frontier,end)
+        let added = (std.num.max(end,start)-start).to_f64()*period_ns/1e6
+        let at = for j in 0..groups.len() { if groups[j].name == t.names[i] { break j } } else { groups.len() }
+        if at == groups.len() { groups.push(PassTime {name:t.names[i].clone(),passes:0,ms:0.0}) }
+        groups[at].ms += added
+        groups[at].passes += 1
+    }
+    if first == 0 { return .None }
+    t.newest = frontier
+    .Some(FrameTime {frame:t.frame,total_ms:(frontier-first).to_f64()*period_ns/1e6,last:frontier,passes:move groups})
+}
+
+pub fn GpuTiming.default() -> GpuTiming { GpuTiming {} }
+
+/// True when the device supports renderable RG11B10Ufloat for compact bloom mip chains.
+pub fn supports_compact_hdr(device: u64) -> bool needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.limit(device, 3) != 0 || sgl.gpu.Driver.limit(device, 28) != 0
+}
+
+/// True when the device supports compute subgroup reductions for Exposure and DepthOfField tile passes.
+pub fn supports_subgroups(device: u64) -> bool needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.limit(device, 24) != 0
+}
+
+pub struct Exposure {
+    stops: f32 = 0.0,
+    automatic: Option<AutoExposure> = .None,
+}
+
+pub struct AutoExposure {
+    speed_brighten: f32,
+    speed_darken: f32,
+    correction_min: f32,
+    correction_max: f32,
+    compensation: CompensationCurve,
+    metering_mask: MeteringMask,
+}
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure {
+        speed_brighten: 3.0,
+        speed_darken: 1.0,
+        correction_min: std.f32.MIN,
+        correction_max: std.f32.MAX,
+        compensation: CompensationCurve.default(),
+        metering_mask: MeteringMask.uniform(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CompensationCurveError { TooManyPoints, NotFinite, NotIncreasing }
+
+pub struct MeteringMask {
+    weights: [[u8; 16]; 16],
+}
+
+@derive(Copy)
+pub struct BloomParameters {
+    intensity: f32 = 0.15,
+}
+pub fn BloomParameters.default() -> BloomParameters {
+    BloomParameters {
+        intensity: 0.15
+    }
+}
+
+@derive(Copy)
+pub struct LocalExposure {
+    highlight_contrast: f32 = 1.0,
+    shadow_contrast: f32 = 1.0,
+}
+pub fn LocalExposure.default() -> LocalExposure {
+    LocalExposure {
+        highlight_contrast: 1.0,
+        shadow_contrast: 1.0,
+    }
+}
+
+@derive(Copy)
+pub struct DepthOfFieldParameters {
+    focus_distance: f32 = 10.0,
+    f_number: f32 = 1.0,
+    sensor_height: f32 = 0.01866,
+}
+pub fn DepthOfFieldParameters.default() -> DepthOfFieldParameters {
+    DepthOfFieldParameters {
+        focus_distance: 10.0,
+        f_number: 1.0,
+        sensor_height: 0.01866,
+    }
+}
+
+pub struct ColorGrading {
+    global: ColorGradingGlobal,
+    shadows: ColorGradingSection,
+    midtones: ColorGradingSection,
+    highlights: ColorGradingSection,
+    agx_look: AgxLook,
+}
+
+@derive(Copy, Eq)
+pub enum AgxLook { None, Punchy, Golden }
+pub fn AgxLook.default() -> AgxLook { .None }
+
+@derive(Copy)
+pub struct ColorGradingGlobal {
+    temperature: f32,
+    tint: f32,
+    hue: f32,
+    post_saturation: f32,
+    midtones_start: f32,
+    midtones_end: f32,
+}
+pub fn ColorGradingGlobal.default() -> ColorGradingGlobal {
+    ColorGradingGlobal {
+        temperature: 0.0,
+        tint: 0.0,
+        hue: 0.0,
+        post_saturation: 1.0,
+        midtones_start: 0.2,
+        midtones_end: 0.7,
+    }
+}
+
+@derive(Copy)
+pub struct ColorGradingSection {
+    saturation: f32,
+    contrast: f32,
+    gamma: f32,
+    gain: f32,
+    lift: f32,
+}
+pub fn ColorGradingSection.default() -> ColorGradingSection {
+    ColorGradingSection {
+        saturation: 1.0,
+        contrast: 1.0,
+        gamma: 1.0,
+        gain: 1.0,
+        lift: 0.0,
+    }
+}
+
+pub struct CompensationCurve { priv samples: [[f32; 2]; 8] = [[0.0; 2]; 8], priv count: u8 = 0 }
+pub const CompensationCurve.MAX_POINTS: u64 = 8
+pub fn CompensationCurve.default() -> CompensationCurve { CompensationCurve {} }
+pub fn CompensationCurve.new(points: [[f32; 2]]) -> CompensationCurve fails { CompensationCurveError } {
+    if points.len() > CompensationCurve.MAX_POINTS { fail .TooManyPoints }
+    let curve = CompensationCurve { count: points.len().to_u8() }
+    for i in 0..points.len() {
+        let p = points[i]
+        if !p[0].is_finite() || !p[1].is_finite() { fail .NotFinite }
+        if i > 0 && p[0] <= points[i-1][0] { fail .NotIncreasing }
+        curve.samples[i] = p
+    }
+    move curve
+}
+pub fn CompensationCurve.points(curve: CompensationCurve) -> [[f32; 2]] { curve.samples[..curve.count.to_u64()] }
+pub fn MeteringMask.uniform() -> MeteringMask { MeteringMask { weights: [[255; 16]; 16] } }
+pub fn Exposure.default() -> Exposure { Exposure { stops: 0.0, automatic: .None } }
+pub fn ColorGrading.default() -> ColorGrading {
+    ColorGrading { global: ColorGradingGlobal.default(), shadows: ColorGradingSection.default(),
+        midtones: ColorGradingSection.default(), highlights: ColorGradingSection.default(), agx_look: .None }
+}
+pub fn LocalExposure.contrasts(e: LocalExposure) -> Option<[f32; 2]> {
+    let v = [e.highlight_contrast,e.shadow_contrast]
+    for c in mut v { c = if c.is_finite() { std.num.clamp(c,0.0,1.0) } else { 1.0 } }
+    if v == [1.0,1.0] { .None } else { .Some(v) }
+}
+
+@derive(Copy, Eq)
+pub enum ToneMapping { KhronosPbrNeutral, AcesFilmic, Agx }
+@derive(Copy, Eq)
+pub enum SmaaQuality { Low, Medium, High, Ultra }
+@derive(Copy)
+pub struct MotionBlurFrame { shutter_angle: f32, near_plane: f32, history_frames: u32, history_valid: bool }
+@derive(Copy)
+pub struct DepthOfFieldLens { focus_distance: f32, f_number: f32, sensor_height: f32, focal_length: f32, rings: u32 }
+
+pub fn DepthOfFieldParameters.resolve(lens: DepthOfFieldParameters, vertical_fov_radians: f32, max_rings: u32) -> Option<DepthOfFieldLens> {
+    let focal = 0.5*lens.sensor_height/std.f32.tan(0.5*vertical_fov_radians)
+    if max_rings == 0 || !lens.focus_distance.is_finite() || lens.focus_distance <= focal ||
+        !focal.is_finite() || focal <= 0.0 || !lens.f_number.is_finite() || lens.f_number <= 0.0 ||
+        !lens.sensor_height.is_finite() || lens.sensor_height <= 0.0 { return .None }
+    .Some(DepthOfFieldLens {rings:max_rings,focal_length:focal,focus_distance:lens.focus_distance,f_number:lens.f_number,sensor_height:lens.sensor_height})
+}

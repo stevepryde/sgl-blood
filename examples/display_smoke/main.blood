@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace display_smoke
+
+priv const BYTES: u64 = 256 * 128 * 8
+
+priv fn target(device: u64) -> sgl.display.Target needs { sgl.gpu.Driver } fails { sgl.display.DisplayError } {
+    let texture = sgl.gpu.Driver.texture(device,256,128,1,5,1,21)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+    let view_id = sgl.gpu.Driver.view(texture,0,1)
+    if view_id == 0 { fail .GpuAllocation }
+    sgl.display.Target {texture,view_id,size:[256,128]}
+}
+priv fn release_target(t: sgl.display.Target) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.VIEW,t.view_id)
+    sgl.gpu.Driver.release(sgl.gpu.TEXTURE,t.texture)
+}
+priv fn red(raw: [u8], frame: u64, x: u64, y: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(raw,frame*BYTES+(y*256+x)*8)).to_f32()
+}
+priv fn pixels(raw: [u8]) -> bool needs { std.sys.Stdio } {
+    for i in 0..raw.len/2 {
+        if !std.f16.from_bits(std.bytes.load_u16_le(raw,i*2)).to_f32().is_finite() {
+            std.sys.Stdio.eprintln("Nonfinite channel at byte ${i*2}")
+            return false
+        }
+    }
+    let sun = red(raw,0,48,36)
+    let halo = red(raw,2,64,36)
+    let background = red(raw,2,4,116)
+    let smoothed = 0u64
+    // Along the isolated stair-step, a blended sample lies inside the
+    // original dark/light interval. No dither or transfer runs between reads.
+    for x in 150..234 {
+        let y = x/2-22
+        let dark = red(raw,1,x,y-1)
+        let light = red(raw,1,x,y+1)
+        let mid = red(raw,2,x,y)
+        if light-dark > 0.25 && mid > dark+0.01 && mid < light-0.01 &&
+            (mid-red(raw,1,x,y)).abs() > 0.01 { smoothed += 1 }
+    }
+    std.sys.Stdio.eprintln("HDR sun $sun, halo $halo, background $background, smoothed diagonal $smoothed/84")
+    sun > 8.0 && red(raw,0,64,36) == red(raw,0,4,116) && halo > background && red(raw,2,48,36) > 0.0 && smoothed > 0
+}
+
+priv fn render(host: sgl.host.Gpu) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.display.DisplayError } {
+    let device = host.device()
+    let gpu = sgl.display.UploadContext {device,queue:host.queue()}
+    let hdr = target(device)?
+    defer release_target(hdr)
+    let mapped = target(device)?
+    defer release_target(mapped)
+    let final_image = target(device)?
+    defer release_target(final_image)
+    let staging = sgl.gpu.Driver.buffer(device,BYTES*3,9)
+    if staging == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.BUFFER,staging)
+    let shader = SCENE.compile(device)
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let pipeline = sgl.gpu.Driver.pipeline_3d(device,shader,[],"scene_vs","scene_fs",[5,0,15],[1,0,0,0,0,0,0,0,0,0],"",[])
+    if pipeline == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.PIPELINE,pipeline)
+    let exposure = sgl.display.ExposurePass.new(gpu)?
+    defer exposure.release()
+    let bloom = sgl.display.BloomPass.new()
+    defer bloom.release()
+    let tone = sgl.display.ToneMapPass.new()
+    defer tone.release()
+    let aa = sgl.display.SmaaPass.new()
+    defer aa.release()
+    let encoder = host.encoder_new()
+    if encoder == 0 { fail .GpuAllocation }
+    errdefer {
+        sgl.host.Gpu.encoder_drop(encoder)
+        aa.settle(false)
+        tone.settle(false)
+        bloom.settle(false)
+        exposure.settle(false)
+    }
+    let pass = sgl.gpu.Driver.begin(encoder,hdr.view_id,0,0,0,1,0,std.u32.MAX,std.u32.MAX)
+    if pass == 0 { fail .GpuAllocation }
+    sgl.gpu.Driver.set_pipeline(pass,pipeline)
+    sgl.gpu.Driver.draw(pass,0,3,1,0)
+    sgl.gpu.Driver.end(pass)
+    let scale = exposure.encode(gpu,encoder,hdr,sgl.display.Exposure.default(),16.0,false)?
+    let glow = bloom.encode(gpu,encoder,hdr,.Some(scale.view_id),0.15)?
+    let config = sgl.display.DisplayConfig {tone_mapping:.Agx}
+    config.color_grading.agx_look = .Punchy
+    let _ = tone.encode(gpu,encoder,hdr,.Some(scale.view_id),glow,.None,config,sgl.display.Output.texture(mapped),true)?
+    aa.encode(gpu,encoder,mapped,.Ultra,sgl.display.Output.texture(final_image),true)?
+    let images = [hdr,mapped,final_image]
+    for i in 0..3 {
+        sgl.gpu.Driver.copy_texture_to_buffer(encoder,images[i].texture,0,0,0,0,256,128,staging,BYTES*i,2048,128)
+    }
+    let submitted = host.encoder_submit(encoder)
+    aa.settle(submitted)
+    tone.settle(submitted)
+    bloom.settle(submitted)
+    exposure.settle(submitted)
+    let raw = Vec.filled(BYTES*3,0u8)
+    submitted && host.read_buffer(staging,BYTES*3,mut raw) && pixels(raw)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { sgl.host.Native, sgl.gpu.Driver } {
+        let host = sgl.host.Gpu.open_headless() ?? return 1
+        defer sgl.host.Gpu.release(move host)
+        if render(host) ?? false { 0u8 } else { 1u8 }
+    }
+}

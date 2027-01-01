@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
-#include "Packing.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/packing.slang>
 #include "RoundEven.slang"
 #include "DynamicGi.slang"
 #include "VoxelSurface.slang"

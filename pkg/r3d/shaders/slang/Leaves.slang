@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
-#include "Packing.slang"
-#include "Srgb.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/packing.slang>
+#include <sgl/color_space.slang>
 #include "PackedVertex.slang"
 #include "SceneSource.slang"
 #include "Displace.slang"

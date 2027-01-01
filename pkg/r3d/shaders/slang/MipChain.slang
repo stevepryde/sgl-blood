@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
-#include "Fullscreen.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 #include "MipFootprint.slang"
 

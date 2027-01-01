@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Sousa, GPU Gems 2 §19.1 snapshot/offset; §19.2 rejection with opaque depth
 // replacing the alpha mask. Every contributing bilinear tap is checked.
 // The snapshot (`source`) holds this frame's colour wherever a fragment

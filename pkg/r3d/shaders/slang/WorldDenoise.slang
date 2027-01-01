@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "ReflectionGbuffer.slang"
-#include "Depth.slang"
+#include <sgl/packing.slang>
 #include "WorldCommon.slang"
 #include "TemporalReprojection.slang"
 #include "ReflectionReprojection.slang"

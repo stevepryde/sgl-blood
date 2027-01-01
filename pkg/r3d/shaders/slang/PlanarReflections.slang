@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "ReflectionGbuffer.slang"
 #include "PlanarCoverage.slang"
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 
 // Planar reflections (stages/reflections/planar.rs; the architecture's

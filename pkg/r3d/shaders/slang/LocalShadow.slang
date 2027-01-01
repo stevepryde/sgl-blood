@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Local-light shadows: a scene light's faces in the local-light shadow atlas
 // (`local_shadow_atlas`), where `local_shadows` places them, filtered with
 // the shared shadow filters (shadow_sampling.wgsl). Reads `frame`,

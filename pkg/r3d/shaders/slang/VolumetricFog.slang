@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #define FOG_LIGHTING
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "Fog.slang"
 #include "DynamicGi.slang"
 #include "ViewDepth.slang"
@@ -27,7 +27,7 @@
 #include "Environment.slang"
 #include "LookupTables.slang"
 #include "RectLight.slang"
-#include "Finite.slang"
+#include <sgl/color_space.slang>
 #include "SkyBruneton.slang"
 #include "Sky.slang"
 

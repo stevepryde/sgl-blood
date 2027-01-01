@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.display
+
+@derive(Copy) priv struct LocalLookup {
+    cells: [u32;2] = [1;2], grid: [u64;2] = [0;2], mean: [u64;2] = [0;2], base: u64 = 0
+}
+priv fn local_lookup(mut h: Handles, gpu: UploadContext, size: [u32;2], enabled: bool) -> LocalLookup needs { sgl.gpu.Driver } fails { DisplayError } {
+    let t = LocalLookup {}
+    if enabled {
+        let long = std.num.max(size[0],size[1]).to_u64()
+        for i in 0..2 { t.cells[i] = ((std.num.min(64u64,long)*size[i].to_u64()+long-1)/long).to_u32() }
+        for i in 0..2 { t.mean[i] = handles_stage_image(mut h,gpu,t.cells,1,5)? }
+    }
+    for i in 0..2 {
+        if i == 0 && !enabled { continue }
+        let volume = handles_volume(mut h,gpu.device,[t.cells[0],t.cells[1],if enabled {13} else {1}],1)?
+        t.grid[i] = handles_stage_view(mut h,volume,5,1,0,1)?
+    }
+    t.base = handles_stage_image(mut h,gpu,if enabled {[t.cells[0]*4,t.cells[1]*4]} else {[1;2]},1,5)?
+    move t
+}
+priv fn local_axis(axis: u64) -> str {
+    match axis { 0 => "LOCAL_EXPOSURE_AXIS=0\n", 1 => "LOCAL_EXPOSURE_AXIS=1\n", _ => "LOCAL_EXPOSURE_AXIS=2\n" }
+}
+priv fn post_targets_local_exposure(t: PostTargets, mut p: StagePrograms, gpu: UploadContext, encoder: u64,
+    scene: u64, exposure: u64, contrasts: Option<[f32;2]>, timestamp: TimestampPair = TimestampPair {}) needs { sgl.gpu.Driver } fails { DisplayError } {
+    if t.local_settings != 0 { write_contrasts(t,gpu,contrasts) }
+    if contrasts.is_none() { return }
+    let l = t.lookup
+    let pass = begin_compute(encoder,timestamp)?
+    defer sgl.gpu.Driver.end_compute(pass)
+    let sampler = input_binding(8,3,t.linear)
+    stage_programs_run(mut p,gpu.device,pass,.LocalExposurePasses,"local_exposure_build",[input_binding(0,10,scene),input_binding(1,10,exposure),
+        output_binding(2,25,5,l.grid[0]),output_binding(3,13,5,l.mean[0]),sampler,input_binding(9,5,t.mips[0].view_id),input_binding(10,1,t.settings)],l.cells)?
+    let grid = view_grid(l.cells,8)
+    for axis in 0..3 {
+        let i = axis%2
+        stage_programs_bind(mut p,gpu.device,pass,.LocalExposurePasses,"local_exposure_blur_grid",[input_binding(4,29,l.grid[i]),output_binding(5,25,5,l.grid[1-i])],
+            KernelOptions {constants:local_axis(axis)})?
+        sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],13)
+    }
+    for axis in 0..2 {
+        stage_programs_bind(mut p,gpu.device,pass,.LocalExposurePasses,"local_exposure_gaussian",[input_binding(6,10,l.mean[axis]),output_binding(7,13,5,l.mean[1-axis])],
+            KernelOptions {constants:local_axis(axis)})?
+        sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
+    }
+    stage_programs_run(mut p,gpu.device,pass,.LocalExposurePasses,"local_exposure_upsample",[input_binding(6,5,l.mean[0]),output_binding(7,13,5,l.base),sampler],view_grid(l.cells,2))?
+}
+
+pub struct LocalExposurePass { priv state: DisplayPipeline = DisplayPipeline {} }
+pub fn LocalExposurePass.new() -> LocalExposurePass { LocalExposurePass {} }
+pub fn LocalExposurePass.release(mut p: LocalExposurePass) needs { sgl.gpu.Driver } { p.state.release() }
+pub fn LocalExposurePass.settle(mut p: LocalExposurePass, submitted: bool) needs { sgl.gpu.Driver } { p.state.settle(submitted) }
+pub fn LocalExposurePass.forget_view(mut p: LocalExposurePass, id: u64) needs { sgl.gpu.Driver } { p.state.forget_view(id) }
+
+@derive(Copy, Eq)
+pub struct LocalExposureOutput {
+    grid_view: u64
+    base_view: u64
+    contrasts: [f32; 2]
+}
+
+priv fn write_contrasts(t: PostTargets, gpu: UploadContext, contrasts: Option<[f32;2]>) needs { sgl.gpu.Driver } {
+    let values = contrasts.unwrap_or([1.0;2])
+    let bytes = [0u8;16]
+    store_floats(mut bytes,0,values)
+    std.bytes.store_u32_le_slice(mut bytes,8,flag(contrasts.is_some(),1))
+    sgl.gpu.Driver.write(gpu.queue,t.local_settings,bytes)
+}
+pub fn LocalExposurePass.encode(mut p: LocalExposurePass, gpu: UploadContext, encoder: u64, frame: Target,
+    exposure: Option<u64>, bloom: Option<BloomOutput>, settings: LocalExposure, timestamp: TimestampPair = TimestampPair {})
+    -> Option<LocalExposureOutput> needs { sgl.gpu.Driver } fails { DisplayError } {
+    let .Some(contrasts) = settings.contrasts() else { return .None }
+    if sgl.gpu.Driver.limit(gpu.device,4) < 2 { fail .DeviceLimit }
+    let key = PostKey {scene:frame.size,local:true}
+    if key != p.state.targets.key {
+        let t = pass_targets(gpu,key)?
+        errdefer handles_release(mut t.owned)
+        t.settings = handles_stage_buffer(mut t.owned,gpu.device,4,72)?
+        t.lookup = local_lookup(mut t.owned,gpu,key.scene,true)?
+        replace_targets(mut p.state,move t)
+    }
+    errdefer p.settle(false)
+    let view_id = exposure_input(mut p.state.targets,gpu,exposure)?
+    bloom_input(mut p.state.targets,gpu,bloom)?
+    post_targets_local_exposure(p.state.targets,mut p.state.compute,gpu,encoder,frame.view_id,view_id,.Some(contrasts),timestamp)?
+    let lookup = p.state.targets.lookup
+    .Some(LocalExposureOutput {grid_view:lookup.grid[1],base_view:lookup.base,contrasts})
+}

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "ReflectionGbuffer.slang"
 #include "ProbeSampling.slang"
 #include "Occlusion.slang"
 #include "SpecularProbeLevels.slang"
 #include "ProbeCollection.slang"
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 #include "Fog.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "AmbientVisibility.slang"
 
 // Source completion: each opaque receiver's ambient occlusion of its ambient

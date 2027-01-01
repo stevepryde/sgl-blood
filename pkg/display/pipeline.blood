@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.display
+
+priv fn post_output_transfer(output: Output) -> str {
+    if output.encodes_srgb {"OUTPUT_ENCODES_SRGB=1\n"} else {"OUTPUT_ENCODES_SRGB=0\n"}
+}
+pub struct DisplayConfig {
+    bloom: Option<f32> = .None           // Some(intensity) when bloom enabled
+    compact_hdr: bool = false
+    local_exposure: LocalExposure = LocalExposure { highlight_contrast: 1.0, shadow_contrast: 1.0 }
+    color_grading: ColorGrading = ColorGrading {
+        global: ColorGradingGlobal { temperature: 0.0, tint: 0.0, hue: 0.0, post_saturation: 1.0, midtones_start: 0.2, midtones_end: 0.7 },
+        shadows: ColorGradingSection { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, lift: 0.0 },
+        midtones: ColorGradingSection { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, lift: 0.0 },
+        highlights: ColorGradingSection { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, lift: 0.0 },
+        agx_look: .None,
+    }
+    tone_mapping: ToneMapping = .KhronosPbrNeutral
+    smaa: Option<SmaaQuality> = .None
+    spatial_upscale: bool = false
+    sharpness: Option<f32> = .None
+    capture_linear: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct PostKey {
+    scene: [u32;2] = [0;2], output: [u32;2] = [0;2], bloom: bool = false, compact: bool = false,
+    local: bool = false, aa: bool = false, spatial: bool = false, sharpen: bool = false, capture: bool = false
+}
+priv fn PostKey.last_smaa(k: PostKey) -> bool { k.aa && k.scene == k.output && !k.sharpen && !k.capture }
+priv struct PostTargets {
+    submitted: bool = false, unit: u64 = 0, zero: u64 = 0,
+    key: PostKey = PostKey {}, owned: Handles = Handles {}, mips: Vec<Target> = [],
+    lookup: LocalLookup = LocalLookup {}, aa: SmaaTargets = SmaaTargets {},
+    mapped: Target = Target {}, resolved: Target = Target {}, encoded: Target = Target {},
+    capture: Target = Target {}, linear: u64 = 0, settings: u64 = 0, local_settings: u64 = 0, grading: u64 = 0, sharpening: u64 = 0
+}
+priv fn PostTargets.new(gpu: UploadContext, key: PostKey) -> PostTargets needs { sgl.gpu.Driver } fails { DisplayError } {
+    frame_extent(gpu.device,key.scene)?
+    frame_extent(gpu.device,key.output)?
+    if key.local && sgl.gpu.Driver.limit(gpu.device,4) < 2 { fail .DeviceLimit }
+    let t = PostTargets {key}
+    errdefer handles_release(mut t.owned)
+    t.grading = handles_stage_buffer(mut t.owned,gpu.device,160,72)?
+    t.settings = handles_stage_buffer(mut t.owned,gpu.device,4,72)?
+    t.local_settings = handles_stage_buffer(mut t.owned,gpu.device,16,72)?
+    t.linear = handles_keep(mut t.owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_filter(gpu.device,1,0,0,1))?
+    post_targets_bloom_chain(mut t,gpu)?
+    t.lookup = local_lookup(mut t.owned,gpu,key.scene,key.local)?
+    if key.capture { t.capture = handles_frame_target(mut t.owned,gpu,key.output,.Rgba16Float,21)? }
+    if key.spatial || key.aa { t.mapped = handles_frame_target(mut t.owned,gpu,key.scene,.Rgba16Float,20)? }
+    if key.aa {
+        t.aa = smaa_targets(mut t.owned,gpu,key.scene)?
+        if !key.last_smaa() { t.resolved = handles_frame_target(mut t.owned,gpu,key.scene,.Rgba16Float,20)? }
+    }
+    if key.sharpen {
+        t.sharpening = handles_stage_buffer(mut t.owned,gpu.device,16,72)?
+        if key.spatial || !key.aa { t.encoded = handles_frame_target(mut t.owned,gpu,key.output,.Rgb10a2Unorm,20)? }
+    }
+    move t
+}
+pub struct DisplayPipeline {
+    priv grading: BytePacker = BytePacker {},
+    priv targets: PostTargets = PostTargets {}, priv screen: Fullscreen = Fullscreen {},
+    priv compute: StagePrograms = StagePrograms {}, priv tables: SmaaTables = SmaaTables {}
+}
+pub fn DisplayPipeline.new() -> DisplayPipeline { DisplayPipeline {} }
+pub fn DisplayPipeline.settle(mut s: DisplayPipeline, submitted: bool) needs { sgl.gpu.Driver } {
+    if !submitted { fullscreen_forget(mut s.screen); stage_programs_forget(mut s.compute) }
+}
+pub fn DisplayPipeline.release(mut s: DisplayPipeline) needs { sgl.gpu.Driver } {
+    fullscreen_release(mut s.screen); stage_programs_release(mut s.compute); handles_release(mut s.targets.owned); handles_release(mut s.tables.owned)
+    s = DisplayPipeline {}
+}
+// Returns the linear capture when requested, otherwise the presentation view.
+pub fn DisplayPipeline.encode(mut s: DisplayPipeline, gpu: UploadContext, encoder: u64, frame: Target, exposure: u64,
+    p: DisplayConfig, output: Output) -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    let unused = GpuTiming.default()
+    DisplayPipeline.encode_timed(mut s,gpu,encoder,frame,exposure,p,output,mut unused)?
+}
+pub fn DisplayPipeline.encode_timed(mut s: DisplayPipeline, gpu: UploadContext, encoder: u64, frame: Target, exposure: u64,
+    p: DisplayConfig, output: Output, mut timing: GpuTiming) -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    s.encode_with_timer(gpu,encoder,frame,exposure,p,output) { name => timing.reserve(name) }?
+}
+pub fn DisplayPipeline.encode_with_timer(mut s: DisplayPipeline, gpu: UploadContext, encoder: u64, frame: Target, exposure: u64,
+    p: DisplayConfig, output: Output, timer: str -> TimestampPair from { timer }) -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    let contrasts = p.local_exposure.contrasts()
+    let key = PostKey {scene:frame.size,output:output.target.size,bloom:p.bloom.is_some(),compact:p.compact_hdr,local:contrasts.is_some(),
+        aa:p.smaa.is_some(),spatial:p.spatial_upscale,sharpen:p.sharpness.is_some(),capture:p.capture_linear}
+    if s.targets.linear == 0 || key != s.targets.key {
+        let next = PostTargets.new(gpu,key)?
+        errdefer handles_release(mut next.owned)
+        if key.aa { smaa_tables_load(mut s.tables,gpu)? }
+        s.settle(false)
+        handles_release(mut s.targets.owned)
+        s.targets = move next
+    }
+    errdefer s.settle(false)
+    let t = s.targets
+    let color = frame.view_id
+    post_targets_bloom(t,mut s.screen,gpu,encoder,color,exposure,p.bloom.unwrap_or(0.0)) { name => timer(name) }?
+    post_targets_local_exposure(t,mut s.compute,gpu,encoder,color,exposure,contrasts)?
+    grading_bytes(mut s.grading.buf,p.color_grading,p.tone_mapping)
+    byte_packer_upload(s.grading,gpu.queue,t.grading)
+    present_frame(t,mut s.screen,s.tables,gpu,encoder,color,exposure,p,output) { name => timer(name) }?
+}
+
+// Shared tail for the composer and independent tone mapper.
+priv fn present_frame(t: PostTargets, mut screen: Fullscreen, tables: SmaaTables, gpu: UploadContext, encoder: u64,
+    color: u64, exposure: u64, p: DisplayConfig, output: Output, timer: str -> TimestampPair from { timer })
+    -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    let d = gpu.device
+    let key = t.key
+    let target = if p.capture_linear {t.capture} else {output.target}
+    let constants = if p.capture_linear {""} else {post_output_transfer(output)}
+    let scene = color
+    let entry = if p.capture_linear {"present"} else {"present_direct"}
+    if key.aa || key.spatial {
+        post_targets_tone(t,mut screen,d,encoder,color,exposure,t.mapped,"present","",timer("Tone map"))?
+        scene = t.mapped.view_id
+        if p.smaa is .Some(quality) {
+            let last = key.last_smaa()
+            post_targets_smaa(t,mut screen,d,encoder,tables,quality,if last {target} else {t.resolved},if last {.Some(output.encodes_srgb)} else {.None}) { name => timer(name) }?
+            if last { return target }
+            scene = t.resolved.view_id
+        }
+        if key.spatial { entry = if p.capture_linear {"upscale"} else {"upscale_direct"} }
+        else { entry = if p.capture_linear {"resample"} else {"resample_direct"} }
+    }
+    if p.sharpness is .Some(sharpness) {
+        let bytes = [0u8;16]
+        store_floats(mut bytes,0,[std.f32.pow(2.0,2.0*sharpness-2.0)])
+        for i in 0..2 { std.bytes.store_u32_le_slice(mut bytes,8+4*i,key.output[i]) }
+        sgl.gpu.Driver.write(gpu.queue,t.sharpening,bytes)
+        if key.spatial || !key.aa {
+            post_targets_tone(t,mut screen,d,encoder,scene,exposure,t.encoded,if key.spatial {"fsr1_easu"} else {"present_encoded"},"",timer("Tone map"))?
+            scene = t.encoded.view_id
+            entry = if p.capture_linear {"sharpen_encoded"} else {"sharpen_encoded_direct"}
+        } else if key.scene == key.output { entry = if p.capture_linear {"sharpen"} else {"sharpen_direct"} }
+        else { entry = if p.capture_linear {"sharpen_resampled_linear"} else {"sharpen_resampled_direct"} }
+    }
+    post_targets_tone(t,mut screen,d,encoder,scene,exposure,target,move entry,move constants,timer("Tone map"))?
+    if key.capture { post_targets_tone(t,mut screen,d,encoder,target.view_id,exposure,output.target,"copy_pixel",post_output_transfer(output),TimestampPair {})? }
+    target
+}
+
+pub fn DisplayPipeline.forget_view(mut s: DisplayPipeline, id: u64) needs { sgl.gpu.Driver } {
+    stage_layouts_forget_view(mut s.screen.layouts,id)
+    stage_layouts_forget_view(mut s.compute.layouts,id)
+}
+
+pub fn DisplayPipeline.mark_submitted(mut s: DisplayPipeline) { s.targets.submitted = true }
+
+pub fn DisplayPipeline.capture_target(s: DisplayPipeline, recording: bool) -> Target {
+    if recording || s.targets.submitted {s.targets.capture} else {Target {}}
+}
+pub fn DisplayPipeline.bloom_settings_buffer(s: DisplayPipeline) -> u64 { s.targets.settings }
+pub fn DisplayPipeline.grading_buffer(s: DisplayPipeline) -> u64 { s.targets.grading }
+pub fn DisplayPipeline.encode_bloom_only(mut s: DisplayPipeline, gpu: UploadContext, encoder: u64,
+    color: u64, exposure: u64, intensity: f32, mut timing: GpuTiming) needs { sgl.gpu.Driver } fails { DisplayError } {
+    if s.targets.mips.is_empty() { fail .InvalidFrame }
+    post_targets_bloom(s.targets,mut s.screen,gpu,encoder,color,exposure,intensity) { name => timing.reserve(name) }?
+}
+
+// A standalone pass only acquires its own subset of the shared resources.
+priv fn pass_targets(gpu: UploadContext, key: PostKey) -> PostTargets needs { sgl.gpu.Driver } fails { DisplayError } {
+    frame_extent(gpu.device,key.scene)?
+    let t = PostTargets {key}
+    t.linear = handles_keep(mut t.owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_filter(gpu.device,1,0,0,1))?
+    move t
+}
+priv fn replace_targets(mut s: DisplayPipeline, move next: PostTargets) needs { sgl.gpu.Driver } {
+    s.settle(false)
+    handles_release(mut s.targets.owned)
+    s.targets = move next
+}
+priv fn exposure_input(mut t: PostTargets, gpu: UploadContext, exposure: Option<u64>) -> u64 needs { sgl.gpu.Driver } fails { DisplayError } {
+    if exposure is .Some(id) { return id }
+    if t.unit == 0 {
+        let image = handles_frame_target(mut t.owned,gpu,[1;2],.R32Float,6)?
+        sgl.gpu.Driver.write_texture(gpu.queue,image.texture,0,0,0,1,1,4,[0,0,128,63])
+        t.unit = image.view_id
+    }
+    t.unit
+}
+priv fn bloom_input(mut t: PostTargets, gpu: UploadContext, bloom: Option<BloomOutput>) needs { sgl.gpu.Driver } fails { DisplayError } {
+    let bytes = [0u8;4]
+    let id = 0u64
+    if bloom is .Some(b) {
+        store_floats(mut bytes,0,[b.composite_blend])
+        id = b.view_id
+    } else {
+        if t.zero == 0 {
+            let zero = handles_frame_target(mut t.owned,gpu,[1;2],.Rgba16Float,6)?
+            sgl.gpu.Driver.write_texture(gpu.queue,zero.texture,0,0,0,1,1,8,[0u8;8])
+            t.zero = zero.view_id
+        }
+        id = t.zero
+    }
+    sgl.gpu.Driver.write(gpu.queue,t.settings,bytes)
+    if t.mips.is_empty() { t.mips.push(Target {}) }
+    t.mips[0].view_id = id
+}

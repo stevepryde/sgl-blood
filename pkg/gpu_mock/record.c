@@ -222,6 +222,14 @@ uint32_t record_buffers(uint64_t size) {
     }
     return count;
 }
+uint32_t record_volume_textures(void) {
+    uint32_t count = 0;
+    for (uint32_t i = 1; i <= logbook.created; ++i) {
+        const Resource *r = &logbook.objects[i];
+        if (r->kind == 4 && r->dimension == 3) ++count;
+    }
+    return count;
+}
 uint32_t record_textures(uint32_t width, uint32_t height, uint32_t format) {
     uint32_t count = 0;
     for (uint32_t i = 1; i <= logbook.created; ++i) {

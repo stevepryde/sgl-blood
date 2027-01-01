@@ -7,9 +7,9 @@
 #include "BindUnlit.slang"
 #include "ProbeSampling.slang"
 #include "Environment.slang"
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "Gbuffer.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "SkyBruneton.slang"
 #include "Sky.slang"
 #include "SkyRadiance.slang"

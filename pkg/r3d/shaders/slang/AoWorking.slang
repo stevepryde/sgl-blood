@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
+#include <sgl/packing.slang>
 // Shared packed working-visibility word layout and bilateral spatial denoise
 // kernel owned by ambient occlusion (one owner shared by `ambient_occlusion.wgsl`
 // and `temporal.wgsl`).

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "FrameProbeStats.slang"
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Diagnostic only: the primary raster's geometry pixels (nonzero depth) and
 // those without a lit primitive identity, with the first such pixel.
 [[vk::binding(0, 0)]] DepthTexture2D depth;

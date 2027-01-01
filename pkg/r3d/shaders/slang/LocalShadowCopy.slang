@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 
 // A local-light shadow face's static layer, copied into the frame's atlas

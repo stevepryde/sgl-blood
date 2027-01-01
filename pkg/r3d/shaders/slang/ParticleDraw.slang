@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "FogParameters.slang"
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "Fog.slang"
 #include "DynamicGi.slang"
 #include "ViewDepth.slang"
@@ -11,7 +11,7 @@
 #include "SoftFade.slang"
 #ifdef SGL_WET
 #include "Pbr.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "WaterOptics.slang"
 #include "WaterFog.slang"
 #else

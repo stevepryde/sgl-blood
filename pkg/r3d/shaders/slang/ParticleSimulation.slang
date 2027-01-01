@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 [[vk::binding(0, 7)]] StructuredBuffer<uint> sgl_sizes;
 #include "Particles.slang"
 

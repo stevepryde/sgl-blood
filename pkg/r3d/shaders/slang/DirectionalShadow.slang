@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // The shadowed directional light's cascades (Frame.shadow_cascades,
 // view::cascades): which one a receiver takes, and its filtered visibility.
 // Reads `view`, `frame`, `directional_shadow_map` and `shadow_sampler`.

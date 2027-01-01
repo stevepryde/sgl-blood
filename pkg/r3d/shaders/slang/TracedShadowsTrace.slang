@@ -13,8 +13,8 @@
 #include "Anisotropy.slang"
 #include "LookupTables.slang"
 #include "SpecularLobes.slang"
-#include "Luminance.slang"
-#include "Octahedral.slang"
+#include <sgl/color_space.slang>
+#include <sgl/packing.slang>
 #include "Gbuffer.slang"
 #include "RasterGbuffer.slang"
 

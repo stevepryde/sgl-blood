@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "Lod.slang"
-#include "Finite.slang"
+#include <sgl/color_space.slang>
 #include "CullWidth.slang"
 #include "Culling.slang"
 #include "DrawInstance.slang"

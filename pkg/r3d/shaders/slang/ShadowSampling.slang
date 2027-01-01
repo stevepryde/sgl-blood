@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Shadow-map filters every 2D shadow kind shares: a depth array, a
 // comparison sampler, a shadow-map position, its reversed-Z depth, its layer
 // and the map's rectangle in it, and the filter each receiver takes. Reads

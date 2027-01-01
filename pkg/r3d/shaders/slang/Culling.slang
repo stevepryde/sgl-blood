@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // The GPU draw lists' layouts and caps (Rust mirror: shading/culling.rs)
 // and the clip volume and occlusion tests the cull stage (stages/cull.wgsl)
 // makes of a candidate's and a section's bounds. Reads `cull_view`,

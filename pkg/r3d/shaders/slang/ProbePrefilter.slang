@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "SpecularProbeLevels.slang"
 
 // GGX prefiltering of a captured HDR cube into a cube with the perceptual

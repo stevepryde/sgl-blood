@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.display
+
+priv fn grading_bytes(mut bytes: Vec<u8>, g: ColorGrading, op: ToneMapping) {
+    let v = g.global
+    let x = 0.31272f32-v.temperature
+    let y = 0.32903f32+v.tint
+    let scale = [0.975538f32/(0.701634+(-0.051461+0.452749*x)/y),1.01648/(1.15856+(0.045854-0.296122*x)/y),
+        1.08475/(-0.904175+(0.953127-0.955206*x)/y)]
+    let rgb_to_lms = [[0.311692f32,0.0905138,0.00764433],[0.652085,0.901341,0.0486554],[0.0362225,0.00814478,0.943700]]
+    let lms_to_rgb = [[4.06305f32,-0.40791,-0.0118812],[-2.93241,1.40437,-0.0486532],[-0.130646,0.00353630,1.0605344]]
+    bytes.clear()
+    for col in rgb_to_lms {
+        let balance = [0.0f32;4]
+        for i in 0..3 {
+            for j in 0..3 { balance[i] += lms_to_rgb[j][i]*scale[j]*col[j] }
+        }
+        write_floats(mut bytes,balance)
+    }
+    let neutral = true
+    let values = [[0.0f32;4];5]
+    let sections = [g.shadows,g.midtones,g.highlights]
+    for i in 0..3 {
+        let s = sections[i]
+        if s.saturation != 1.0 || s.contrast != 1.0 || s.gamma != 1.0 || s.gain != 1.0 || s.lift != 0.0 { neutral = false }
+        values[0][i] = s.saturation; values[1][i] = s.contrast; values[2][i] = std.num.max(0.0001f32,s.gamma)
+        values[3][i] = s.gain; values[4][i] = s.lift
+    }
+    for row in values { write_floats(mut bytes,row) }
+    write_floats(mut bytes,[v.midtones_start,v.midtones_end,v.hue,v.post_saturation])
+    bytes.push_u32_le(match op {
+        .KhronosPbrNeutral => 0
+        .AcesFilmic => 1
+        .Agx => match g.agx_look { .None => 2, .Punchy => 3, .Golden => 4 }
+    })
+    bytes.push_u32_le(flag(neutral,1)); bytes.push_u64_le(0)
+}
+priv fn post_targets_tone(t: PostTargets, mut screen: Fullscreen, device: u64, encoder: u64, input: u64,
+    exposure: u64, target: Target, move entry: str, move constants: str, timestamp: TimestampPair) needs { sgl.gpu.Driver } fails { DisplayError } {
+    let extra = [input_binding(0,10,exposure),input_binding(1,1,t.grading),input_binding(3,18,t.lookup.grid[1]),
+        input_binding(4,5,t.lookup.base),input_binding(5,1,t.local_settings)]
+    let n = 0u64
+    if entry.starts_with("present") {
+        if t.local_settings == 0 {
+            entry = match entry {
+                "present" => "present_global"
+                "present_encoded" => "present_global_encoded"
+                _ => "present_global_direct"
+            }
+            n = 2
+        } else { n = 5 }
+    }
+    else if entry.starts_with("sharpen") { extra[0] = input_binding(2,1,t.sharpening); n = 1 }
+    let root = if entry == "fsr1_easu" { DisplayShader.Fsr1 } else { DisplayShader.ToneMap }
+    fullscreen_draw(mut screen,device,encoder,target,ScreenPass {root,fs:move entry,constants:move constants,timestamp},post_targets_inputs(t,input,t.mips[0].view_id),extra[0..n])?
+}
+
+pub struct ToneMapPass { priv state: DisplayPipeline = DisplayPipeline {} }
+pub fn ToneMapPass.new() -> ToneMapPass { ToneMapPass {} }
+pub fn ToneMapPass.release(mut p: ToneMapPass) needs { sgl.gpu.Driver } { p.state.release() }
+pub fn ToneMapPass.settle(mut p: ToneMapPass, submitted: bool) needs { sgl.gpu.Driver } { p.state.settle(submitted) }
+pub fn ToneMapPass.forget_view(mut p: ToneMapPass, id: u64) needs { sgl.gpu.Driver } { p.state.forget_view(id) }
+
+priv fn tone_targets(mut state: DisplayPipeline, gpu: UploadContext, key: PostKey) needs { sgl.gpu.Driver } fails { DisplayError } {
+    if state.targets.key == key && state.targets.linear != 0 { return }
+    frame_extent(gpu.device,key.output)?
+    let t = pass_targets(gpu,key)?
+    errdefer handles_release(mut t.owned)
+    t.settings = handles_stage_buffer(mut t.owned,gpu.device,4,72)?
+    t.grading = handles_stage_buffer(mut t.owned,gpu.device,160,72)?
+    if key.local { t.local_settings = handles_stage_buffer(mut t.owned,gpu.device,16,72)? }
+    if key.spatial { t.mapped = handles_frame_target(mut t.owned,gpu,key.scene,.Rgba16Float,20)? }
+    if key.sharpen {
+        t.sharpening = handles_stage_buffer(mut t.owned,gpu.device,16,72)?
+        t.encoded = handles_frame_target(mut t.owned,gpu,key.output,.Rgb10a2Unorm,20)?
+    }
+    replace_targets(mut state,move t)
+}
+pub fn ToneMapPass.encode(mut p: ToneMapPass, gpu: UploadContext, encoder: u64, frame: Target, exposure: Option<u64>,
+    bloom: Option<BloomOutput>, local: Option<LocalExposureOutput>, config: DisplayConfig, output: Output, intermediate_linear: bool = false)
+    -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    let timing = GpuTiming.default()
+    p.encode_timed(gpu,encoder,frame,exposure,bloom,local,config,output,mut timing,intermediate_linear)?
+}
+pub fn ToneMapPass.encode_timed(mut p: ToneMapPass, gpu: UploadContext, encoder: u64, frame: Target, exposure: Option<u64>,
+    bloom: Option<BloomOutput>, local: Option<LocalExposureOutput>, config: DisplayConfig, output: Output, mut timing: GpuTiming,
+    intermediate_linear: bool = false) -> Target needs { sgl.gpu.Driver } fails { DisplayError } {
+    let key = PostKey {scene:frame.size,output:output.target.size,local:local.is_some(),spatial:config.spatial_upscale,
+        sharpen:config.sharpness.is_some()}
+    tone_targets(mut p.state,gpu,key)?
+    errdefer p.settle(false)
+    let view_id = exposure_input(mut p.state.targets,gpu,exposure)?
+    bloom_input(mut p.state.targets,gpu,bloom)?
+    if local is .Some(l) {
+        p.state.targets.lookup.grid[1] = l.grid_view
+        p.state.targets.lookup.base = l.base_view
+        write_contrasts(p.state.targets,gpu,.Some(l.contrasts))
+    }
+    grading_bytes(mut p.state.grading.buf,config.color_grading,config.tone_mapping)
+    byte_packer_upload(p.state.grading,gpu.queue,p.state.targets.grading)
+    let options = DisplayConfig {sharpness:config.sharpness,capture_linear:intermediate_linear}
+    p.state.targets.capture = output.target
+    present_frame(p.state.targets,mut p.state.screen,p.state.tables,gpu,encoder,frame.view_id,view_id,options,output) { name => timing.reserve(name) }?
+}
+pub fn ToneMapPass.copy_to_output(mut p: ToneMapPass, gpu: UploadContext, encoder: u64, input: Target, output: Output)
+    needs { sgl.gpu.Driver } fails { DisplayError } {
+    frame_extent(gpu.device,output.target.size,false)?
+    if input.size != output.target.size { fail .InvalidFrame }
+    if p.state.targets.linear == 0 {
+        tone_targets(mut p.state,gpu,PostKey {scene:input.size,output:output.target.size})?
+    }
+    if p.state.targets.mips.is_empty() { p.state.targets.mips.push(input) }
+    p.state.targets.mips[0] = input
+    post_targets_tone(p.state.targets,mut p.state.screen,gpu.device,encoder,input.view_id,0,output.target,"copy_pixel",post_output_transfer(output),TimestampPair {})?
+}

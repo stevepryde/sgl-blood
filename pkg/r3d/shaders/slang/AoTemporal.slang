@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
-#include "Dimensions.slang"
+#include <sgl/packing.slang>
+#include <sgl/dimensions.slang>
 #include "PrecisionF32.slang"
 #include "Pbr.slang"
 #include "LookupTables.slang"
-#include "Octahedral.slang"
 #include "Gbuffer.slang"
 #include "Bilateral.slang"
 #include "XegtaoKernels.slang"

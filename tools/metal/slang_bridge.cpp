@@ -478,9 +478,9 @@ extern "C" uint32_t sgl_slang_to_msl(const uint8_t *src, size_t len, uint32_t st
         if (!sgl_slang_available()) return fail(out, "Slang compiler unavailable (set SGL_SLANG_LIB)");
         std::string source(reinterpret_cast<const char *>(src), len);
         auto header = std::string_view(source).substr(0, source.find_first_of("\r\n"));
-        bool columnMajor = header == "//sgl:slang column-major";
+        bool columnMajor = header == "//sgl:slang column-major" || header == "//sgl:slang metal column-major";
         bool gridCount = header == "//sgl:slang metal grid";
-        bool engine = gridCount || header == "//sgl:slang metal";
+        bool engine = gridCount || header == "//sgl:slang metal" || header == "//sgl:slang metal column-major";
         if (!columnMajor && header != "//sgl:slang" && !engine)
             return fail(out, "invalid Slang source header");
         std::string lines(overrides ? overrides : "");

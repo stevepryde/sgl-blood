@@ -2,7 +2,7 @@
 #pragma once
 #include "WaterParams.slang"
 #include "Pbr.slang"
-#include "Finite.slang"
+#include <sgl/color_space.slang>
 
 // Photon scattering, Ray Tracing Gems II ch. 30 §30.3 (technique only).
 // Scatter to horizontal slices in basin space instead of tracing scene

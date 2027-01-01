@@ -2,10 +2,10 @@
 #pragma once
 #include "ViewDepth.slang"
 #include "PrimarySun.slang"
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 #include "GameColor.slang"
-#include "SceneColorFilter.slang"
+#include <sgl/color_space.slang>
 #include "Gbuffer.slang"
 #include "EffectContext.slang"
 #include "Game.slang"

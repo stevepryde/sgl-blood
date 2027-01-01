@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace shaders
+
+priv fn standalone_native(path: str, defines: Vec<str>, row_major: bool, dirs: [str]) -> (str,str)
+    needs { std.sys.Fs } fails { Error } {
+    let parts = native_parts(path,defines,!row_major,Map.new(),dirs)?
+    let slang = std.text.join(parts,"")
+    let metal = slang.replace(if row_major { "//sgl:slang\n" } else { "//sgl:slang column-major\n" },
+        if row_major { "//sgl:slang metal\n" } else { "//sgl:slang metal column-major\n" })
+        .replace("//sgl:module\n#define SGL_NATIVE_SPIRV 1\n#define SV_VertexID SV_VulkanVertexID\n","#define SGL_NATIVE_METAL 1\n")
+    (move metal,move slang)
+}
+
+priv fn standalone_source(opts: AuthorOptions, dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, NotFound } {
+    let path = absolute(opts.source)?
+    let dirs = opts.dirs.clone()
+    dirs.push(standard_shader_include_dir()?)
+    let (metal,slang) = standalone_native(path,opts.defines,opts.row_major,opts.dirs)?
+    let args: Vec<str> = [path.clone(), "-no-mangle", "-line-directive-mode", "none"]
+    for folder in dirs { args.append_move(["-I", folder.clone()]) }
+    for flag in opts.defines { args.push("-D$flag") }
+    if opts.row_major { args.append_move(["-matrix-layout-row-major","-DSGL_MATRIX_ROW_MAJOR=1"]) }
+    else { args.push("-matrix-layout-column-major") }
+    for name in opts.entries { args.append_move(["-entry",name.clone()]) }
+
+    let web = args.clone()
+    web.append_move(["-target","wgsl","-DSGL_WGSL","-reflection-json","shader.json","-o","shader.wgsl"])
+    let _ = command(opts.slangc,web,dir)?
+    let info = json(read("$dir/shader.json")?)?
+    let entries = info.get("entryPoints") ?? .Null
+    if entries.len() == 0 { fail Error {message:"expected a vertex, fragment or compute entry point"} }
+    for i in 0..entries.len() {
+        let stage = entries.at(i)?.get("stage")?.as_str() ?? ""
+        if stage != "vertex" && stage != "fragment" && stage != "compute" {
+            fail Error {message:"unsupported stage $stage"}
+        }
+    }
+    let params = info.get("parameters") ?? .Null
+    for i in 0..params.len() {
+        let param = params.at(i)?
+        let binding = param.get("binding") ?? .Null
+        if (binding.get("kind") ?? .Null).as_str() == .Some("uniform") {
+            fail Error {message:"loose global uniform, use ConstantBuffer<T>"}
+        }
+    }
+    let wgsl = web_overrides(strip_non_io_attributes(read("$dir/shader.wgsl")?)?,path,dirs)?
+    check_webgpu(wgsl)?
+    // Validate the exact flattened sources sent to the native drivers.
+    for target in ["metal","spirv"] {
+        write("$dir/native.slang",if target == "metal" { metal } else { slang })?
+        let flags: Vec<str> = ["native.slang","-target",target.clone(),"-o","out.$target",
+            if opts.row_major { "-matrix-layout-row-major" } else { "-matrix-layout-column-major" }]
+        if target == "metal" { flags.append_move(["-capability","metallib_3_1"]) }
+        for name in opts.entries { flags.append_move(["-entry",name.clone()]) }
+        let _ = command(opts.slangc,flags,dir)?
+    }
+    let visibility = if opts.public { "pub" } else { "priv" }
+    let result = "// SPDX-License-Identifier: MIT OR Apache-2.0\n"
+    result.push("// Generated from ${basename(path)} by sgl-shaders compile.\nnamespace ${opts.ns}\n\n")
+    result.push("$visibility const ${opts.name}: sgl.shaders.Module = sgl.shaders.Module {\n")
+    result.push("    wgsl: ${literal(wgsl)?}\n    metal: ${literal(metal)?}\n    slang: ${literal(slang)?}\n}\n")
+    move result
+}
+
+priv fn compile_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let opts = author_options("compile",args)?
+    let scratch = temp()?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let text = standalone_source(opts,scratch.path()) catch {
+        NotFound { .. } => fail Error {message:"incomplete Slang reflection for ${opts.source}"}
+        Error {message} => fail Error {message:"${opts.source}: $message"}
+    }
+    write(opts.output,text)?
+}

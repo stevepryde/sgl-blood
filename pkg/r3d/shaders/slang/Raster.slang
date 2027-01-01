@@ -16,8 +16,8 @@ typedef float4 RasterPosition;
 // Include the shared ambient lighting helpers. deferred_gi_enabled selects the path.
 #define DEFERRED_GI
 #include "FogParameters.slang"
-#include "Dimensions.slang"
-#include "Packing.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/packing.slang>
 #include "Fog.slang"
 #include "DynamicGi.slang"
 #include "ViewDepth.slang"
@@ -44,14 +44,13 @@ typedef float4 RasterPosition;
 #include "RasterLookupTables.slang"
 #include "SpecularLobes.slang"
 #include "RasterSpecularLobes.slang"
-#include "Luminance.slang"
-#include "Octahedral.slang"
+#include <sgl/color_space.slang>
+#include <sgl/packing.slang>
 #include "Gbuffer.slang"
 #include "RasterGbuffer.slang"
 #include "NormalTransform.slang"
 #include "Vertex.slang"
 #include "SceneSource.slang"
-#include "Srgb.slang"
 #include "PackedVertex.slang"
 #include "RasterPackedVertex.slang"
 #include "Deformation.slang"
@@ -78,7 +77,6 @@ typedef float4 RasterPosition;
 #include "VoxelCones.slang"
 #include "DynamicGiSample.slang"
 #include "RasterDynamicGiSample.slang"
-#include "Noise.slang"
 #include "ShadowSampling.slang"
 #include "ShadowMaskSlots.slang"
 #include "DirectionalShadow.slang"
@@ -151,7 +149,7 @@ typedef float4 RasterPosition;
 #include "ContactShadow.slang"
 #include "WaterParams.slang"
 #include "Caustics.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "WaterOptics.slang"
 #include "WaterFog.slang"
 #ifdef SGL_GAME

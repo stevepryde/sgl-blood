@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Baked specular probe layout (scene/probes.rs), shared by every
 // shader that binds a collection[0].
 struct BakedProbe {

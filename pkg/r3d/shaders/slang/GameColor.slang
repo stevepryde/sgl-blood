@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Finite.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 
 // Game callbacks can return arbitrary floats. Zero each non-finite channel
 // before clamping to the range of the scene's half-float targets.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "FogParameters.slang"
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 #include "BasinGrid.slang"
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 #include "Fog.slang"
 #include "DynamicGi.slang"
@@ -12,9 +12,9 @@
 #include "Uniforms.slang"
 #include "Pbr.slang"
 #include "LookupTables.slang"
-#include "Octahedral.slang"
+#include <sgl/packing.slang>
 #include "Gbuffer.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "WaterOptics.slang"
 #include "WaterStyle.slang"
 #include "TemporalMasks.slang"

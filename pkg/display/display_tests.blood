@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.display
+
+priv const GPU: UploadContext = UploadContext {device:1,queue:2}
+priv const LENS: DepthOfFieldLens = DepthOfFieldLens {focus_distance:3.0,f_number:2.0,sensor_height:0.024,focal_length:0.05,rings:3}
+
+test "bloom and tone mapping alone omit the local exposure grid, SMAA and compute" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        sgl.gpu_mock.Record.limit(13,0)
+        let h = Handles {}
+        let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+        let scale = handles_frame_target(mut h,GPU,[1,1],.R32Float,6)?
+        let dst = handles_frame_target(mut h,GPU,src.size,.Bgra8Unorm,20)?
+        let bloom = BloomPass.new()
+        let tone = ToneMapPass.new()
+        let glow = bloom.encode(GPU,3,src,.Some(scale.view_id),0.2)?
+        let .Some(g) = glow else { assert false; return }
+        let _ = tone.encode(GPU,3,src,.Some(scale.view_id),glow,.None,DisplayConfig {},Output.texture(dst))?
+        let draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(sgl.gpu_mock.Record.passes()-1,0,mut draw)
+        assert sgl.gpu_mock.Record.bound(draw.frame_group,1) == g.view_id
+        assert sgl.gpu_mock.Record.volume_textures() == 0
+        assert sgl.gpu_mock.Record.textures(128,96,22) == 0
+        assert sgl.gpu_mock.Record.uploads() == 0 && sgl.gpu_mock.Record.dispatches() == 0
+        tone.settle(true)
+        bloom.settle(true)
+        tone.release()
+        bloom.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Case { Exposure, Tiles, Blur, Lens, Bloom, Local, Tone, Smaa, Pipeline }
+priv struct Passes {
+    exposure: ExposurePass = ExposurePass {}, tiles: MotionTiles = MotionTiles {}, blur: MotionBlurPass = MotionBlurPass {},
+    lens: DepthOfFieldPass = DepthOfFieldPass {}, bloom: BloomPass = BloomPass {}, local: LocalExposurePass = LocalExposurePass {},
+    tone: ToneMapPass = ToneMapPass {}, smaa: SmaaPass = SmaaPass {}, pipeline: DisplayPipeline = DisplayPipeline {}
+}
+priv fn Passes.record(mut p: Passes, which: Case, src: Target, depth: Target, velocity: Target, scale: Target, dst: Target)
+    needs { sgl.gpu.Driver } fails { DisplayError } {
+    let output = Output.texture(dst)
+    let local = LocalExposure {highlight_contrast:0.8,shadow_contrast:0.6}
+    let cfg = DisplayConfig {bloom:.Some(0.2),local_exposure:local,smaa:.Some(.High)}
+    match which {
+        .Exposure => {
+            let auto = Exposure {automatic:.Some(AutoExposure.default())}
+            let _ = p.exposure.encode(GPU,3,src,auto,16.0,true)?
+        }
+        .Tiles => {
+            let pass = begin_compute(3,TimestampPair {})?
+            defer sgl.gpu.Driver.end_compute(pass)
+            let _ = p.tiles.encode(GPU,pass,velocity.view_id,src,depth.size,0.5)?
+        }
+        .Blur => { let _ = p.blur.encode(GPU,3,src,depth,velocity.view_id,0.1,2,true,.Some(0.5))? }
+        .Lens => { let _ = p.lens.encode(GPU,3,src,depth,0.1,.Some(LENS))? }
+        .Bloom => { let _ = p.bloom.encode(GPU,3,src,.Some(scale.view_id),0.2)? }
+        .Local => { let _ = p.local.encode(GPU,3,src,.Some(scale.view_id),.None,local)? }
+        .Tone => { let _ = p.tone.encode(GPU,3,src,.None,.None,.None,DisplayConfig {},output)? }
+        .Smaa => p.smaa.encode(GPU,3,src,.High,output)?
+        .Pipeline => { let _ = p.pipeline.encode(GPU,3,src,scale.view_id,cfg,output)? }
+    }
+}
+priv fn Passes.finish(mut p: Passes, which: Case, submitted: bool) needs { sgl.gpu.Driver } {
+    match which {
+        .Exposure => p.exposure.settle(submitted)
+        .Tiles => p.tiles.settle(submitted)
+        .Blur => p.blur.settle(submitted)
+        .Lens => p.lens.settle(submitted)
+        .Bloom => p.bloom.settle(submitted)
+        .Local => p.local.settle(submitted)
+        .Tone => p.tone.settle(submitted)
+        .Smaa => p.smaa.settle(submitted)
+        .Pipeline => p.pipeline.settle(submitted)
+    }
+}
+priv fn Passes.release(mut p: Passes) needs { sgl.gpu.Driver } {
+    p.pipeline.release()
+    p.smaa.release()
+    p.tone.release()
+    p.local.release()
+    p.bloom.release()
+    p.lens.release()
+    p.blur.release()
+    p.tiles.release()
+    p.exposure.release()
+}
+
+test "motion tiles reject an empty frame and release the first group if dilation cannot bind" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+        let motion = handles_frame_target(mut h,GPU,src.size,.Rg16Float,20)?
+        let tiles = MotionTiles.new()
+        let pass = begin_compute(3,TimestampPair {})?
+        let velocity = [64.0f32,48.0]
+        let scale = [1.0f32;2]
+        assert (try tiles.encode_scaled(GPU,pass,motion.view_id,Target {},velocity,scale)) is .Err(.InvalidFrame)
+        assert sgl.gpu_mock.Record.dispatches() == 0
+        let _ = tiles.encode_scaled(GPU,pass,motion.view_id,src,velocity,scale)?
+        sgl.gpu.Driver.end_compute(pass)
+        tiles.settle(false)
+
+        // Retain the targets and kernels so the only allocations are the two groups.
+        let retry = begin_compute(3,TimestampPair {})?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        let work = sgl.gpu_mock.Record.dispatches()
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        assert (try tiles.encode_scaled(GPU,retry,motion.view_id,src,velocity,scale)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.dispatches() == work
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        sgl.gpu.Driver.end_compute(retry)
+        tiles.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "copy to output rejects matching empty targets after a valid copy" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+        let dst = handles_frame_target(mut h,GPU,src.size,.Bgra8Unorm,20)?
+        let tone = ToneMapPass.new()
+        tone.copy_to_output(GPU,3,src,Output.texture(dst))?
+        tone.settle(true)
+        let passes = sgl.gpu_mock.Record.passes()
+        assert (try tone.copy_to_output(GPU,3,Target {},Output.texture(Target {}))) is .Err(.InvalidFrame)
+        assert sgl.gpu_mock.Record.passes() == passes
+        tone.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "late allocation failures unwind bindings and retry with the same live resources as a clean frame" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for which in [Case.Tone,.Local,.Smaa] {
+            sgl.gpu_mock.Record.reset(1048576)
+            let h = Handles {}
+            let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+            let scale = handles_frame_target(mut h,GPU,[1,1],.R32Float,6)?
+            let dst = handles_frame_target(mut h,GPU,src.size,.Bgra8Unorm,20)?
+            let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            let clean = Passes {}
+            clean.record(which,src,Target {},Target {},scale,dst)?
+            clean.finish(which,true)
+            let expected = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            clean.release()
+            let failures: Vec<u32> = match which {
+                // Unit exposure, black bloom, both fullscreen sets, shader and pipeline.
+                .Tone => [4u32,5,6,7,8,9,10,11,12,13]
+                // First compute layout, shader and group, then the first blur group.
+                .Local => [16u32,17,19,23]
+                // Search texture and view, then each of the three render pipelines.
+                _ => [12u32,13,17,22,27]
+            }
+            let before_bind = 0u32
+            for offset in failures {
+                let p = Passes {}
+                sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+offset)
+                assert (try p.record(which,src,Target {},Target {},scale,dst)) is .Err(.GpuAllocation)
+                let remaining = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+                if which == .Smaa && offset <= 13 { assert remaining == live }
+                // No first-draw or first-dispatch state may survive a failed bind.
+                if (which == .Tone && offset >= 8) || (which == .Local && offset <= 19) {
+                    if before_bind == 0 { before_bind = remaining }
+                    else { assert remaining == before_bind }
+                }
+                p.record(which,src,Target {},Target {},scale,dst)?
+                p.finish(which,true)
+                assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == expected
+                p.release()
+                assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+            }
+            handles_release(mut h)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "standalone passes unwind partial allocations and reuse resources after discard and retry" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        sgl.gpu_mock.Record.fail_at(3)
+        assert (try ExposurePass.new(GPU)) is .Err(.GpuAllocation)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        for which in [Case.Exposure,.Tiles,.Blur,.Lens,.Bloom,.Local,.Tone,.Smaa,.Pipeline] {
+            sgl.gpu_mock.Record.reset(1048576)
+            let h = Handles {}
+            let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+            let depth = handles_frame_target(mut h,GPU,src.size,.Depth32Float,20)?
+            let motion = handles_frame_target(mut h,GPU,src.size,.Rg16Float,20)?
+            let scale = handles_frame_target(mut h,GPU,[1,1],.R32Float,6)?
+            let dst = handles_frame_target(mut h,GPU,src.size,.Bgra8Unorm,20)?
+            let p = Passes {}
+            if which == .Exposure { p.exposure = ExposurePass.new(GPU)? }
+            let committed = p.exposure.committed_output()
+            let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+if which == .Tiles {3} else {2})
+            assert (try p.record(which,src,depth,motion,scale,dst)) is .Err(.GpuAllocation)
+            assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+            p.record(which,src,depth,motion,scale,dst)?
+            p.finish(which,false)
+            if which == .Exposure { assert p.exposure.output() == committed }
+            if which == .Lens { assert !p.lens.active(false) }
+            // A history pair needs both binding sets. Other passes have one.
+            let frames = if which == .Exposure {2u64} else {1}
+            for i in 0..frames {
+                p.record(which,src,depth,motion,scale,dst)?
+                p.finish(which,true)
+                if which == .Exposure && i == 0 { assert p.exposure.committed_output() != committed }
+            }
+            if which == .Local { assert sgl.gpu_mock.Record.volume_textures() == 2 }
+            let work = sgl.gpu_mock.Record.passes()+sgl.gpu_mock.Record.dispatches()
+            let warm = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            for _ in 0..frames {
+                p.record(which,src,depth,motion,scale,dst)?
+                p.finish(which,true)
+            }
+            assert std.perf.heap_allocs() == heap
+            assert sgl.gpu_mock.Record.resources() == warm
+            assert sgl.gpu_mock.Record.passes()+sgl.gpu_mock.Record.dispatches() > work
+            p.release()
+            handles_release(mut h)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "subgroups select only the histogram and tile reductions and discarded resizes preserve lens history" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        for mode in [0u64,1] {
+            sgl.gpu_mock.Record.reset(1048576)
+            sgl.gpu_mock.Record.limit(24,mode)
+            let h = Handles {}
+            let src = handles_frame_target(mut h,GPU,[128,96],.Rgba16Float,20)?
+            let other = handles_frame_target(mut h,GPU,[64,48],.Rgba16Float,20)?
+            let depth = handles_frame_target(mut h,GPU,src.size,.Depth32Float,20)?
+            let e = ExposurePass.new(GPU)?
+            let lens = DepthOfFieldPass.new()
+            sgl.gpu_mock.Record.expect_shader(if mode == 1 {"display_ExposureSubgroups_compute_histogram"} else {"display_Exposure_compute_histogram"})
+            sgl.gpu_mock.Record.expect_shader("display_Exposure_compute_average")
+            let _ = e.encode(GPU,3,src,Exposure {automatic:.Some(AutoExposure.default())},16.0,false)?
+            e.settle(true)
+            assert sgl.gpu_mock.Record.shader_received() != 0 && sgl.gpu_mock.Record.dispatches() == 2
+            sgl.gpu_mock.Record.expect_shader(if mode == 1 {"display_DepthOfFieldSubgroups_dof_tiles"} else {"display_DepthOfField_dof_tiles"})
+            sgl.gpu_mock.Record.expect_shader("display_DepthOfField_dof_neighborhood")
+            let saved = lens.encode(GPU,3,src,depth,0.1,.Some(LENS))?
+            lens.settle(true)
+            assert sgl.gpu_mock.Record.shader_received() != 0 && sgl.gpu_mock.Record.dispatches() == 8
+            let replacement = lens.encode(GPU,3,other,depth,0.1,.Some(LENS))?
+            assert replacement.view_id != saved.view_id
+            lens.settle(false)
+            assert lens.target() == saved && lens.active(false)
+            for _ in 0..119 {
+                let _ = lens.encode(GPU,3,src,depth,0.1,.None)?
+                lens.settle(true)
+            }
+            lens.settle(false)
+            assert lens.target() == saved
+            let _ = lens.encode(GPU,3,src,depth,0.1,.None)?
+            assert lens.settle_targets(true) == saved.view_id
+            assert lens.target().view_id == 0
+            lens.release()
+            e.release()
+            handles_release(mut h)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "compute cache distinguishes motion tile specializations and reuses the exposure pipeline" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let programs = StagePrograms {}
+        let h = Handles {}
+        let buf = handles_stage_buffer(mut h,GPU.device,256,128)?
+        let bindings = [input_binding(0,8,buf)]
+        let first = stage_programs_select(mut programs,GPU.device,.ExposureSubgroups,"compute_histogram",bindings,KernelOptions {})?
+        let warm = sgl.gpu_mock.Record.resources()
+        let second = stage_programs_select(mut programs,GPU.device,.ExposureSubgroups,"compute_histogram",bindings,KernelOptions {})?
+        assert first == second && sgl.gpu_mock.Record.resources() == warm
+        let a = stage_programs_select(mut programs,GPU.device,.MotionBlur,"motionblur",bindings,KernelOptions {constants:"MOTIONBLUR_TILESIZE=16\n"})?
+        let b = stage_programs_select(mut programs,GPU.device,.MotionBlur,"motionblur",bindings,KernelOptions {constants:"MOTIONBLUR_TILESIZE=8\n"})?
+        assert a != b
+        stage_programs_release(mut programs)
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "fresh pipeline, lens, motion blur and motion tiles reject zero extents without writing null handles" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let h = Handles {}
+        let src = handles_frame_target(mut h,GPU,[64,48],.Rgba16Float,20)?
+        let depth = handles_frame_target(mut h,GPU,src.size,.Depth32Float,20)?
+        let motion = handles_frame_target(mut h,GPU,src.size,.Rg16Float,20)?
+        let scale = handles_frame_target(mut h,GPU,[1,1],.R32Float,6)?
+        let live = sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released()
+        let pipeline = DisplayPipeline.new()
+        assert (try pipeline.encode(GPU,3,Target {},scale.view_id,DisplayConfig {},Output.texture(Target {}))) is .Err(.InvalidFrame)
+        pipeline.release()
+        let lens = DepthOfFieldPass.new()
+        assert (try lens.encode(GPU,3,Target {},depth,0.1,.Some(LENS))) is .Err(.InvalidFrame)
+        assert (try lens.encode(GPU,3,src,Target {},0.1,.Some(LENS))) is .Err(.InvalidFrame)
+        lens.release()
+        let blur = MotionBlurPass.new()
+        assert (try blur.encode(GPU,3,src,Target {},motion.view_id,0.1,1,true,.Some(0.5))) is .Err(.InvalidFrame)
+        blur.release()
+        let tiles = MotionTiles.new()
+        assert (try tiles.encode(GPU,4,motion.view_id,src,[0,0],0.5)) is .Err(.InvalidFrame)
+        tiles.release()
+        assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == live
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

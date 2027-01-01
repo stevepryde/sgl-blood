@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
+#include <sgl/packing.slang>
 #ifdef SINGLE_LANE
 #include "TracedDenoiseLanesOne.slang"
 #else

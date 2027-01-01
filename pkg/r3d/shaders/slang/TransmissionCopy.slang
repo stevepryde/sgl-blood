@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
-#include "Fullscreen.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 
 // The transmission copy (stages/transparent/transmission.rs): the composed
 // frame copied into its first level, a texel a texel, then each further

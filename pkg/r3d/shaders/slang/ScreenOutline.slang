@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Fullscreen.slang"
+#include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
-#include "Srgb.slang"
-#include "Dimensions.slang"
+#include <sgl/color_space.slang>
+#include <sgl/dimensions.slang>
 // Selection outlines (stages::outline). The mask pass draws the selected
 // instances depth-only, unjittered, at the output size, through the indexed
 // casters (caster.wgsl); `outline_rows` then finds each pixel's nearest

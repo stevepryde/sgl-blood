@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #define SGL_RASTER
-#include "Dimensions.slang"
-#include "Packing.slang"
+#include <sgl/dimensions.slang>
+#include <sgl/packing.slang>
 #include "RoundEven.slang"
 #include "MapUv.slang"
 #include "Material.slang"
 #include "SceneSource.slang"
-#include "Srgb.slang"
+#include <sgl/color_space.slang>
 #include "PackedVertex.slang"
 #include "RasterPackedVertex.slang"
 #include "ViewDepth.slang"
@@ -21,6 +21,5 @@
 #include "Deformation.slang"
 #include "SamplerState.slang"
 #include "RayScene.slang"
-#include "Finite.slang"
 #include "ObjectOverride.slang"
 #include "SceneRaysPredicate.slang"

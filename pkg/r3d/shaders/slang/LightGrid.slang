@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Live grid (D-211). Bias half a cell into the space in front of a
 // surface, as in Godot ed1daf0's SDFGI normal_bias (gi.glsl 195).
 // A probe miss has no surface, so it samples the unshifted probe.

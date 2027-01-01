@@ -9,7 +9,7 @@
 #include "BindUnlit.slang"
 #ifdef SGL_WET
 #include "Pbr.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "WaterOptics.slang"
 #include "WaterFog.slang"
 #else

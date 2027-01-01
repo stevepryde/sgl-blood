@@ -11,7 +11,7 @@
 #include "LightGrid.slang"
 #include "VoxelCones.slang"
 #include "DynamicGiSample.slang"
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 // Deferred GI shares its receiver calculation with inline shading.
 // The half-rate pass and completion fallback use the same G-buffer inputs.
 [[vk::binding(0, 1)]] ConstantBuffer<Frame> frame;

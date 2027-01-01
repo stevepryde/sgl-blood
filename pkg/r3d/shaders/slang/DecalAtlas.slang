@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 
 // The texel of the image at `rect` (offset in xy and size in zw, in atlas
 // UV) at image UV `uv`, along the UV's screen gradients `ddx` and `ddy`;

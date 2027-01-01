@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Fullscreen.slang"
-#include "SceneColor.slang"
+#include <sgl/fullscreen.slang>
+#include <sgl/color_space.slang>
 
 // Spatial SSAA after three.js r187 (MIT), SSAARenderPass.js. Keep the
 // equal-weight mean in f32. Identical samples have exactly zero residual,

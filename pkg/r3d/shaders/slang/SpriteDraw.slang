@@ -10,7 +10,7 @@
 #include "SoftFade.slang"
 #ifdef SGL_WET
 #include "Pbr.slang"
-#include "SceneColor.slang"
+#include <sgl/color_space.slang>
 #include "WaterOptics.slang"
 #include "WaterFog.slang"
 #else
@@ -19,7 +19,7 @@
 #include "TemporalMasks.slang"
 #include "Pbr.slang"
 #include "LookupTables.slang"
-#include "Octahedral.slang"
+#include <sgl/packing.slang>
 #include "Gbuffer.slang"
 #include "Sprite.slang"
 

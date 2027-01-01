@@ -2,7 +2,7 @@
 #pragma once
 #include "Pbr.slang"
 #include "LookupTables.slang"
-#include "Octahedral.slang"
+#include <sgl/packing.slang>
 #include "Gbuffer.slang"
 #include "XegtaoKernels.slang"
 #include "AoWorking.slang"

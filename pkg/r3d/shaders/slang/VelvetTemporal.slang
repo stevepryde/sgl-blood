@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Luminance.slang"
-#include "Depth.slang"
+#include <sgl/color_space.slang>
+#include <sgl/packing.slang>
 #include "TemporalReprojection.slang"
 #include "VelvetCutoff.slang"
 #include "VelvetToneMap.slang"

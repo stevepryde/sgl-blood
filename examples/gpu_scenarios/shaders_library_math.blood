@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace gpu_scenarios
+
+priv fn math_readback(r: Rig, key: str, matrices: [math.Mat4]) -> Vec<f32>
+    needs { sgl.host.Native, sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let d = r.gpu.device
+    let bytes = 1315u64*16
+    let uniform = sgl.gpu.Driver.buffer(d,192,72)
+    if uniform == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.BUFFER,uniform)
+    let rows: Vec<[f32;4]> = []
+    for m in matrices {
+        for v in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { rows.push([v.x,v.y,v.z,v.w]) }
+    }
+    sgl.gpu.Driver.write_rows(r.gpu.queue,uniform,rows)
+    let storage = sgl.gpu.Driver.buffer(d,bytes,132)
+    if storage == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.BUFFER,storage)
+    let staging = sgl.gpu.Driver.buffer(d,bytes,9)
+    if staging == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.BUFFER,staging)
+    let layout = sgl.gpu.Driver.layout_ex(d,[0,4,1,0,1,4,8,0])
+    if layout == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.LAYOUT,layout)
+    let group = sgl.gpu.Driver.group_ex(d,layout,[0,1,uniform,0,0,1,1,storage,0,0])
+    if group == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.GROUP,group)
+    let shader = sgl.gpu.Driver.shader(d,sgl.gpu.shader_asset(key))
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let pipeline = sgl.gpu.Driver.compute_pipeline_ex(d,shader,[layout],"library_math","")
+    if pipeline == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.COMPUTE_PIPELINE,pipeline)
+    let encoder = r.host.encoder_new()
+    if encoder == 0 { fail .GpuAllocation }
+    let pass = sgl.gpu.Driver.begin_compute(encoder,0,std.u32.MAX,std.u32.MAX)
+    if pass == 0 { sgl.host.Gpu.encoder_drop(encoder); fail .GpuAllocation }
+    sgl.gpu.Driver.set_compute_pipeline(pass,pipeline)
+    sgl.gpu.Driver.set_compute_group(pass,0,group)
+    sgl.gpu.Driver.dispatch(pass,4,4,1)
+    sgl.gpu.Driver.end_compute(pass)
+    sgl.gpu.Driver.copy_buffer(encoder,storage,0,staging,0,bytes)
+    let raw = Vec.filled(bytes,0u8)
+    if !r.host.encoder_submit(encoder) || !r.host.read_buffer(staging,bytes,mut raw) { fail .InvalidFrame }
+    let values: Vec<f32> = []
+    for i in 0..bytes/4 { values.push(std.f32.from_bits(std.bytes.load_u32_le(raw,4*i))) }
+    move values
+}
+
+priv fn math_close(values: [f32], row: u64, expected: [f32], tolerance: f32) -> bool needs { std.sys.Stdio } {
+    for i in 0..expected.len {
+        let value = values[4*row+i]
+        if (value-expected[i]).abs() > tolerance {
+            std.sys.Stdio.eprintln("math row $row channel $i got $value, expected ${expected[i]} ± $tolerance")
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_math(v: [f32], vp: math.Mat4) -> bool needs { std.sys.Stdio } {
+    for i in 0..v.len {
+        if !v[i].is_finite() { std.sys.Stdio.eprintln("math nonfinite value at $i"); return false }
+    }
+    let low = 1.0f32
+    let high = 0.0f32
+    let furnace = 0.0f32
+    for i in 0..1024 {
+        let x = v[i*4]
+        let y = v[i*4+1]
+        low = std.num.min(low,x+y)
+        high = std.num.max(high,x+y)
+        furnace = std.num.max(furnace,std.num.max((v[i*4+2]-1.0).abs(),v[i*4+3]))
+        if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 || low < 0.45 || high > 1.0 || furnace > 1e-5 {
+            std.sys.Stdio.eprintln("DFG $i = ($x, $y), sum ${x+y}, white error $furnace")
+            return false
+        }
+    }
+    std.sys.Stdio.eprintln("DFG range $low..$high, max furnace error $furnace")
+    for j in 0..3 {
+        let sum = 0.0f64
+        for i in 1024..1280 { sum += v[i*4+j].to_f64() }
+        let integral = sum*4.0*std.f64.PI/256.0
+        std.sys.Stdio.eprintln("Wrap ${j.to_f64()*0.5} integral $integral")
+        if (integral-std.f64.PI).abs() > 0.01 { return false }
+    }
+    let normals = [math.Vec3.X,math.Vec3.NEG_X,math.Vec3.Y,math.Vec3.NEG_Y,math.Vec3.Z,math.Vec3.NEG_Z,
+        math.Vec3.new(1.0,1.0,1.0).normalize_or_zero()]
+    for i in 0..7 {
+        let n = normals[i]
+        for base in [1280u64,1287] { if !math_close(v,base+i,[n.x,n.y,n.z],1e-6) { return false } }
+    }
+    let current = vp.mul_vec4(math.Vec4.new(1.0,2.0,0.0,1.0))
+    let previous = vp.mul_vec4(math.Vec4.new(0.0,1.0,0.0,1.0))
+    let dx = 0.5*(current.x/current.w-previous.x/previous.w)
+    let dy = 0.5*(previous.y/previous.w-current.y/current.w)
+    if !math_close(v,1294,[0.894427,0.268328,-0.357771],1e-5) ||
+        !math_close(v,1295,[-0.894427,0.268328,0.357771],1e-5) ||
+        !math_close(v,1296,[1.0,2.0,0.0,current.w],1e-5) || !math_close(v,1297,[dx,dy],1e-5) ||
+        !math_close(v,1298,[0.5+0.5*current.x/current.w,0.5-0.5*current.y/current.w,current.z/current.w,1.0],1e-5) ||
+        !math_close(v,1299,[0.969749,0.005501,0.065524,0.909726],1e-4) ||
+        !math_close(v,1300,[0.703244,0.021756],1e-4) { return false }
+    for i in [1297u64*4+2,1300*4+2,1302*4+2,1303*4] {
+        std.sys.Stdio.eprintln("Motion / zenith pair $i = ${v[i]}, ${v[i+1]}")
+    }
+    if v[1297*4+2] != 0.0 || v[1297*4+3] != 0.0 || v[1300*4+2] != 0.0 || v[1300*4+3] <= 0.0 { return false }
+    for i in [1302u64*4+2,1303*4] { if std.num.max(v[i].abs(),v[i+1].abs()) != 2.0 { return false } }
+    for i in 1304..1308 {
+        if !math_close(v,i,[0.63212056,0.63212056,0.63212056,0.36787944],1e-5) { return false }
+    }
+    // The finite scan above includes the raw back-lit lobe before cosine weighting.
+    // At normal incidence the isotropic fallback is F0 / (4 pi alpha_b²).
+    if !math_close(v,1312,[1.0,1.0,1.0,0.0],1e-6) || v[1313*4] <= 0.0 || v[1313*4+3] != 0.0 ||
+        !math_close(v,1314,[0.05092958,0.05092958,0.05092958],1e-6) { return false }
+    let i = 1310u64*4
+    let luma = v[i]*0.2126+v[i+1]*0.7152+v[i+2]*0.0722
+    std.sys.Stdio.eprintln("Shadow tint peak ${v[i]}, luminance $luma")
+    math_close(v,1308,[0.0,0.0,0.0],0.0) && math_close(v,1309,[0.1,0.3,0.8],1e-6) &&
+        math_close(v,1310,[0.264222,0.176148,0.234864],1e-5) && (luma-0.199112).abs() <= 1e-5 &&
+        v[i] >= 0.264222 && v[1311*4] > 0.0
+}
+
+fn shaders_library_math(r: Rig) -> bool needs { sgl.host.Native, sgl.gpu.Driver, std.sys.Stdio } fails { sgl.r3d.SceneError } {
+    let proj = math.Mat4.perspective_infinite_reverse_rh(1.1,1.4,0.1)
+    proj.z_axis.x = 0.17
+    proj.z_axis.y = -0.12
+    let view = math.Mat4.look_at_rh(math.Vec3.new(2.0,3.0,5.0),math.Vec3.new(0.5,1.0,0.0),math.Vec3.Y)
+    let vp = proj.mul(view)
+    let matrices = [proj,vp,vp.try_inverse() ?? fail .InvalidFrame]
+    let column = math_readback(r,"scenario_math_column",matrices)?
+    let row = math_readback(r,"scenario_math_row",matrices)?
+    check_math(column,vp) && check_math(row,vp) && math_close(column,1296,row[1296*4..1299*4],1e-5)
+}

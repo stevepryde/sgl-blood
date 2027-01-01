@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
-#include "Dimensions.slang"
+#include <sgl/packing.slang>
+#include <sgl/dimensions.slang>
 #include "MipFootprint.slang"
 
 // Same linear footprint as mip_chains.wgsl. Each dispatch reads only the

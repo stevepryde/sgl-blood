@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Octahedral.slang"
+#include <sgl/packing.slang>
 #include "Pbr.slang"
 // The G-buffer: what the opaque stage records for later stages, and its
 // encodings (shading::gbuffer names the target formats).

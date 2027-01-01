@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Packing.slang"
-#include "Dimensions.slang"
+#include <sgl/packing.slang>
+#include <sgl/dimensions.slang>
 #include "RoundEven.slang"
 #include "Pbr.slang"
 #include "Anisotropy.slang"
 #include "LookupTables.slang"
 #include "SpecularLobes.slang"
-#include "Luminance.slang"
-#include "Octahedral.slang"
+#include <sgl/color_space.slang>
 #include "Gbuffer.slang"
 
 float3 gbuffer_coat_normal(float4 packed) {

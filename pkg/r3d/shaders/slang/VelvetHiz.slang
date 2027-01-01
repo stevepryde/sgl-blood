@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
-#include "Dimensions.slang"
+#include <sgl/dimensions.slang>
 
 // Slang port of Godot Engine's
 // servers/rendering/renderer_rd/shaders/effects/screen_space_reflection_hiz.glsl
