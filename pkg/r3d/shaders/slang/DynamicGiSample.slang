@@ -21,6 +21,11 @@ GiTransport gi_transport_sky(float3 p,float3 geometry,float3 normal,float4 sky,b
  if (gi_coverage(p)==0.) { return GiTransport(float4(0.),float4(0.,0.,0.,1.)); }
  let g=frame.dynamic_gi;
  let v=voxel_diffuse(dynamic_gi_atlas,linear_sampler,g,p,normal,geometry);
+#ifdef WORLD_TRACE
+ // Secondary reflection rays keep diffuse voxel bounce and reuse its sky
+ // visibility instead of running a 576-step glossy cone march per ray hit.
+ return GiTransport(v,float4(0.,0.,0.,1.-saturate(v.a)));
+#endif
  if (!trace_sky) { return GiTransport(v,float4(0.,0.,0.,1.)); }
  return GiTransport(v,voxel_sky(dynamic_gi_atlas,linear_sampler,g,p,geometry,sky));
 }

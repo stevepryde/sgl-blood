@@ -165,11 +165,12 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
    if (weight<=0.) { continue; }
    sum+=weight*half_light[tap];
    if (need_sky) {
-    // Require the two directions to fit the narrower GGX slope
-    // (tan(theta) = alpha), allowing for octahedral roundoff.
-    let slope=min(meta_w,sky.w);
+    // Match the voxel grid's angular resolution (~14 deg minimum cone) so
+    // normal-mapped glossy surfaces reuse half-res sky samples across 2x2 blocks
+    // instead of falling back to full-res 576-step voxel_sky marches.
+    let slope=max(min(meta_w,sky.w),.25);
     let alignment=min(.999,rsqrt(1.+slope*slope));
-    if (dot(octahedral_decode(unpackHalf2(raw.x)),sky.xyz)>=alignment && abs(meta_w-sky.w)<=.15) {
+    if (dot(octahedral_decode(unpackHalf2(raw.x)),sky.xyz)>=alignment && abs(meta_w-sky.w)<=.25) {
      visibility+=weight*tap_vis;
      spec_sum+=weight*float3(unpackHalf2(raw.z),unpackHalf2(raw.w).x);
      compatible+=weight;
