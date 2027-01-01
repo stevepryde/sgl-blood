@@ -69,7 +69,7 @@ roles when multi-model delegation is available:
 
 | Path | Contents |
 | --- | --- |
-| `pkg/*` | 29 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
+| `pkg/*` | 30 Blood packages (`sgl.*` and standalone pure-Blood libraries) |
 | `specs/*.md` | Governing behavioral contracts (ownership, invariants, wire formats, limits) |
 | `docs/*.md` | Setup, build/example guides, architecture overview and `sgl.r3d` pipeline internals |
 | [`examples/`](examples/README.md) | Native `host_smoke`, `gpu_scenarios`, `lighting`, `dynamic_gi`, `feature_lab_native`, `velox_native` and `thalassa`, CPU `motion_playback`, browser `r3d_web` and `feature_lab`, shared `velox` scenes and WebGPU exports, and `velox_host` native helpers |
@@ -113,10 +113,10 @@ native_tests() {
     xargs -0 -r blood test --all-reaching "$mode"
 }
 
-native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font
-native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.fidelity
-native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders
-native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font
+native_tests --asan sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.net sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.fidelity sgl.core sgl.anim sgl.physics sgl.capture gltf ktx2 bcdec font sgl.vfx
+native_tests --ubsan sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.fidelity sgl.vfx
+native_tests --tsan sgl.net sgl.audio sgl.capture sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.vfx
+native_tests --guard=underflow sgl.gpu_mock sgl.audio sgl.input sgl.display sgl.upscale sgl.ao sgl.sky sgl.shadows sgl.shaders sgl.post_fx sgl.r2d sgl.r2d.fs sgl.r3d sgl.r3d.asset sgl.r3d.fs sgl.anim sgl.net gltf ktx2 bcdec font sgl.vfx
 ```
 
 Install the [Slang SDK and platform dependencies](docs/getting-started.md#2-slang-shaders) for the selected backend.
@@ -210,6 +210,7 @@ Always read the package's `README.md` and governing spec in `specs/` before edit
 | `sgl.ao` | `pkg/ao` | [README](pkg/ao/README.md) | [ao.md](specs/ao.md) | `allow_ffi: true`, `caps: []` | Screen-space ambient occlusion and temporal visibility |
 | `sgl.sky` | `pkg/sky` | [README](pkg/sky/README.md) | [sky.md](specs/sky.md) | `allow_ffi: true`, `caps: []` | Atmospheric scattering, sky backgrounds and probe filtering |
 | `sgl.shadows` | `pkg/shadows` | [README](pkg/shadows/README.md) | [shadows.md](specs/shadows.md) | `allow_ffi: true`, `caps: []` | Directional cascades and screen-space contact shadows |
+| `sgl.vfx` | `pkg/vfx` | [README](pkg/vfx/README.md) | [vfx.md](specs/vfx.md) | `allow_ffi: true`, `caps: []` | GPU particles and ribbon trails with origin rebasing and reactive output |
 | `sgl.post_fx` | `pkg/post_fx` | [README](pkg/post_fx/README.md) | [post_fx.md](specs/post_fx.md) | `allow_ffi: true` | Shared DiligentFX temporal middleware for SSR (`.Crystal` in `sgl.r3d`), TAA (`.Taa`) and blue noise |
 | `sgl.fidelity` | `pkg/fidelity` | [README](pkg/fidelity/README.md) | [fidelity.md](specs/fidelity.md) | `allow_ffi: true` | Standalone AMD FSR 3.1.4 temporal upscaler |
 | `gltf` | `pkg/gltf` | [README](pkg/gltf/README.md) | — | None | Pure Blood glTF 2.0 / GLB v2 reader |
@@ -253,7 +254,7 @@ Keep these invariants in mind when reading or modifying code in this workspace:
 8. **Zero steady-state per-frame allocations.** Render and other hot paths must allocate neither heap storage nor GPU resources once warmed. Preallocate or pool resources on their owners, clear and reuse scratch vectors, and grow capacity only when enlarging a pool, resizing or reconfiguring. Inside `sgl.r3d.low_level`, use the private `BytePacker`, `write_stage_words`, `fill_zero_u32` and `view_buffers_into` for reusable uploads and bindings.
 9. **Metal & Slang/WGSL shader gotchas.**
    - **Apple Metal AGX fast-math reciprocal divergence:** Default Metal fast-math (`fdiv arcp afn`) can schedule a software-folded reciprocal (`1.0 / d`) on one expression and hardware SFU `frcp(d)` (1 ULP apart on non-power-of-two divisors such as `0.75`) on another within the same function. Never use bitwise `==` on divided floats (e.g. `(a == b) & (a == c)` to detect coplanar or grid-aligned geometry); compare with an explicit scale- and span-relative tolerance.
-   - **R3D & Display shader sources.** Author built-ins and callback shells in `pkg/r3d/shaders/slang/`, display passes in `pkg/display/shaders/slang/`, and shared includes in `pkg/shaders/slang/sgl/`. The WebGPU packs (`r3d.shaders.gz`, `display.shaders.gz`, `ao.shaders.gz`, `sky.shaders.gz`, `shadows.shaders.gz`, `fidelity.shaders.gz`, `post_fx.shaders.gz`) contain Slang-generated WGSL. Keep layout changes aligned with the Blood pipeline keys and the pack generator. Exercise WebGPU readbacks as well as native scenarios because Metal does not execute WGSL. Keep SMAA lookup data in `pkg/display/smaa_tables.blood`.
+   - **R3D & Display shader sources.** Author built-ins and callback shells in `pkg/r3d/shaders/slang/`, display passes in `pkg/display/shaders/slang/`, and shared includes in `pkg/shaders/slang/sgl/`. The WebGPU packs (`r3d.shaders.gz`, `display.shaders.gz`, `ao.shaders.gz`, `sky.shaders.gz`, `shadows.shaders.gz`, `vfx.shaders.gz`, `fidelity.shaders.gz`, `post_fx.shaders.gz`) contain Slang-generated WGSL. Keep layout changes aligned with the Blood pipeline keys and the pack generator. Exercise WebGPU readbacks as well as native scenarios because Metal does not execute WGSL. Keep SMAA lookup data in `pkg/display/smaa_tables.blood`.
 
 ---
 

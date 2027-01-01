@@ -38,6 +38,7 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | `sgl.ao` | [`pkg/ao`](pkg/ao/README.md) | Screen-space ambient occlusion and temporal visibility | [`specs/ao.md`](specs/ao.md) |
 | `sgl.sky` | [`pkg/sky`](pkg/sky/README.md) | Atmospheric scattering, sky backgrounds and probe filtering | [`specs/sky.md`](specs/sky.md) |
 | `sgl.shadows` | [`pkg/shadows`](pkg/shadows/README.md) | Directional cascades and screen-space contact shadows | [`specs/shadows.md`](specs/shadows.md) |
+| `sgl.vfx` | [`pkg/vfx`](pkg/vfx/README.md) | GPU particles and ribbon trails with soft depth fade and temporal reactivity | [`specs/vfx.md`](specs/vfx.md) |
 | `sgl.fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaler on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
 
 `sgl.r3d` uses `sgl.post_fx` for `.Crystal` SSR and `.Taa`, `sgl.upscale` for

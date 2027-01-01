@@ -245,7 +245,7 @@ Dep { name: "sgl.r2d.fs", caps: [.Fs], allow_ffi: true }
 
 ### GPU & Native FFI Packages
 
-Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.display`, `sgl.post_fx`, `sgl.upscale`, `sgl.fidelity`, `sgl.ao`, `sgl.sky`, `sgl.shadows`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
+Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.display`, `sgl.post_fx`, `sgl.upscale`, `sgl.fidelity`, `sgl.ao`, `sgl.sky`, `sgl.shadows`, `sgl.vfx`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
 
 ```blood
 Dep { name: "sgl.gpu", allow_ffi: true }

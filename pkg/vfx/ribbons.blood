@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.vfx
+
+@derive(Copy)
+priv struct RibbonNode { point: RibbonPoint, arc: f32 }
+priv struct Ring { nodes: Vec<RibbonNode>, first: u64 = 0, count: u64 = 0 }
+priv fn Ring.at(r: Ring, i: u64) -> u64 { (r.first+i)%r.nodes.len() }
+priv fn Ring.node(r: Ring, i: u64) -> RibbonNode { r.nodes[r.at(i)] }
+priv fn Ring.copy_live(mut r: Ring, src: Ring) {
+    r.first = src.first
+    r.count = src.count
+    for i in 0..r.count {
+        let index = src.at(i)
+        r.nodes[index] = src.nodes[index]
+    }
+}
+pub struct RibbonTrail { priv committed: Ring, priv working: Ring, priv dirty: bool = false }
+pub fn RibbonTrail.new(max_points: u32) -> RibbonTrail fails { VfxError } {
+    if max_points < 2 || max_points > MAX_RIBBON_POINTS { fail .InvalidFrame }
+    let empty = RibbonNode {point:RibbonPoint {position:[0.0;3]},arc:0.0}
+    RibbonTrail {committed:Ring {nodes:Vec.filled(max_points.to_u64(),empty)},
+        working:Ring {nodes:Vec.filled(max_points.to_u64(),empty)}}
+}
+pub fn RibbonTrail.len(t: RibbonTrail) -> u32 { t.working.count.to_u32() }
+pub fn RibbonTrail.segment_count(t: RibbonTrail) -> u32 { if t.len() > 0 {t.len()-1} else {0} }
+priv fn RibbonTrail.edit(mut t: RibbonTrail) {
+    if !t.dirty { t.working.copy_live(t.committed); t.dirty = true }
+}
+pub fn RibbonTrail.clear(mut t: RibbonTrail) {
+    t.edit()
+    t.working.count = 0
+    t.working.first = 0
+}
+priv fn chord(a: RibbonPoint, b: RibbonPoint) -> f32 {
+    let d = 0.0f32
+    for i in 0..3 { let delta = a.position[i]-b.position[i]; d += delta*delta }
+    std.f32.sqrt(d)
+}
+pub fn RibbonTrail.push_point(mut t: RibbonTrail, point: RibbonPoint, min_spacing: f32 = 0.1) {
+    t.edit()
+    let n = t.working.count
+    if n == 0 {
+        let at = t.working.first
+        t.working.nodes[at] = RibbonNode {point,arc:0.0}
+        t.working.count = 1
+        return
+    }
+    let head = t.working.node(n-1)
+    let spacing = std.num.max(min_spacing,1e-4f32)
+    let index = t.working.at(n-1)
+    if n >= 2 {
+        let anchor = t.working.node(n-2)
+        if chord(anchor.point,head.point) < spacing {
+            let d = chord(anchor.point,point)
+            if d < 1e-4 { t.working.count -= 1 }
+            else { t.working.nodes[index] = RibbonNode {point,arc:anchor.arc+d} }
+            return
+        }
+    }
+    let distance = chord(head.point,point)
+    if distance < 1e-4 {
+        t.working.nodes[index].point = point
+        return
+    }
+    let at = t.working.at(n)
+    t.working.nodes[at] = RibbonNode {point,arc:head.arc+distance}
+    if n == t.working.nodes.len() { t.working.first = t.working.at(1) }
+    else { t.working.count += 1 }
+}
+pub fn RibbonTrail.rebase_origin(mut t: RibbonTrail, delta: [f32;3]) {
+    t.edit()
+    for i in 0..t.working.count {
+        let at = t.working.at(i)
+        for j in 0..3 { t.working.nodes[at].point.position[j] += delta[j] }
+    }
+}
+pub fn RibbonTrail.step(mut t: RibbonTrail, dt: f32, lifetime: f32) {
+    t.edit()
+    for i in 0..t.working.count {
+        let at = t.working.at(i)
+        t.working.nodes[at].point.age += std.num.max(dt,0.0f32)
+    }
+    while t.working.count > 0 && t.working.node(0).point.age >= lifetime {
+        t.working.first = t.working.at(1)
+        t.working.count -= 1
+    }
+}
+pub fn RibbonTrail.settle(mut t: RibbonTrail, submitted: bool) {
+    if !t.dirty { return }
+    if submitted { t.committed.copy_live(t.working) } else { t.working.copy_live(t.committed) }
+    t.dirty = false
+}
+
+@derive(Copy)
+priv struct Pair { nodes: u64, segments: u64, capacity: u32 }
+priv fn pair_new(device: u64, count: u32) -> Pair needs { sgl.gpu.Driver } fails { VfxError } {
+    let nodes = storage_buffer(device,count.to_u64()*64)?
+    errdefer sgl.gpu.Driver.release(sgl.gpu.BUFFER,nodes)
+    let segments = storage_buffer(device,(count.to_u64()-1)*16)?
+    Pair {nodes,segments,capacity:count}
+}
+priv fn Pair.drop(p: Pair) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,p.nodes)
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,p.segments)
+}
+pub linear struct RibbonPass {
+    priv gpu: UploadContext, priv uniform: u64, priv pairs: [Pair;2]
+    priv committed_slot: u64 = 0, priv pending: bool = false
+    priv draws: DrawCache = DrawCache {}
+    priv upload: BytePacker = BytePacker {}
+}
+pub fn RibbonPass.new(gpu: UploadContext, initial_max_nodes: u32 = 1024) -> RibbonPass needs { sgl.gpu.Driver } fails { VfxError } {
+    if gpu.device == 0 || gpu.queue == 0 || initial_max_nodes < 2 || initial_max_nodes > MAX_RIBBON_POINTS { fail .InvalidFrame }
+    if sgl.gpu.Driver.limit(gpu.device,1) < 176 { fail .DeviceLimit }
+    let a = pair_new(gpu.device,initial_max_nodes)?
+    errdefer a.drop()
+    let b = pair_new(gpu.device,initial_max_nodes)?
+    errdefer b.drop()
+    let uniform = sgl.gpu.Driver.buffer(gpu.device,176,UNIFORM_USAGE)
+    if uniform == 0 { fail .GpuAllocation }
+    RibbonPass {gpu,uniform,pairs:[a,b]}
+}
+priv fn upload_trail(mut b: BytePacker, queue: u64, pair: Pair, trail: RibbonTrail) needs { sgl.gpu.Driver } {
+    byte_packer_reset(mut b)
+    let last = trail.segment_count()
+    for i in 0..trail.working.count {
+        let node = trail.working.node(i)
+        let p = node.point
+        byte_packer_floats(mut b,p.position)
+        byte_packer_push_u32(mut b,node.arc.to_bits())
+        byte_packer_floats(mut b,p.up)
+        byte_packer_push_u32(mut b,p.width.to_bits())
+        byte_packer_floats(mut b,p.color)
+        byte_packer_floats(mut b,[p.age,flag(i == 0,1).to_f32(),flag(i == last.to_u64(),1).to_f32(),0.0])
+    }
+    byte_packer_upload(b,queue,pair.nodes)
+    byte_packer_reset(mut b)
+    for i in 0..last.to_u64() {
+        for v in [i.to_u32(),0,last,0] { byte_packer_push_u32(mut b,v) }
+    }
+    byte_packer_upload(b,queue,pair.segments)
+}
+priv fn ribbon_params(mut b: BytePacker, camera: VfxCamera, style: RibbonStyle) {
+    camera_bytes(mut b,camera)
+    byte_packer_floats(mut b,camera.eye)
+    byte_packer_push_u32(mut b,style.lifetime.to_bits())
+    byte_packer_floats(mut b,style.color_start)
+    byte_packer_floats(mut b,style.color_end)
+    byte_packer_floats(mut b,[style.width_scale[0],style.width_scale[1],style.fade_in,style.fade_out])
+    byte_packer_floats(mut b,[style.normal_offset,style.uv_scale,style.uv_scroll,style.fade_distance])
+    for word in [flag(style.mode == .SurfaceAligned,1),blend_code(style.blend),style.reactive_scale.to_bits(),0] {
+        byte_packer_push_u32(mut b,word)
+    }
+}
+pub fn RibbonPass.encode(mut r: RibbonPass, gpu: UploadContext, encoder: u64, color: Target, scene_depth: Target,
+    reactive: Option<Target>, camera: VfxCamera, trail: RibbonTrail, style: RibbonStyle,
+    timestamp: TimestampPair = TimestampPair {}) needs { sgl.gpu.Driver } fails { VfxError } {
+    check_frame(gpu,r.gpu,encoder,color,scene_depth,reactive,camera)?
+    if r.pending || style.lifetime <= 0.0 || (style.texture_view == 0) != (style.texture_sampler == 0) { fail .InvalidFrame }
+    if trail.segment_count() == 0 {
+        if !style.load_color || (reactive.is_some() && !style.load_reactive) {
+            let pass = begin_attachments(encoder,color,reactive,style.load_color,style.load_reactive,timestamp)?
+            sgl.gpu.Driver.end(pass)
+            r.pending = true
+        }
+        return
+    }
+    let slot = 1-r.committed_slot
+    if r.pairs[slot].capacity < trail.len() {
+        let next = pair_new(gpu.device,trail.working.nodes.len().to_u32())?
+        r.forget_inputs()
+        r.pairs[slot].drop()
+        r.pairs[slot] = next
+    }
+    let pair = r.pairs[slot]
+    upload_trail(mut r.upload,gpu.queue,pair,trail)
+    ribbon_params(mut r.draws.packed,camera,style)
+    let pass = draw_begin(mut r.draws,gpu,encoder,color,scene_depth,reactive,style.blend,style.load_color,
+        style.load_reactive,r.uniform,pair.nodes,pair.segments,style.texture_view,style.texture_sampler,timestamp)?
+    sgl.gpu.Driver.draw(pass,0,6,trail.segment_count(),0)
+    sgl.gpu.Driver.end(pass)
+    r.pending = true
+}
+pub fn RibbonPass.forget_view(mut r: RibbonPass, id: u64) needs { sgl.gpu.Driver } {
+    stage_layouts_forget_view(mut r.draws.layouts,id)
+}
+pub fn RibbonPass.forget_inputs(mut r: RibbonPass) needs { sgl.gpu.Driver } {
+    stage_layouts_forget(mut r.draws.layouts)
+}
+pub fn RibbonPass.settle_sample(mut r: RibbonPass, outcome: Settlement) needs { sgl.gpu.Driver } {
+    if outcome == .Commit && r.pending { r.committed_slot = 1-r.committed_slot }
+    if outcome == .Discard { r.forget_inputs() }
+    r.pending = false
+}
+pub fn RibbonPass.settle(mut r: RibbonPass, submitted: bool) needs { sgl.gpu.Driver } {
+    r.settle_sample(if submitted {.Commit} else {.Discard})
+}
+pub fn RibbonPass.release(move r: RibbonPass) needs { sgl.gpu.Driver } {
+    let RibbonPass {draws,pairs,uniform,..} = move r
+    draw_drop_all(mut draws)
+    for pair in pairs { pair.drop() }
+    sgl.gpu.Driver.release(sgl.gpu.BUFFER,uniform)
+}

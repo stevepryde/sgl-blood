@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.vfx
+
+@derive(Copy, Eq)
+priv enum ShaderModule { ParticleSim, ParticleDraw, RibbonDraw }
+priv fn builtin_source(root: ShaderModule, vertex: str, entry: str) -> str needs { sgl.gpu.Driver } {
+    let name = match root {
+        .ParticleSim => "ParticleSim"
+        .ParticleDraw => "ParticleDraw"
+        .RibbonDraw => "RibbonDraw"
+    }
+    let key = "vfx_$name"
+    if !vertex.is_empty() { key.push("_$vertex") }
+    key.push("_$entry")
+    sgl.gpu.shader_asset(key)
+}
+
+priv fn check_frame(gpu: UploadContext, owner: UploadContext, encoder: u64, color: Target, depth: Target,
+    reactive: Option<Target>, camera: VfxCamera) needs { sgl.gpu.Driver } fails { VfxError } {
+    if gpu.device != owner.device || gpu.queue != owner.queue || encoder == 0 ||
+        color.size[0] == 0 || color.size[1] == 0 || color.samples != 1 || depth.samples != 1 ||
+        color.view_id == 0 || depth.view_id == 0 || color.size != depth.size || depth.format != .Depth32Float ||
+        !camera.view.is_finite() || !camera.projection.is_finite() ||
+        camera.projection.x_axis.x == 0.0 || camera.projection.y_axis.y == 0.0 { fail .InvalidFrame }
+    if reactive is .Some(t) && (t.view_id == 0 || t.samples != 1 || t.size != color.size ||
+        !(t.format is .R8Unorm | .Rgba8Unorm)) { fail .InvalidFrame }
+    if std.num.max(color.size[0],color.size[1]).to_u64() > sgl.gpu.Driver.limit(gpu.device,0) { fail .DeviceLimit }
+}
+priv fn camera_bytes(mut p: BytePacker, camera: VfxCamera) {
+    byte_packer_reset(mut p)
+    let cols = matrix_columns(camera.view)
+    for i in 0..3 { byte_packer_floats(mut p,[cols[0][i],cols[1][i],cols[2][i],cols[3][i]]) }
+    let m = camera.projection
+    let offset = if m.z_axis.w == 0.0 { m.w_axis } else { m.z_axis }
+    byte_packer_floats(mut p,[m.x_axis.x,m.y_axis.y,offset.x,offset.y])
+    byte_packer_floats(mut p,[m.z_axis.z,m.w_axis.z,m.z_axis.w,m.w_axis.w])
+}
+priv fn blend_code(blend: BlendMode) -> u32 {
+    match blend { .Alpha => 0, .Premultiplied => 1, .Additive => 2 }
+}
+@derive(Copy, Eq)
+priv struct DrawKey { layout: u64, color: u32, reactive: u32, additive: bool, image: bool }
+priv struct DrawCache {
+    layouts: StageLayouts = StageLayouts {}
+    pipelines: Vec<(DrawKey,u64)> = []
+    packed: BytePacker = BytePacker {}
+}
+priv fn draw_drop_all(mut c: DrawCache) needs { sgl.gpu.Driver } {
+    for (_,p) in c.pipelines { sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p) }
+    stage_layouts_release(mut c.layouts)
+}
+priv fn DrawCache.pipeline(mut c: DrawCache, device: u64, key: DrawKey, root: ShaderModule)
+    -> u64 needs { sgl.gpu.Driver } fails { VfxError } {
+    for (k,p) in c.pipelines { if k == key { return p } }
+    let ribbon = root == .RibbonDraw
+    let vs = if ribbon { "vfx_ribbon_vs" } else if key.image { "vfx_particle_image_vs" } else { "vfx_particle_orb_vs" }
+    let fs = if ribbon {
+        if key.image { "vfx_ribbon_tex" } else { "vfx_ribbon_proc" }
+    } else if key.image { "vfx_particle_image" } else { "vfx_particle_orb" }
+    if key.reactive != 0 { fs.push("_reactive") }
+    fs.push("_fs")
+    let shader = sgl.gpu.Driver.shader(device,builtin_source(root,vs,fs))
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let targets = [key.color,if key.additive {2} else {3},15,key.reactive,6,15]
+    let p = sgl.gpu.Driver.pipeline_3d(device,shader,[key.layout],vs,fs,
+        targets[..if key.reactive == 0 {3u64} else {6u64}],[1,0,0,0,0,0,0,0,0,0],"",[])
+    if p == 0 { fail .GpuAllocation }
+    c.pipelines.push((key,p))
+    p
+}
+priv fn draw_begin(mut c: DrawCache, gpu: UploadContext, encoder: u64, color: Target, depth: Target,
+    reactive: Option<Target>, blend: BlendMode, load_color: bool, load_reactive: bool, uniform: u64,
+    data: u64, segments: u64, image: u64, sampler: u64, ts: TimestampPair) -> u64 needs { sgl.gpu.Driver } fails { VfxError } {
+    let ribbon = segments != 0
+    let base = if ribbon {3u32} else {2u32}
+    let bindings = [StageBinding {slot:0,kind:1,resource:uniform,visibility:3},
+        StageBinding {slot:1,kind:2,resource:data,visibility:1},
+        StageBinding {slot:2,kind:2,resource:segments,visibility:1},
+        StageBinding {slot:base,kind:11,resource:depth.view_id,visibility:2},
+        StageBinding {slot:base+1,kind:5,resource:image,visibility:2},
+        StageBinding {slot:base+2,kind:3,resource:sampler,visibility:2}]
+    if !ribbon { for j in 2..5 { bindings[j] = bindings[j+1] } }
+    let count = base.to_u64()+if image == 0 {1u64} else {3u64}
+    let index = stage_layouts_intern(mut c.layouts,gpu.device,bindings[..count])?
+    let group = stage_layouts_group(mut c.layouts,gpu.device,index,bindings[..count],0)?
+    let rt = reactive.unwrap_or(Target {})
+    let key = DrawKey {layout:group.layout,color:color.format.code(),reactive:flag(reactive.is_some(),rt.format.code()),
+        additive:blend == .Additive,image:image != 0}
+    let pipe = c.pipeline(gpu.device,key,if ribbon {.RibbonDraw} else {.ParticleDraw})?
+    byte_packer_upload(c.packed,gpu.queue,uniform)
+    let pass = begin_attachments(encoder,color,reactive,load_color,load_reactive,ts)?
+    sgl.gpu.Driver.set_pipeline(pass,pipe)
+    sgl.gpu.Driver.set_group(pass,0,group.group)
+    pass
+}
+priv fn begin_attachments(encoder: u64, color: Target, reactive: Option<Target>, load_color: bool,
+    load_reactive: bool, ts: TimestampPair) -> u64 needs { sgl.gpu.Driver } fails { VfxError } {
+    let views = [color.view_id,reactive.unwrap_or(Target {}).view_id]
+    let ops = [flag(load_color,1),1,flag(load_reactive,1),1]
+    let clear = [0.0f32;8]
+    let n = if reactive.is_some() {2u64} else {1u64}
+    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views[..n],[],ops[..2*n],clear[..4*n],0,[],0.0,0,ts.query,ts.start,ts.end)
+    if pass == 0 { fail .GpuAllocation }
+    pass
+}

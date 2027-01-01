@@ -20,6 +20,7 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | [ao.md](ao.md) | [`sgl.ao`](../pkg/ao/README.md) | Screen-space ambient occlusion and temporal visibility |
 | [sky.md](sky.md) | [`sgl.sky`](../pkg/sky/README.md) | Atmospheric scattering, sky backgrounds and probe filtering |
 | [shadows.md](shadows.md) | [`sgl.shadows`](../pkg/shadows/README.md) | Directional cascades and screen-space contact shadows |
+| [vfx.md](vfx.md) | [`sgl.vfx`](../pkg/vfx/README.md) | Particle simulation, ribbon trails, origin rebasing and settlement |
 | [fidelity.md](fidelity.md) | [`sgl.fidelity`](../pkg/fidelity/README.md) | Standalone AMD FSR 3.1.4 temporal upscaler inputs, history, shared views and dispatch |
 | [velox.md](velox.md) | [`sgl.velox`](../pkg/velox/README.md) | Velox renderer behavior, custom styles and ownership contract |
 

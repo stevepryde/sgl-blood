@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.vfx
+
+priv const GPU: UploadContext = UploadContext {device:1,queue:2}
+
+priv fn test_target(mut h: Handles, format: sgl.gpu.TextureFormat) -> Target
+    needs { sgl.gpu.Driver } fails { VfxError } {
+    let texture = handles_keep(mut h,sgl.gpu.TEXTURE,sgl.gpu.Driver.texture(GPU.device,64,64,1,format.code(),1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_SAMPLED))?
+    let view_id = handles_keep(mut h,sgl.gpu.VIEW,sgl.gpu.Driver.view(texture,0,1))?
+    Target {texture,view_id,size:[64,64],format}
+}
+priv fn test_frame(mut h: Handles) -> ParticleDrawFrame needs { sgl.gpu.Driver } fails { VfxError } {
+    ParticleDrawFrame {color:test_target(mut h,.Rgba16Float)?,scene_depth:test_target(mut h,.Depth32Float)?,
+        reactive:.Some(test_target(mut h,.R8Unorm)?),stretch_scale:0.032,
+        camera:VfxCamera {view:math.Mat4.IDENTITY,projection:math.Mat4.perspective_infinite_reverse_rh(1.0,1.0,0.1)}}
+}
+priv fn burst(x: f32) -> ParticleBurst {
+    ParticleBurst {position:[x,1.0,-4.0],prev_position:[x-1.0,1.0,-4.0],velocity:[0.0;3],spread:0.0,count:3}
+}
+priv fn dispatch_at(i: u32) -> sgl.gpu_mock.Dispatch needs { sgl.gpu_mock.Record } {
+    let d = sgl.gpu_mock.Dispatch {}
+    sgl.gpu_mock.Record.dispatch(i,mut d)
+    d
+}
+priv fn last_draw() -> sgl.gpu_mock.Draw needs { sgl.gpu_mock.Record } {
+    let d = sgl.gpu_mock.Draw {}
+    sgl.gpu_mock.Record.draw(sgl.gpu_mock.Record.passes()-1,0,mut d)
+    d
+}
+
+test "discard restores the last submitted state, seed and burst allocation across a rebase" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let frame = test_frame(mut h)?
+        let p = ParticlePool.new(GPU,64)?
+        errdefer p.release()
+        let sim = ParticleSimFrame {dt:0.016}
+        p.encode_simulate(GPU,1,sim,[burst(1.0)])?
+        p.encode_draw(GPU,1,frame)?
+        let submitted = last_draw()
+        let state = sgl.gpu_mock.Record.bound(submitted.frame_group,1)
+        let original = sgl.gpu_mock.Record.bound(dispatch_at(2).group,4)
+        p.settle(true)
+
+        p.rebase_origin([-128.0,0.0,64.0])
+        p.rebase_origin([1.0,0.0,0.0])
+        p.encode_simulate(GPU,1,ParticleSimFrame {dt:0.016,rebase_delta:[0.0,0.0,-1.0]},[burst(2.0),burst(3.0)])?
+        let attempt = dispatch_at(5)
+        let params = sgl.gpu_mock.Record.bound(attempt.group,0)
+        assert std.f32.from_bits(sgl.gpu_mock.Record.word(params,0)) == -127.0
+        assert std.f32.from_bits(sgl.gpu_mock.Record.word(params,2)) == 63.0
+        assert sgl.gpu_mock.Record.bound(attempt.group,1) == state
+        assert sgl.gpu_mock.Record.bound(attempt.group,2) != state && attempt.indirect == submitted.indirect
+        p.encode_draw(GPU,1,frame)?
+        let transient = last_draw()
+        assert transient.indirect != submitted.indirect && transient.offset == 16
+        assert sgl.gpu_mock.Record.bound(transient.frame_group,1) == sgl.gpu_mock.Record.bound(attempt.group,2)
+        p.settle(false)
+
+        p.encode_draw(GPU,1,frame)?
+        assert last_draw().indirect == submitted.indirect && sgl.gpu_mock.Record.bound(last_draw().frame_group,1) == state
+        p.settle(true)
+        p.encode_simulate(GPU,1,sim,[burst(4.0)])?
+        let retry = dispatch_at(9)
+        assert retry.indirect == submitted.indirect && sgl.gpu_mock.Record.bound(retry.group,1) == state
+        let retried = sgl.gpu_mock.Record.bound(retry.group,0)
+        assert sgl.gpu_mock.Record.word(retried,23) == 3
+        for i in 0..3 { assert sgl.gpu_mock.Record.word(retried,i.to_u32()) == 0 }
+        assert sgl.gpu_mock.Record.bound(dispatch_at(10).group,4) == original
+        p.settle(true)
+        p.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "100 moving emitter frames retain history and allocate nothing after both slots warm" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let frame = test_frame(mut h)?
+        let p = ParticlePool.new(GPU,512)?
+        errdefer p.release()
+        let r = RibbonPass.new(GPU,8)?
+        errdefer r.release()
+        let t = RibbonTrail.new(8)?
+        t.push_point(RibbonPoint {position:[-1.0,0.0,-4.0]})
+        let previous = 0u64
+        for i in 0..100 {
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            if i == 50 {
+                p.rebase_origin([-128.0,0.0,64.0])
+                t.rebase_origin([-128.0,0.0,64.0])
+            }
+            let x = i.to_f32()-if i >= 50 {128.0f32} else {0.0f32}
+            let b = burst(x)
+            if i >= 50 { b.position[2] += 64.0; b.prev_position[2] += 64.0 }
+            if i%2 == 1 { b.velocity[2] = -5.0 }
+            let before = sgl.gpu_mock.Record.dispatches()
+            p.encode_simulate(GPU,1,ParticleSimFrame {dt:0.01,gravity:[0.0;3]},[b])?
+            assert sgl.gpu_mock.Record.dispatches() == before+4
+            let survivor = dispatch_at(before+1)
+            if i > 0 { assert survivor.indirect == previous }
+            let params = sgl.gpu_mock.Record.bound(survivor.group,0)
+            assert sgl.gpu_mock.Record.word(params,24) == 0
+            assert sgl.gpu_mock.Record.word(params,23) == 3*i.to_u32()
+            t.step(0.01,2.0)
+            t.push_point(RibbonPoint {position:b.position})
+            r.encode(GPU,1,frame.color,frame.scene_depth,frame.reactive,frame.camera,t,RibbonStyle {})?
+            p.encode_draw(GPU,1,frame)?
+            previous = last_draw().indirect
+            assert previous != survivor.indirect
+            p.settle(true)
+            r.settle(true)
+            t.settle(true)
+            if i >= 8 {
+                assert sgl.gpu_mock.Record.resources() == resources
+                assert std.perf.heap_allocs() == heap
+            }
+        }
+        p.release()
+        r.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "wrapped trails preserve distance along a 3-4-5 slope through translation and discard" {
+    verify.property(seed:933,trials:128) { mut sample =>
+        let capacity = sample.pick(30)+2
+        let steps = capacity+sample.pick(90)
+        let t = RibbonTrail.new(capacity.to_u32()) ?? return false
+        for i in 0..=steps {
+            t.push_point(RibbonPoint {position:[3.0*i.to_f32(),4.0*i.to_f32(),0.0]})
+        }
+        t.rebase_origin([-128.0,0.0,64.0])
+        t.settle(true)
+        t.step(0.5,0.25)
+        if t.len() != 0 { return false }
+        t.push_point(RibbonPoint {position:[1.0;3]})
+        t.settle(false)
+        if t.len().to_u64() != capacity { return false }
+        for j in 0..capacity {
+            let node = t.working.nodes[(t.working.first+j)%capacity]
+            let k = (steps+1-capacity+j).to_f32()
+            if node.arc != 5.0*k || node.point.position != [3.0*k-128.0,4.0*k,64.0] || node.point.age != 0.0 { return false }
+        }
+        true
+    }
+}
+
+test "a short live head follows its anchor without consuming ring slots" {
+    let t = RibbonTrail.new(3)?
+    for x in [0.0f32,0.25,0.5,0.75,1.0] { t.push_point(RibbonPoint {position:[x,0.0,0.0]},1.0) }
+    assert t.segment_count() == 1 && t.working.nodes[1].arc == 1.0
+    t.push_point(RibbonPoint {position:[1.25,0.0,0.0]},1.0)
+    assert t.segment_count() == 2
+    t.push_point(RibbonPoint {position:[1.0,0.0,0.0]},1.0)
+    assert t.segment_count() == 1
+    t.settle(true)
+    t.clear()
+    t.settle(false)
+    assert t.segment_count() == 1
+}
+
+test "empty trails clear requested attachments without drawing and can be discarded" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let f = test_frame(mut h)?
+        let t = RibbonTrail.new(4)?
+        let r = RibbonPass.new(GPU,4)?
+        errdefer r.release()
+        let mask = RibbonStyle {load_reactive:false}
+        r.encode(GPU,1,f.color,f.scene_depth,.None,f.camera,t,mask)?
+        assert sgl.gpu_mock.Record.passes() == 0
+        r.encode(GPU,1,f.color,f.scene_depth,.None,f.camera,t,RibbonStyle {load_color:false})?
+        assert sgl.gpu_mock.Record.passes() == 1
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(0,mut pass)
+        assert pass.view_id == f.color.view_id && pass.load == 0 && pass.clear == [0.0f32;4] && pass.draws == 0
+        assert (try r.encode(GPU,1,f.color,f.scene_depth,f.reactive,f.camera,t,mask)) is .Err(.InvalidFrame)
+        r.settle(false)
+        t.push_point(RibbonPoint {position:[0.0,0.0,-2.0]})
+        r.encode(GPU,1,f.color,f.scene_depth,f.reactive,f.camera,t,mask)?
+        assert sgl.gpu_mock.Record.passes() == 2
+        sgl.gpu_mock.Record.pass(1,mut pass)
+        assert pass.targets == 2 && pass.load == 1 && pass.draws == 0
+        r.settle(false)
+        r.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "both strip modes retain collinear points and forget only groups sampling the retired view" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let frame = test_frame(mut h)?
+        let other = test_target(mut h,.Depth32Float)?
+        let t = RibbonTrail.new(4)?
+        for z in [-2.0f32,-3.0,-4.0] { t.push_point(RibbonPoint {position:[0.0,0.0,z],up:[0.0,0.0,1.0]}) }
+        let r = RibbonPass.new(GPU,4)?
+        errdefer r.release()
+        let p = ParticlePool.new(GPU,8)?
+        errdefer p.release()
+        let old = [0u64;2]
+        for i in 0..4 {
+            let draw = frame.clone()
+            if i%2 == 1 { draw.scene_depth = other }
+            let style = RibbonStyle {mode:if i%2 == 0 {.CameraFacing} else {.SurfaceAligned},load_color:false}
+            r.encode(GPU,1,draw.color,draw.scene_depth,draw.reactive,draw.camera,t,style)?
+            let strip = last_draw()
+            assert strip.instances == 2 && strip.count == 6
+            let pass = sgl.gpu_mock.Pass {}
+            sgl.gpu_mock.Record.pass(sgl.gpu_mock.Record.passes()-1,mut pass)
+            assert pass.load == 0 && pass.targets == 2
+            p.encode_draw(GPU,1,draw)?
+            let groups = [strip.frame_group,last_draw().frame_group]
+            r.settle(true)
+            p.settle(true)
+            if i == 1 {
+                old = groups
+                let released = sgl.gpu_mock.Record.released()
+                p.forget_view(frame.scene_depth.view_id)
+                r.forget_view(frame.scene_depth.view_id)
+                assert sgl.gpu_mock.Record.released() == released+2
+            }
+            if i == 3 { assert groups == old }
+        }
+        r.release()
+        p.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+priv fn construct(gpu: UploadContext) needs { sgl.gpu.Driver } fails { VfxError } {
+    let p = ParticlePool.new(gpu,16)?
+    defer p.release()
+}
+priv fn construct_strip(gpu: UploadContext) needs { sgl.gpu.Driver } fails { VfxError } {
+    let r = RibbonPass.new(gpu,4)?
+    defer r.release()
+}
+
+test "invalid contexts, extents, samples, projections and device limits fail before recording" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        for bad in [UploadContext {device:0,queue:2},UploadContext {device:1,queue:0}] {
+            assert (try construct(bad)) is .Err(.InvalidFrame)
+            assert (try construct_strip(bad)) is .Err(.InvalidFrame)
+        }
+        sgl.gpu_mock.Record.limit(2,512)
+        assert (try construct(GPU)) is .Err(.DeviceLimit)
+        sgl.gpu_mock.Record.limit(2,65536)
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let frame = test_frame(mut h)?
+        let p = ParticlePool.new(GPU,8)?
+        errdefer p.release()
+        let r = RibbonPass.new(GPU,4)?
+        errdefer r.release()
+        let t = RibbonTrail.new(4)?
+        for i in 0..6 {
+            let f = frame.clone()
+            match i {
+                0 => { f.color.size = [0,0]; f.scene_depth.size = [0,0]; f.reactive = .None }
+                1 => { f.scene_depth.size = [32,64] }
+                2 => { f.color.samples = 4 }
+                3 => { f.camera.projection.y_axis.y = 0.0 }
+                4 => { f.camera.view.w_axis.x = std.f32.from_bits(0x7f800000) }
+                _ => { f.scene_depth.view_id = 0 }
+            }
+            assert (try p.encode_draw(GPU,1,f)) is .Err(.InvalidFrame)
+            assert (try r.encode(GPU,1,f.color,f.scene_depth,f.reactive,f.camera,t,RibbonStyle {})) is .Err(.InvalidFrame)
+        }
+        sgl.gpu_mock.Record.limit(8,1)
+        let b = burst(0.0)
+        b.count = 65
+        assert (try p.encode_simulate(GPU,1,ParticleSimFrame {dt:0.1},[b])) is .Err(.DeviceLimit)
+        assert sgl.gpu_mock.Record.passes() == 0 && sgl.gpu_mock.Record.dispatches() == 0
+        r.release()
+        p.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "failed construction, burst growth, trail growth and draw bindings can retry without leaks" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(65536)
+        construct(GPU)?
+        let pool_allocs = sgl.gpu_mock.Record.created()
+        construct_strip(GPU)?
+        let strip_allocs = sgl.gpu_mock.Record.created()-pool_allocs
+        for i in 1..=pool_allocs.to_u64() {
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i.to_u32())
+            assert (try construct(GPU)) is .Err(.GpuAllocation)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+        for i in 1..=strip_allocs.to_u64() {
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+i.to_u32())
+            assert (try construct_strip(GPU)) is .Err(.GpuAllocation)
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+        let h = Handles {}
+        errdefer handles_release(mut h)
+        let frame = test_frame(mut h)?
+        let p = ParticlePool.new(GPU,8)?
+        errdefer p.release()
+        let r = RibbonPass.new(GPU,2)?
+        errdefer r.release()
+        let t = RibbonTrail.new(4)?
+        for x in 0..3 { t.push_point(RibbonPoint {position:[x.to_f32(),0.0,-2.0]}) }
+        let sim = ParticleSimFrame {dt:0.016}
+        let bursts = [burst(1.0),burst(2.0)]
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert (try p.encode_simulate(GPU,1,sim,bursts)) is .Err(.GpuAllocation)
+        p.settle(false)
+        p.encode_simulate(GPU,1,sim,bursts)?
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        assert (try p.encode_draw(GPU,1,frame)) is .Err(.GpuAllocation)
+        p.settle(false)
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+2)
+        assert (try r.encode(GPU,1,frame.color,frame.scene_depth,frame.reactive,frame.camera,t,RibbonStyle {})) is .Err(.GpuAllocation)
+        r.settle(false)
+        p.encode_simulate(GPU,1,sim,bursts)?
+        p.encode_draw(GPU,1,frame)?
+        r.encode(GPU,1,frame.color,frame.scene_depth,frame.reactive,frame.camera,t,RibbonStyle {})?
+        p.settle(true)
+        r.settle(true)
+        r.release()
+        p.release()
+        handles_release(mut h)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

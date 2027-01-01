@@ -41,6 +41,7 @@ packages you use. R3D also uses Display, AO, Sky, Shadows, Fidelity and Post FX.
 Standalone display passes use `display.shaders.gz`. Load `ao.shaders.gz`,
 `sky.shaders.gz` or `shadows.shaders.gz` for their respective passes and
 `fidelity.shaders.gz` for `sgl.upscale`.
+Load `vfx.shaders.gz` for [particles and ribbons](../vfx/README.md).
 Standalone renderers can load `velox.shaders.gz` or `r2d.shaders.gz` by itself.
 Serve the files as ordinary binary downloads. The bridge decompresses them
 once during loading.
