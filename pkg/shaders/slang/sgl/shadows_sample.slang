@@ -11,8 +11,8 @@ static const float SGL_DIRECTIONAL_SHADOW_DEPTH_BIAS=0.02;
 static const float SGL_DIRECTIONAL_SHADOW_NORMAL_BIAS=2.5455844;
 struct SglShadowCascade {
     float4x4 clip_from_world; // Orthographic reversed-Z [1..0] world -> cascade clip
-    float far_bound;          // Positive linear view depth (metres) where cascade ends
     float texel_size;         // World-space metres per shadow-map texel
+    float far_bound;          // Positive linear view depth (metres) where cascade ends
     float search_padding;     // Metres between storage near plane (z=1) and physical near plane (0 if unpadded)
     float _pad;
 };

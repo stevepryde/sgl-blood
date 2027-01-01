@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.shadows
+
+pub linear struct ContactShadowsPass {
+    priv programs: StagePrograms = StagePrograms {}, priv params_packer: BytePacker = BytePacker {},
+    priv params: u64, priv owned: Handles,
+    priv contact_mask: Target = Target {}, priv previous_contact: Option<Target> = .None
+}
+/// For owners that record only cascades. Call new for a contact-capable pass.
+pub fn ContactShadowsPass.empty() -> ContactShadowsPass { ContactShadowsPass {owned:Handles {},params:0} }
+pub fn ContactShadowsPass.new(gpu: UploadContext) -> ContactShadowsPass needs { sgl.gpu.Driver } fails { ShadowsError } {
+    if gpu.device == 0 || gpu.queue == 0 { fail .InvalidFrame }
+    let owned = Handles {}
+    let params = handles_stage_buffer(mut owned,gpu.device,32,72)?
+    ContactShadowsPass {owned:move owned,params}
+}
+pub fn ContactShadowsPass.encode(mut s: ContactShadowsPass, gpu: UploadContext, encoder: u64, depth: Target,
+    projected_light: math.Vec4, reach: ContactReach, timestamp: TimestampPair = TimestampPair {}) -> Option<Target> needs { sgl.gpu.Driver } fails { ShadowsError } {
+    if reach == .Off { return .None }
+    let projected = projected_light
+    frame_extent(gpu.device,depth.size)?
+    if s.params == 0 || encoder == 0 || gpu.queue == 0 || depth.view_id == 0 || depth.samples != 1 || !projected.is_finite() { fail .InvalidFrame }
+    let root: ShaderModule = match reach { .Short => ShaderModule.ContactShadowsShort, .Medium => .ContactShadowsMedium, _ => .ContactShadowsLong }
+    let size = depth.size
+    let x = projected.x.to_f64()*size[0].to_f64()*0.5
+    let y = -projected.y.to_f64()*size[1].to_f64()*0.5
+    let w = projected.w.to_f64()
+    let span = std.num.max(std.f64.abs(x),std.f64.abs(y))
+    let near = span < 1048576.0*std.f64.abs(w)
+    if !near && span == 0.0 { return .None }
+    let light = if near { [x/w+size[0].to_f64()*0.5,y/w+size[1].to_f64()*0.5,projected.z.to_f64()/w,if w > 0.0 {1.0f64} else {-1.0}] }
+        else { [x/span,y/span,projected.z.to_f64()/span,0.0] }
+    byte_packer_reset(mut s.params_packer)
+    for v in size { byte_packer_push_u32(mut s.params_packer,v) }
+    let waves = [0u32;2]
+    for i in 0..2 {
+        let minor = if i == 0 { std.f64.abs(x) <= std.f64.abs(y) } else { std.f64.abs(y) < std.f64.abs(x) }
+        let start = if near { std.f64.floor(-light[i]/256.0)-1.0 } else if minor && light[i] > 0.0 { -1.0f64 } else { 0.0 }
+        let end = if near { std.f64.ceil((size[i].to_f64()-light[i])/256.0)+2.0 }
+            else { std.f64.ceil(size[i].to_f64()/256.0)+flag(light[i] < 0.0,1).to_f64() }
+        byte_packer_push_u32(mut s.params_packer,(((start*256.0).to_i64()+4294967296).to_u64() & 0xffffffff).to_u32())
+        waves[i] = (end-start).to_u32()
+    }
+    for v in light { byte_packer_push_u32(mut s.params_packer,v.to_f32().to_bits()) }
+    let limit = sgl.gpu.Driver.limit(gpu.device,8)
+    if limit < 256 || waves[0].to_u64() > limit || waves[1].to_u64() > limit { fail .DeviceLimit }
+    byte_packer_upload(s.params_packer,gpu.queue,s.params)
+    if size != s.contact_mask.size {
+        let mask = view_target_allocate(gpu,size,.Rgba8Unorm,sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_COPY_SRC)?
+        let old = std.mem.replace(mut s.contact_mask,mask)
+        if s.previous_contact.is_none() { s.previous_contact = .Some(old) }
+        else { s.forget_view(old.view_id); view_target_release(old) }
+    }
+    let mask = s.contact_mask
+    let clear = sgl.gpu.Driver.begin_render_3d(encoder,[mask.view_id],[],[0,1],[1.0f32;4],0,[],0.0,0,0,std.u32.MAX,std.u32.MAX)
+    if clear == 0 { fail .GpuAllocation }
+    sgl.gpu.Driver.end(clear)
+    let pass = begin_compute(encoder,timestamp)?
+    defer sgl.gpu.Driver.end_compute(pass)
+    stage_programs_bind(mut s.programs,gpu.device,pass,root,"contact_shadows",[input_binding(0,11,depth.view_id),output_binding(1,13,1,mask.view_id),input_binding(2,1,s.params)],KernelOptions {})?
+    sgl.gpu.Driver.dispatch(pass,256,waves[0],waves[1])
+    .Some(mask)
+}
+
+pub fn ContactShadowsPass.output(s: ContactShadowsPass) -> Option<Target> {
+    if s.contact_mask.view_id == 0 { .None } else { .Some(s.contact_mask) }
+}
+pub fn ContactShadowsPass.forget_view(mut s: ContactShadowsPass, id: u64) needs { sgl.gpu.Driver } {
+    stage_layouts_forget_view(mut s.programs.layouts,id)
+}
+pub fn ContactShadowsPass.forget_inputs(mut s: ContactShadowsPass) needs { sgl.gpu.Driver } { stage_programs_forget(mut s.programs) }
+pub fn ContactShadowsPass.keep_initial_targets(mut s: ContactShadowsPass) {
+    if s.previous_contact is .Some(old) && old.view_id == 0 { s.previous_contact = .None }
+}
+pub fn ContactShadowsPass.settle(mut s: ContactShadowsPass, submitted: bool) -> u64 needs { sgl.gpu.Driver } {
+    s.settle_sample(if submitted { .Commit } else { .Discard })
+}
+pub fn ContactShadowsPass.settle_sample(mut s: ContactShadowsPass, outcome: Settlement) -> u64 needs { sgl.gpu.Driver } {
+    if outcome == .Discard { s.forget_inputs() }
+    let .Some(old) = s.previous_contact.take() else { return 0 }
+    if outcome == .Discard { std.mem.swap(mut old,mut s.contact_mask) }
+    if old.view_id != 0 { s.forget_view(old.view_id); view_target_release(old) }
+    old.view_id
+}
+pub fn ContactShadowsPass.release(move s: ContactShadowsPass) needs { sgl.gpu.Driver } {
+    let ContactShadowsPass {programs,owned,contact_mask,previous_contact,..} = move s
+    stage_programs_release(mut programs)
+    if previous_contact is .Some(old) { view_target_release(old) }
+    view_target_release(contact_mask)
+    handles_release(mut owned)
+}

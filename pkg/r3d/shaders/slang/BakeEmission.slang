@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include <sgl/dimensions.slang>
-#include "GameColor.slang"
+#include <sgl/color_space.slang>
 #include "RayEmissionContext.slang"
 #include "Game.slang"
 

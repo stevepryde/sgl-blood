@@ -4,7 +4,7 @@
 #include "PrimarySun.slang"
 #include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
-#include "GameColor.slang"
+#include <sgl/color_space.slang>
 #include <sgl/color_space.slang>
 #include "Gbuffer.slang"
 #include "EffectContext.slang"

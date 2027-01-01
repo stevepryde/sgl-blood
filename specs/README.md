@@ -16,6 +16,10 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | [display.md](display.md) | [`sgl.display`](../pkg/display/README.md) | Standalone camera and presentation passes |
 | [r3d.md](r3d.md) | [`sgl.r3d`](../pkg/r3d/README.md), [`sgl.r3d.asset`](../pkg/r3d_asset/README.md), [`sgl.r3d.fs`](../pkg/r3d_fs/README.md) | Retained 3D frame lifecycle, CPU asset import, `.Fs` loaders, multi-view ordering, probes, capture, readback and platform limits |
 | [post_fx.md](post_fx.md) | [`sgl.post_fx`](../pkg/post_fx/README.md) | Shared DiligentFX temporal middleware for SSR and TAA, camera layout, history and blue noise |
+| [upscale.md](upscale.md) | [`sgl.upscale`](../pkg/upscale/README.md) | Temporal upscaling with FSR 3 and MetalFX |
+| [ao.md](ao.md) | [`sgl.ao`](../pkg/ao/README.md) | Screen-space ambient occlusion and temporal visibility |
+| [sky.md](sky.md) | [`sgl.sky`](../pkg/sky/README.md) | Atmospheric scattering, sky backgrounds and probe filtering |
+| [shadows.md](shadows.md) | [`sgl.shadows`](../pkg/shadows/README.md) | Directional cascades and screen-space contact shadows |
 | [fidelity.md](fidelity.md) | [`sgl.fidelity`](../pkg/fidelity/README.md) | Standalone AMD FSR 3.1.4 temporal upscaler inputs, history, shared views and dispatch |
 | [velox.md](velox.md) | [`sgl.velox`](../pkg/velox/README.md) | Velox renderer behavior, custom styles and ownership contract |
 

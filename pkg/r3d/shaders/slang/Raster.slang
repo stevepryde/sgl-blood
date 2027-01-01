@@ -69,7 +69,7 @@ typedef float4 RasterPosition;
 #include "RectLight.slang"
 #include "RasterRectLight.slang"
 #include "Environment.slang"
-#include "SpecularProbeLevels.slang"
+#include <sgl/pmrem.slang>
 #include "ProbeCollection.slang"
 #include "ProbeGrid.slang"
 #include "VolumeShare.slang"

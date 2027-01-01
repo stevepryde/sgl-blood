@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
+#include <sgl/sky_model.slang>
 // The volumetric fog's froxel volume (stages/fog.wgsl writes it): how its
 // depth slices are spaced, where a point at a frame position and view depth
 // samples it, and how its in-scattered light and transmittance fog what lies
@@ -18,10 +19,10 @@
 // each column's own air. Their Rust inverse is in
 // stages/fog/volume_froxels.rs, which bounds the fog volumes' froxels.
 float2 fog_froxel_ndc(float2 unit) {
- return float2(unit.x*2.-1.,1.-unit.y*2.);
+ return sgl_froxel_ndc(unit);
 }
 float3 fog_froxel_view_position(float4 projection,float2 ndc,float depth) {
- return float3((ndc+projection.zw)*depth/projection.xy,-depth);
+ return sgl_froxel_view_position(projection,ndc,depth);
 }
 // The view depth at `unit` (0 to 1 across the volume's slices) of a volume
 // reaching `length` metres: the slices are spaced by the square, so more of

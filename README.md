@@ -33,12 +33,17 @@ SGL is a library, not a rigid engine. There is no mandatory ECS, scene editor, o
 | `sgl.r2d` | [`pkg/r2d`](pkg/r2d/README.md) | 2D canvas renderer: sprites, Aseprite sheets, text, 2D lights & shadows, immediate-mode UI | [`specs/r2d.md`](specs/r2d.md) |
 | `sgl.velox` | [`pkg/velox`](pkg/velox/README.md) | Stylized forward renderer with customizable Slang styles, ocean water, weather and sky | [`specs/velox.md`](specs/velox.md) |
 | `sgl.post_fx` | [`pkg/post_fx`](pkg/post_fx/README.md) | Shared DiligentFX temporal middleware for screen-space reflections (SSR), temporal antialiasing (TAA) and blue noise | [`specs/post_fx.md`](specs/post_fx.md) |
+| `sgl.display` | [`pkg/display`](pkg/display/README.md) | Exposure, camera effects and display processing | [`specs/display.md`](specs/display.md) |
+| `sgl.upscale` | [`pkg/upscale`](pkg/upscale/README.md) | Temporal upscaling with FSR 3 and MetalFX | [`specs/upscale.md`](specs/upscale.md) |
+| `sgl.ao` | [`pkg/ao`](pkg/ao/README.md) | Screen-space ambient occlusion and temporal visibility | [`specs/ao.md`](specs/ao.md) |
+| `sgl.sky` | [`pkg/sky`](pkg/sky/README.md) | Atmospheric scattering, sky backgrounds and probe filtering | [`specs/sky.md`](specs/sky.md) |
+| `sgl.shadows` | [`pkg/shadows`](pkg/shadows/README.md) | Directional cascades and screen-space contact shadows | [`specs/shadows.md`](specs/shadows.md) |
 | `sgl.fidelity` | [`pkg/fidelity`](pkg/fidelity/README.md) | Standalone AMD FidelityFX FSR 3.1.4 temporal upscaler on Core WebGPU | [`specs/fidelity.md`](specs/fidelity.md) |
 
-`sgl.r3d` uses `sgl.post_fx` for `.Crystal` SSR and `.Taa`, and `sgl.fidelity`
-for `.Fsr3`. Its own [render stages](docs/r3d-pipeline.md) handle Velvet SSR,
-MetalFX, auto exposure, bloom, local exposure, tone mapping, SMAA, FSR 1,
-depth of field and motion blur.
+`sgl.r3d` uses `sgl.post_fx` for `.Crystal` SSR and `.Taa`, `sgl.upscale` for
+MetalFX and FSR 3, and `sgl.display` for camera effects and presentation.
+The [standalone GPU example](examples/layer2_smoke/main.blood) combines these
+lower-level packages with sky, occlusion and shadow passes.
 
 Both renderers use `caps: []`. For disk access, opt into
 [`sgl.r3d.fs`](pkg/r3d_fs/README.md) for scenes and images or

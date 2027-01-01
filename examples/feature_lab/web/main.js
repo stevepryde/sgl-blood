@@ -427,6 +427,9 @@ async function start() {
     loadShaderPacks(
       `${shaderBase}/r3d.shaders.gz`,
       `${shaderBase}/display.shaders.gz`,
+      `${shaderBase}/ao.shaders.gz`,
+      `${shaderBase}/sky.shaders.gz`,
+      `${shaderBase}/shadows.shaders.gz`,
       `${shaderBase}/fidelity.shaders.gz`,
       `${shaderBase}/post_fx.shaders.gz`,
     ),

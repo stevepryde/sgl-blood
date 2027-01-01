@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "Completion.slang"
-#include "Bilateral.slang"
+#include <sgl/ambient_visibility.slang>
 #include "DynamicGi.slang"
 #include "ViewDepth.slang"
 #include "PrimarySun.slang"

@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.ao
+
+priv struct AmbientTargets {
+    owned: Handles = Handles {}, size: [u32;2] = [0;2], work_size: [u32;2] = [0;2],
+    pyramid: u64 = 0, mips: [u64;5] = [0;5], work: u64 = 0, bent: u64 = 0,
+    visibility: [Target;2] = [Target {};2], charts: [u64;2] = [0;2]
+}
+@derive(Copy)
+priv struct StageRun { count: u32, current: u32 }
+@derive(Copy)
+priv struct StageHistory { committed: Option<StageRun> = .None, pending: Option<StageRun> = .None }
+priv fn stage_history_begin(mut h: StageHistory, valid: bool, restart: bool) -> StageRun {
+    let run = StageRun {count:0,current:0}
+    if h.committed is .Some(last) {
+        run.current = 1-last.current
+        if valid && !restart { run.count = if last.count == std.u32.MAX { 1u32 } else { last.count+1 } }
+    }
+    h.pending = .Some(run)
+    run
+}
+priv fn stage_history_settle(mut h: StageHistory, finished: bool) {
+    if finished { h.committed = h.pending }
+    h.pending = .None
+}
+
+pub fn supports_r16_prefilter(device: u64) -> bool needs { sgl.gpu.Driver } { device != 0 && sgl.gpu.Driver.limit(device,3) != 0 }
+pub fn supports_fp16_temporal(device: u64) -> bool needs { sgl.gpu.Driver } { device != 0 && sgl.gpu.Driver.limit(device,9) != 0 }
+
+pub linear struct AmbientOcclusionPass {
+    priv params_buf: BytePacker = BytePacker {}, priv temporal_buf: BytePacker = BytePacker {},
+    priv nearest: u64 = 0,
+    priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv ao: AmbientTargets = AmbientTargets {},
+    priv previous_ao: Option<(AmbientTargets,StageHistory)> = .None,
+    priv hilbert: u64, priv params: u64, priv temporal: u64, priv history: StageHistory = StageHistory {},
+    priv ao_quality: Quality = .Off, priv ao_radius: f32 = 0.0,
+    priv next_quality: Quality = .Off, priv next_radius: f32 = 0.0,
+}
+priv fn hilbert_table() -> Vec<u8> {
+    let data = Vec.new<u8>()
+    for cell in 0..4096 {
+        let x = cell.to_u32()%64
+        let y = cell.to_u32()/64
+        let index = 0u32
+        let step = 32u32
+        while step != 0 {
+            let a = flag((x & step) != 0,1)
+            let b = flag((y & step) != 0,1)
+            index += step*step*((3*a)^b)
+            if b == 0 {
+                if a == 1 { x = 63-x; y = 63-y }
+                let tmp = x
+                x = y
+                y = tmp
+            }
+            step /= 2
+        }
+        data.push_u16_le(index.to_u16())
+    }
+    move data
+}
+pub fn AmbientOcclusionPass.new(gpu: UploadContext) -> AmbientOcclusionPass needs { sgl.gpu.Driver } fails { AoError } {
+    if gpu.device == 0 || gpu.queue == 0 { fail .InvalidFrame }
+    let owned = Handles {}
+    errdefer handles_release(mut owned)
+    let tex = handles_image(mut owned,gpu,64,64,1,1,16,6)?
+    sgl.gpu.Driver.write_texture(gpu.queue,tex,0,0,0,64,64,128,hilbert_table())
+    let hilbert = handles_sampled(mut owned,tex,1,1,1,0)?
+    let params = handles_stage_buffer(mut owned,gpu.device,128,72)?
+    let temporal = handles_stage_buffer(mut owned,gpu.device,112,72)?
+    AmbientOcclusionPass {owned:move owned,hilbert,params,temporal}
+}
+priv fn AmbientOcclusionPass.resize_ao(mut s: AmbientOcclusionPass, gpu: UploadContext, size: [u32;2], work_size: [u32;2]) needs { sgl.gpu.Driver } fails { AoError } {
+    if s.ao.size == size && s.ao.work_size == work_size { return }
+    if s.previous_ao.is_some() { fail .InvalidFrame }
+    let a = AmbientTargets {size,work_size}
+    errdefer handles_release(mut a.owned)
+    let depth_r16 = sgl.gpu.Driver.limit(gpu.device,3) != 0
+    let depth_fmt = if depth_r16 { 9u32 } else { 10u32 }
+    let tex = handles_image(mut a.owned,gpu,std.num.max(16u32,size[0]),std.num.max(16u32,size[1]),1,5,depth_fmt,12)?
+    a.pyramid = handles_sampled(mut a.owned,tex,1,1,5,0)?
+    for i in 0..5 { a.mips[i] = handles_stage_view(mut a.owned,tex,1,1,i.to_u32(),1)? }
+    a.work = handles_stage_image(mut a.owned,gpu,work_size,1,14)?
+    a.bent = handles_stage_image(mut a.owned,gpu,work_size,1,14)?
+    for i in 0..2 {
+        let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_COPY_SRC
+        a.visibility[i] = handles_frame_target(mut a.owned,gpu,size,.R32Uint,usage)?
+        a.charts[i] = handles_stage_image(mut a.owned,gpu,size,1,14)?
+    }
+    stage_programs_forget(mut s.programs)
+    let old = std.mem.replace(mut s.ao,move a)
+    // Initial scratch can be reused on retry. Only a replacement displaces an owner.
+    if old.pyramid != 0 { s.previous_ao = .Some((move old,s.history)) }
+    s.history = StageHistory {}
+}
+
+pub fn AmbientOcclusionPass.encode(mut s: AmbientOcclusionPass, gpu: UploadContext, encoder: u64, frame: AoFrame,
+    timestamp: TimestampPair = TimestampPair {}) -> Option<Target> needs { sgl.gpu.Driver } fails { AoError } {
+    let quality = frame.quality
+    let radius = frame.radius
+    if quality == .Off { s.history.pending = .None; return .None }
+    let size = frame.depth.size
+    frame_extent(gpu.device,size)?
+    if encoder == 0 || gpu.queue == 0 { fail .InvalidFrame }
+    for target in [frame.depth,frame.normal,frame.motion] {
+        if target.view_id == 0 || target.samples != 1 || target.size != size { fail .InvalidFrame }
+    }
+    let view = frame.camera
+    let p = matrix_columns(view.projection)
+    if !view.view.is_finite() || !view.projection.is_finite() || p[0][0] == 0.0 || p[1][1] == 0.0 { fail .InvalidFrame }
+    let nearest = frame.nearest_sampler
+    if nearest == 0 {
+        if s.nearest == 0 { s.nearest = handles_keep(mut s.owned,sgl.gpu.SAMPLER,sgl.gpu.Driver.sampler_ex(gpu.device,0,0,0,0,0,0,1))? }
+        nearest = s.nearest
+    }
+    let tiny = std.num.min(size[0],size[1]) < 16
+    let half = !tiny && quality == .Low
+    let work = if tiny { size } else if half { view_grid(size,2) } else { [(size[0]+1)/2,size[1]] }
+    let d = gpu.device
+    s.resize_ao(gpu,size,work)?
+    s.next_quality = quality
+    s.next_radius = if radius.is_nan() { 0.01f32 } else { std.num.clamp(radius,0.01,10000.0) }
+    let restart = quality != s.ao_quality || s.next_radius != s.ao_radius
+    let run = stage_history_begin(mut s.history,frame.history_valid,frame.reset || restart)
+    let cur = run.current.to_u64()
+    let a = s.ao
+    let x = 1.0f32/p[0][0]
+    let y = 1.0f32/p[1][1]
+    let rays = [2.0*x,-2.0*y,-x*(1.0+view.jitter_ndc[0]-p[2][0]),y*(1.0-view.jitter_ndc[1]+p[2][1])]
+    byte_packer_reset(mut s.params_buf)
+    for column in matrix_columns(view.view) { byte_packer_floats(mut s.params_buf,column) }
+    for v in size { byte_packer_push_u32(mut s.params_buf,v) }
+    byte_packer_reset(mut s.temporal_buf)
+    byte_packer_slice(mut s.temporal_buf,byte_packer_bytes(s.params_buf))
+    byte_packer_floats(mut s.params_buf,[1.0/size[0].to_f32(),1.0/size[1].to_f32(),-p[3][2],if p[3][2]*p[2][2] > 0.0 {-p[2][2]} else {p[2][2]}])
+    byte_packer_floats(mut s.params_buf,rays)
+    byte_packer_push_u32(mut s.params_buf,s.next_radius.to_bits())
+    let slices = match quality { .Ultra => 9u32, .High => 3, .Medium => 2, _ => 1 }
+    for v in [slices,if slices >= 3 {3u32} else {2u32},run.count,0,0] { byte_packer_push_u32(mut s.params_buf,v) }
+    byte_packer_floats(mut s.temporal_buf,if frame.history_valid {
+        [(view.previous_jitter_ndc[0]-view.jitter_ndc[0])*0.5,(view.jitter_ndc[1]-view.previous_jitter_ndc[1])*0.5]
+    } else { [0.0;2] })
+    byte_packer_floats(mut s.temporal_buf,[p[3][2],p[2][2]])
+    byte_packer_floats(mut s.temporal_buf,rays)
+    byte_packer_push_u32(mut s.temporal_buf,flag(run.count == 0,1))
+    byte_packer_push_u32(mut s.temporal_buf,0)
+    byte_packer_upload(s.params_buf,gpu.queue,s.params)
+    byte_packer_upload(s.temporal_buf,gpu.queue,s.temporal)
+    let pass = begin_compute(encoder,timestamp)?
+    defer sgl.gpu.Driver.end_compute(pass)
+    let depth_r16 = supports_r16_prefilter(d)
+    let prefilter: ShaderModule = if depth_r16 { .AmbientOcclusionR16 } else { .AmbientOcclusion }
+    let depth_fmt = if depth_r16 { 9u32 } else { 10u32 }
+    let m = a.mips
+    stage_programs_bind(mut s.programs,d,pass,prefilter,"prefilter_depths",[input_binding(0,1,s.params),input_binding(1,11,frame.depth.view_id),
+        output_binding(3,13,depth_fmt,m[0]),output_binding(7,13,depth_fmt,m[1]),output_binding(8,13,depth_fmt,m[2]),output_binding(9,13,depth_fmt,m[3])],
+        KernelOptions {})?
+    let pgrid = view_grid(size,16)
+    sgl.gpu.Driver.dispatch(pass,pgrid[0],pgrid[1],1)
+    stage_programs_bind(mut s.programs,d,pass,prefilter,"prefilter_depth4",[input_binding(0,1,s.params),input_binding(2,10,m[3]),output_binding(10,13,depth_fmt,m[4])],
+        KernelOptions {})?
+    let p4grid = view_grid([std.num.max(1u32,size[0]/16),std.num.max(1u32,size[1]/16)],8)
+    sgl.gpu.Driver.dispatch(pass,p4grid[0],p4grid[1],1)
+    let constants = if depth_r16 {
+        if tiny {"USE_SAMPLER=0\nDEPTH_BIAS=0.9992\n"} else if half {"HALF_RES=1\nDEPTH_BIAS=0.9992\n"} else {"CHECKERBOARD=1\nDEPTH_BIAS=0.9992\n"}
+    } else if tiny {"USE_SAMPLER=0\n"} else if half {"HALF_RES=1\n"} else {"CHECKERBOARD=1\n"}
+    stage_programs_bind(mut s.programs,d,pass,.AmbientOcclusion,"main_pass",[input_binding(0,1,s.params),input_binding(2,10,a.pyramid),input_binding(4,10,frame.normal.view_id),
+        output_binding(5,13,14,a.work),input_binding(11,12,s.hilbert),input_binding(12,9,nearest),output_binding(13,13,14,a.bent)],
+        KernelOptions {constants})?
+    let grid = view_grid(work,8)
+    sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
+    let options = KernelOptions {constants:if !tiny && !half {"CHECKERBOARD=1\n"} else {""}}
+    stage_programs_bind(mut s.programs,d,pass,if supports_fp16_temporal(d) {.AoTemporalHalf} else {.AoTemporal},if half {"resolve_from_half"} else {"resolve_from_working"},[
+        input_binding(0,1,s.temporal),input_binding(1,12,a.work),input_binding(2,11,frame.depth.view_id),input_binding(3,10,frame.motion.view_id),input_binding(4,12,a.visibility[1-cur].view_id),
+        input_binding(5,12,a.charts[1-cur]),output_binding(6,13,14,a.visibility[cur].view_id),output_binding(7,13,14,a.charts[cur]),input_binding(8,12,a.bent),
+        input_binding(9,9,nearest),input_binding(10,10,frame.normal.view_id)],options)?
+    sgl.gpu.Driver.dispatch(pass,(size[0]+15)/16,(size[1]+7)/8,1)
+    .Some(a.visibility[cur])
+}
+
+pub fn AmbientOcclusionPass.output(s: AmbientOcclusionPass, recording: bool = false) -> Option<Target> {
+    if s.history.pending is .Some(run) { return .Some(s.ao.visibility[run.current.to_u64()]) }
+    if !recording && s.history.committed is .Some(run) { return .Some(s.ao.visibility[run.current.to_u64()]) }
+    .None
+}
+pub fn AmbientOcclusionPass.pending_count(s: AmbientOcclusionPass) -> Option<u32> {
+    if s.history.pending is .Some(run) { return .Some(run.count) }
+    .None
+}
+pub fn AmbientOcclusionPass.forget_inputs(mut s: AmbientOcclusionPass) needs { sgl.gpu.Driver } { stage_programs_forget(mut s.programs) }
+pub fn AmbientOcclusionPass.forget_view(mut s: AmbientOcclusionPass, id: u64) needs { sgl.gpu.Driver } { stage_layouts_forget_view(mut s.programs.layouts,id) }
+pub fn AmbientOcclusionPass.settle(mut s: AmbientOcclusionPass, finished: bool) needs { sgl.gpu.Driver } {
+    s.settle_sample(if finished { .Commit } else { .Discard })
+}
+pub fn AmbientOcclusionPass.settle_sample(mut s: AmbientOcclusionPass, outcome: Settlement) needs { sgl.gpu.Driver } {
+    let submitted = outcome != .Discard
+    let commit = outcome == .Commit
+    if !submitted { s.forget_inputs() }
+    if commit && s.history.pending.is_some() {
+        s.ao_quality = s.next_quality
+        s.ao_radius = s.next_radius
+    }
+    stage_history_settle(mut s.history,commit)
+    if s.previous_ao.take() is .Some(old) {
+        if submitted { handles_release(mut old.0.owned) }
+        else {
+            handles_release(mut s.ao.owned)
+            s.ao = move old.0
+            s.history = old.1
+        }
+    }
+}
+
+pub fn AmbientOcclusionPass.release(move s: AmbientOcclusionPass) needs { sgl.gpu.Driver } {
+    stage_programs_release(mut s.programs)
+    handles_release(mut s.ao.owned)
+    if s.previous_ao.take() is .Some(old) { handles_release(mut old.0.owned) }
+    handles_release(mut s.owned)
+    let AmbientOcclusionPass {..} = move s
+}

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.shadows
+
+test "cascade growth retires only displaced views and contact masks survive cancellation" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:1}
+        let maps = CascadeShadowMaps.new()
+        errdefer maps.release()
+        let contact = ContactShadowsPass.new(gpu)?
+        errdefer contact.release()
+        let axial = math.Vec4.new(0.0,0.0,1.0,0.0)
+        let light = math.Vec4.new(1.0,0.25,0.0,0.0)
+        let before = sgl.gpu_mock.Record.created()
+        for size in [[0u32,0],[0,64],[64,0],[2049,64]] {
+            let result = try contact.encode(gpu,1,Target {size},axial,.Short)
+            if size[0] > 2048 { assert result is .Err(.DeviceLimit) } else { assert result is .Err(.InvalidFrame) }
+        }
+        assert (try maps.ensure(gpu,1024,5)) is .Err(.InvalidFrame)
+        assert (try maps.ensure(gpu,2049,1)) is .Err(.DeviceLimit)
+        assert sgl.gpu_mock.Record.created() == before && sgl.gpu_mock.Record.dispatches() == 0
+        let _ = maps.ensure(gpu,1024,2)?
+        let depth = Target {view_id:maps.layer_view(0),size:[1024;2]}
+        let original = maps.array_view()
+        let mask = contact.encode(gpu,1,depth,light,.Short)?
+        let _ = contact.settle(true)
+        let _ = maps.settle(true)
+        let resources = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        let _ = maps.ensure(gpu,1024,2)?
+        assert contact.encode(gpu,1,depth,light,.Short)? == mask && mask.is_some()
+        let _ = contact.settle(true)
+        let _ = maps.settle(true)
+        assert sgl.gpu_mock.Record.resources() == resources && std.perf.heap_allocs() == heap
+        let _ = maps.ensure(gpu,2048,4)?
+        let large = Target {view_id:maps.layer_view(3),size:[2048;2]}
+        let tentative = contact.encode(gpu,1,large,light,.Short)?.unwrap_or(Target {})
+        assert tentative.view_id != 0
+        assert contact.settle(false) == tentative.view_id && contact.output() == mask
+        let retired = maps.array_view()
+        assert maps.settle(false) == retired && maps.array_view() == original
+        let _ = maps.ensure(gpu,1024,3)?
+        let intermediate = maps.array_view()
+        assert maps.ensure(gpu,1024,4)? == intermediate && intermediate != original
+        let last = maps.array_view()
+        assert maps.settle(false) == last && maps.array_view() == original && maps.layer_count() == 2
+        contact.release()
+        maps.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "cascade uniforms use 80 byte records and clear unused array entries" {
+    let c = Cascades.new()
+    c.items.push(Cascade {clip_from_world:[[1.0,2.0,3.0,4.0],[5.0,6.0,7.0,8.0],
+        [9.0,10.0,11.0,12.0],[13.0,14.0,15.0,16.0]],texel_size:17.0,far_bound:18.0,pancake_padding:19.0})
+    c.items.push(Cascade {clip_from_world:[[20.0;4];4],texel_size:21.0,far_bound:22.0,pancake_padding:23.0})
+    let bytes = Vec.new<u8>()
+    c.write_uniform_array(mut bytes)
+    assert bytes.len() == 320
+    for (offset,value) in [(0u64,1.0f32),(16,5.0),(32,9.0),(48,13.0),(60,16.0),
+                           (64,17.0),(68,18.0),(72,19.0),(76,0.0),
+                           (80,20.0),(144,21.0),(148,22.0),(152,23.0),(156,0.0)] {
+        let reader = std.bytes.Reader.new(bytes[offset..])
+        assert reader.u32_le() == .Some(value.to_bits())
+    }
+    for byte in bytes[160..] { assert byte == 0 }
+}
+
+test "cascade fitting removes NDC jitter from perspective and oblique camera projections" {
+    let perspective = math.Mat4.perspective_infinite_reverse_rh(std.f32.PI/2.0,1.0,0.125)
+    let light = math.Vec3.new(0.4,-1.0,0.3)
+    let jitter = math.Mat4.from_translation(math.Vec3.new(0.015625,-0.0078125,0.0))
+    for mirror in [false,true] {
+        let camera = CascadeCamera {view:math.Mat4.IDENTITY,projection:perspective}
+        if mirror {
+            // Off-axis crop with a tilted near plane: w-z = -z_view + y_view/2 - 3.
+            let crop = perspective
+            crop.z_axis.x = 0.25
+            camera.unclipped = .Some(crop)
+            camera.projection = crop
+            camera.projection.y_axis.z = -0.5
+            camera.projection.w_axis.z = 3.0
+        }
+        let stable = Cascades.camera(camera,light,1024,CascadeConfig {})
+        assert stable.len() == 4
+        if mirror { assert std.f32.abs(stable.get(0).far_bound-16.8) < 0.00001 }
+        camera.projection = jitter.mul(camera.projection)
+        if camera.unclipped is .Some(crop) { camera.unclipped = .Some(jitter.mul(crop)) }
+        let shifted = Cascades.camera(camera,light,1024,CascadeConfig {})
+        assert shifted.as_slice() != stable.as_slice()
+        camera.jitter_ndc = [0.015625,-0.0078125]
+        let corrected = Cascades.camera(camera,light,1024,CascadeConfig {})
+        assert corrected.as_slice() == stable.as_slice()
+    }
+}

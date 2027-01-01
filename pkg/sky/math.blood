@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.sky
+
+priv const PMREM_FILTER_LOD_MIN: u32 = 4
+priv const PMREM_FILTER_EXTRA_LEVELS: u32 = 6
+priv const SKY_RAYLEIGH_SCATTERING: [f32; 3] = [5.802e-6, 13.558e-6, 33.1e-6]
+priv const SKY_RAYLEIGH_SCALE_HEIGHT: f32 = 8000.0
+priv const SKY_MIE_SCATTERING: f32 = 3.996e-6
+priv const SKY_MIE_EXTINCTION: f32 = 4.440e-6
+priv const SKY_MIE_SCALE_HEIGHT: f32 = 1200.0
+priv const SKY_OZONE_ABSORPTION: [f32; 3] = [0.650e-6, 1.881e-6, 0.085e-6]
+priv const SKY_OZONE_PEAK: f32 = 25_000.0
+priv const SKY_OZONE_HALF_WIDTH: f32 = 15_000.0
+priv const SKY_TRANSMITTANCE_SAMPLES: u32 = 40
+priv const SKY_EPSILON: f32 = 1.0
+
+priv fn vec3(a: [f32;3]) -> math.Vec3 { math.Vec3.new(a[0],a[1],a[2]) }
+priv fn array3(v: math.Vec3) -> [f32;3] { [v.x,v.y,v.z] }
+pub fn Atmosphere.default() -> Atmosphere { Atmosphere {} }
+pub fn SkyLight.is_on(l: SkyLight) -> bool { l.illuminance > 0.0 && vec3(l.direction).normalize_or_zero() != math.Vec3.ZERO }
+priv fn positive_scale(v: f32) -> f32 { if v.is_finite() && v > 0.0 { v } else { 0.0 } }
+pub fn Atmosphere.resolved(s: Atmosphere) -> Atmosphere {
+    let albedo = s.ground_albedo
+    for v in mut albedo { v = if v.is_nan() { 0.0 } else { std.num.clamp(v,0.0,1.0) } }
+    Atmosphere { ground_height: if s.ground_height.is_finite() { s.ground_height } else { 0.0 },
+        rayleigh: positive_scale(s.rayleigh), mie: positive_scale(s.mie), ozone: positive_scale(s.ozone),
+        ground_albedo: albedo, sun_disc: positive_scale(s.sun_disc), aerial_perspective: positive_scale(s.aerial_perspective) }
+}
+
+priv fn sky_atmosphere_uniform_of(sky: Atmosphere) -> SkyAtmosphereUniform {
+    let s = sky.resolved()
+    SkyAtmosphereUniform { ground_albedo: s.ground_albedo, rayleigh: s.rayleigh, mie: s.mie, ozone: s.ozone }
+}
+
+pub fn camera_radius(sky: Atmosphere, eye: math.Vec3) -> f32 {
+    let altitude = eye.y-sky.resolved().ground_height
+    SKY_GROUND_RADIUS + (if altitude.is_finite() { std.num.max(altitude,SKY_EPSILON) } else { SKY_EPSILON })
+}
+
+priv fn sky_uniform_of(sky: Atmosphere, lights: [Option<SkyLight>; 2], eye: math.Vec3) -> SkyUniform {
+    let data = SkyUniform { atmosphere: sky_atmosphere_uniform_of(sky), camera_radius: camera_radius(sky,eye) }
+    for i in 0..2 {
+        if lights[i] is .Some(light) && light.is_on() {
+            data.lights[i].direction_to_light = array3(vec3(light.direction).normalize_or_zero().scale(-1.0))
+            data.lights[i].color = array3(vec3(light.color).scale(light.illuminance))
+        } else { data.lights[i].direction_to_light = [0.0,1.0,0.0] }
+    }
+    move data
+}
+
+priv fn sky_extinction(a: SkyAtmosphereUniform, r: f32) -> math.Vec3 {
+    let h = std.num.clamp(r-SKY_GROUND_RADIUS,0.0,SKY_TOP_RADIUS-SKY_GROUND_RADIUS)
+    let rayleigh = std.f32.exp(-h/SKY_RAYLEIGH_SCALE_HEIGHT)*a.rayleigh
+    let mie = std.f32.exp(-h/SKY_MIE_SCALE_HEIGHT)*a.mie
+    let ozone = std.num.max(0.0,1.0-std.f32.abs(h-SKY_OZONE_PEAK)/SKY_OZONE_HALF_WIDTH)*a.ozone
+    let absorption = math.Vec3.splat((SKY_MIE_EXTINCTION-SKY_MIE_SCATTERING)*mie).add(vec3(SKY_OZONE_ABSORPTION).scale(ozone))
+    let scattering = vec3(SKY_RAYLEIGH_SCATTERING).scale(rayleigh).add(math.Vec3.splat(SKY_MIE_SCATTERING*mie))
+    absorption.add(scattering)
+}
+
+priv fn horizon_mu(r: f32) -> f32 {
+    -std.f32.sqrt(std.num.max(0.0,1.0-SKY_GROUND_RADIUS*SKY_GROUND_RADIUS/(r*r)))
+}
+
+pub fn transmittance(atmosphere: Atmosphere, r: f32, cosine: f32) -> math.Vec3 {
+    let a = sky_atmosphere_uniform_of(atmosphere)
+    let mu = std.num.max(cosine,horizon_mu(r))
+    let discriminant = std.num.max(0.0,r*r*(mu*mu-1.0)+SKY_TOP_RADIUS*SKY_TOP_RADIUS)
+    let distance = std.num.max(0.0,-r*mu+std.f32.sqrt(discriminant))
+    let dt = distance/SKY_TRANSMITTANCE_SAMPLES.to_f32()
+    let depth = math.Vec3.ZERO
+    for i in 0..SKY_TRANSMITTANCE_SAMPLES {
+        let t = dt*(i.to_f32()+0.5)
+        let radius = std.f32.sqrt(t*t+2.0*r*mu*t+r*r)
+        depth = depth.add(sky_extinction(a,radius).scale(dt))
+    }
+    math.Vec3.new(std.f32.exp(-depth.x),std.f32.exp(-depth.y),std.f32.exp(-depth.z))
+}
+
+pub fn visible_sun_ratio(r: f32, mu: f32, angular_diameter: f32) -> f32 {
+    let horizon = std.f32.acos(horizon_mu(r))
+    let angle = std.f32.acos(std.num.clamp(mu,-1.0,1.0))
+    let half = angular_diameter*0.5
+    if angle+half <= horizon { return 1.0 }
+    if angle-half >= horizon { return 0.0 }
+    std.num.clamp(0.5+(horizon-angle)/half*0.5,0.0,1.0)
+}
+priv fn disc_solid_angle(diameter: f32) -> f32 { diameter*diameter*0.25*3.141592653589793 }
+
+@derive(Copy)
+priv struct AtlasLevel { size: u32, origin: [u32; 2] }
+@derive(Copy)
+priv struct Atlas { cube: u32 }
+
+priv fn atlas_level_face_origin(l: AtlasLevel, face: u32) -> [u32; 2] {
+    [l.origin[0]+face%3*l.size,l.origin[1]+face/3*l.size]
+}
+priv fn Atlas.lod_max(a: Atlas) -> u32 {
+    let n = a.cube
+    let lod = 0u32
+    while n > 1 { n >>= 1; lod += 1 }
+    lod
+}
+priv fn atlas_levels(a: Atlas) -> u32 { a.lod_max()-PMREM_FILTER_LOD_MIN+1+PMREM_FILTER_EXTRA_LEVELS }
+priv fn atlas_size(a: Atlas) -> [u32; 2] { [3*std.num.max(a.cube,112),4*a.cube] }
+priv fn atlas_level(a: Atlas, level: u32) -> AtlasLevel {
+    let top = a.lod_max()
+    let lod = std.num.max(top-std.num.min(top,level),PMREM_FILTER_LOD_MIN)
+    let side = 1u32 << lod
+    let extra = std.num.max(level+PMREM_FILTER_LOD_MIN,top)-top
+    AtlasLevel { size: side, origin: [3*side*extra,4*(a.cube-side)] }
+}
+priv fn atlas_filter_roughness(a: Atlas, level: u32) -> f32 {
+    let last = (atlas_levels(a)-1).to_f32()
+    let target = level.to_f32()/last
+    let source = (level-1).to_f32()/last
+    std.f32.sqrt(target*target-source*source)*(target*1.25)
+}
+priv fn Atlas.mip(a: Atlas, level: u32) -> f32 { a.lod_max().to_f32()-level.to_f32() }
+priv fn atlas_step(a: Atlas, level: u32, first_face: u32) -> SkyEnvironmentStepUniform {
+    let l = atlas_level(a,level)
+    SkyEnvironmentStepUniform { origin: l.origin, size: l.size, first_face,
+        roughness: if level == 0 { 0.0 } else { atlas_filter_roughness(a,level) },
+        mip_in: if level == 0 { 0.0 } else { a.mip(level-1) } }
+}
+
+pub fn sun_disc(atmosphere: Atmosphere, radius: f32, light: SkyLight) -> [f32;4] {
+    let diameter = if light.angular_diameter.is_nan() { 0.0f32 } else { std.num.clamp(light.angular_diameter,0.0,1.570796327) }
+    let angle = disc_solid_angle(diameter)
+    let mu = -vec3(light.direction).normalize_or_zero().y
+    if !light.is_on() || angle <= 0.0 || visible_sun_ratio(radius,mu,diameter) <= 0.0 { return [0.0;4] }
+    let through = vec3(light.color).mul(transmittance(atmosphere,radius,mu))
+    let disc = through.scale(light.illuminance/angle*atmosphere.resolved().sun_disc)
+    [disc.x,disc.y,disc.z,diameter*0.5]
+}
+@derive(Copy)
+priv struct SkyAtmosphereUniform {
+    ground_albedo: [f32; 3] = [0.0; 3]
+    rayleigh: f32 = 0.0
+    mie: f32 = 0.0
+    ozone: f32 = 0.0
+    padding: [f32; 2] = [0.0; 2]
+}
+priv const SKY_ATMOSPHERE_UNIFORM_BYTES: u64 = 32
+priv fn SkyAtmosphereUniform.write_bytes(data: SkyAtmosphereUniform, mut out: Vec<u8>) {
+    write_floats(mut out, data.ground_albedo)
+    out.push_u32_le(data.rayleigh.to_bits())
+    out.push_u32_le(data.mie.to_bits())
+    out.push_u32_le(data.ozone.to_bits())
+    write_floats(mut out, data.padding)
+}
+priv fn pack_sky_atmosphere_uniform(data: SkyAtmosphereUniform) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SKY_ATMOSPHERE_UNIFORM_BYTES)
+    data.write_bytes(mut out)
+    move out
+}
+
+@derive(Copy)
+priv struct SkyLayerFrame {
+    sun_dir: [f32; 3] = [0.0; 3]
+    time: f32 = 0.0
+    phase: f32 = 0.0
+    padding: [f32; 3] = [0.0; 3]
+}
+priv const SKY_LAYER_FRAME_BYTES: u64 = 32
+priv fn write_sky_layer_frame(data: SkyLayerFrame, mut out: Vec<u8>) {
+    write_floats(mut out, data.sun_dir)
+    out.push_u32_le(data.time.to_bits())
+    out.push_u32_le(data.phase.to_bits())
+    write_floats(mut out, data.padding)
+}
+priv fn pack_sky_layer_frame(data: SkyLayerFrame) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SKY_LAYER_FRAME_BYTES)
+    write_sky_layer_frame(data,mut out)
+    move out
+}
+
+@derive(Copy)
+priv struct SkyLightUniform {
+    direction_to_light: [f32; 3] = [0.0; 3]
+    padding_direction: f32 = 0.0
+    color: [f32; 3] = [0.0; 3]
+    padding_color: f32 = 0.0
+}
+priv const SKY_LIGHT_UNIFORM_BYTES: u64 = 32
+priv fn SkyLightUniform.write_bytes(data: SkyLightUniform, mut out: Vec<u8>) {
+    write_floats(mut out, data.direction_to_light)
+    out.push_u32_le(data.padding_direction.to_bits())
+    write_floats(mut out, data.color)
+    out.push_u32_le(data.padding_color.to_bits())
+}
+priv fn pack_sky_light_uniform(data: SkyLightUniform) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SKY_LIGHT_UNIFORM_BYTES)
+    data.write_bytes(mut out)
+    move out
+}
+
+priv struct SkyUniform {
+    atmosphere: SkyAtmosphereUniform = SkyAtmosphereUniform {}
+    lights: [SkyLightUniform; 2] = [SkyLightUniform {}; 2]
+    camera_radius: f32 = 0.0
+    padding: [f32; 3] = [0.0; 3]
+}
+priv const SKY_UNIFORM_BYTES: u64 = 112
+priv fn write_sky_uniform(data: SkyUniform, mut out: Vec<u8>) {
+    data.atmosphere.write_bytes(mut out)
+    for item in data.lights { item.write_bytes(mut out) }
+    out.push_u32_le(data.camera_radius.to_bits())
+    write_floats(mut out, data.padding)
+}
+priv fn pack_sky_uniform(data: SkyUniform) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SKY_UNIFORM_BYTES)
+    write_sky_uniform(data,mut out)
+    move out
+}
+
+@derive(Copy)
+priv struct SkyEnvironmentStepUniform {
+    origin: [u32; 2] = [0; 2]
+    size: u32 = 0
+    first_face: u32 = 0
+    roughness: f32 = 0.0
+    mip_in: f32 = 0.0
+}
+priv const SKY_ENVIRONMENT_STEP_UNIFORM_BYTES: u64 = 24
+priv fn SkyEnvironmentStepUniform.write_bytes(data: SkyEnvironmentStepUniform, mut out: Vec<u8>) {
+    for item in data.origin { out.push_u32_le(item) }
+    out.push_u32_le(data.size)
+    out.push_u32_le(data.first_face)
+    out.push_u32_le(data.roughness.to_bits())
+    out.push_u32_le(data.mip_in.to_bits())
+}
+priv fn pack_sky_environment_step_uniform(data: SkyEnvironmentStepUniform) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SKY_ENVIRONMENT_STEP_UNIFORM_BYTES)
+    data.write_bytes(mut out)
+    move out
+}

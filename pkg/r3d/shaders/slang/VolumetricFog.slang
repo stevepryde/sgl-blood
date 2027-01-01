@@ -28,8 +28,7 @@
 #include "LookupTables.slang"
 #include "RectLight.slang"
 #include <sgl/color_space.slang>
-#include "SkyBruneton.slang"
-#include "Sky.slang"
+#include <sgl/sky_model.slang>
 
 // The volumetric fog: the camera's froxel volume, lit and integrated each
 // frame. Ported from Godot b130438's

@@ -22,7 +22,7 @@
 #include "GlowCommon.slang"
 
 #ifdef SGL_GAME
-#include "GameColor.slang"
+#include <sgl/color_space.slang>
 #include "Game.slang"
 [[vk::binding(0, 2)]] ConstantBuffer<GlowParams> glow_params;
 float4 glow_shade(float4 color,GlowContext ctx) {

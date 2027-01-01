@@ -19,8 +19,7 @@ pub fn RasterStages.new(gpu: sgl.r3d.UploadContext) -> RasterStages needs { sgl.
 }
 // Both the upsampler and opaque lighting cache groups that pin the mask.
 priv fn RasterStages.forget_shadow_mask(mut a: RasterStages, id: u64) needs { sgl.gpu.Driver } {
-    a.opaque.regular.release()
-    a.opaque.receiver.release()
+    OpaqueStage.forget_lighting_view(mut a.opaque,id)
     stage_layouts_forget_view(mut a.shadows.programs.layouts,id)
 }
 pub fn RasterStages.forget_shadow(mut a: RasterStages, id: u64) needs { sgl.gpu.Driver } {
@@ -42,8 +41,9 @@ pub fn RasterStages.settle_sample(mut a: RasterStages, outcome: FrameSettlement)
     a.lights.settle(submitted)
     AerialSkyStage.settle(mut a.aerial,commit)
     opaque_stage_settle_sample(mut a.opaque,outcome)
-    let retired = DirectionalShadowsStage.settle_sample(mut a.shadows,outcome)
+    let (retired,mask) = directional_shadows_settle_views(mut a.shadows,outcome)
     if retired != 0 { RasterStages.forget_shadow(mut a,retired) }
+    if mask != 0 { OpaqueStage.forget_lighting_view(mut a.opaque,mask) }
     if a.resized.take() is .Some(change) {
         if submitted { target_batch_finish(change.1) }
         else {
@@ -68,17 +68,18 @@ pub fn RasterStages.forget_scene(mut a: RasterStages) needs { sgl.gpu.Driver } {
     a.fog.targets.field_group.release()
     transparent_stage_forget_scene(mut a.transparent)
     stage_programs_forget(mut a.lights.programs)
-    stage_programs_forget(mut a.aerial.programs)
+    a.aerial.inner.forget_inputs()
     a.layer = .None
     opaque_stage_forget_backdrops(mut a.opaque)
     raster_scratch_release(mut a.opaque.raster)
+    a.opaque.ao.forget_inputs()
     stage_programs_forget(mut a.opaque.programs)
     a.opaque.regular.release()
     a.opaque.receiver.release()
     for slot in mut a.opaque.ink_slots { slot.group.release() }
     directional_shadows_stage_forget_scene(mut a.shadows)
 }
-pub fn RasterStages.release(mut a: RasterStages) needs { sgl.gpu.Driver } {
+pub fn RasterStages.release(move a: RasterStages) needs { sgl.gpu.Driver } {
     if a.resized.take() is .Some(change) { target_batch_finish(change.1) }
     if a.probe.take() is .Some(p) { p.release() }
     a.bindings.release()
@@ -88,9 +89,10 @@ pub fn RasterStages.release(mut a: RasterStages) needs { sgl.gpu.Driver } {
     a.fog.release()
     a.transparent.release()
     a.lights.release()
-    AerialSkyStage.release(mut a.aerial)
-    a.opaque.release()
-    a.shadows.release()
+    let RasterStages {opaque,shadows,aerial,..} = move a
+    aerial.release()
+    opaque.release()
+    shadows.release()
 }
 
 // Retire the camera pipelines when their borrowed custom layout changes.
@@ -108,20 +110,21 @@ priv fn RasterStages.retire_backdrop(mut a: RasterStages) needs { sgl.gpu.Driver
     a.layer = .None
 }
 pub fn RasterStages.forget_sky(mut a: RasterStages, pool: SceneSkyPool) needs { sgl.gpu.Driver } {
-    for slot in pool.slots {
-        if a.layer is .Some(b) && slot.layer is .Some(owner) && b.layout == owner.layout {
+    for i in 0..pool.inner.slot_count() {
+        let environment = pool.inner.slot_environment(i)
+        if a.layer is .Some(b) && pool.inner.slot_layer(i) is .Some(owner) && b.layout == owner.layout {
             a.retire_backdrop()
         }
-        a.bindings.forget_sky(slot.environment)
-        a.transparent.bindings.forget_sky(slot.environment)
-        a.transparent.wet.forget_sky(slot.environment)
-        stage_layouts_forget_view(mut a.transparent.effects.layouts,slot.environment)
+        a.bindings.forget_sky(environment)
+        a.transparent.bindings.forget_sky(environment)
+        a.transparent.wet.forget_sky(environment)
+        stage_layouts_forget_view(mut a.transparent.effects.layouts,environment)
     }
-    for t in pool.tables { stage_layouts_forget_view(mut a.aerial.programs.layouts,t.transmittance) }
+    for i in 0..pool.inner.table_count() { a.aerial.inner.forget_view(pool.inner.table_views(i)[0]) }
 }
 pub fn ReflectionsStage.forget_sky(mut reflections: ReflectionsStage, pool: SceneSkyPool) needs { sgl.gpu.Driver } {
     if reflections.source.take() is .Some(source) {
-        for slot in pool.slots { stage_layouts_forget_view(mut source.passes.layouts,slot.environment) }
+        for i in 0..pool.inner.slot_count() { stage_layouts_forget_view(mut source.passes.layouts,pool.inner.slot_environment(i)) }
         reflections.source = .Some(move source)
     }
 }
@@ -148,7 +151,7 @@ pub fn RasterStages.draw(mut a: RasterStages, mut pipelines: GeometryPipelines, 
     // reflection. Only the water medium can still need a surface layer.
     let primary = exclude.is_none()
     let medium = e.water && s.water.medium.is_some()
-    let _ = DirectionalShadowsStage.ensure(mut a.shadows,gpu,e.cascade_size,frame.shadow.cascades.list.len())?
+    let _ = DirectionalShadowsStage.ensure(mut a.shadows,gpu,e.cascade_size,frame.shadow.cascades.inner.as_slice().len())?
     let cascade_draw = directional_shadows_stage_plan_cascades(mut a.shadows,s,input,frame.shadow,frame.uniform.primary_sun,diagnostics.disable,if planning { .Compile } else { .Live })?
     frame_views_prepare_draws(mut a.views,s,input,frame,exclude,cascade_draw)?
     let options = TargetOptions {layout,compact,deferred:e.deferred_gi,masks:e.taa || e.fsr || e.metalfx,
@@ -159,6 +162,10 @@ pub fn RasterStages.draw(mut a: RasterStages, mut pipelines: GeometryPipelines, 
     if a.targets.sizes != sizes || a.targets.options != options {
         let previous = a.targets.clone()
         let batch = view_targets_stage_resize(mut a.targets,gpu,sizes,options)?
+        for t in batch.retired {
+            a.opaque.ao.forget_view(t.view_id)
+            a.shadows.contact_pass.forget_view(t.view_id)
+        }
         // Invalidate before recording so the new bindings stay warm on submit.
         if previous.shadow_mask.texture != 0 && previous.shadow_mask.texture != a.targets.shadow_mask.texture {
             a.forget_shadow_mask(previous.shadow_mask.view_id)
@@ -190,13 +197,13 @@ pub fn RasterStages.draw(mut a: RasterStages, mut pipelines: GeometryPipelines, 
     let aerial = 0u64
     let layer: Option<SkyLayerGroup> = .None
     if input.environment is .Sky(sky) {
-        let slot = sky_pool.slots[a.sky_index]
-        lighting.sky = .Some((slot.sky_view,slot.environment))
-        layer = sky_environment_slot_bindings(slot)
+        let .Some(slot) = sky_pool.inner.prepared(a.sky_index) else { fail .InvalidFrame }
+        lighting.sky = .Some((slot.sky_view,slot.pmrem_view))
+        layer = sky_pool.layer(a.sky_index)
         if e.aerial_perspective && effective_config_fog_layout(e,input).is_some() {
             aerial = AerialSkyStage.encode(mut a.aerial,s,encoder,sky_pool,a.sky_index,input.camera,sky)?
         }
-        sgl.gpu.Driver.copy_buffer(encoder,slot.axes,0,views.frame.buffer,752,96)
+        sgl.gpu.Driver.copy_buffer(encoder,slot.axes_buffer,0,views.frame.buffer,752,96)
     } else if e.dynamic_gi.is_some() && input.environment is .Map(id) {
         let axes = SceneSkyPool.map_axes(mut sky_pool,s,encoder,id,input.diffuse_environment.yaw)?
         sgl.gpu.Driver.copy_buffer(encoder,axes,0,views.frame.buffer,752,96)

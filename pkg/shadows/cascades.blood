@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.shadows
+
+priv fn next_near_bound(far: f32) -> f32 { far-CASCADE_OVERLAP*std.f32.abs(far) }
+priv fn snap_center(center: f32, origin: f64, step: f32) -> f32 {
+    let offset = (origin%step.to_f64()).to_f32()
+    std.f32.round((center+offset)/step)*step-offset
+}
+priv fn light_offset(axis: math.Vec4, origin: [f64;3]) -> f64 {
+    axis.x.to_f64()*origin[0]+axis.y.to_f64()*origin[1]+axis.z.to_f64()*origin[2]
+}
+// A whole-texel translation preserves the world-space sample lattice. Use a
+// larger increment only where the projected slice leaves room for the taps.
+priv fn fit_center(center: f32, origin: f64, texel: f32, step: f32, lo: f32, hi: f32, extent: f32) -> f32 {
+    let snapped = snap_center(center,origin,step)
+    if snapped-extent <= lo && snapped+extent >= hi { return snapped }
+    snap_center(center,origin,texel)
+}
+// Standalone coarse fits reserve a whole snap step, as the outer maps do.
+priv const FIRST_OUTER_CASCADE: u32 = 2
+priv fn fit_shadow(corners: [math.Vec3;8], light: math.Mat4, world: math.Mat4, far: f32, size: u32,
+    origin: [f64;3], coarse: bool, cascade: u32 = FIRST_OUTER_CASCADE, disc: Option<f32> = .None, reflected: bool = false) -> Cascade {
+    let center = math.Vec3.ZERO
+    for p in corners { center = center.add(p.scale(0.125)) }
+    let radius = 0.0f32
+    let lower = math.Vec3.splat(std.f32.MAX)
+    let upper = math.Vec3.splat(-std.f32.MAX)
+    let basis = light.mul(world)
+    for p in corners {
+        radius = std.num.max(radius,p.distance(center))
+        let point = basis.transform_point3(p)
+        lower = lower.min(point)
+        upper = upper.max(point)
+    }
+    let c = basis.transform_point3(center)
+    let side = std.num.max(size,2).to_f32()
+    let stride = if coarse { std.num.max(1,size/32).to_f32() } else { 1.0f32 }
+    let near = upper.z+PANCAKE_MARGIN
+    let hi = near
+    let lo = lower.z
+    let search = disc.unwrap_or(0.0)*(near-lo)
+    let reserve = if cascade >= FIRST_OUTER_CASCADE && disc.is_none() { stride } else { 1.0f32 }
+    let span = 2.0*radius
+    if reflected && span > 0.0 && span.is_finite() {
+        // Quantize the receiver span before adding map-dependent padding.
+        // A shifted off-axis crop can otherwise change the texel lattice.
+        if coarse && side > stride+17.0 {
+            // Allow half a snap step, eight filter texels and the blocker
+            // search on each side, plus one texel for rounding.
+            reserve = stride+17.0
+            span += 2.0*search
+        }
+        let unit = std.num.max(1.0f32,std.f32.from_bits(span.to_bits() & 0x7f800000)/32.0)
+        span = std.f32.ceil(span/unit)*unit
+    }
+    let diameter = std.f32.ceil(span*side/(side-reserve))
+    let texel = diameter/side
+    let step = texel*stride
+    let axes = light.transpose()
+    let extent = 0.5*diameter-8.0*texel-search
+    let x = fit_center(c.x,light_offset(axes.x_axis,origin),texel,step,lower.x,upper.x,extent)
+    let y = fit_center(c.y,light_offset(axes.y_axis,origin),texel,step,lower.y,upper.y,extent)
+    if coarse {
+        let offset = (light_offset(axes.z_axis,origin)%step.to_f64()).to_f32()
+        hi = std.f32.ceil((hi+offset)/step)*step-offset
+        lo = std.f32.floor((lo-3.0*texel+offset)/step)*step-offset
+    }
+    let m = light
+    m.w_axis = math.Vec4.new(-x,-y,-hi,1.0)
+    let clip = math.Mat4.from_scale(math.Vec3.new(2.0/diameter,2.0/diameter,1.0/(hi-lo)))
+    clip.w_axis.z = 1.0
+    Cascade {clip_from_world:matrix_columns(clip.mul(m)),texel_size:texel,far_bound:far,pancake_padding:hi-near}
+}
+// Reverse-Z clips at w-z >= 0. In view space the oblique plane is
+// row(w)-row(z). For a perspective ray normalized to z=-1 its signed
+// slope is affine over the crop, so the maximum lies at a corner.
+priv fn mirror_near(clipped: math.Mat4, inv: math.Mat4, near: f32) -> f32 {
+    let rows = clipped.transpose()
+    let plane = rows.w_axis.sub(rows.z_axis)
+    if plane.w >= 0.0 || !plane.is_finite() { return near }
+    let steepest = 0.0f32
+    for x in [-1.0f32,1.0] {
+        for y in [-1.0f32,1.0] {
+            let p = inv.mul_vec4(math.Vec4.new(x,y,1.0,1.0))
+            if p.z >= 0.0 { return near }
+            let slope = plane.truncate().dot(p.truncate())/(-p.z)
+            if !slope.is_finite() { return near }
+            steepest = std.num.max(steepest,slope)
+        }
+    }
+    // Parallel and backward rays never reach the visible half-space.
+    if steepest <= 0.0 { return std.f32.INFINITY }
+    std.num.max(near,-plane.w/steepest)
+}
+priv fn shadow_slices(camera: CascadeCamera, capture: bool, direction: math.Vec3, shadow: CascadeConfig, size: u32,
+    origin: [f64;3], mut result: Cascades) {
+    result.items.clear()
+    if size == 0 || direction.normalize_or_zero() == math.Vec3.ZERO { return }
+    let .Some(world) = camera.view.try_inverse() else { return }
+    let j = camera.jitter_ndc
+    let unjitter = if j == [0.0;2] { math.Mat4.IDENTITY } else { math.Mat4.from_translation(math.Vec3.new(-j[0],-j[1],0.0)) }
+    let projection = unjitter.mul(camera.unclipped.unwrap_or(camera.projection))
+    let .Some(inv) = projection.try_inverse() else { return }
+    let front = inv.mul_vec4(math.Vec4.new(0.0,0.0,1.0,1.0))
+    let near = if capture { 0.0f32 } else { -front.z/front.w }
+    let requested = if shadow.distance.is_nan() { 0.0f32 } else { shadow.distance }
+    let distance = std.num.max(near+0.001,std.num.min(requested,MAX_SHADOW_DISTANCE))
+    let reflected = camera.unclipped.is_some() && projection.w_axis.w == 0.0 && projection.z_axis.w == -1.0
+    if reflected {
+        near = mirror_near(unjitter.mul(camera.projection),inv,near)
+        if near >= distance { return }
+    }
+    let count = std.num.clamp(shadow.cascades,1,MAX_CASCADES)
+    let dir = direction.normalize_or_zero()
+    let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let light = math.Mat4.look_to_rh(math.Vec3.ZERO,dir,up)
+    let start = near
+    for i in 0..count {
+        let far = if i+1 == count { distance } else { near+[0.1f32,0.2,0.5][i.to_u64()]*(distance-near) }
+        let corners = [math.Vec3.ZERO;8]
+        for j in 0..8 {
+            let x = if (j & 1) == 0 { -1.0f32 } else { 1.0 }
+            let y = if (j & 2) == 0 { -1.0f32 } else { 1.0 }
+            if capture { corners[j] = math.Vec3.new(x*far,y*far,if j < 4 { far } else { -far }); continue }
+            let z = if j < 4 { start } else { far }
+            let clip = projection.mul_vec4(math.Vec4.new(0.0,0.0,-z,1.0))
+            let p = inv.mul_vec4(math.Vec4.new(x,y,clip.z/clip.w,1.0))
+            corners[j] = p.truncate().scale(1.0/p.w)
+        }
+        result.items.push(fit_shadow(corners,light,world,far,size,origin,shadow.stabilize,i,shadow.disc_radius,reflected))
+        start = std.num.max(near,next_near_bound(far))
+    }
+}
+
+pub fn CascadeConfig.default() -> CascadeConfig { CascadeConfig {} }
+priv fn column(a: [f32;4]) -> math.Vec4 { math.Vec4.new(a[0],a[1],a[2],a[3]) }
+pub fn Cascade.matrix(c: Cascade) -> math.Mat4 {
+    let a = c.clip_from_world
+    math.Mat4.from_cols(column(a[0]),column(a[1]),column(a[2]),column(a[3]))
+}
+pub fn Cascade.write_bytes(c: Cascade, mut out: Vec<u8>) {
+    for col in c.clip_from_world { write_floats(mut out,col) }
+    write_floats(mut out,[c.texel_size,c.far_bound,c.pancake_padding,0.0])
+}
+pub fn Cascades.new() -> Cascades { Cascades {} }
+pub fn Cascades.clear(mut c: Cascades) { c.items.clear() }
+pub fn Cascades.len(c: Cascades) -> u64 { c.items.len() }
+pub fn Cascades.is_empty(c: Cascades) -> bool { c.items.is_empty() }
+pub fn Cascades.as_slice(c: Cascades) -> [Cascade] { c.items.view_of() }
+pub fn Cascades.get(c: Cascades, index: u64) -> Cascade { c.items[index].clone() }
+pub fn Cascades.write_uniform_array(c: Cascades, mut out: Vec<u8>) {
+    let end = out.len()+MAX_CASCADES.to_u64()*CASCADE_UNIFORM_BYTES
+    for item in c.items { item.write_bytes(mut out) }
+    out.resize_u8(end,0)
+}
+pub fn Cascades.camera_into(mut c: Cascades, camera: CascadeCamera, light_direction: math.Vec3, map_size: u32,
+    config: CascadeConfig, world_origin: [f64;3] = [0.0;3]) {
+    shadow_slices(camera,false,light_direction,config,map_size,world_origin,mut c)
+}
+pub fn Cascades.camera(camera: CascadeCamera, light_direction: math.Vec3, map_size: u32,
+    config: CascadeConfig, world_origin: [f64;3] = [0.0;3]) -> Cascades {
+    let c = Cascades.new()
+    c.camera_into(camera,light_direction,map_size,config,world_origin)
+    move c
+}
+pub fn Cascades.capture_into(mut c: Cascades, center: math.Vec3, light_direction: math.Vec3, map_size: u32,
+    config: CascadeConfig, world_origin: [f64;3] = [0.0;3]) {
+    let camera = CascadeCamera {view:math.Mat4.from_translation(center.scale(-1.0)),projection:math.Mat4.IDENTITY}
+    shadow_slices(camera,true,light_direction,config,map_size,world_origin,mut c)
+}
+pub fn Cascades.capture(center: math.Vec3, light_direction: math.Vec3, map_size: u32,
+    config: CascadeConfig, world_origin: [f64;3] = [0.0;3]) -> Cascades {
+    let c = Cascades.new()
+    c.capture_into(center,light_direction,map_size,config,world_origin)
+    move c
+}
+
+priv fn upload_column(v: math.Vec4) -> [f32; 4] { [v.x,v.y,v.z,v.w] }
+priv fn matrix_columns(m: math.Mat4) -> [[f32; 4]; 4] {
+    [upload_column(m.x_axis),upload_column(m.y_axis),upload_column(m.z_axis),upload_column(m.w_axis)]
+}

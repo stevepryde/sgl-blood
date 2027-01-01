@@ -43,7 +43,7 @@ pub fn View.new(r: Renderer, gpu: UploadContext, format: sgl.gpu.TextureFormat, 
     if gpu.device != r.gpu.device || gpu.queue != r.gpu.queue || !output_format_supported(format) { fail .InvalidFrame }
     let sizes = checked_sizes(gpu,size,scale,settings,sgl.r3d.low_level.ViewCapabilities {fsr:r.capabilities.fsr,metalfx:sgl.gpu.Driver.limit(gpu.device,27) != 0})?
     let raster = sgl.r3d.low_level.RasterStages.new(gpu)?
-    errdefer sgl.r3d.low_level.RasterStages.release(mut raster)
+    errdefer sgl.r3d.low_level.RasterStages.release(move raster)
     let reflections = sgl.r3d.low_level.ReflectionsStage.new(gpu)?
     errdefer reflections.release()
     let exposure = sgl.r3d.low_level.ExposureStage.new(gpu)?
@@ -89,6 +89,7 @@ pub fn View.stats(v: View) -> FrameStats { v.stats }
 priv fn view_select_scene(mut v: View, scene: u64) needs { sgl.gpu.Driver } {
     if v.cache_scene != scene && v.cache_scene != 0 {
         sgl.r3d.low_level.RasterStages.forget_scene(mut v.raster)
+        v.aa.forget_inputs()
         v.reflections.forget_inputs()
         // A warmed view has no submitted scene to roll back to. Its trace
         // pipelines still reference the previous scene's binding layouts.
@@ -124,6 +125,18 @@ priv fn camera_targets_expired(mut idle: u32, active: bool) -> bool {
     idle = if active { 0 } else { idle+1 }
     idle >= 120
 }
+priv fn retires_aa_input(a: sgl.r3d.low_level.ViewTargets, b: sgl.r3d.low_level.ViewTargets, submitted: bool, swapped: bool) -> bool {
+    // begin_depth rotates the two history pairs without retiring either view.
+    for pair in [(a.composite.view_id,b.composite.view_id),
+                 (a.depth.view_id,if swapped { b.previous_depth.view_id } else { b.depth.view_id }),
+                 (a.previous_depth.view_id,if swapped { b.depth.view_id } else { b.previous_depth.view_id }),
+                 (a.surface_depth.view_id,if swapped { b.previous_surface_depth.view_id } else { b.surface_depth.view_id }),
+                 (a.motion.view_id,b.motion.view_id),(a.reactive.view_id,b.reactive.view_id),
+                 (a.composition.view_id,b.composition.view_id)] {
+        if pair.0 != pair.1 && (if submitted { pair.0 } else { pair.1 }) != 0 { return true }
+    }
+    false
+}
 priv fn view_settle(mut v: View, outcome: sgl.r3d.low_level.FrameSettlement, compiled: bool = false) needs { sgl.gpu.Driver } {
     let submitted = outcome != .Discard
     let commit = outcome == .Commit
@@ -158,13 +171,17 @@ priv fn view_settle(mut v: View, outcome: sgl.r3d.low_level.FrameSettlement, com
         } else if commit { v.mirrors[i].idle += 1 }
         let obsolete = commit && v.mirrors[i].scene != v.scene_key
         if obsolete || v.mirrors[i].idle >= 120 || (!submitted && !v.mirrors[i].warmed && v.mirrors[i].submitted.is_none()) {
-            auxiliary_view_release(mut v.mirrors[i].picture)
-            if (try v.mirrors.swap_remove(i)) is .Err(_) { break }
+            let .Ok(item) = try v.mirrors.swap_remove(i) else { break }
+            let MirrorView {picture,..} = move item
+            auxiliary_view_release(move picture)
         } else { i += 1 }
     }
     v.history.settle(commit)
     // These caches outlive a discarded encoder. Drop bindings to the raster
     // images that will be freed, including the rotating depth pair.
+    if v.raster.resized is .Some(change) && retires_aa_input(change.0,v.raster.targets,submitted,v.raster.depth_started) {
+        v.aa.forget_inputs()
+    }
     if v.raster.resized is .Some(change) && change.0.sizes.render != v.raster.targets.sizes.render {
         let retired = if submitted { change.0 } else { v.raster.targets }
         for depth in [retired.depth.view_id,retired.previous_depth.view_id] {
@@ -209,6 +226,7 @@ priv fn view_settle(mut v: View, outcome: sgl.r3d.low_level.FrameSettlement, com
     if v.effect_view != 0 && v.effect_view != v.effect.output.view_id { v.forget_effect_output(v.effect_view) }
     v.effect_view = v.effect.output.view_id
     if mean != 0 {
+        v.aa.forget_inputs()
         v.exposure.forget_view(mean)
         v.forget_aa_output(mean)
     }
@@ -231,7 +249,10 @@ pub fn View.release(move v: View) needs { sgl.gpu.Driver } {
     view_settle_stale(mut v)
     let View {active,aa,raster,reflections,post_fx,exposure,effect,dof,blur,outline,post,accumulation,mirrors,..} = move v
     active.release_mutex()
-    for m in mut mirrors { auxiliary_view_release(mut m.picture) }
+    Vec.drain_with(move mirrors) { move item =>
+        let MirrorView {picture,..} = move item
+        auxiliary_view_release(move picture)
+    }
     sgl.r3d.low_level.AntialiasingStage.release(move aa)
     if post_fx.take() is .Some(c) { sgl.r3d.low_level.PostFx.release(move c) }
     reflections.release()
@@ -242,5 +263,5 @@ pub fn View.release(move v: View) needs { sgl.gpu.Driver } {
     outline.release()
     post.release()
     accumulation.release()
-    sgl.r3d.low_level.RasterStages.release(mut raster)
+    sgl.r3d.low_level.RasterStages.release(move raster)
 }

@@ -43,6 +43,14 @@ details. The layer descriptions explain how those internals work.
 
 ---
 
+The [standalone example](../examples/layer2_smoke/main.blood) records the
+same lower-level passes without a scene. [`sgl.ao`](../pkg/ao/README.md)
+consumes depth, normal and motion. [`sgl.sky`](../pkg/sky/README.md) owns
+the shared scattering tables, environment slots, per-view aerial volumes
+and cubemap filters. [`sgl.shadows`](../pkg/shadows/README.md) fits cascades,
+manages depth arrays and traces screen-space contacts. R3D supplies caster
+draws, local lights, and scene-specific backdrop bindings.
+
 ## Layer 2a · Shared shading library
 
 Author [built-in passes](r3d-examples.md#change-a-built-in-shader) in
@@ -51,7 +59,9 @@ Vulkan and Direct3D 12 compile the selected entry with pipeline constants
 on demand. Metal also uses Slang for custom R3D programs.
 
 [The pack builder](../tools/shader_tool/) lowers the same Slang to WGSL for
-WebGPU. The browser loads `r3d.shaders.gz` and `display.shaders.gz` and supplies shader assets on
+WebGPU. The browser loads `r3d.shaders.gz`, `display.shaders.gz`, `ao.shaders.gz`,
+`sky.shaders.gz`, `shadows.shaders.gz`, `fidelity.shaders.gz` and
+`post_fx.shaders.gz` and supplies shader assets on
 demand. Raster variants share code across layouts. WebGPU checks statically
 used resources, so the pack selects the fallback code for absent bindings
 before pipeline specialization.
@@ -676,10 +686,10 @@ Water simulation and the waterline pass use separate grids. See [`LICENSE-webgl-
 
 `sgl.r3d` shares one [`sgl.post_fx`](../pkg/post_fx/README.md) context per
 view between `.Crystal` SSR and `.Taa`. This DiligentFX temporal middleware
-also supplies blue noise. The `.Fsr3` path uses the standalone AMD FSR 3.1.4
-temporal upscaler in [`sgl.fidelity`](../pkg/fidelity/README.md).
-Velvet SSR and MetalFX integration belong to `sgl.r3d`, as do the exposure,
-depth of field, motion blur and presentation stages below.
+also supplies blue noise. [`sgl.upscale`](../pkg/upscale/README.md) selects
+MetalFX or the AMD FSR 3.1.4 implementation in [`sgl.fidelity`](../pkg/fidelity/README.md).
+Velvet SSR stays in R3D. [`sgl.display`](../pkg/display/README.md) owns the
+exposure, depth of field, motion blur and presentation stages below.
 
 Keep these stages per view. Each encode returns a borrowed target for the
 next consumer. Settle each attempted stage and the view history with the

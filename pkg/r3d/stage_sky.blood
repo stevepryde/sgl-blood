@@ -2,409 +2,66 @@
 namespace sgl.r3d.low_level
 
 // The same layer shades visible sky, diffuse axes and the reflection atlas.
-priv fn sky_layer_source(device: u64, root: ShaderModule, source: str) -> str needs { sgl.gpu.Driver } {
+priv fn sky_layer_source(device: u64, source: str) -> str needs { sgl.gpu.Driver } {
     let target = sgl.gpu.Driver.limit(device,30)
-    shader_program(target,if root == .Backdrop { "Backdrop" } else { "SkyEnvironment" },source)
+    shader_program(target,"Backdrop",source)
 }
 
-// SGL3D sky/environment.rs 16-step incremental PMREM atlas refresh cycle
-// (Godot Sky.PROCESS_MODE_INCREMENTAL / Three r185 PMREM).
-priv const SKY_ATLAS_STEPS: [(u32,u32,u32); 16] = [
-    (0,0,6),(1,0,1),(1,1,1),(1,2,1),(1,3,1),(1,4,1),(1,5,1),
-    (2,0,3),(2,3,3),(3,0,6),(4,0,6),(5,0,6),(6,0,6),(7,0,6),(8,0,6),(9,0,6)
-]
-@derive(Copy, Eq)
-priv struct SkyAtlasCycle { next: u8 = 0, active: bool = false, stale: bool = false }
-
-// Queue writes precede the whole encoder. Reserve one slot per distinct
-// input until settlement, then reuse the storage on the next recording.
-pub struct SceneSkyPool {
-    priv programs: StagePrograms = StagePrograms {}, priv shared: SkyScratch = SkyScratch {},
-    priv tables: Vec<SkyTables> = [], priv slots: Vec<SkyEnvironmentSlot> = [], priv maps: Vec<MapAxes> = [],
-    priv packed: BytePacker = BytePacker {}
+pub struct SceneSkyPool { priv inner: sgl.sky.SkyPool = sgl.sky.SkyPool.new() }
+pub fn SceneSkyPool.pool(p: SceneSkyPool) -> view sgl.sky.SkyPool { p.inner }
+pub fn SceneSkyPool.release(move p: SceneSkyPool) needs { sgl.gpu.Driver } {
+    let SceneSkyPool {inner} = move p
+    inner.release()
 }
-priv struct SkyScratch {
-    owned: Handles = Handles {}, scratch: u64 = 0, input: u64 = 0, steps: Vec<u64> = []
+priv fn sky_samplers(scene: sgl.r3d.Scene) -> sgl.sky.SkySamplers {
+    sgl.sky.SkySamplers {linear_clamp:scene.samplers.linear,environment:scene.samplers.environment}
 }
-priv fn sky_scratch_new(gpu: sgl.r3d.UploadContext) -> SkyScratch needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let s = SkyScratch {}
-    errdefer handles_release(mut s.owned)
-    let spec = Atlas {cube:128}
-    let size = atlas_size(spec)
-    s.scratch = handles_image(mut s.owned,gpu,size[0],size[1],1,1,5,6)?
-    s.input = handles_sampled(mut s.owned,s.scratch,2,1,1,0)?
-    for step in SKY_ATLAS_STEPS { s.steps.push(handles_buffer(mut s.owned,gpu,pack_sky_environment_step_uniform(atlas_step(spec,step.0,step.1)),64)?) }
-    move s
-}
-priv struct SkyTables {
-    owned: Handles, transmittance: u64, multiple: u64,
-    key: BytePacker = BytePacker {}, used: bool = false, valid: bool = false, ready: bool = false
-}
-priv fn SkyTables.new(gpu: sgl.r3d.UploadContext) -> SkyTables needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let owned = Handles {}
-    errdefer handles_release(mut owned)
-    let transmittance = handles_stage_image(mut owned,gpu,[256,128],1,5)?
-    let multiple = handles_stage_image(mut owned,gpu,[32,32],1,5)?
-    SkyTables {owned:move owned,transmittance,multiple}
-}
-@derive(Eq)
-priv struct SkyLayerKey { id: sgl.r3d.SkyLayerId, sun: [u32;3], time: u32, phase: u32, params: [u8;96] }
-priv fn sky_layer_key(sky: sgl.r3d.Sky, frame: FrameUniform) -> Option<SkyLayerKey> {
-    let .Some(layer) = sky.layer else { return .None }
-    let sun = frame.primary_sun.sun_dir
-    .Some(SkyLayerKey {id:layer.id,sun:[sun[0].to_bits(),sun[1].to_bits(),sun[2].to_bits()],
-        time:frame.elapsed_seconds.to_bits(),phase:frame.animation_phase.to_bits(),params:layer.parameters})
-}
-priv struct SkyEnvironmentSlot {
-    owned: Handles, uniform: u64, atlas: u64, output: u64, sky_view: u64, environment: u64, axes: u64,
-    layer: Option<SkyBindings> = .None, layer_key: Option<SkyLayerKey> = .None, pending_layer: Option<SkyLayerKey> = .None,
-    committed: BytePacker = BytePacker {}, pending: BytePacker = BytePacker {},
-    cycle: Option<SkyAtlasCycle> = .None, cycle_pending: Option<SkyAtlasCycle> = .None,
-    captured_pending: bool = false, cut_pending: bool = false, cut_owed: bool = false, retry_capture: bool = false,
-    ready: bool = false, dirty: bool = false, table: u64 = 0
-}
-priv fn SkyEnvironmentSlot.new(gpu: sgl.r3d.UploadContext) -> SkyEnvironmentSlot needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let owned = Handles {}
-    errdefer handles_release(mut owned)
-    let uniform = handles_stage_buffer(mut owned,gpu.device,SKY_UNIFORM_BYTES,72)?
-    let sky_view = handles_stage_image(mut owned,gpu,[400,200],1,5)?
-    let axes = handles_stage_buffer(mut owned,gpu.device,96,132)?
-    let spec = Atlas {cube:128}
-    let size = atlas_size(spec)
-    let atlas = handles_image(mut owned,gpu,size[0],size[1],1,1,5,13)?
-    let output = handles_sampled(mut owned,atlas,1,1,1,0)?
-    let environment = handles_sampled(mut owned,atlas,2,1,1,0)?
-    SkyEnvironmentSlot {owned:move owned,uniform,atlas,output,sky_view,environment,axes}
-}
-priv fn SkyEnvironmentSlot.release(mut s: SkyEnvironmentSlot) needs { sgl.gpu.Driver } {
-    if s.layer.take() is .Some(b) { sky_bindings_release(mut b) }
-    handles_release(mut s.owned)
-}
-pub fn SceneSkyPool.release(mut p: SceneSkyPool) needs { sgl.gpu.Driver } {
-    stage_programs_release(mut p.programs)
-    for s in mut p.slots { s.release() }
-    for t in mut p.tables { handles_release(mut t.owned) }
-    for m in mut p.maps { handles_release(mut m.owned) }
-    handles_release(mut p.shared.owned)
-}
-
-// A separate key lets cameras at different altitudes share both tables.
-// A failed pass cannot certify a partially written pair.
-priv fn SceneSkyPool.atmosphere(mut p: SceneSkyPool, scene: sgl.r3d.Scene, encoder: u64, uniform: u64) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let key = p.packed.buf[..SKY_ATMOSPHERE_UNIFORM_BYTES]
-    let index = p.tables.len()
-    for i in 0..p.tables.len() {
-        if byte_packer_bytes(p.tables[i].key) == key && (p.tables[i].ready || p.tables[i].valid) { index = i; break }
-        if !p.tables[i].used && index == p.tables.len() { index = i }
-    }
-    if index == p.tables.len() { p.tables.push(SkyTables.new(scene.gpu)?) }
-    p.tables[index].used = true
-    if byte_packer_bytes(p.tables[index].key) != key {
-        p.tables[index].valid = false
-        byte_packer_reset(mut p.tables[index].key)
-        byte_packer_slice(mut p.tables[index].key,key)
-    }
-    if !p.tables[index].valid && !p.tables[index].ready {
-        let passes = ComputeGroups.new(encoder,0)
-        defer passes.finish()
-        let pass = passes.group(0,0)?
-        let d = scene.gpu.device
-        let t = p.tables[index]
-        stage_programs_run(mut p.programs,d,pass,.SkyTransmittance,"transmittance_lut_main",[input_binding(0,1,uniform),output_binding(4,13,5,t.transmittance)],[16,8],index)?
-        stage_programs_run(mut p.programs,d,pass,.SkyMultiscattering,"multiscattering_lut_main",
-            [input_binding(0,1,uniform),input_binding(1,5,t.transmittance),input_binding(3,3,scene.samplers.linear),output_binding(4,13,5,t.multiple)],[32,32],index)?
-        p.tables[index].ready = true
-    }
-    index
-}
-
-priv fn SkyEnvironmentSlot.bind_layer(mut s: SkyEnvironmentSlot, mut programs: StagePrograms, scene: sgl.r3d.Scene, sky: sgl.r3d.Sky, frame: FrameUniform)
-    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if s.layer is .Some(b) {
-        let keep = if sky.layer is .Some(custom) { b.id == custom.id }
-            else { slots_find(scene.sky.slots,b.id.index,b.id.generation).is_some() }
-        if !keep && s.layer.take() is .Some(old) {
-            let layout = old.layout
-            for item in programs.pipelines.entries {
-                if item.key.layer.is_some() && item.key.layouts.ids[1] == layout { compute_program_release(item) }
-            }
-            programs.pipelines.entries.retain { item => item.key.layer.is_none() || item.key.layouts.ids[1] != layout }
-            sky_bindings_release(mut old)
-        }
-    }
-    if sky.layer is .Some(custom) {
-        let b = match s.layer.take() {
-            .Some(existing) => move existing
-            .None => sky_bindings_new(scene,custom.id)?
-        }
-        defer s.layer = .Some(move b)
-        sky_bindings_upload(mut b,scene.gpu.queue,custom,frame)?
-    }
-}
-priv fn sky_environment_slot_bindings(s: SkyEnvironmentSlot) -> Option<SkyLayerGroup> {
-    if s.pending_layer.is_some() && s.layer is .Some(b) { return .Some(sky_bindings_bindings(b)) }
-    .None
-}
-@derive(Copy,Eq)
-priv enum SkyRequest { Camera, Compile, Probe }
 priv fn scene_sky_pool_prepare(mut p: SceneSkyPool, scene: sgl.r3d.Scene, encoder: u64, sky: sgl.r3d.Sky, input: sgl.r3d.FrameInput, frame: FrameUniform,
-    request: SkyRequest = .Camera) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let probe = request == .Probe
-    let planning = request == .Compile
-    let gpu = scene.gpu
-    if p.shared.scratch == 0 { p.shared = sky_scratch_new(gpu)? }
-    byte_packer_reset(mut p.packed)
-    write_sky_uniform(sky_uniform_of(sky,input.directional_lights,input.camera.eye),mut p.packed.buf)
-    let layer = sky_layer_key(sky,frame)
-    let index = p.slots.len()
-    let exact = false
-    for i in 0..p.slots.len() {
-        let slot = p.slots[i]
-        if !slot.pending.buf.is_empty() {
-            if slot.ready && slot.pending.buf == p.packed.buf && slot.pending_layer == layer {
-                if probe || (input.camera_cut && !slot.cut_pending) {
-                    p.slots[i].complete(mut p.programs,p.shared,scene,encoder,i,!probe,planning)?
-                }
-                return i
-            }
-        } else if !exact {
-            exact = slot.committed.buf == p.packed.buf && slot.layer_key == layer
-            if exact || index == p.slots.len() { index = i }
+    request: sgl.sky.SkyRequest = .Camera) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for i in 0..p.inner.slot_count() {
+        if p.inner.slot_layer(i) is .Some(b) && slots_find(scene.sky.slots,b.key[0].to_u32(),b.key[1]).is_none() {
+            p.inner.evict_layer(b.key)
         }
     }
-    if index == p.slots.len() { p.slots.push(SkyEnvironmentSlot.new(gpu)?) }
-    byte_packer_slice(mut p.slots[index].pending,byte_packer_bytes(p.packed))
-    p.slots[index].pending_layer = move layer
-    p.slots[index].bind_layer(mut p.programs,scene,sky,frame)?
-    let changed = p.slots[index].committed.buf != p.packed.buf
-    // Queue writes survive a discarded encoder even when its LUTs do not.
-    if changed || p.slots[index].dirty {
-        byte_packer_upload(p.packed,gpu.queue,p.slots[index].uniform)
-        p.slots[index].dirty = true
+    let params = sgl.sky.SkyParams {atmosphere:sky_atmosphere_uniform_of(sky),eye:input.camera.eye,camera_cut:input.camera_cut}
+    for i in 0..2 {
+        if input.directional_lights[i] is .Some(l) { params.lights[i] = .Some(sky_light(l)) }
     }
-    let table = p.atmosphere(scene,encoder,p.slots[index].uniform)?
-    p.slots[index].table = table
-    p.slots[index].encode(mut p.programs,p.shared,p.tables[table],scene,encoder,index,changed,input.camera_cut && !probe,planning,probe)?
-    index
-}
-priv fn SkyEnvironmentSlot.inputs(s: SkyEnvironmentSlot, t: SkyTables, sampler: u64) -> [StageBinding;4] {
-    [input_binding(0,1,s.uniform),input_binding(1,5,t.transmittance),input_binding(2,5,t.multiple),input_binding(3,3,sampler)]
-}
-priv fn SkyEnvironmentSlot.encode(mut s: SkyEnvironmentSlot, mut programs: StagePrograms, shared: SkyScratch, t: SkyTables,
-    scene: sgl.r3d.Scene, encoder: u64, index: u64, changed: bool, camera_cut: bool, planning: bool, probe: bool)
-    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if changed {
-        let inputs = s.inputs(t,scene.samplers.linear)
-        let view = [inputs[0],inputs[1],inputs[2],inputs[3],output_binding(4,13,5,s.sky_view)]
-        let passes = ComputeGroups.new(encoder,0)
-        defer passes.finish()
-        stage_programs_run(mut programs,scene.gpu.device,passes.group(0,0)?,.SkyView,"sky_view_lut_main",view,[25,13],index)?
-    }
-    let refresh = changed || s.pending_layer != s.layer_key || s.retry_capture
-    let cut = camera_cut || s.cut_owed
-    let start = 0u64
-    let end = SKY_ATLAS_STEPS.len()
-    let next = SkyAtlasCycle {}
-    if s.cycle is .Some(c) && !cut {
-        let stale = c.stale || refresh
-        if c.active && !(probe && stale) {
-            start = c.next.to_u64()
-            if !probe {
-                end = start+1
-                let more = end < SKY_ATLAS_STEPS.len()
-                next = SkyAtlasCycle {next:if more { end.to_u8() } else { 0 },active:more,stale}
-            }
-        } else if !stale {
-            end = 0
-        } else if !probe {
-            end = 1
-            next = SkyAtlasCycle {next:1,active:true}
-        }
-    }
-    s.record(mut programs,shared,scene,encoder,index,start,end,refresh,planning)?
-    if !planning { s.cycle_pending = .Some(next) }
-    s.cut_pending = cut
-    s.ready = true
-}
-// A probe requires a current, completely filtered atlas. Resume a clean
-// partial capture, or start at level zero if the captured sky went stale.
-priv fn SkyEnvironmentSlot.complete(mut s: SkyEnvironmentSlot, mut programs: StagePrograms, shared: SkyScratch, scene: sgl.r3d.Scene,
-    encoder: u64, index: u64, cut: bool, planning: bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let c = s.cycle_pending.unwrap_or(SkyAtlasCycle {})
-    if !cut && !c.active && !c.stale { return }
-    let start = if cut || c.stale { 0u64 } else { c.next.to_u64() }
-    s.ready = false
-    s.record(mut programs,shared,scene,encoder,index,start,SKY_ATLAS_STEPS.len(),false,planning)?
-    if !planning { s.cycle_pending = .Some(SkyAtlasCycle {}) }
-    s.cut_pending = s.cut_pending || cut
-    s.ready = true
-}
-priv fn SkyEnvironmentSlot.record(mut s: SkyEnvironmentSlot, mut programs: StagePrograms, shared: SkyScratch, scene: sgl.r3d.Scene,
-    encoder: u64, index: u64, start: u64, end: u64, refresh: bool, planning: bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let d = scene.gpu.device
-    let sampler = scene.samplers.linear
-    let passes = ComputeGroups.new(encoder,0)
-    defer passes.finish()
-    let capturing = start == 0 && end > 0
-    if refresh || capturing {
-        let capture = KernelOptions {}
-        if sky_environment_slot_bindings(s) is .Some(b) {
-            capture.layer = .Some(b.id)
-            capture.layer_source = sky_layers_get_view(scene.sky,b.id)?.validated.source
-            capture.after = StageSet {layout:b.layout,group:b.group}
-        }
-        let pass = passes.group(0,0)?
-        stage_programs_bind(mut programs,d,pass,.SkyEnvironment,"sky_environment_capture",[input_binding(0,1,s.uniform),input_binding(3,3,sampler),
-            input_binding(5,1,shared.steps[0]),input_binding(6,5,s.sky_view),output_binding(8,13,5,s.output),input_binding(9,8,s.axes)],capture,index)?
-        sgl.gpu.Driver.dispatch(pass,1,1,1)
-        if capturing {
-            sgl.gpu.Driver.dispatch(pass,16,16,6)
-            s.captured_pending = !planning
-        }
-    }
-    let spec = Atlas {cube:128}
-    let size = atlas_size(spec)
-    let filter_start = std.num.max(1u64,start)
-    for i in filter_start..end {
-        let (level,first_face,faces) = SKY_ATLAS_STEPS[i]
-        // Scratch belongs to this run only, even on a mid-level resume.
-        if first_face == 0 || i == filter_start {
-            passes.finish()
-            sgl.gpu.Driver.copy_texture(encoder,s.atlas,0,0,shared.scratch,0,0,size[0],size[1],1)
-        }
-        let filter = passes.group(0,0)?
-        stage_programs_bind(mut programs,d,filter,.SkyEnvironment,"sky_environment_filter",
-            [input_binding(3,3,sampler),input_binding(5,1,shared.steps[i]),input_binding(7,6,shared.input),output_binding(8,13,5,s.output)],KernelOptions {},index)?
-        let side = (atlas_level(spec,level).size+7)/8
-        sgl.gpu.Driver.dispatch(filter,side,side,faces)
-    }
-}
-
-priv struct MapAxes {
-    owned: Handles, yaw: u64, axes: u64, key: Option<(sgl.r3d.EnvironmentId,u64,u32)> = .None,
-    used: bool = false, pending: bool = false
-}
-priv fn MapAxes.new(gpu: sgl.r3d.UploadContext) -> MapAxes needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let owned = Handles {}
-    errdefer handles_release(mut owned)
-    let yaw = handles_stage_buffer(mut owned,gpu.device,16,72)?
-    let axes = handles_stage_buffer(mut owned,gpu.device,96,132)?
-    MapAxes {owned:move owned,yaw,axes}
+    let layer: Option<sgl.sky.SkyLayerInput> = if sky.layer is .Some(custom) {
+        .Some(sgl.sky.SkyLayerInput {key:[custom.id.index.to_u64(),custom.id.generation],
+            source:sky_layers_get_view(scene.sky,custom.id)?.validated.source,sun_dir:frame.primary_sun.sun_dir,
+            time:frame.elapsed_seconds,phase:frame.animation_phase,parameters:custom.parameters,parameter_bytes:96})
+    } else { .None }
+    let prepared = p.inner.prepare(to_sky_gpu(scene.gpu),encoder,params,layer,request,sky_samplers(scene)) catch { e => fail from_sky_error(e) }
+    prepared.slot
 }
 pub fn SceneSkyPool.map_axes(mut p: SceneSkyPool, scene: sgl.r3d.Scene, encoder: u64, id: sgl.r3d.EnvironmentId, yaw: f32) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let atlas = scene.environments.frame(.Some(id)).pmrem
-    let key = (id,atlas,yaw.to_bits())
-    let index = p.maps.len()
-    for i in 0..p.maps.len() {
-        if p.maps[i].key == .Some(key) {
-            p.maps[i].used = true
-            return p.maps[i].axes
-        }
-        if !p.maps[i].used && index == p.maps.len() { index = i }
-    }
-    if index == p.maps.len() { p.maps.push(MapAxes.new(scene.gpu)?) }
-    let passes = ComputeGroups.new(encoder,0)
-    defer passes.finish()
-    let pass = passes.group(0,0)?
-    stage_programs_bind(mut p.programs,scene.gpu.device,pass,.SkyMap,"map_axes",[
-        input_binding(0,6,atlas),input_binding(1,3,scene.samplers.environment),
-        input_binding(2,1,p.maps[index].yaw),input_binding(3,8,p.maps[index].axes)],KernelOptions {},index)?
-    byte_packer_reset(mut p.packed)
-    byte_packer_floats(mut p.packed,[yaw,0.0,0.0,0.0])
-    byte_packer_upload(p.packed,scene.gpu.queue,p.maps[index].yaw)
-    p.maps[index].key = .Some(key)
-    p.maps[index].pending = true
-    p.maps[index].used = true
-    sgl.gpu.Driver.dispatch(pass,1,1,1)
-    p.maps[index].axes
+    p.inner.map_axes(to_sky_gpu(scene.gpu),encoder,[id.index.to_u64(),id.generation],atlas,yaw,sky_samplers(scene)) catch { e => fail from_sky_error(e) }
 }
 pub fn SceneSkyPool.settle(mut p: SceneSkyPool, outcome: FrameSettlement, planning: bool = false) {
-    for m in mut p.maps {
-        if m.pending && outcome != .Commit { m.key = .None }
-        m.used = false
-        m.pending = false
-    }
-    for t in mut p.tables {
-        if t.ready { t.valid = outcome == .Commit }
-        t.used = false
-        t.ready = false
-    }
-    for s in mut p.slots { s.settle(outcome,planning) }
+    p.inner.settle_sample(to_sky_settlement(outcome),planning)
 }
-priv fn SkyEnvironmentSlot.settle(mut s: SkyEnvironmentSlot, outcome: FrameSettlement, planning: bool) {
-    if s.pending.buf.is_empty() { return }
-    if outcome == .Commit && s.ready {
-        std.mem.swap(mut s.committed,mut s.pending)
-        s.layer_key = s.pending_layer.take()
-        s.cycle = s.cycle_pending
-        s.cut_owed = false
-        s.retry_capture = false
-        s.dirty = false
-    } else if !planning {
-        s.cut_owed = s.cut_owed || s.cut_pending
-        s.retry_capture = s.retry_capture || s.captured_pending
-        // Intermediate submissions and a failed probe can write part
-        // of a single-buffered atlas. Never certify those contents.
-        if outcome != .Discard && (!s.ready || s.dirty || s.captured_pending || s.pending_layer != s.layer_key) {
-            byte_packer_reset(mut s.committed)
-            s.cut_owed = true
-        }
-    }
-    byte_packer_reset(mut s.pending)
-    s.pending_layer = .None
-    s.cycle_pending = .None
-    s.captured_pending = false
-    s.cut_pending = false
-    s.ready = false
+pub fn SceneSkyPool.layer(pool: SceneSkyPool, index: u64) -> Option<SkyLayerGroup> {
+    let .Some(b) = pool.inner.layer_group(index) else { return .None }
+    let id = sgl.r3d.SkyLayerId.from_slot(SlotKey {index:b.key[0].to_u32(),generation:b.key[1]})
+    .Some(SkyLayerGroup {id,layout:b.layout,group:b.group})
 }
 
-// Keep the dispatch cache beside the camera volume so retiring a mirror
-// also releases every group that references it.
-pub struct AerialSkyStage {
-    priv owned: Handles = Handles {}, priv programs: StagePrograms = StagePrograms {}, aerial: u64 = 0, params: u64 = 0,
-    priv committed: BytePacker = BytePacker {}, priv pending: BytePacker = BytePacker {}
-}
+pub struct AerialSkyStage { priv inner: sgl.sky.AerialSkyPass = sgl.sky.AerialSkyPass.new() }
 pub fn AerialSkyStage.new(gpu: sgl.r3d.UploadContext) -> AerialSkyStage needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let owned = Handles {}
-    errdefer handles_release(mut owned)
-    let params = handles_stage_buffer(mut owned,gpu.device,96,72)?
-    let volume = handles_volume(mut owned,gpu.device,[AERIAL_SIDE,AERIAL_SIDE,AERIAL_SLICES],1)?
-    let aerial = handles_sampled(mut owned,volume,5,1,1,0)?
-    AerialSkyStage {owned:move owned,params,aerial}
+    let inner = sgl.sky.AerialSkyPass.with_storage(to_sky_gpu(gpu)) catch { e => fail from_sky_error(e) }
+    AerialSkyStage {inner:move inner}
 }
 pub fn AerialSkyStage.encode(mut a: AerialSkyStage, scene: sgl.r3d.Scene, encoder: u64, pool: SceneSkyPool,
     index: u64, camera: sgl.r3d.Camera, sky: sgl.r3d.Sky) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let .Some(inverse) = camera.view.try_inverse() else { fail .InvalidFrame }
-    let gpu = scene.gpu
-    if a.aerial == 0 { a = AerialSkyStage.new(gpu)? }
-    let s = pool.slots[index]
-    byte_packer_reset(mut a.pending)
-    byte_packer_mat4(mut a.pending,inverse)
-    byte_packer_floats(mut a.pending,froxel_projection(camera.projection))
-    // Mirrors borrow the parent's sky view but the volume starts at the
-    // virtual eye, which may lie below ground. Keep its signed height.
-    let resolved = sky.resolved()
-    let altitude = camera.eye.y-resolved.ground_height
-    byte_packer_floats(mut a.pending,[resolved.aerial_perspective,if altitude.is_finite() { altitude } else { SKY_EPSILON },0.0,0.0])
-    byte_packer_slice(mut a.pending,byte_packer_bytes(s.pending))
-    if a.committed.buf != a.pending.buf {
-        byte_packer_reset(mut a.committed)
-        sgl.gpu.Driver.write(gpu.queue,a.params,a.pending.buf[..96])
-        let inputs = s.inputs(pool.tables[s.table],scene.samplers.linear)
-        let volume = [inputs[0],inputs[1],inputs[2],inputs[3],input_binding(9,1,a.params),output_binding(10,25,5,a.aerial)]
-        let passes = ComputeGroups.new(encoder,0)
-        defer passes.finish()
-        stage_programs_run(mut a.programs,gpu.device,passes.group(0,0)?,.SkyAerialView,"aerial_view_lut_main",volume,[AERIAL_SIDE;2])?
-    }
-    a.aerial
+    a.inner.encode(to_sky_gpu(scene.gpu),encoder,pool.inner,index,camera.view,camera.projection,camera.eye,
+        sky_atmosphere_uniform_of(sky),sky_samplers(scene)) catch { e => fail from_sky_error(e) }
 }
-pub fn AerialSkyStage.settle(mut a: AerialSkyStage, commit: bool) {
-    if commit && !a.pending.buf.is_empty() { std.mem.swap(mut a.committed,mut a.pending) }
-    byte_packer_reset(mut a.pending)
-}
-pub fn AerialSkyStage.release(mut a: AerialSkyStage) needs { sgl.gpu.Driver } {
-    stage_programs_release(mut a.programs)
-    handles_release(mut a.owned)
+pub fn AerialSkyStage.settle(mut a: AerialSkyStage, commit: bool) { a.inner.settle(commit) }
+pub fn AerialSkyStage.release(move a: AerialSkyStage) needs { sgl.gpu.Driver } {
+    let AerialSkyStage {inner} = move a
+    inner.release()
 }
 
 pub fn SceneSkyPool.new() -> SceneSkyPool { SceneSkyPool {} }
@@ -420,7 +77,7 @@ pub fn SceneSkyPool.probe_backdrop(s: sgl.r3d.Scene, layer: Option<SkyLayerGroup
     let shader = 0u64
     if layer is .Some(b) {
         layouts[1] = b.layout
-        shader = sgl.gpu.Driver.shader(d,sky_layer_source(d,.Backdrop,sky_layers_get_view(s.sky,b.id)?.validated.source))
+        shader = sgl.gpu.Driver.shader(d,sky_layer_source(d,sky_layers_get_view(s.sky,b.id)?.validated.source))
     } else { shader = sgl.gpu.Driver.shader(d,builtin_source(.Backdrop,"backdrop_vs","backdrop_fs",false)) }
     if shader == 0 { fail .GpuAllocation }
     defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
@@ -439,4 +96,3 @@ pub fn SceneSkyPool.prepare_probe(mut pool: SceneSkyPool, s: sgl.r3d.Scene, enco
         } else { scene_sky_pool_prepare(mut pool,s,encoder,env,input,uniform,.Probe)? }
     index
 }
-pub fn SceneSkyPool.layer(pool: SceneSkyPool, index: u64) -> Option<SkyLayerGroup> { sky_environment_slot_bindings(pool.slots[index]) }

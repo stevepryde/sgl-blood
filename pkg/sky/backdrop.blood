@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.sky
+
+@derive(Copy, Eq)
+priv struct BackdropKey {
+    formats: [u32;3], samples: u32, layer: Option<[u64;2]>, layout: u64
+}
+priv struct BackdropPipeline { key: BackdropKey, pipeline: u64, layouts: PipelineLayouts, layer_source: str }
+priv fn backdrop_pipeline_release(p: BackdropPipeline) needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.release(sgl.gpu.PIPELINE,p.pipeline)
+    pipeline_layouts_release(p.layouts)
+}
+
+pub linear struct SkyBackdropPass {
+    priv owned: Handles, priv params: u64, priv fallback: u64,
+    priv linear: u64 = 0, priv environment: u64 = 0,
+    priv layouts: StageLayouts = StageLayouts {}, priv pipelines: Vec<BackdropPipeline> = [],
+    priv packed: BytePacker = BytePacker {}
+}
+pub fn SkyBackdropPass.new(gpu: UploadContext) -> SkyBackdropPass needs { sgl.gpu.Driver } fails { SkyError } {
+    if gpu.device == 0 || gpu.queue == 0 { fail .InvalidFrame }
+    let owned = Handles {}
+    errdefer handles_release(mut owned)
+    let params = handles_stage_buffer(mut owned,gpu.device,304,72)?
+    let image = handles_image(mut owned,gpu,1,1,1,1,5,4)?
+    let fallback = handles_sampled(mut owned,image,1,1,1,0)?
+    SkyBackdropPass {owned:move owned,params,fallback}
+}
+pub fn SkyBackdropPass.release(move b: SkyBackdropPass) needs { sgl.gpu.Driver } {
+    for p in b.pipelines { backdrop_pipeline_release(p) }
+    let SkyBackdropPass {layouts,owned,..} = move b
+    stage_layouts_release(mut layouts)
+    handles_release(mut owned)
+}
+pub fn SkyBackdropPass.evict_layer(mut b: SkyBackdropPass, key: [u64;2]) needs { sgl.gpu.Driver } {
+    b.pipelines.retain { p =>
+        if p.key.layer == .Some(key) { backdrop_pipeline_release(p); false } else { true }
+    }
+}
+priv fn backdrop_uniform(mut p: BytePacker, frame: SkyBackdropFrame) {
+    byte_packer_reset(mut p)
+    byte_packer_mat4(mut p,frame.inverse_view_projection)
+    byte_packer_mat4(mut p,frame.stable_view_projection)
+    byte_packer_mat4(mut p,frame.previous_view_projection)
+    let r = camera_radius(frame.atmosphere,frame.eye)
+    byte_packer_floats(mut p,[frame.eye.x,frame.eye.y,frame.eye.z,r])
+    let mode = 0u32
+    let yaw = [0.0f32;2]
+    match frame.mode {
+        .SolidColor(c) => byte_packer_floats(mut p,[c[0],c[1],c[2],1.0])
+        .ProceduralSky {brightness,..} => {
+            mode = 1
+            byte_packer_floats(mut p,[0.0,0.0,0.0,brightness])
+        }
+        .Panorama {brightness,yaw:y,previous_yaw,..} => {
+            mode = 2
+            yaw = [y,previous_yaw]
+            byte_packer_floats(mut p,[0.0,0.0,0.0,brightness])
+        }
+    }
+    let uniform = sky_uniform_of(frame.atmosphere,frame.lights,frame.eye)
+    for light in uniform.lights {
+        byte_packer_floats(mut p,light.direction_to_light)
+        byte_packer_push_u32(mut p,0)
+    }
+    for light in frame.lights {
+        let disc = if light is .Some(l) { sun_disc(frame.atmosphere,r,l) } else { [0.0f32;4] }
+        byte_packer_floats(mut p,disc)
+    }
+    byte_packer_push_u32(mut p,mode)
+    byte_packer_floats(mut p,yaw)
+    byte_packer_push_u32(mut p,0)
+}
+priv fn backdrop_pipeline(mut b: SkyBackdropPass, device: u64, layout: u64, key: BackdropKey, layer: Option<view str>)
+    -> u64 needs { sgl.gpu.Driver } fails { SkyError } {
+    let layer_source: view str = if layer is .Some(game) { game } else { "" }
+    for p in b.pipelines { if p.key == key && p.layer_source == layer_source { return p.pipeline } }
+    let motion = key.formats[1] != 0
+    let vs = "sky_backdrop_vs"
+    let fs = if motion { "sky_backdrop_motion_fs" } else { "sky_backdrop_fs" }
+    let source = if key.layer.is_some() { sky_layer_source(device,"SkyBackdrop",layer_source) } else { builtin_source(.SkyBackdrop,vs,fs) }
+    let shader = sgl.gpu.Driver.shader(device,source)
+    if shader == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.release(sgl.gpu.SHADER,shader)
+    let layouts = pipeline_layouts_of([StageSet {layout},StageSet {layout:key.layout}])
+    let colors = [key.formats[0],0,15,key.formats[1],0,15]
+    let state = [key.samples,0,0,0,key.formats[2],0,flag(key.formats[2] != 0,6),0,0,0]
+    let pipeline = sgl.gpu.Driver.pipeline_3d(device,shader,layouts.ids[..layouts.count],vs,fs,
+        colors[..if motion {6u64} else {3u64}],state,"",[])
+    if pipeline == 0 { fail .GpuAllocation }
+    pipeline_layouts_retain(layouts)
+    b.pipelines.push(BackdropPipeline {key,pipeline,layouts,layer_source:layer_source.to_owned()})
+    pipeline
+}
+pub fn SkyBackdropPass.encode(mut b: SkyBackdropPass, gpu: UploadContext, encoder: u64, pool: Option<SkyPool>,
+    frame: SkyBackdropFrame, timestamp: TimestampPair = TimestampPair {}) needs { sgl.gpu.Driver } fails { SkyError } {
+    let color = frame.color
+    frame_extent(gpu.device,color.size,false)?
+    if gpu.queue == 0 || encoder == 0 || color.view_id == 0 || color.samples == 0 || !frame.inverse_view_projection.is_finite() { fail .InvalidFrame }
+    let key = BackdropKey {formats:[color.format.code(),0,0],samples:color.samples,layer:.None,layout:0}
+    let views = [color.view_id,0]
+    let count = 1u64
+    let depth = 0u64
+    if frame.depth is .Some(d) {
+        if d.size != color.size || d.samples != color.samples || d.view_id == 0 { fail .InvalidFrame }
+        depth = d.view_id
+        key.formats[2] = d.format.code()
+    }
+    if frame.motion is .Some(m) {
+        if m.size != color.size || m.samples != color.samples || m.view_id == 0 { fail .InvalidFrame }
+        views[1] = m.view_id
+        count = 2
+        key.formats[1] = m.format.code()
+    }
+    if frame.layer_group.is_some() != frame.layer_source.is_some() { fail .InvalidFrame }
+    if frame.layer_group is .Some(custom) {
+        if custom.group == 0 || custom.layout == 0 { fail .InvalidFrame }
+        key.layer = .Some(custom.key)
+        key.layout = custom.layout
+    }
+    let lut = b.fallback
+    let panorama = false
+    match frame.mode {
+        .SolidColor(_) => {}
+        .ProceduralSky {slot,..} => {
+            let .Some(sky) = pool else { fail .InvalidFrame }
+            let .Some(prepared) = sky.prepared(slot) else { fail .InvalidFrame }
+            lut = prepared.sky_view
+        }
+        .Panorama {view_id,..} => {
+            if view_id == 0 { fail .InvalidFrame }
+            lut = view_id
+            panorama = true
+        }
+    }
+    let sampler = if panorama { fallback_sampler(mut b.owned,mut b.environment,gpu.device,frame.samplers.environment,true)? }
+        else { fallback_sampler(mut b.owned,mut b.linear,gpu.device,frame.samplers.linear_clamp)? }
+    let saved = stage_layouts_begin(mut b.layouts)
+    errdefer stage_layouts_rollback(mut b.layouts,saved)
+    let group = stage_layouts_bind(mut b.layouts,gpu.device,2,[input_binding(0,1,b.params),input_binding(1,5,lut),input_binding(2,3,sampler)],0,true)?
+    let before = b.pipelines.len()
+    let pipeline = backdrop_pipeline(mut b,gpu.device,group.layout,key,frame.layer_source)?
+    errdefer { if b.pipelines.len() > before && (try b.pipelines.pop()) is .Ok(p) { backdrop_pipeline_release(p) } }
+    backdrop_uniform(mut b.packed,frame)
+    byte_packer_upload(b.packed,gpu.queue,b.params)
+    let load = flag(frame.load_color,1)
+    let ops = [load,1,load,1]
+    let depth_ops = [1u32;3]
+    let c = frame.clear_color
+    let clear = [c[0],c[1],c[2],c[3],0.0,0.0,0.0,0.0]
+    let pass = sgl.gpu.Driver.begin_render_3d(encoder,views[..count],[],ops[..2*count],clear[..4*count],depth,
+        depth_ops[..if depth == 0 {0u64} else {3u64}],0.0,0,timestamp.query,timestamp.start,timestamp.end)
+    if pass == 0 { fail .GpuAllocation }
+    defer sgl.gpu.Driver.end(pass)
+    sgl.gpu.Driver.set_pipeline(pass,pipeline)
+    sgl.gpu.Driver.set_group(pass,0,group.group)
+    if frame.layer_group is .Some(layer) { sgl.gpu.Driver.set_group(pass,1,layer.group) }
+    sgl.gpu.Driver.draw_vertices(pass,0,3)
+    stage_layouts_commit(mut b.layouts)
+}
+pub fn SkyBackdropPass.settle(mut b: SkyBackdropPass, submitted: bool) needs { sgl.gpu.Driver } {
+    if !submitted { stage_layouts_forget(mut b.layouts) }
+}
+pub fn SkyBackdropPass.forget_view(mut b: SkyBackdropPass, view_id: u64) needs { sgl.gpu.Driver } {
+    stage_layouts_forget_view(mut b.layouts,view_id)
+}

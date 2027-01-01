@@ -63,7 +63,7 @@ function checkReflections(color, depth, world) {
 async function run(device) {
   const [response, shaders] = await Promise.all([
     fetch("/out/r3d_web.wasm"),
-    loadShaderPacks("/out/r3d.shaders.gz", "/out/display.shaders.gz", "/out/fidelity.shaders.gz", "/out/post_fx.shaders.gz"),
+    loadShaderPacks("/out/r3d.shaders.gz", "/out/display.shaders.gz", "/out/ao.shaders.gz", "/out/sky.shaders.gz", "/out/shadows.shaders.gz", "/out/fidelity.shaders.gz", "/out/post_fx.shaders.gz"),
   ]);
   if (!response.ok) throw new Error(`r3d_web.wasm HTTP ${response.status}. Run scripts/build web from the repository root.`);
   const bridge = webGPU(() => instance.exports.memory, shaders);

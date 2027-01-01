@@ -45,7 +45,7 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
 - **Platform-backed subsystems** include [`sgl.host`](../pkg/host/README.md) for native devices and windows, `sgl.input` for gamepads and `sgl.audio` for sound output.
 - **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `sgl.fidelity`.
   - `sgl.r2d` builds on `sgl.gpu`, `sgl.core`, and `font`.
-  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `sgl.fidelity` and `sgl.r3d.asset`.
+  - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `sgl.display`, `sgl.upscale`, `sgl.ao`, `sgl.sky`, `sgl.shadows` and `sgl.r3d.asset`. `sgl.upscale` uses `sgl.fidelity` for FSR 3.
   - [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) owns scene data and depends on `sgl.anim`, `gltf`, `ktx2`, `bcdec`, `mikktspace`, `image` and `math`. The renderer converts imported lights and samplers into GPU state.
 
 The [Velox demo](../examples/velox/) shares scene code between WebGPU and native builds.

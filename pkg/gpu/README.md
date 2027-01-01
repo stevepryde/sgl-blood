@@ -37,8 +37,10 @@ adapters, `sgl_write` takes a byte count and `sgl_rows` takes a count of
 The [game build](../../docs/getting-started.md#building-a-game)
 places `sgl-gpu.mjs` and the shader files in `out/`. For a custom Wasm
 output directory, set `SGL_WEB_OUT` to that directory. Load only the
-packages you use. R3D also uses Display, Fidelity and Post FX.
-Standalone display passes only need `display.shaders.gz`.
+packages you use. R3D also uses Display, AO, Sky, Shadows, Fidelity and Post FX.
+Standalone display passes use `display.shaders.gz`. Load `ao.shaders.gz`,
+`sky.shaders.gz` or `shadows.shaders.gz` for their respective passes and
+`fidelity.shaders.gz` for `sgl.upscale`.
 Standalone renderers can load `velox.shaders.gz` or `r2d.shaders.gz` by itself.
 Serve the files as ordinary binary downloads. The bridge decompresses them
 once during loading.
@@ -46,7 +48,7 @@ once during loading.
 ```js
 import { loadShaderPacks, webGPU } from "./sgl-gpu.mjs";
 
-const shaders = await loadShaderPacks("r3d.shaders.gz", "display.shaders.gz", "fidelity.shaders.gz", "post_fx.shaders.gz");
+const shaders = await loadShaderPacks("r3d.shaders.gz", "display.shaders.gz", "ao.shaders.gz", "sky.shaders.gz", "shadows.shaders.gz", "fidelity.shaders.gz", "post_fx.shaders.gz");
 const bridge = webGPU(() => instance.exports.memory, shaders);
 const { instance } = await WebAssembly.instantiateStreaming(fetch("game.wasm"), { env: bridge.env });
 ```

@@ -10,9 +10,8 @@
 #include <sgl/fullscreen.slang>
 #include "Gbuffer.slang"
 #include <sgl/color_space.slang>
-#include "SkyBruneton.slang"
-#include "Sky.slang"
-#include "SkyRadiance.slang"
+#include <sgl/sky_model.slang>
+#include <sgl/sky_radiance.slang>
 
 struct Backdrop {
  float4 clip : SV_Position;
@@ -26,31 +25,9 @@ Backdrop backdrop_vs(uint id : SV_VertexID) {
  o.uv=p;
  return o;
 }
-// Each directional light's disc toward ray_dir_ws, through the air, where the
-// planet does not hide it: Bevy 9d120361303727a66b62f31f0d053793af62417a
-// crates/bevy_pbr/src/atmosphere/functions.wesl's sample_sun_radiance (MIT OR
-// Apache-2.0, ../../LICENSE-bevy.txt), its antialiased edge and its ground
-// test. The CPU packs each disc's radiance, the light's colour times its
-// illuminance times the air's transmittance toward it over the disc's solid
-// angle (`view::frame_uniform`), so the backdrop needs no transmittance
-// table; an absent or off light's disc is black.
-float3 sample_sun_radiance(float3 ray_dir_ws) {
- let r=frame.sky_camera_radius;
- let mu_view=ray_dir_ws.y;
- let shadow_factor=float(!ray_intersects_ground(r,mu_view));
- var sun_radiance=float3(0.);
- for (var light_i=0u;light_i<FRAME_DIRECTIONAL_LIGHTS;light_i++) {
-  let disc=frame.sky_discs[light_i];
-  // Any nonzero length; an off light's zero direction stays zero.
-  let toward=frame.directional_lights[light_i].direction_flags.xyz;
-  let direction_to_light=toward*rsqrt(max(dot(toward,toward),1e-30));
-  let neg_LdotV=dot(direction_to_light,ray_dir_ws);
-  let angle_to_sun=fast_acos(clamp(neg_LdotV,-1.,1.));
-  let w=max(0.5*fwidth(angle_to_sun),1e-6);
-  let factor=1.-smoothstep(disc.a-w,disc.a+w,angle_to_sun);
-  sun_radiance+=disc.rgb*factor*shadow_factor;
- }
- return sun_radiance;
+float3 sample_sun_radiance(float3 direction) {
+ float4 dirs[2] = {frame.directional_lights[0].direction_flags,frame.directional_lights[1].direction_flags};
+ return sample_sun_disc_radiance(direction,frame.sky_camera_radius,dirs,frame.sky_discs);
 }
 // The procedural sky (FRAME_BACKDROP_SKY) toward direction: the sky stage's
 // sky-view table, which backdrop_map holds, from the camera's radius, plus

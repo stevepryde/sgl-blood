@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.upscale
+
+priv fn inputs(gpu: UploadContext, size: [u32;2]) -> UpscaleInput needs { sgl.gpu.Driver } fails { UpscaleError } {
+    let color = allocate(gpu,size,.Rgba16Float,20)?
+    errdefer drop_target(color)
+    let depth = allocate(gpu,size,.Depth32Float,20)?
+    errdefer drop_target(depth)
+    let motion = allocate(gpu,size,.Rg16Float,20)?
+    UpscaleInput {color,depth,motion}
+}
+priv fn drop_inputs(frame: UpscaleInput) needs { sgl.gpu.Driver } {
+    for t in [frame.color,frame.depth,frame.motion] { drop_target(t) }
+}
+priv fn dispatch_binding(i: u32, binding: u32) -> u64 needs { sgl.gpu_mock.Record } {
+    let d = sgl.gpu_mock.Dispatch {}
+    sgl.gpu_mock.Record.dispatch(i,mut d)
+    sgl.gpu_mock.Record.recorded_binding(d.group,binding)
+}
+test "MetalFX validates mask inputs, preserves first-frame reset and falls back with matching jitter" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:1}
+        sgl.gpu_mock.Record.limit(27,1)
+        let frame = inputs(gpu,[64;2])?
+        errdefer drop_inputs(frame)
+        let u = Upscaler.new()
+        errdefer u.release()
+        let before = sgl.gpu_mock.Record.created()
+        for size in [[0u32,0],[0,64],[64,0],[2049,64]] {
+            let result = try u.prepare(gpu,size,size,.Auto,false)
+            if size[0] > 2048 { assert result is .Err(.DeviceLimit) } else { assert result is .Err(.InvalidFrame) }
+        }
+        let _ = u.prepare(gpu,[64;2],[128;2],.Auto,false)?
+        assert u.active_backend() == .MetalFx
+        let wrong = frame.clone()
+        wrong.motion.size = [32;2]
+        assert (try u.encode(1,wrong)) is .Err(.InvalidFrame)
+        assert (try u.generate_reactive_mask(gpu,1,wrong.motion,frame.color)) is .Err(.InvalidFrame)
+        assert (try u.generate_reactive_mask(gpu,1,Target {},frame.color)) is .Err(.InvalidFrame)
+        assert sgl.gpu_mock.Record.created() == before && sgl.gpu_mock.Record.dispatches() == 0
+        let _ = u.encode(1,frame)?
+        u.settle(false)
+        let jitter = u.prepare(gpu,[64;2],[128;2],.Auto,true)?.unwrap_or(UpscaleJitter {})
+        let _ = u.encode(1,frame)?
+        let call = sgl.gpu_mock.MetalFxEncode {}
+        sgl.gpu_mock.Record.last_metalfx(mut call)
+        assert jitter.index == 0 && call.reset == 1
+        u.settle(true)
+        let next = u.prepare(gpu,[64;2],[128;2],.Auto,true)?.unwrap_or(UpscaleJitter {})
+        sgl.gpu_mock.Record.fail_metalfx_encode()
+        let _ = u.encode(1,frame)?
+        assert u.active_backend() == .Fsr3 && sgl.gpu_mock.Record.dispatches() > 0
+        let cb = dispatch_binding(0,128)
+        assert sgl.gpu_mock.Record.word(cb,16) == next.pixels[0].to_bits()
+        assert sgl.gpu_mock.Record.word(cb,17) == next.pixels[1].to_bits()
+        u.settle(true)
+        u.release()
+        drop_inputs(frame)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "FSR restores submitted images, mask, jitter and history after discarded dispatches and reconfiguration" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = UploadContext {device:1,queue:1}
+        let frame = inputs(gpu,[64;2])?
+        errdefer drop_inputs(frame)
+        let larger = inputs(gpu,[96;2])?
+        errdefer drop_inputs(larger)
+        let u = Upscaler.new()
+        errdefer u.release()
+        for i in 0..2 {
+            let _ = u.prepare(gpu,[64;2],[128;2],.Fsr3,i != 0)?
+            frame.reactive = u.generate_reactive_mask(gpu,1,frame.motion,frame.color)?
+            let _ = u.encode(1,frame)?
+            u.settle(true)
+        }
+        let output = u.output_view()
+        let mask = u.reactive_output()
+        assert output != 0 && mask.is_some()
+        let resources = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        let _ = u.prepare(gpu,[64;2],[128;2],.Fsr3,true)?
+        frame.reactive = u.generate_reactive_mask(gpu,1,frame.motion,frame.color)?
+        let _ = u.encode(1,frame)?
+        u.settle(true)
+        assert sgl.gpu_mock.Record.resources() == resources && std.perf.heap_allocs() == heap
+        let _ = u.prepare(gpu,[64;2],[128;2],.Fsr3,true)?
+        let _ = u.encode(1,frame)?
+        let history = dispatch_binding(sgl.gpu_mock.Record.dispatches()-1,3)
+        u.settle(false)
+        for backend in [UpscaleBackend.Off,.Fsr3] {
+            let _ = u.prepare(gpu,[64;2],[128;2],backend,false)?
+            assert u.output_view() != output
+            u.settle(false)
+            assert u.output_view() == output
+        }
+        let _ = u.prepare(gpu,[96;2],[192;2],.Fsr3,true)?
+        assert u.generate_reactive_mask(gpu,1,larger.motion,larger.color)? != mask
+        u.settle(false)
+        assert u.reactive_output() == mask && u.output_view() == output
+        let retry = u.prepare(gpu,[64;2],[128;2],.Fsr3,true)?.unwrap_or(UpscaleJitter {})
+        let _ = u.encode(1,frame)?
+        assert retry.index == 3 && history != 0 && dispatch_binding(sgl.gpu_mock.Record.dispatches()-1,3) == history
+        u.settle(true)
+        u.release()
+        drop_inputs(larger)
+        drop_inputs(frame)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

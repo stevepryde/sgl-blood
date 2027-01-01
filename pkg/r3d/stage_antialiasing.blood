@@ -4,60 +4,37 @@ namespace sgl.r3d.low_level
 priv linear struct TemporalState {
     mode: sgl.r3d.Antialiasing = .Off, render: [u32;2] = [0;2], scene: [u32;2] = [0;2],
     backdrop: Option<TemporalBackdrop> = .None, pending: Option<TemporalBackdrop> = .None,
-    taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None, fsr: Option<FsrState> = .None, metalfx: Option<MetalFxState> = .None
-}
-// Either TAA history slot can be bound by the presentation chain.
-priv fn temporal_state_output_views(s: TemporalState) -> [u64;2] {
-    if s.taa is .Some(t) { return [t.get_accumulated_frame_srv(false,0),t.get_accumulated_frame_srv(true,0)] }
-    if s.fsr is .Some(f) { return [f.output.view_id,0] }
-    if s.metalfx is .Some(m) { return [m.output.view_id,0] }
-    [0;2]
+    taa: Option<sgl.post_fx.TemporalAntiAliasing> = .None
 }
 priv fn temporal_state_release(move s: TemporalState) needs { sgl.gpu.Driver } {
-    let TemporalState {taa,fsr,metalfx,..} = move s
+    let TemporalState {taa,..} = move s
     if taa.take() is .Some(t) { sgl.post_fx.TemporalAntiAliasing.release(move t) }
-    if move metalfx is .Some(m) { metal_fx_state_release(move m) }
-    if move fsr is .Some(u) { fsr_state_release(move u) }
 }
 pub linear struct AntialiasingStage {
     priv active: TemporalState, priv previous: Option<TemporalState> = .None, priv prepared: bool = false,
-    priv failed_fsr: bool = false, priv failed_metalfx: bool = false
+    priv upscaler: sgl.upscale.Upscaler
 }
-pub fn AntialiasingStage.new() -> AntialiasingStage { AntialiasingStage {active:TemporalState {}} }
-pub fn AntialiasingStage.metalfx_available(s: AntialiasingStage) -> bool { !s.failed_metalfx }
-pub fn AntialiasingStage.fsr_available(s: AntialiasingStage) -> bool { !s.failed_fsr }
+pub fn AntialiasingStage.new() -> AntialiasingStage { AntialiasingStage {active:TemporalState {},upscaler:sgl.upscale.Upscaler.new()} }
+pub fn AntialiasingStage.metalfx_available(s: AntialiasingStage) -> bool { s.upscaler.metalfx_available() }
+pub fn AntialiasingStage.fsr_available(s: AntialiasingStage) -> bool { s.upscaler.fsr3_available() }
 pub fn AntialiasingStage.render_size(s: AntialiasingStage) -> [u32;2] { s.active.render }
 pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: sgl.r3d.UploadContext, requested: ViewSizes, selection: sgl.r3d.Antialiasing,
     history: HistoryFrame, mut post: Option<PostFx>, crystal: bool = false) -> Jitter needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let sizes = requested
     let mode = selection
-    if mode == .MetalFx && (s.failed_metalfx || sgl.gpu.Driver.limit(gpu.device,27) == 0) {
-        mode = .Fsr3
-        if !fsr_supported(gpu.device) { mode = .Taa; sizes.render = sizes.scene }
-    }
-    if mode == .Fsr3 && s.failed_fsr { mode = .Taa; sizes.render = sizes.scene }
     if s.prepared || mode == .Preset { fail .InvalidFrame }
-    if mode == .MetalFx && (sizes.render[0] > sizes.scene[0] || sizes.render[1] > sizes.scene[1]) { fail .InvalidFrame }
-    frame_extent(gpu.device,sizes.render)?
-    frame_extent(gpu.device,sizes.scene)?
     let valid = history.valid && history.origin_delta == [0.0;3]
-    // A compiled, never submitted upscaler is already in the reset state.
-    let reset_fsr = mode == .Fsr3 && !valid && s.active.fsr is .Some(u) && u.submitted
-    if mode != s.active.mode || s.active.render != sizes.render || s.active.scene != sizes.scene || reset_fsr {
-        let next = if mode == .MetalFx {
-            TemporalState {mode,render:sizes.render,scene:sizes.scene,metalfx:.Some(MetalFxState {gpu})}
-        } else if mode == .Fsr3 {
-            match try fsr_state_new(gpu,sizes) {
-                .Ok(u) => TemporalState {mode,render:sizes.render,scene:sizes.scene,fsr:.Some(move u)}
-                .Err(_) => {
-                    s.failed_fsr = true
-                    sizes.render = sizes.scene
-                    TemporalState {mode:.Taa,render:sizes.render,scene:sizes.scene}
-                }
-            }
-        } else {
-            TemporalState {mode,render:sizes.render,scene:sizes.scene}
+    let backend: sgl.upscale.UpscaleBackend = match selection { .MetalFx => .MetalFx, .Fsr3 => .Fsr3, _ => .Off }
+    let sample = s.upscaler.prepare(to_upscale_gpu(gpu),sizes.render,sizes.scene,backend,valid) catch { e => fail from_upscale_error(e) }
+    if backend != .Off {
+        mode = match s.upscaler.active_backend() {
+            .MetalFx => .MetalFx
+            .Fsr3 => .Fsr3
+            .None => { sizes.render = sizes.scene; .Taa }
         }
+    }
+    if mode != s.active.mode || s.active.render != sizes.render || s.active.scene != sizes.scene {
+        let next = TemporalState {mode,render:sizes.render,scene:sizes.scene}
         if std.mem.replace(mut s.previous,.Some(std.mem.replace(mut s.active,move next))) is .Some(displaced) { temporal_state_release(move displaced) }
     }
     s.prepared = true
@@ -75,41 +52,24 @@ pub fn AntialiasingStage.prepare(mut s: AntialiasingStage, gpu: sgl.r3d.UploadCo
             s.active.taa = .Some(move taa)
         }
     }
-    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
-        jitter = upscale_jitter_prepare(mut u.jitter,sizes)
-        s.active.put(move u)
-    }
-    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) {
-        jitter = upscale_jitter_prepare(mut m.jitter,sizes)
-        s.active.put_metalfx(move m)
-    }
+    if sample is .Some(j) { jitter = Jitter {pixels:j.pixels,ndc:j.ndc,mip_bias:j.mip_bias} }
     jitter
 }
 priv fn antialiasing_stage_encode(mut s: AntialiasingStage, encoder: u64, t: ViewTargets, history: HistoryFrame,
     receivers: bool, options: TemporalFrame, ms: f32, exposure: u64, mut post: Option<PostFx>, time: sgl.r3d.TimestampPair = sgl.r3d.TimestampPair {}) -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if !s.prepared || s.active.render != t.sizes.render || s.active.scene != t.sizes.scene { fail .InvalidFrame }
-    if encoder == 0 && s.active.mode == .MetalFx { fail .InvalidFrame }
-    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) {
-        if (try metal_fx_state_encode(mut m,encoder,t,history,receivers)) is .Ok(out) {
-            s.active.put_metalfx(move m)
-            return out
+    if antialiasing_upscales(s.active.mode) {
+        let input = sgl.upscale.UpscaleInput.infinite_reverse_z(to_upscale_target(t.composite),
+            to_upscale_target(view_targets_surface_depth_target(t,receivers)),to_upscale_target(t.motion),
+            history.camera.projection,ms,!history.valid || history.origin_delta != [0.0;3])
+        if exposure != 0 { input.exposure = .Some(sgl.upscale.Target {view_id:exposure,size:[1,1],format:.R32Float}) }
+        if t.options.masks {
+            input.reactive = .Some(to_upscale_target(t.reactive))
+            input.transparency_and_composition = .Some(to_upscale_target(t.composition))
         }
-        let gpu = m.gpu
-        let jitter = m.jitter
-        metal_fx_state_release(move m)
-        s.failed_metalfx = true
-        s.active.mode = .Off
-        // Geometry already used this sample. FSR can resolve the same frame
-        // with the same offset. Scene-sized TAA needs a fresh raster next frame.
-        if s.failed_fsr { return t.composite }
-        match try fsr_state_new(gpu,t.sizes) {
-            .Ok(u) => {
-                u.jitter = jitter
-                s.active.put(move u)
-                s.active.mode = .Fsr3
-            }
-            .Err(_) => { s.failed_fsr = true; return t.composite }
-        }
+        let out = s.upscaler.encode(encoder,input,to_upscale_time(time)) catch { e => fail from_upscale_error(e) }
+        s.active.mode = match s.upscaler.active_backend() { .MetalFx => .MetalFx, .Fsr3 => .Fsr3, .None => .Off }
+        return from_upscale_target(out)
     }
     if s.active.taa.take() is .Some(taa) {
         defer s.active.taa = .Some(move taa)
@@ -118,15 +78,6 @@ priv fn antialiasing_stage_encode(mut s: AntialiasingStage, encoder: u64, t: Vie
         let flags = TemporalFrame {rigid:options.rigid || history.visibility_changed,background_changed:options.background_changed}
         let view_id = post_fx_temporal_anti_aliasing(mut fx,encoder,t,t.composite.view_id,flags,mut taa,time)?
         return sgl.r3d.ViewTarget {view_id,size:t.sizes.render}
-    }
-    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) {
-        let result = try fsr_state_encode(mut u,encoder,t,history,receivers,ms,exposure,time)
-        if result is .Ok(v) { s.active.put(move u); return v }
-        fsr_state_release(move u)
-        s.failed_fsr = true
-        s.active.mode = .Off
-        if encoder == 0 { fail .InvalidFrame }
-        return t.composite
     }
     t.composite
 }
@@ -137,8 +88,7 @@ pub fn AntialiasingStage.settle(mut s: AntialiasingStage, submitted: bool) needs
         if !submitted { taa.forget_inputs() }
         s.active.taa = .Some(move taa)
     }
-    if std.mem.replace(mut s.active.fsr,.None) is .Some(u) { fsr_state_settle(mut u,submitted); s.active.put(move u) }
-    if std.mem.replace(mut s.active.metalfx,.None) is .Some(m) { metal_fx_state_settle(mut m,submitted); s.active.put_metalfx(move m) }
+    s.upscaler.settle(submitted)
     if std.mem.replace(mut s.previous,.None) is .Some(old) {
         if submitted { temporal_state_release(move old) }
         else { temporal_state_release(std.mem.replace(mut s.active,move old)) }
@@ -146,17 +96,11 @@ pub fn AntialiasingStage.settle(mut s: AntialiasingStage, submitted: bool) needs
     s.prepared = false
 }
 pub fn AntialiasingStage.release(move s: AntialiasingStage) needs { sgl.gpu.Driver } {
-    let AntialiasingStage {active,previous,..} = move s
+    let AntialiasingStage {active,previous,upscaler,..} = move s
+    sgl.upscale.Upscaler.release(move upscaler)
     temporal_state_release(move active)
     if move previous is .Some(old) { temporal_state_release(move old) }
 }
-priv fn TemporalState.put_metalfx(mut state: TemporalState, move m: MetalFxState) needs { sgl.gpu.Driver } {
-    if std.mem.replace(mut state.metalfx,.Some(move m)) is .Some(old) { metal_fx_state_release(move old) }
-}
-priv fn TemporalState.put(mut state: TemporalState, move u: FsrState) needs { sgl.gpu.Driver } {
-    if std.mem.replace(mut state.fsr,.Some(move u)) is .Some(old) { fsr_state_release(move old) }
-}
-
 pub fn EffectiveConfig.temporal_mode(e: EffectiveConfig) -> sgl.r3d.Antialiasing {
     if e.taa { .Taa } else if e.metalfx { .MetalFx } else if e.fsr { .Fsr3 } else if e.antialiasing == .Smaa && e.smaa { .Smaa } else { .Off }
 }
@@ -198,12 +142,24 @@ priv fn antialiasing_stage_responsive(mut s: AntialiasingStage, scene: sgl.r3d.S
     TemporalFrame {rigid,background_changed}
 }
 
-pub fn AntialiasingStage.output_views(s: AntialiasingStage) -> [u64;2] { temporal_state_output_views(s.active) }
+pub fn AntialiasingStage.output_views(s: AntialiasingStage) -> [u64;2] {
+    if s.active.taa is .Some(t) { return [t.get_accumulated_frame_srv(false,0),t.get_accumulated_frame_srv(true,0)] }
+    [s.upscaler.output_view(),0]
+}
 pub fn AntialiasingStage.retire_previous(mut s: AntialiasingStage) needs { sgl.gpu.Driver } {
+    s.upscaler.retire_previous()
     if std.mem.replace(mut s.previous,.None) is .Some(old) { temporal_state_release(move old) }
 }
 pub fn AntialiasingStage.encode(mut s: AntialiasingStage, scene: sgl.r3d.Scene, input: sgl.r3d.FrameInput, frame: FrameContext,
     encoder: u64, targets: ViewTargets, receivers: bool, ms: f32, exposure: u64, mut post: Option<PostFx>, time: sgl.r3d.TimestampPair = sgl.r3d.TimestampPair {}) -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let flags = antialiasing_stage_responsive(mut s,scene,input,frame.uniform,false)
     antialiasing_stage_encode(mut s,encoder,targets,frame.history,receivers,flags,ms,exposure,mut post,time)?
+}
+
+pub fn AntialiasingStage.forget_inputs(mut s: AntialiasingStage) needs { sgl.gpu.Driver } {
+    s.upscaler.forget_inputs()
+    if s.active.taa.take() is .Some(taa) {
+        taa.forget_inputs()
+        s.active.taa = .Some(move taa)
+    }
 }

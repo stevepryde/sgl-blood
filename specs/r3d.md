@@ -12,6 +12,12 @@ render stages, registries and GPU bindings under `sgl.r3d.low_level`.
 ownership and frame settlement rules. Scene registry storage, shader wire
 layouts and upload scratch remain private.
 
+The renderer delegates [temporal upscaling](upscale.md), [ambient occlusion](ao.md),
+[atmosphere and probe filtering](sky.md), [directional and contact shadows](shadows.md)
+and [display processing](display.md). R3D selects the scene inputs, records
+the passes and settles them with the frame. It owns caster selection, the
+scene backdrop, local shadows, ray tracing and TAA coordination.
+
 ## Asset import
 
 - `sgl.r3d` and [`sgl.r3d.asset`](../pkg/r3d_asset/README.md) require no host capabilities.

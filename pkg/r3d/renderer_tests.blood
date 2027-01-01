@@ -538,7 +538,7 @@ test "renderer GI sky water fog and screen and world reflections share one scene
                     for j in 0..dispatch.copies.to_u64() {
                         let copy = sgl.gpu_mock.CopyRegion {}
                         sgl.gpu_mock.Record.copy_region(j.to_u32(),mut copy)
-                        if copy.src == r.sky.slots[0].axes && copy.dst == uniform {
+                        if copy.src == r.sky.pool().slot_axes(0) && copy.dst == uniform {
                             assert copy.dst_offset == 752 && copy.size == 96
                             projected = true
                         }
@@ -809,8 +809,8 @@ test "renderer planning and discarding new sizes preserve submitted depth shadow
         r.render(mut s,1,mut views)?
         assert r.finish_frame(mut s,mut views)
         let depth = views[0].view.raster.targets.depth.view_id
-        let shadow = views[0].view.raster.shadows.maps.directional
-        let contact = views[0].view.raster.shadows.contact_mask.view_id
+        let shadow = views[0].view.raster.shadows.maps.array_view()
+        let contact = views[0].view.raster.shadows.contact_view()
         assert contact != 0 && views[0].view.raster.targets.shadow_mask.texture == 0
         let .Some(ao) = views[0].view.diagnostic_target(.AmbientOcclusion) else { fail sgl.r3d.SceneError.InvalidFrame }
         for plan in [true,false] {
@@ -825,15 +825,15 @@ test "renderer planning and discarding new sizes preserve submitted depth shadow
             }
             assert views[0].view.render_size() == [64;2]
             assert views[0].view.raster.targets.depth.view_id == depth
-            assert views[0].view.raster.shadows.maps.directional == shadow && views[0].view.raster.shadows.contact_mask.view_id == contact
+            assert views[0].view.raster.shadows.maps.array_view() == shadow && views[0].view.raster.shadows.contact_view() == contact
             assert views[0].view.diagnostic_target(.AmbientOcclusion) is .Some(restored) && restored.texture == ao.texture
-            assert views[0].view.raster.opaque.history.committed.is_some()
+            assert views[0].view.raster.opaque.ao.output().is_some()
             views[0].settings.scene_resolution = .Full
             views[0].settings.shadow_quality = .Low
             r.render(mut s,3,mut views)?
             assert views[0].view.stats().history_valid == plan
             assert views[0].view.raster.targets.previous_depth.view_id == depth
-            assert views[0].view.raster.opaque.history.pending is .Some(run) && run.count == (if plan {1} else {0})
+            assert views[0].view.raster.opaque.ao.pending_count() is .Some(run) && run == (if plan {1} else {0})
             if plan { assert r.discard_frame(mut s,mut views) } else { assert r.finish_frame(mut s,mut views) }
         }
         views[0].settings.scene_resolution = .Half
@@ -1087,7 +1087,7 @@ test "compile preserves crystal history and dry departure resets without TAA" {
             water_views[0].input.camera = test_camera(math.Vec3.new(40.0,0.0,0.0))
             r.render(mut s,4,mut water_views)?
             assert water_views[0].view.history.next == 1
-            if water_views[0].view.raster.opaque.history.pending is .Some(ao) { assert ao.count == 0 } else { assert false }
+            if water_views[0].view.raster.opaque.ao.pending_count() is .Some(ao) { assert ao == 0 } else { assert false }
             assert r.finish_frame(mut s,mut water_views)
             assert !water_views[0].view.committed_wet
         }
@@ -2101,5 +2101,53 @@ test "receiver only skips incident shading and timestamps cover SSR and temporal
             assert screen >= 5 && (if mixed {aa >= 8} else {aa == 1})
             assert r.finish_frame(mut s,mut views)
         }
+    }
+}
+
+test "renderer frees the FSR input group sampling surface depth when receivers turn off" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = sgl.r3d.UploadContext {device:1,queue:2}
+        let s = sgl.r3d.Scene.new(gpu,sgl.r3d.SceneOptions {})?
+        defer sgl.r3d.Scene.release(move s)
+        let r = sgl.r3d.Renderer.new(gpu)?
+        defer sgl.r3d.Renderer.release(move r)
+        let mat = sgl.r3d.SurfaceMaterial.default()
+        mat.alpha = .Blend {receives_screen_space_reflections:true,keeps_specular:true}
+        let id = s.add_material(sgl.r3d.asset.Material.default(),mat,[])?
+        let model = s.add_model(prepare_triangle(id,false)?)?
+        let _ = view_place(mut s,model,-3.0)?
+        let settings = sgl.r3d.Settings.default()
+        settings.antialiasing = .Fsr3
+        settings.fsr_quality = .NativeAa
+        let views = Vec.new<sgl.r3d.ViewFrame>()
+        defer sgl.r3d.release_views(move views)
+        views.push(test_frame(r,settings,51)?)
+        r.render(mut s,1,mut views)?
+        assert views[0].view.stats().antialiasing == .Fsr3
+        let targets = views[0].view.raster.targets
+        let surface = targets.surface_depth.view_id
+        assert surface != 0
+        // Identify FSR PrepareInputs by the actual motion, depth and color SRVs.
+        let group = for i in 0..sgl.gpu_mock.Record.dispatches() {
+            let g = stage_dispatch(i).group
+            if g != 0 && sgl.gpu_mock.Record.recorded_binding(g,0) == targets.motion.view_id &&
+                sgl.gpu_mock.Record.recorded_binding(g,1) == surface &&
+                sgl.gpu_mock.Record.recorded_binding(g,2) == targets.composite.view_id { break g }
+        } else { 0u64 }
+        assert group != 0
+        assert r.finish_frame(mut s,mut views)
+        sgl.gpu.Driver.retain(sgl.gpu.GROUP,group)
+        errdefer sgl.gpu.Driver.release(sgl.gpu.GROUP,group)
+        mat.alpha = .Blend {receives_screen_space_reflections:false,keeps_specular:true}
+        s.set_material(id,sgl.r3d.asset.Material.default(),mat,[])?
+        r.render(mut s,1,mut views)?
+        assert views[0].view.raster.targets.surface_depth.view_id == 0
+        assert views[0].view.stats().antialiasing == .Fsr3 && views[0].view.stats().history_valid
+        assert r.finish_frame(mut s,mut views)
+        // A stale kernel cache would still own the group after this release.
+        let before = sgl.gpu_mock.Record.released()
+        sgl.gpu.Driver.release(sgl.gpu.GROUP,group)
+        assert sgl.gpu_mock.Record.released() == before+1
     }
 }

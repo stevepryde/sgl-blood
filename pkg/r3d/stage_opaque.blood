@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace sgl.r3d.low_level
 
-priv struct AmbientTargets {
-    owned: Handles = Handles {}, size: [u32;2] = [0;2], work_size: [u32;2] = [0;2],
-    pyramid: u64 = 0, mips: [u64;5] = [0;5], work: u64 = 0, bent: u64 = 0,
-    visibility: [sgl.r3d.ViewTarget;2] = [sgl.r3d.ViewTarget {};2], charts: [u64;2] = [0;2]
-}
 priv struct InkSlot { params: u64, group: CachedGroup = CachedGroup {} }
 priv struct BackdropPipeline { layouts: PipelineLayouts, layer: Option<sgl.r3d.SkyLayerId>, targets: ColorTargets, pipeline: u64, fused: bool }
 priv fn backdrop_pipeline_release(p: BackdropPipeline) needs { sgl.gpu.Driver } {
@@ -13,146 +8,34 @@ priv fn backdrop_pipeline_release(p: BackdropPipeline) needs { sgl.gpu.Driver } 
     pipeline_layouts_release(p.layouts)
 }
 pub struct OpaqueStage {
-    priv params_buf: BytePacker = BytePacker {}, priv temporal_buf: BytePacker = BytePacker {},
+    priv params_buf: BytePacker = BytePacker {},
     priv lighting_words: Vec<u64> = [], priv raster: RasterScratch = RasterScratch {},
     priv ink_layout: u64 = 0, priv ink_slots: Vec<InkSlot> = [],
     priv draws: u64 = 0, priv ao_timestamp: sgl.r3d.TimestampPair = sgl.r3d.TimestampPair {},
-    priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv ao: AmbientTargets = AmbientTargets {},
-    priv previous_ao: Option<(AmbientTargets,StageHistory)> = .None,
-    priv hilbert: u64, priv params: u64, priv temporal: u64, priv history: StageHistory = StageHistory {},
-    priv ao_quality: sgl.r3d.AmbientOcclusionQuality = .Off, priv ao_radius: f32 = 0.0,
-    priv next_quality: sgl.r3d.AmbientOcclusionQuality = .Off, priv next_radius: f32 = 0.0,
+    priv programs: StagePrograms = StagePrograms {}, priv owned: Handles, priv ao: sgl.ao.AmbientOcclusionPass,
     priv mode: sgl.r3d.CameraShadows = .Maps, priv water_mode: sgl.r3d.CameraShadows = .Maps,
     priv regular: CachedGroup = CachedGroup {}, priv receiver: CachedGroup = CachedGroup {},
     priv backdrop: Vec<BackdropPipeline> = [], priv caustics: Handles = Handles {}, priv flux: u64 = 0,
     caustics_volume: u64 = 0, caustics_params: u64 = 0, priv extent: [u32;3] = [0;3]
 }
-priv fn hilbert_table() -> Vec<u8> {
-    let data = Vec.new<u8>()
-    for cell in 0..4096 {
-        let x = cell.to_u32()%64
-        let y = cell.to_u32()/64
-        let index = 0u32
-        let step = 32u32
-        while step != 0 {
-            let a = flag((x & step) != 0,1)
-            let b = flag((y & step) != 0,1)
-            index += step*step*((3*a)^b)
-            if b == 0 {
-                if a == 1 { x = 63-x; y = 63-y }
-                let tmp = x
-                x = y
-                y = tmp
-            }
-            step /= 2
-        }
-        data.push_u16_le(index.to_u16())
-    }
-    move data
-}
 pub fn OpaqueStage.new(gpu: sgl.r3d.UploadContext) -> OpaqueStage needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let owned = Handles {}
-    errdefer handles_release(mut owned)
-    let tex = handles_image(mut owned,gpu,64,64,1,1,16,6)?
-    sgl.gpu.Driver.write_texture(gpu.queue,tex,0,0,0,64,64,128,hilbert_table())
-    let hilbert = handles_sampled(mut owned,tex,1,1,1,0)?
-    let params = handles_stage_buffer(mut owned,gpu.device,128,72)?
-    let temporal = handles_stage_buffer(mut owned,gpu.device,112,72)?
-    OpaqueStage {owned:move owned,hilbert,params,temporal}
-}
-priv fn OpaqueStage.resize_ao(mut s: OpaqueStage, gpu: sgl.r3d.UploadContext, size: [u32;2], work_size: [u32;2]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if s.ao.size == size && s.ao.work_size == work_size { return }
-    if s.previous_ao.is_some() { fail .InvalidFrame }
-    let a = AmbientTargets {size,work_size}
-    errdefer handles_release(mut a.owned)
-    let depth_r16 = sgl.gpu.Driver.limit(gpu.device,3) != 0
-    let depth_fmt = if depth_r16 { 9u32 } else { 10u32 }
-    let tex = handles_image(mut a.owned,gpu,std.num.max(16u32,size[0]),std.num.max(16u32,size[1]),1,5,depth_fmt,12)?
-    a.pyramid = handles_sampled(mut a.owned,tex,1,1,5,0)?
-    for i in 0..5 { a.mips[i] = handles_stage_view(mut a.owned,tex,1,1,i.to_u32(),1)? }
-    a.work = handles_stage_image(mut a.owned,gpu,work_size,1,14)?
-    a.bent = handles_stage_image(mut a.owned,gpu,work_size,1,14)?
-    for i in 0..2 {
-        let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_COPY_SRC
-        a.visibility[i] = handles_frame_target(mut a.owned,gpu,size,.R32Uint,usage)?
-        a.charts[i] = handles_stage_image(mut a.owned,gpu,size,1,14)?
-    }
-    stage_programs_forget(mut s.programs)
-    let old = std.mem.replace(mut s.ao,move a)
-    // Initial scratch can be reused on retry. Only a replacement displaces an owner.
-    if old.pyramid != 0 { s.previous_ao = .Some((move old,s.history)) }
-    s.history = StageHistory {}
+    let ao = sgl.ao.AmbientOcclusionPass.new(to_ao_gpu(gpu)) catch { e => fail from_ao_error(e) }
+    OpaqueStage {owned:Handles {},ao:move ao}
 }
 pub fn OpaqueStage.ambient_occlusion(mut s: OpaqueStage, scene: sgl.r3d.Scene, encoder: u64, frame: FrameContext, t: ViewTargets,
     quality: sgl.r3d.AmbientOcclusionQuality, radius: f32) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if quality == .Off { s.history.pending = .None; return 0 }
-    let size = t.sizes.render
-    let tiny = std.num.min(size[0],size[1]) < 16
-    let half = !tiny && quality == .Low
-    let work = if tiny { size } else if half { view_grid(size,2) } else { [(size[0]+1)/2,size[1]] }
-    let gpu = scene.gpu
-    let d = gpu.device
-    s.resize_ao(gpu,size,work)?
-    s.next_quality = quality
-    s.next_radius = if radius.is_nan() { 0.01f32 } else { std.num.clamp(radius,0.01,10000.0) }
-    let restart = quality != s.ao_quality || s.next_radius != s.ao_radius
-    let run = stage_history_begin(mut s.history,frame.history,frame.history.visibility_changed || restart)
-    let cur = run.current.to_u64()
-    let a = s.ao
-    let view = frame.view.uniform
-    let p = view.projection
-    let x = 1.0f32/p[0][0]
-    let y = 1.0f32/p[1][1]
-    let rays = [2.0*x,-2.0*y,-x*(1.0+2.0*view.jitter[0]-p[2][0]),y*(1.0-2.0*view.jitter[1]+p[2][1])]
-    byte_packer_reset(mut s.params_buf)
-    for column in view.view { byte_packer_floats(mut s.params_buf,column) }
-    for v in size { byte_packer_push_u32(mut s.params_buf,v) }
-    byte_packer_reset(mut s.temporal_buf)
-    byte_packer_slice(mut s.temporal_buf,byte_packer_bytes(s.params_buf))
-    byte_packer_floats(mut s.params_buf,[1.0/size[0].to_f32(),1.0/size[1].to_f32(),-p[3][2],if p[3][2]*p[2][2] > 0.0 {-p[2][2]} else {p[2][2]}])
-    byte_packer_floats(mut s.params_buf,rays)
-    byte_packer_push_u32(mut s.params_buf,s.next_radius.to_bits())
-    let slices = match quality { .Ultra => 9u32, .High => 3, .Medium => 2, _ => 1 }
-    for v in [slices,if slices >= 3 {3u32} else {2u32},run.count,0,0] { byte_packer_push_u32(mut s.params_buf,v) }
-    byte_packer_floats(mut s.temporal_buf,history_jitter(frame.history))
-    byte_packer_floats(mut s.temporal_buf,[p[3][2],p[2][2]])
-    byte_packer_floats(mut s.temporal_buf,rays)
-    byte_packer_push_u32(mut s.temporal_buf,flag(run.count == 0,1))
-    byte_packer_push_u32(mut s.temporal_buf,0)
-    byte_packer_upload(s.params_buf,gpu.queue,s.params)
-    byte_packer_upload(s.temporal_buf,gpu.queue,s.temporal)
-    let time = s.ao_timestamp
-    s.ao_timestamp = sgl.r3d.TimestampPair {}
-    let passes = ComputeGroups.new(encoder,time.query)
-    defer passes.finish()
-    let pass = passes.group(time.start,time.end)?
-    let depth_r16 = sgl.gpu.Driver.limit(d,3) != 0
-    let depth_fmt = if depth_r16 { 9u32 } else { 10u32 }
-    let m = a.mips
-    stage_programs_bind(mut s.programs,d,pass,.AmbientOcclusion,"prefilter_depths",[input_binding(0,1,s.params),input_binding(1,11,t.depth.view_id),
-        output_binding(3,13,depth_fmt,m[0]),output_binding(7,13,depth_fmt,m[1]),output_binding(8,13,depth_fmt,m[2]),output_binding(9,13,depth_fmt,m[3])],
-        KernelOptions {depth_r16})?
-    let pgrid = view_grid(size,16)
-    sgl.gpu.Driver.dispatch(pass,pgrid[0],pgrid[1],1)
-    stage_programs_bind(mut s.programs,d,pass,.AmbientOcclusion,"prefilter_depth4",[input_binding(0,1,s.params),input_binding(2,10,m[3]),output_binding(10,13,depth_fmt,m[4])],
-        KernelOptions {depth_r16})?
-    let p4grid = view_grid([std.num.max(1u32,size[0]/16),std.num.max(1u32,size[1]/16)],8)
-    sgl.gpu.Driver.dispatch(pass,p4grid[0],p4grid[1],1)
-    let constants = if depth_r16 {
-        if tiny {"USE_SAMPLER=0\nDEPTH_BIAS=0.9992\n"} else if half {"HALF_RES=1\nDEPTH_BIAS=0.9992\n"} else {"CHECKERBOARD=1\nDEPTH_BIAS=0.9992\n"}
-    } else if tiny {"USE_SAMPLER=0\n"} else if half {"HALF_RES=1\n"} else {"CHECKERBOARD=1\n"}
-    stage_programs_bind(mut s.programs,d,pass,.AmbientOcclusion,"main_pass",[input_binding(0,1,s.params),input_binding(2,10,a.pyramid),input_binding(4,10,t.normal.view_id),
-        output_binding(5,13,14,a.work),input_binding(11,12,s.hilbert),input_binding(12,9,scene.samplers.nearest),output_binding(13,13,14,a.bent)],
-        KernelOptions {constants,depth_r16})?
-    let grid = view_grid(work,8)
-    sgl.gpu.Driver.dispatch(pass,grid[0],grid[1],1)
-    let options = KernelOptions {half:sgl.gpu.Driver.limit(d,9) != 0,constants:if !tiny && !half {"CHECKERBOARD=1\n"} else {""}}
-    stage_programs_bind(mut s.programs,d,pass,.AoTemporal,if half {"resolve_from_half"} else {"resolve_from_working"},[
-        input_binding(0,1,s.temporal),input_binding(1,12,a.work),input_binding(2,11,t.depth.view_id),input_binding(3,10,t.motion.view_id),input_binding(4,12,a.visibility[1-cur].view_id),
-        input_binding(5,12,a.charts[1-cur]),output_binding(6,13,14,a.visibility[cur].view_id),output_binding(7,13,14,a.charts[cur]),input_binding(8,12,a.bent),
-        input_binding(9,9,scene.samplers.nearest),input_binding(10,10,t.normal.view_id)],options)?
-    sgl.gpu.Driver.dispatch(pass,(size[0]+15)/16,(size[1]+7)/8,1)
-    a.visibility[cur].view_id
+    let v = frame.view.uniform
+    let prev = if frame.history.previous_camera is .Some(c) { c.jitter.ndc } else { frame.history.camera.jitter.ndc }
+    let input = sgl.ao.AoFrame {
+        depth:to_ao_target(t.depth),normal:to_ao_target(t.normal),motion:to_ao_target(t.motion),
+        camera:sgl.ao.AoCamera {view:view_matrix(v.view),projection:view_matrix(v.projection),
+            jitter_ndc:[2.0*v.jitter[0],2.0*v.jitter[1]],previous_jitter_ndc:prev},
+        quality:match quality { .Off => .Off, .Low => .Low, .Medium => .Medium, .High => .High, .Ultra => .Ultra, .Preset => .Low },
+        radius,history_valid:frame.history.valid,reset:frame.history.visibility_changed,nearest_sampler:scene.samplers.nearest
+    }
+    let time = std.mem.replace(mut s.ao_timestamp,sgl.r3d.TimestampPair {})
+    let target = s.ao.encode(to_ao_gpu(scene.gpu),encoder,input,to_ao_time(time)) catch { e => fail from_ao_error(e) }
+    if target is .Some(out) { out.view_id } else { 0 }
 }
 pub fn OpaqueStage.project_water(mut s: OpaqueStage, scene: sgl.r3d.Scene, encoder: u64, frame: FrameContext,
     quality: sgl.r3d.CausticsQuality) -> Option<sgl.r3d.MaterialId> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -215,32 +98,15 @@ pub fn OpaqueStage.settle(mut s: OpaqueStage, finished: bool) needs { sgl.gpu.Dr
     opaque_stage_settle_sample(mut s,if finished { .Commit } else { .Discard })
 }
 priv fn opaque_stage_settle_sample(mut s: OpaqueStage, outcome: FrameSettlement) needs { sgl.gpu.Driver } {
-    let submitted = outcome != .Discard
-    let commit = outcome == .Commit
-    if commit && s.history.pending.is_some() {
-        s.ao_quality = s.next_quality
-        s.ao_radius = s.next_radius
-    }
-    stage_history_settle(mut s.history,commit)
-    if s.previous_ao.take() is .Some(old) {
-        if submitted { handles_release(mut old.0.owned) }
-        else {
-            stage_programs_forget(mut s.programs)
-            handles_release(mut s.ao.owned)
-            s.ao = move old.0
-            s.history = old.1
-        }
-    }
+    s.ao.settle_sample(to_ao_settlement(outcome))
 }
 priv fn opaque_stage_forget_backdrops(mut s: OpaqueStage) needs { sgl.gpu.Driver } {
     for item in s.backdrop { backdrop_pipeline_release(item) }
     s.backdrop.clear()
 }
-pub fn OpaqueStage.release(mut s: OpaqueStage) needs { sgl.gpu.Driver } {
+pub fn OpaqueStage.release(move s: OpaqueStage) needs { sgl.gpu.Driver } {
     opaque_stage_forget_backdrops(mut s)
     stage_programs_release(mut s.programs)
-    handles_release(mut s.ao.owned)
-    if s.previous_ao.take() is .Some(old) { handles_release(mut old.0.owned) }
     for slot in mut s.ink_slots { slot.group.release() }
     s.ink_slots.clear()
     raster_scratch_release(mut s.raster)
@@ -248,6 +114,8 @@ pub fn OpaqueStage.release(mut s: OpaqueStage) needs { sgl.gpu.Driver } {
     s.receiver.release()
     handles_release(mut s.caustics)
     handles_release(mut s.owned)
+    let OpaqueStage {ao,..} = move s
+    ao.release()
 }
 
 pub struct OpaqueBindings {
@@ -268,7 +136,7 @@ priv fn opaque_stage_background(mut s: OpaqueStage, scene: sgl.r3d.Scene, key: s
     for item in s.backdrop { if item.layouts == layouts && item.layer == id && item.fused == fused && item.targets == targets { return item.pipeline } }
     let device = scene.gpu.device
     let fs = if fused {"backdrop_fused_fs"} else {"backdrop_lighting_fs"}
-    let source = if id is .Some(effect) { sky_layer_source(device,.Backdrop,sky_layers_get_view(scene.sky,effect)?.validated.source) }
+    let source = if id is .Some(effect) { sky_layer_source(device,sky_layers_get_view(scene.sky,effect)?.validated.source) }
         else { builtin_source(.Backdrop,"backdrop_vs",fs,false) }
     let shader = sgl.gpu.Driver.shader(device,source)
     if shader == 0 { fail .GpuAllocation }
@@ -380,6 +248,10 @@ priv fn OpaqueStage.render(mut s: OpaqueStage, scene: sgl.r3d.Scene, encoder: u6
     }
 }
 
+pub fn OpaqueStage.forget_lighting_view(mut s: OpaqueStage, id: u64) needs { sgl.gpu.Driver } {
+    s.regular.forget_view(id)
+    s.receiver.forget_view(id)
+}
 // Geometry pipelines use compatible layouts for these groups. Keep a
 // separate group for the water receiver so both can occur in one pass.
 pub fn OpaqueStage.lighting(mut s: OpaqueStage, device: u64, mode: sgl.r3d.CameraShadows, mask: u64, slots: u64) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {

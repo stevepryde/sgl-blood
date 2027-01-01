@@ -4,13 +4,13 @@
 #include "ReflectionGbuffer.slang"
 #include "ProbeSampling.slang"
 #include "Occlusion.slang"
-#include "SpecularProbeLevels.slang"
+#include <sgl/pmrem.slang>
 #include "ProbeCollection.slang"
 #include <sgl/fullscreen.slang>
 #include "FullscreenVs.slang"
 #include "Fog.slang"
 #include <sgl/color_space.slang>
-#include "AmbientVisibility.slang"
+#include <sgl/ambient_visibility.slang>
 
 // Source completion: each opaque receiver's ambient occlusion of its ambient
 // light, and its environment and probe specular, which the forward pass

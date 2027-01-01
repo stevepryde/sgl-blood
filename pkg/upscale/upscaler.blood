@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace sgl.upscale
+
+priv fn allocate(gpu: UploadContext, size: [u32;2], format: sgl.gpu.TextureFormat, usage: u32) -> Target needs { sgl.gpu.Driver } fails { UpscaleError } {
+    let texture = sgl.gpu.Driver.texture(gpu.device,size[0],size[1],1,format.code(),1,usage)
+    if texture == 0 { fail .GpuAllocation }
+    errdefer sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+    let view_id = sgl.gpu.Driver.view(texture,0,1)
+    if view_id == 0 { fail .GpuAllocation }
+    Target {texture,view_id,size,format}
+}
+priv fn drop_target(t: Target) needs { sgl.gpu.Driver } {
+    if t.texture != 0 {
+        sgl.gpu.Driver.release(sgl.gpu.VIEW,t.view_id)
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,t.texture)
+    }
+}
+priv fn check(t: Target, size: [u32;2], texture: bool = false) fails { UpscaleError } {
+    if t.size != size || t.samples != 1 || t.view_id == 0 || (texture && t.texture == 0) { fail .InvalidFrame }
+}
+priv fn optional_view(t: Option<Target>) -> u64 { if t is .Some(v) { v.view_id } else { 0 } }
+priv fn upscale_jitter_advance(mut j: UpscaleJitter) {
+    j.index = if j.index == std.i32.MAX {0} else {j.index+1}
+}
+priv linear struct FsrState {
+    upscaler: sgl.fidelity.Upscaler, shared: sgl.fidelity.SharedResources, output: Target,
+    submitted: bool = false,
+    saved: Option<sgl.fidelity.DispatchHistory> = .None, jitter: UpscaleJitter = UpscaleJitter {}
+}
+priv fn fsr_state_new(gpu: UploadContext, render: [u32;2], display: [u32;2]) -> FsrState needs { sgl.gpu.Driver } fails { UpscaleError } {
+    let desc = sgl.fidelity.ContextDesc {max_render_size:render,max_upscale_size:display,
+        flags:sgl.fidelity.Flags {bits:sgl.fidelity.ENABLE_HIGH_DYNAMIC_RANGE | sgl.fidelity.ENABLE_DEPTH_INVERTED | sgl.fidelity.ENABLE_DEPTH_INFINITE}}
+    let output = allocate(gpu,display,.Rgba16Float,15)?
+    errdefer drop_target(output)
+    let upscaler = try { sgl.fidelity.Upscaler.new(gpu.device,gpu.queue,desc)? } catch { _ => fail .GpuAllocation }
+    let shared = sgl.fidelity.SharedResources.new(gpu.device,desc)
+    if shared.reconstructed_prev_nearest_depth == 0 || shared.dilated_depth == 0 || shared.dilated_motion_vectors == 0 {
+        sgl.fidelity.SharedResources.release(move shared)
+        sgl.fidelity.Upscaler.release(move upscaler)
+        fail .GpuAllocation
+    }
+    FsrState {upscaler:move upscaler,shared:move shared,output}
+}
+priv fn fsr_state_release(move s: FsrState) needs { sgl.gpu.Driver } {
+    let FsrState {upscaler,shared,output,..} = move s
+    sgl.fidelity.Upscaler.release(move upscaler)
+    sgl.fidelity.SharedResources.release(move shared)
+    drop_target(output)
+}
+
+priv fn fsr_state_encode(mut s: FsrState, encoder: u64, input: UpscaleInput, time: TimestampPair) -> Target needs { sgl.gpu.Driver } fails { UpscaleError } {
+    let size = input.color.size
+    let d = sgl.fidelity.DispatchDesc {color:input.color.view_id,depth:input.depth.view_id,motion_vectors:input.motion.view_id,
+        exposure:optional_view(input.exposure),output:s.output.view_id,render_size:size,upscale_size:s.output.size,jitter_offset:s.jitter.pixels,
+        motion_vector_scale:[-size[0].to_f32(),-size[1].to_f32()],camera_near:input.camera_near,camera_far:input.camera_far,
+        camera_fov_angle_vertical:input.camera_fov_vertical_radians,frame_time_delta:input.frame_time_ms,
+        reactive:optional_view(input.reactive),transparency_and_composition:optional_view(input.transparency_and_composition),
+        reset:input.reset,pre_exposure:input.pre_exposure,enable_sharpening:input.sharpness.is_some(),sharpness:input.sharpness.unwrap_or(0.0)}
+    s.saved = .Some(s.upscaler.history())
+    if (try s.upscaler.dispatch(encoder,s.shared,d,time.writes())) is .Err(_) { fail .GpuAllocation }
+    s.output
+}
+priv fn fsr_state_settle(mut s: FsrState, submitted: bool) needs { sgl.gpu.Driver } {
+    if s.saved.take() is .Some(saved) {
+        if submitted { s.submitted = true; upscale_jitter_advance(mut s.jitter) }
+        else { s.upscaler.restore(move saved) }
+    } else if !submitted { s.upscaler.forget_inputs() }
+}
+
+priv linear struct MetalFxState {
+    gpu: UploadContext, scaler: u64 = 0, output: Target = Target {},
+    formats: [u32;4] = [0;4], jitter: UpscaleJitter = UpscaleJitter {},
+    first_frame: bool = true, encoded: bool = false
+}
+priv fn metal_fx_state_encode(mut m: MetalFxState, encoder: u64, t: UpscaleInput, display: [u32;2]) -> Target needs { sgl.gpu.Driver } fails { UpscaleError } {
+    let size = t.color.size
+    let depth = t.depth
+    if m.output.texture == 0 {
+        let usage = sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_COPY_SRC | sgl.gpu.TEX_COPY_DST
+        m.output = allocate(m.gpu,display,.Rgba16Float,usage)?
+    }
+    let formats = [t.color.format.code(),depth.format.code(),t.motion.format.code(),m.output.format.code()]
+    if m.scaler == 0 || m.formats != formats {
+        if m.scaler != 0 { sgl.gpu.Driver.release(sgl.gpu.METALFX,m.scaler) }
+        m.scaler = sgl.gpu.Driver.metalfx_create(m.gpu.device,size[0],size[1],display[0],display[1],
+            formats[0],formats[1],formats[2],formats[3])
+        if m.scaler == 0 { fail .GpuAllocation }
+        m.formats = formats
+        m.first_frame = true
+    }
+    // Jitter is already in top-down pixels. G-buffer XY is current minus
+    // previous UV, whereas MetalFX expects previous minus current pixels.
+    let pixels = m.jitter.pixels
+    let reset = m.first_frame || t.reset
+    if sgl.gpu.Driver.metalfx_encode(encoder,m.scaler,t.color.texture,depth.texture,t.motion.texture,
+        m.output.texture,pixels[0],pixels[1],-size[0].to_f32(),-size[1].to_f32(),if reset {1} else {0}) == 0 { fail .GpuAllocation }
+    m.encoded = true
+    m.output
+}
+priv fn metal_fx_state_settle(mut m: MetalFxState, submitted: bool) {
+    if m.encoded && submitted { upscale_jitter_advance(mut m.jitter); m.first_frame = false }
+    m.encoded = false
+}
+priv fn metal_fx_state_release(move m: MetalFxState) needs { sgl.gpu.Driver } {
+    let MetalFxState {scaler,output,..} = move m
+    if scaler != 0 { sgl.gpu.Driver.release(sgl.gpu.METALFX,scaler) }
+    drop_target(output)
+}
+
+priv linear struct BackendSlot {
+    kind: ActiveUpscaler = .None, render: [u32;2] = [0;2], display: [u32;2] = [0;2],
+    fsr: Option<FsrState> = .None, metalfx: Option<MetalFxState> = .None
+}
+priv fn BackendSlot.release(move slot: BackendSlot) needs { sgl.gpu.Driver } {
+    let BackendSlot {fsr,metalfx,..} = move slot
+    if move fsr is .Some(f) { fsr_state_release(move f) }
+    if move metalfx is .Some(m) { metal_fx_state_release(move m) }
+}
+priv fn BackendSlot.forget(mut slot: BackendSlot) needs { sgl.gpu.Driver } {
+    if slot.fsr.take() is .Some(f) { f.upscaler.forget_inputs(); slot.put(move f) }
+}
+pub linear struct Upscaler {
+    priv active: BackendSlot, priv previous: Option<BackendSlot> = .None,
+    priv reactive: Target = Target {}, priv previous_reactive: Option<Target> = .None,
+    priv failed_fsr3: bool = false, priv failed_metalfx: bool = false, priv prepared: bool = false
+}
+pub fn Upscaler.new() -> Upscaler { Upscaler {active:BackendSlot {}} }
+pub fn Upscaler.active_backend(u: Upscaler) -> ActiveUpscaler { u.active.kind }
+pub fn Upscaler.render_size(u: Upscaler) -> [u32;2] { u.active.render }
+pub fn Upscaler.upscale_size(u: Upscaler) -> [u32;2] { u.active.display }
+pub fn Upscaler.metalfx_available(u: Upscaler) -> bool { !u.failed_metalfx }
+pub fn Upscaler.fsr3_available(u: Upscaler) -> bool { !u.failed_fsr3 }
+pub fn Upscaler.output(u: Upscaler) -> Option<Target> {
+    if u.active.fsr is .Some(f) { return .Some(f.output) }
+    if u.active.metalfx is .Some(m) && m.output.texture != 0 { return .Some(m.output) }
+    .None
+}
+pub fn Upscaler.output_view(u: Upscaler) -> u64 { optional_view(u.output()) }
+pub fn Upscaler.reactive_output(u: Upscaler) -> Option<Target> {
+    if u.reactive.texture != 0 { .Some(u.reactive) } else { .None }
+}
+priv fn can_fsr(device: u64, render: [u32;2]) -> bool needs { sgl.gpu.Driver } {
+    render[0] >= 2 && render[1] >= 2 && fsr3_supported(device) &&
+        render[0].to_u64()*render[1].to_u64() <= std.num.min(sgl.gpu.Driver.limit(device,1),sgl.gpu.Driver.limit(device,2))/4
+}
+priv fn BackendSlot.start_fsr(mut slot: BackendSlot, gpu: UploadContext, mut failed: bool, jitter: UpscaleJitter) needs { sgl.gpu.Driver } {
+    match try fsr_state_new(gpu,slot.render,slot.display) {
+        .Ok(f) => {
+            f.jitter = jitter
+            slot.put(move f)
+            slot.kind = .Fsr3
+        }
+        .Err(_) => { failed = true; slot.kind = .None }
+    }
+}
+pub fn Upscaler.prepare(mut u: Upscaler, gpu: UploadContext, render_size: [u32;2], upscale_size: [u32;2],
+    backend: UpscaleBackend, history_valid: bool) -> Option<UpscaleJitter> needs { sgl.gpu.Driver } fails { UpscaleError } {
+    if u.prepared || gpu.queue == 0 || render_size[0] > upscale_size[0] || render_size[1] > upscale_size[1] { fail .InvalidFrame }
+    frame_extent(gpu.device,render_size)?
+    frame_extent(gpu.device,upscale_size)?
+    let kind: ActiveUpscaler = if backend == .Off { .None }
+        else if backend != .Fsr3 && !u.failed_metalfx && metalfx_supported(gpu.device) { .MetalFx }
+        else if !u.failed_fsr3 && can_fsr(gpu.device,render_size) { .Fsr3 } else { .None }
+    // Reset writes frame info on the queue, outside the disposable encoder.
+    let reset = !history_valid && u.active.fsr is .Some(old) && old.submitted
+    if kind != u.active.kind || render_size != u.active.render || upscale_size != u.active.display || reset {
+        let next = BackendSlot {kind,render:render_size,display:upscale_size}
+        if kind == .MetalFx { next.put_metalfx(MetalFxState {gpu}) }
+        if kind == .Fsr3 { next.start_fsr(gpu,mut u.failed_fsr3,UpscaleJitter {}) }
+        if std.mem.replace(mut u.previous,.Some(std.mem.replace(mut u.active,move next))) is .Some(prev) { prev.release() }
+    }
+    u.prepared = true
+    if u.active.kind == .None { return .None }
+    let w = render_size[0]
+    let display = upscale_size[0]
+    let phase_count = std.num.max(1i32,sgl.fidelity.jitter_phase_count(w.to_i32(),display.to_i32()))
+    let index = if u.active.fsr is .Some(f) { f.jitter.index } else if u.active.metalfx is .Some(m) { m.jitter.index } else { 0 }
+    let (x,y) = sgl.fidelity.jitter_offset(index,phase_count)
+    let jitter = UpscaleJitter {index,phase_count,pixels:[x,y],ndc:[2.0*x/w.to_f32(),-2.0*y/render_size[1].to_f32()],mip_bias:sgl.fidelity.mip_bias(w,display)}
+    if u.active.fsr.take() is .Some(f) { f.jitter = jitter; u.active.put(move f) }
+    if u.active.metalfx.take() is .Some(m) { m.jitter = jitter; u.active.put_metalfx(move m) }
+    .Some(jitter)
+}
+
+pub fn Upscaler.generate_reactive_mask(mut u: Upscaler, gpu: UploadContext, encoder: u64, opaque_only: Target, pre_upscale: Target,
+    config: AutoReactiveConfig = AutoReactiveConfig.default(), out_reactive: Option<Target> = .None) -> Option<Target> needs { sgl.gpu.Driver } fails { UpscaleError } {
+    if !u.prepared || encoder == 0 { fail .InvalidFrame }
+    let size = u.active.render
+    frame_extent(gpu.device,opaque_only.size)?
+    frame_extent(gpu.device,pre_upscale.size)?
+    check(opaque_only,size)?
+    check(pre_upscale,size)?
+    if out_reactive is .Some(out) { check(out,size)? }
+    let .Some(f) = u.active.fsr.take() else { return .None }
+    defer u.active.put(move f)
+    if out_reactive.is_none() && u.reactive.size != size {
+        let usage = sgl.gpu.TEX_SAMPLED | sgl.gpu.TEX_STORAGE_BINDING | sgl.gpu.TEX_COPY_SRC
+        let next = allocate(gpu,size,.Rgba8Unorm,usage)?
+        let old = std.mem.replace(mut u.reactive,next)
+        if u.previous_reactive.is_none() { u.previous_reactive = .Some(old) } else { drop_target(old) }
+    }
+    let target = out_reactive.unwrap_or(u.reactive)
+    f.upscaler.generate_reactive_mask(encoder,sgl.fidelity.GenerateReactiveDesc {
+        color_opaque_only:opaque_only.view_id,color_pre_upscale:pre_upscale.view_id,out_reactive:target.view_id,render_size:size,
+        scale:config.scale,cutoff_threshold:config.cutoff_threshold,binary_value:config.binary_value,flags:config.flags
+    }) catch { _ => fail .GpuAllocation }
+    .Some(target)
+}
+pub fn Upscaler.encode(mut u: Upscaler, encoder: u64, input: UpscaleInput, timestamp: TimestampPair = TimestampPair {}) -> Target needs { sgl.gpu.Driver } fails { UpscaleError } {
+    if !u.prepared || (encoder == 0 && u.active.kind != .None) { fail .InvalidFrame }
+    let size = u.active.render
+    let metal = u.active.kind == .MetalFx
+    check(input.color,size,metal)?
+    check(input.depth,size,metal)?
+    check(input.motion,size,metal)?
+    if input.exposure is .Some(v) { check(v,[1,1])? }
+    if input.reactive is .Some(v) { check(v,size)? }
+    if input.transparency_and_composition is .Some(v) { check(v,size)? }
+    if u.active.metalfx.take() is .Some(m) {
+        if (try metal_fx_state_encode(mut m,encoder,input,u.active.display)) is .Ok(out) {
+            u.active.put_metalfx(move m)
+            return out
+        }
+        let gpu = m.gpu
+        let jitter = m.jitter
+        metal_fx_state_release(move m)
+        u.failed_metalfx = true
+        u.active.kind = .None
+        if !u.failed_fsr3 && can_fsr(gpu.device,size) { u.active.start_fsr(gpu,mut u.failed_fsr3,jitter) }
+    }
+    if u.active.fsr.take() is .Some(f) {
+        if (try fsr_state_encode(mut f,encoder,input,timestamp)) is .Ok(out) {
+            u.active.put(move f)
+            return out
+        }
+        fsr_state_release(move f)
+        u.failed_fsr3 = true
+        u.active.kind = .None
+    }
+    input.color
+}
+pub fn Upscaler.forget_inputs(mut u: Upscaler) needs { sgl.gpu.Driver } {
+    u.active.forget()
+    if u.previous.take() is .Some(old) { old.forget(); if std.mem.replace(mut u.previous,.Some(move old)) is .Some(displaced) { displaced.release() } }
+}
+pub fn Upscaler.retire_previous(mut u: Upscaler) needs { sgl.gpu.Driver } {
+    if u.previous.take() is .Some(old) { old.release() }
+    if u.previous_reactive.take() is .Some(old) { drop_target(old) }
+}
+pub fn Upscaler.settle(mut u: Upscaler, submitted: bool) needs { sgl.gpu.Driver } {
+    if !u.prepared { return }
+    if u.active.fsr.take() is .Some(f) { fsr_state_settle(mut f,submitted); u.active.put(move f) }
+    if u.active.metalfx.take() is .Some(m) { metal_fx_state_settle(mut m,submitted); u.active.put_metalfx(move m) }
+    if submitted { u.retire_previous() }
+    else {
+        if u.previous.take() is .Some(old) { BackendSlot.release(std.mem.replace(mut u.active,move old)) }
+        if u.previous_reactive.take() is .Some(old) { drop_target(std.mem.replace(mut u.reactive,old)) }
+    }
+    u.prepared = false
+}
+pub fn Upscaler.release(move u: Upscaler) needs { sgl.gpu.Driver } {
+    let Upscaler {active,previous,reactive,previous_reactive,..} = move u
+    if move previous is .Some(old) { old.release() }
+    if previous_reactive is .Some(t) { drop_target(t) }
+    active.release()
+    drop_target(reactive)
+}
+
+priv fn BackendSlot.put_metalfx(mut state: BackendSlot, move m: MetalFxState) needs { sgl.gpu.Driver } {
+    if std.mem.replace(mut state.metalfx,.Some(move m)) is .Some(old) { metal_fx_state_release(move old) }
+}
+priv fn BackendSlot.put(mut state: BackendSlot, move u: FsrState) needs { sgl.gpu.Driver } {
+    if std.mem.replace(mut state.fsr,.Some(move u)) is .Some(old) { fsr_state_release(move old) }
+}

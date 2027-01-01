@@ -91,3 +91,12 @@ float4 finite_filtered(Texture2D<float4> input,float4 sampled,float2 uv,int2 off
  }
  return bounded_filter(input,uv,offset);
 }
+
+// Game callbacks can return arbitrary floats. Zero each non-finite channel
+// before clamping to the range of the scene's half-float targets.
+float3 sgl_game_radiance(float3 rgb) {
+ let bits=asuint(rgb);
+ let valid=(bits&FINITE_EXPONENT_BITS)!=FINITE_EXPONENT_BITS;
+ return clamp(asfloat(select(valid,bits,uint3(0u))),0.,SCENE_COLOR_MAX);
+}
+float3 game_radiance(float3 rgb) { return sgl_game_radiance(rgb); }

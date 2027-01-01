@@ -112,6 +112,14 @@ Slang SDK. Their GPU interface test also needs Clang and Node.js.
 
 Add the SGL packages you need to your Blood workspace and declare them in your game's `package.blood`. Each package README documents its exact imports and requirements.
 
+The [standalone GPU example](../examples/layer2_smoke/main.blood) combines
+sky, ambient occlusion, shadows, upscaling and tone mapping. On macOS or Linux run
+
+```sh
+BLOOD_CC="$PWD/scripts/sgl-cc" blood build layer2_smoke.main --release -o out/layer2_smoke
+out/layer2_smoke
+```
+
 ### Building a game
 
 For a Git dependency, pin each direct SGL package to the same revision
@@ -119,13 +127,17 @@ and select its subdirectory, for example `path: "pkg/r3d"`. Run
 `blood pkg lock` after adding or changing a pin. If your game
 imports `sgl.r3d` and `sgl.gpu` directly, Blood also needs these grants in
 the root `workspace.blood` (or the root `package.blood` for a single package)
-for R3D's three GPU dependencies.
+for the GPU dependencies below. Use the same Git URL as the direct dependency.
 
 ```blood
 grants: [
-    Grant { via: ["sgl.r3d", "sgl.display"], allow_ffi: true }
-    Grant { via: ["sgl.r3d", "sgl.post_fx"], allow_ffi: true }
-    Grant { via: ["sgl.r3d", "sgl.fidelity"], allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.display"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/display" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.post_fx"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/post_fx" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.upscale"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/upscale" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.upscale", "sgl.fidelity"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/fidelity" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.ao"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/ao" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.sky"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/sky" }, allow_ffi: true }
+    Grant { via: ["sgl.r3d", "sgl.shadows"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/shadows" }, allow_ffi: true }
 ]
 ```
 
@@ -233,7 +245,7 @@ Dep { name: "sgl.r2d.fs", caps: [.Fs], allow_ffi: true }
 
 ### GPU & Native FFI Packages
 
-Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, `sgl.fidelity`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
+Packages that talk to native/browser GPU or OS drivers (`sgl.gpu`, `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.display`, `sgl.post_fx`, `sgl.upscale`, `sgl.fidelity`, `sgl.ao`, `sgl.sky`, `sgl.shadows`, native `sgl.audio`, native `sgl.input`) require `allow_ffi: true`:
 
 ```blood
 Dep { name: "sgl.gpu", allow_ffi: true }
