@@ -24,20 +24,21 @@ priv fn RayBlas.release(mut b: RayBlas) needs { sgl.gpu.Driver } {
 }
 // Metal does not order traversal through a TLAS against a compact copy.
 // Keep tracing the original until the copy's submission has completed.
-priv fn RayBlas.compact(mut b: RayBlas, queue: u64) needs { sgl.gpu.Driver } {
-    if b.compacted || !b.built { return }
-    if b.copy != 0 {
-        if sgl.gpu.Driver.blas_compact_status(b.copy) == 2 {
-            sgl.gpu.Driver.release(sgl.gpu.BLAS,b.handle)
-            b.handle = b.copy
-            b.copy = 0
-            b.compacted = true
-            b.copying = false
-        }
-        return
+priv fn RayBlas.poll_copy(mut b: RayBlas) needs { sgl.gpu.Driver } {
+    if b.copy != 0 && sgl.gpu.Driver.blas_compact_status(b.copy) == 2 {
+        sgl.gpu.Driver.release(sgl.gpu.BLAS,b.handle)
+        b.handle = b.copy
+        b.copy = 0
+        b.compacted = true
+        b.copying = false
     }
+}
+priv fn RayBlas.start_copy(mut b: RayBlas, queue: u64) -> bool needs { sgl.gpu.Driver } {
+    if b.compacted || !b.built || b.copy != 0 { return false }
     if sgl.gpu.Driver.blas_compact_status(b.handle) == 0 { sgl.gpu.Driver.blas_prepare_compact(b.handle) }
-    if sgl.gpu.Driver.blas_compact_status(b.handle) == 2 { b.copy = sgl.gpu.Driver.blas_compact(queue,b.handle) }
+    if sgl.gpu.Driver.blas_compact_status(b.handle) != 2 { return false }
+    b.copy = sgl.gpu.Driver.blas_compact(queue,b.handle)
+    b.copy != 0
 }
 priv fn RayBlas.settle(mut b: RayBlas, submitted: bool) needs { sgl.gpu.Driver } {
     if b.handle == 0 || (submitted && !b.used) { b.release(); return }
@@ -74,6 +75,7 @@ priv struct RayAccel {
     admission_eye: Option<math.Vec3> = .None
     submitted: Option<AccelKey> = .None, trial: Option<AccelKey> = .None
     reused: bool = false, compacting: Vec<u64> = []
+    next_copy: u64 = 0, pending_copy: Option<u64> = .None
     requested: bool = false, idle: bool = false, mixed: bool = false, eye: math.Vec3 = math.Vec3.ZERO,
     models: Vec<RayBlas> = [], deformed: Vec<RayBlas> = [],
     tlas: u64 = 0, capacity: u64 = 0, encoded: bool = false,
@@ -89,6 +91,9 @@ priv fn ray_accel_release(mut a: RayAccel) needs { sgl.gpu.Driver } {
 }
 priv fn ray_accel_settle(mut a: RayAccel, submitted: bool) needs { sgl.gpu.Driver } {
     if submitted && !a.requested { ray_accel_release(mut a); return }
+    let commit = submitted && (a.encoded || a.builds.instances.is_empty())
+    // A discarded copy must keep its turn on the next recording.
+    if a.pending_copy.take() is .Some(i) && commit { a.next_copy = i+1 }
     if a.reused {
         // Only outstanding compact copies participated in this attempt.
         for i in a.compacting {
@@ -110,7 +115,6 @@ priv fn ray_accel_settle(mut a: RayAccel, submitted: bool) needs { sgl.gpu.Drive
         a.mixed = false
         return
     }
-    let commit = submitted && (a.encoded || a.builds.instances.is_empty())
     a.submitted = if commit { a.trial } else { .None }
     a.trial = .None
     a.compacting.clear()
@@ -146,7 +150,7 @@ priv fn RayBuilds.resolve(mut work: RayBuilds, mut b: RayBlas, gpu: sgl.r3d.Uplo
         b.geometry = model.blas_revision
         b.generation = generation
     }
-    if b.built && !deform { b.compact(gpu.queue); return b.handle }
+    if b.built && !deform { b.poll_copy(); return b.handle }
     if !deform && !replaced && work.vertices >= RAY_BUILD_VERTICES { return 0 }
     work.sizes.clear()
     let triangles = 0u64
@@ -190,15 +194,30 @@ priv fn RayBuilds.resolve(mut work: RayBuilds, mut b: RayBlas, gpu: sgl.r3d.Uplo
 priv struct RayAdmission { dense: u64, index: u32, distance: f32 }
 // A pending copy does not change the referenced BLAS. Once it completes
 // we must rebuild with the replacement handle, even after cancellation.
-priv fn RayAccel.reuse(mut a: RayAccel, key: AccelKey, queue: u64) -> bool needs { sgl.gpu.Driver } {
+priv fn RayAccel.reuse(mut a: RayAccel, key: AccelKey) -> bool needs { sgl.gpu.Driver } {
     if a.submitted != .Some(key) || (a.admission_eye is .Some(eye) && eye != a.eye) { return false }
     for i in a.compacting {
-        a.models[i].compact(queue)
+        a.models[i].poll_copy()
         if a.models[i].compacted { return false }
     }
     a.reused = true
     a.encoded = a.stats.hardware != 0
     true
+}
+// Each compact copy submits a Metal command buffer. A burst when GI wakes
+// can fill the queue and stall the frame. Rotate by stable model slot so a
+// frequently replaced low slot cannot monopolize the one submission.
+priv fn RayAccel.compact_one(mut a: RayAccel, queue: u64) needs { sgl.gpu.Driver } {
+    if a.pending_copy.is_some() || a.compacting.is_empty() { return }
+    for wrap in [false,true] {
+        for i in a.compacting {
+            if (i < a.next_copy) != wrap || (!a.reused && !a.models[i].used) { continue }
+            if a.models[i].start_copy(queue) {
+                a.pending_copy = .Some(i)
+                return
+            }
+        }
+    }
 }
 priv fn ray_source_plan_accel(mut rays: RaySource, gpu: sgl.r3d.UploadContext, instances: Instances, models: Slots<Model>, mats: Materials, revision: u64, pending: bool = false)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -206,7 +225,10 @@ priv fn ray_source_plan_accel(mut rays: RaySource, gpu: sgl.r3d.UploadContext, i
     let key = AccelKey {edits:instances.changes.revision,statics:instances.static_edits.revision,
         origin:instances.origin.revision,materials:mats.draw_revision,models:revision,
         mask:rays.header.visibility_mask,mixed:rays.accel.mixed}
-    if rays.accel.requested && !rays.accel.idle && !pending && rays.accel.reuse(key,gpu.queue) { return }
+    if rays.accel.requested && !rays.accel.idle && !pending && rays.accel.reuse(key) {
+        rays.accel.compact_one(gpu.queue)
+        return
+    }
     // A new plan can replace handles and portable coverage immediately.
     // A discarded build must never qualify that state for reuse.
     rays.accel.submitted = .None
@@ -220,6 +242,7 @@ priv fn ray_source_plan_accel(mut rays: RaySource, gpu: sgl.r3d.UploadContext, i
         if !rays.accel.mixed { for _ in 0..slots_record_count(objects) { held.push(false) } }
         rays.accel.trial = .Some(key)
         rays.accel.plan(gpu,objects,models,mats,rays.header.visibility_mask,mut held)?
+        rays.accel.compact_one(gpu.queue)
     }
     if rays.accel.covered != held {
         rays.static_key = .None
