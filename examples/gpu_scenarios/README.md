@@ -5,7 +5,7 @@ The build includes the [example shader pack](../../docs/getting-started.md#build
 On macOS and Linux the native backend is Metal or Vulkan.
 
 ```sh
-BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
+SGL_SHADER_EXAMPLES=1 BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
 out/gpu_scenarios
 ```
 
@@ -22,7 +22,7 @@ blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe
 | Command | Coverage |
 | --- | --- |
 | `out/gpu_scenarios` | All cases available on the device. Use this for release testing. |
-| `out/gpu_scenarios --smoke` | Short selection from every group for the shared renderer smoke suite on Metal in CI. |
+| `out/gpu_scenarios --smoke` | Short selection from every group for a renderer smoke run. |
 | `out/gpu_scenarios --list` | Case IDs and titles without opening a GPU. Combine with `--smoke` or `--filter`. |
 | `out/gpu_scenarios --filter post_wetness` | Cases whose ID or title contains the given text, with case preserved. |
 

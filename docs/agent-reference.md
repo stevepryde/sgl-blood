@@ -104,8 +104,8 @@ tools/vulkan/build.sh && out/sgl-vulkan/vulkan_core_test && out/sgl-vulkan/vulka
 # Native host smoke & GPU scenarios
 BLOOD_CC="$PWD/scripts/sgl-cc" blood build host_smoke.main --release -o out/host_smoke
 out/host_smoke                  # Headless render and readback (--window for interactive)
-BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
-out/gpu_scenarios               # --smoke for CI, --list for case IDs, --filter <case>
+SGL_SHADER_EXAMPLES=1 BLOOD_CC="$PWD/scripts/sgl-cc" blood build gpu_scenarios.main --release -o out/gpu_scenarios
+out/gpu_scenarios               # --smoke for a short run, --list for case IDs, --filter <case>
 # Velox, Thalassa, Benchmark & WebGPU
 scripts/build native            # -> out/velox
 scripts/build window            # -> out/Velox.app (macOS) or out/velox_window
