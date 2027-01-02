@@ -75,6 +75,15 @@ joint matrices and morph weights to `Scene.set_instance_deformation`.
   owns the camera and display stages for auto exposure, bloom, local exposure,
   tone mapping, SMAA, FSR 1, depth of field and motion blur.
 
+### Custom Game Renderers (Recommended Strategy)
+
+`sgl.r3d.Renderer` is a general-purpose reference renderer that wires every optional stage (DoF, motion blur, outlines, multi-sample accumulation, multi-view render-texture graphs, diagnostic probes, etc.). Production games are encouraged to build a **game-specific custom renderer** that composes only the SGL components they need so the game does not pay for unused passes:
+
+1. **Full-feature custom pipeline (`sgl.r3d.Scene` + `sgl.r3d.low_level` + Layer-2 packages):**
+   Reuse `sgl.r3d.Scene` (retained geometry, `.mat.ron` / PBR materials, custom Slang callbacks, skeletal/morph deformation, decals, water/ocean, BVH/TLAS) and compose only the stages the game uses (`PrepareStage`, `DeformStage`, `WaterStage`, `OceanStage`, `DynamicGiStage`, `LocalShadowPool`, `SceneSkyPool`, `RasterStages`, `ReflectionsStage`, `TransparentStage`, `ExposureStage`, `AntialiasingStage`, `HdrEffectStage`, `PostStage`, plus `sgl.shadows`, `sgl.ao`, `sgl.sky`, `sgl.upscale`, `sgl.display`). Drop unused stages (such as DoF, motion blur, outlines, multi-sample accumulation, or multi-view graphs) and apply game-specific fast paths (e.g. skipping water/ocean/sky/HDR stages on levels that do not use them, half-res WSR, and RT-shadow local-caster skips).
+2. **Lean zero-`sgl.r3d` pipeline (`sgl.gpu` + Layer-2 packages):**
+   For stylized or lean arcade games that do not need `sgl.r3d`'s voxel GI, WSR/TLAS, decals, or water simulation, drive `sgl.gpu` directly alongside standalone Layer-2 packages (`sgl.shadows`, `sgl.ao`, `sgl.sky`, `sgl.vfx`, `sgl.display`, `sgl.upscale`, `sgl.post_fx`). See [`examples/layer2_smoke/main.blood`](../examples/layer2_smoke/main.blood).
+
 ---
 
 ## Ownership & Frame Lifecycle

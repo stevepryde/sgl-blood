@@ -11,9 +11,15 @@ names for types in the current namespace.
   frame inputs, settings, content descriptions, typed IDs, shader assets,
   pipeline keys, compile plans, statistics and readback.
 - **`sgl.r3d.low_level`** provides the standalone registries, layouts, draw
-  lists, view resources and render stages described below. Use these when
-  recording a custom pipeline. Run `blood map 'sgl.r3d.low_level.*' --sig`
-  to inspect the available operations.
+  lists, view resources and render stages described below. **Use these to build
+  a custom game-specific renderer** on top of `sgl.r3d.Scene` that pulls in only
+  the stages your game needs (for example, PBR + shadows + AO + Voxel GI +
+  SSR/WSR + water/fog + exposure + AA + tone mapping, while omitting DoF,
+  motion blur, outlines, multi-sample accumulation, or multi-view graphs). Run
+  `blood map 'sgl.r3d.low_level.*' --sig` to inspect the available operations.
+  See [Custom Game Renderers](architecture.md#custom-game-renderers-recommended-strategy)
+  for when to compose `sgl.r3d.low_level` vs. building a zero-`sgl.r3d` renderer
+  directly on `sgl.gpu` + Layer-2 packages.
 
 A retained scene owns its registries. Borrow `scene.layouts()`,
 `scene.samplers()` and `scene.shaders()` for custom pipeline setup.
