@@ -17,7 +17,7 @@ to load assets from disk.
 
 Start with [host_smoke](../examples/host_smoke/main.blood) to render a scene, read back pixels
 and report GPU timing when available. Then run the [full GPU suite](../examples/gpu_scenarios/README.md)
-or append `--smoke` for the Linux and Windows CI selection. See the
+or append `--smoke` for the shared renderer selection that CI runs on Metal. See the
 [R3D guide](r3d-examples.md) for individual lighting, reflection, motion and shader examples.
 Only unsupported FSR 3, MetalFX and hardware ray query cases can skip. A missing device, unexpected fallback,
 rendering error or pixel mismatch fails the run.

@@ -22,7 +22,7 @@ blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe
 | Command | Coverage |
 | --- | --- |
 | `out/gpu_scenarios` | All cases available on the device. Use this for release testing. |
-| `out/gpu_scenarios --smoke` | Short selection from every group for Linux Lavapipe and Windows WARP in CI. |
+| `out/gpu_scenarios --smoke` | Short selection from every group for the shared renderer smoke suite on Metal in CI. |
 | `out/gpu_scenarios --list` | Case IDs and titles without opening a GPU. Combine with `--smoke` or `--filter`. |
 | `out/gpu_scenarios --filter post_wetness` | Cases whose ID or title contains the given text, with case preserved. |
 
