@@ -157,6 +157,7 @@ CompletedSource complete_source(float3 scene,float alpha,GBufferAmbient ambient,
    }
    let tile=source_probes(id);
    let traced_lobe=specular_traced_lobe(material.coat);
+   [ForceUnroll]
    for(var lobe=SPECULAR_BASE;lobe<=SPECULAR_COAT;lobe++) {
     if (lobe==SPECULAR_COAT && material.coat<=0.) {
      continue;

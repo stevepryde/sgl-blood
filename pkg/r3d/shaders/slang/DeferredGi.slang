@@ -145,6 +145,7 @@ GiTransport source_transport(uint2 id,float3 world,float3 base,float3 geometry,f
   var compatible=0.;
   var sum=float4(0.);
   let parity=id&uint2(1u);
+  [ForceUnroll]
   for(var i=0u;i<GI_BLOCK;i++){
    let dx=i&1u;
    let dy=i>>1u;

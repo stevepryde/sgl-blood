@@ -158,13 +158,13 @@ uint bent_side(uint pair, uint bent, uint side) {
 groupshared float current_tile[100];
 // 20x12 packed working-word tile (960 B) + 18x10 denoised tile (360 B f16 /
 // 720 B f32) for fused `resolve_from_working` (16x8 workgroup = 4 SIMD groups;
-// bent normal tiles add 960 B + 720 B). `resolve_from_half` lives in a
+// bent normal tiles add 3,840 B + 720 B). `resolve_from_half` lives in a
 // separate entry point so checkerboard pipelines do not reserve the half-res
 // bilateral tiles below.
 groupshared uint work_tile[240];
 groupshared lpfloat fused_tile[180];
-// The same tiles' bent normals (`pack_bent`): 960 B + 720 B.
-groupshared uint bent_tile[240];
+// Decode once per tile entry, shared by neighbouring denoise taps.
+groupshared float3 bent_tile[240];
 groupshared uint fused_bent[180];
 // 12x8 raw half-resolution neighborhood tile (96 taps) and 10x6 bilaterally
 // denoised half-resolution tile (60 taps) for Low reconstruction (3,240 B LDS
@@ -185,7 +185,7 @@ struct Denoised {
     float3 bent;
 };
 float3 tile_bent(uint c) {
-    return unpack_bent(bent_tile[c]);
+    return bent_tile[c];
 }
 
 // Low-register single-pixel denoise from `work_tile` (stride 20) for evaluated
@@ -524,8 +524,8 @@ void resolve_from_working(
                 let bent = current_bent[int2(x0 >> 1, y)].x;
                 work_tile[dst] = unpack_checker_side(pair, 0u);
                 work_tile[dst + 1u] = unpack_checker_side(pair, 1u);
-                bent_tile[dst] = bent_side(pair, bent, 0u);
-                bent_tile[dst + 1u] = bent_side(pair, bent, 1u);
+                bent_tile[dst] = unpack_bent(bent_side(pair, bent, 0u));
+                bent_tile[dst + 1u] = unpack_bent(bent_side(pair, bent, 1u));
             } else {
                 let cx0 = clamp(x0, 0, max_x);
                 let cx1 = clamp(x1, 0, max_x);
@@ -535,8 +535,8 @@ void resolve_from_working(
                 let b1 = current_bent[int2(cx1 >> 1, y)].x;
                 work_tile[dst] = unpack_checker_side(p0, uint(cx0 & 1));
                 work_tile[dst + 1u] = unpack_checker_side(p1, uint(cx1 & 1));
-                bent_tile[dst] = bent_side(p0, b0, uint(cx0 & 1));
-                bent_tile[dst + 1u] = bent_side(p1, b1, uint(cx1 & 1));
+                bent_tile[dst] = unpack_bent(bent_side(p0, b0, uint(cx0 & 1)));
+                bent_tile[dst + 1u] = unpack_bent(bent_side(p1, b1, uint(cx1 & 1)));
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -575,12 +575,12 @@ void resolve_from_working(
         let i0 = tid;
         let q0 = tile_origin + int2(int(i0 % 20u), int(i0 / 20u));
         work_tile[i0] = working_at(q0);
-        bent_tile[i0] = bent_at(q0);
+        bent_tile[i0] = unpack_bent(bent_at(q0));
         if (tid < 112u) {
             let i1 = tid + 128u;
             let q1 = tile_origin + int2(int(i1 % 20u), int(i1 / 20u));
             work_tile[i1] = working_at(q1);
-            bent_tile[i1] = bent_at(q1);
+            bent_tile[i1] = unpack_bent(bent_at(q1));
         }
         GroupMemoryBarrierWithGroupSync();
         if (tid < 90u) {
