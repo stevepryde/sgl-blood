@@ -377,14 +377,24 @@ uint64_t sgl_blas_compact(uint64_t queue, uint64_t blas) {
         dst->accel = [q->device->metal newAccelerationStructureWithSize:bytes];
         if (!dst->accel)
             return 0;
-        id<MTLCommandBuffer> command = [q->metal commandBuffer];
+        // Share queued uploads when a frame is already being prepared.
+        // Taking another queue slot here can block a moving camera until
+        // an entire previous frame completes. The upload batch survives a
+        // dropped camera and flushes before submission or a blocking poll.
+        bool batched = q->uploads != nil;
+        id<MTLCommandBuffer> command = batched ? q->uploads : [q->metal commandBuffer];
+        if (batched) {
+            [q->blit endEncoding];
+            q->blit = nil;
+        }
         id<MTLAccelerationStructureCommandEncoder> enc = [command accelerationStructureCommandEncoder];
         if (!enc)
             return 0;
         [enc copyAndCompactAccelerationStructure:src->accel toAccelerationStructure:dst->accel];
         [enc endEncoding];
         trackCompact(dst, command);
-        sgl_metal_commit(q, command);
+        if (!batched)
+            sgl_metal_commit(q, command);
         return owned(dst);
     }
 }

@@ -187,7 +187,7 @@ static void rayMaps(void) {
     puts("PASS bindless group released before submit, 4 exact RGBA pixels");
 }
 
-static uint64_t compactTriangle(void) {
+static uint64_t compactTriangle(bool batched) {
     // Include nonzero vertex and index starts.
     float vertices[] = {9,9,9, 0,0,0, 1,0,0, 0,1,0};
     uint32_t indices[] = {0,0,0, 0,1,2};
@@ -206,13 +206,34 @@ static uint64_t compactTriangle(void) {
     sgl_blas_prepare_compact(blas);
     sgl_host_gpu_poll(host, 1);
     assert(sgl_blas_compact_status(blas) == 2);
+    // Real frame uploads straddle compaction. Neither a new submission nor
+    // a dropped camera should lose the writes before and after the copy.
+    SglQueue *q = SGL_OBJECT(SglQueue *, queue);
+    id<MTLCommandBuffer> last = q->last;
+    uint32_t payload[] = {41, 73};
+    uint64_t upload = 0;
+    if (batched) {
+        upload = sgl_buffer(device, sizeof(payload), 9);
+        sgl_write(queue, upload, (const uint8_t *)&payload[0], sizeof(uint32_t));
+    }
     uint64_t copy = sgl_blas_compact(queue, blas);
     assert(copy);
+    if (batched) {
+        assert(q->last == last);
+        sgl_write_offset(queue, upload, sizeof(uint32_t), (const uint8_t *)&payload[1], sizeof(uint32_t));
+        sgl_host_encoder_drop(sgl_host_encoder_new(host));
+    }
     sgl_release(12, blas);
     sgl_host_gpu_poll(host, 1);
     assert(![SGL_OBJECT(id, copy) valueForKey:@"command"]);
     sgl_blas_prepare_compact(copy);
     assert(sgl_blas_compact_status(copy) == 2);
+    if (batched) {
+        uint32_t values[2];
+        assert(sgl_host_read_buffer(host, upload, sizeof(values), (uint8_t *)values, sizeof(values)));
+        assert(values[0] == payload[0] && values[1] == payload[1]);
+        sgl_release(1, upload);
+    }
     return copy;
 }
 
@@ -228,7 +249,7 @@ static void rays(void) {
         " while(q.Proceed()){}\n"
         " hits[id.x]=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT ?\n"
         " uint4(1u,asuint(q.CommittedRayT()),q.CommittedInstanceID(),q.CommittedPrimitiveIndex()):uint4(2u); }";
-    uint64_t blas = compactTriangle(), tlas = sgl_tlas_create(device, 2, 2);
+    uint64_t blas = compactTriangle(true), tlas = sgl_tlas_create(device, 2, 2);
     assert(tlas);
     uint64_t handles[] = {blas, blas};
     uint32_t meta[] = {0xff123456, 0x102, 39, 4};
@@ -261,7 +282,7 @@ static void rays(void) {
     for (unsigned i = 0; i < 3; i++)
         assert(hits[Builds - 1][i].hit == 2);
     sgl_release(12, blas);
-    blas = compactTriangle();
+    blas = compactTriangle(false);
     // Give the TLAS sole ownership of A. Drop a rebuild that would
     // replace both its BLAS and the distance/user ID returned by the query.
     enc = sgl_host_encoder_new(host);
@@ -269,7 +290,7 @@ static void rays(void) {
     sgl_build_accel(enc, NULL, 0, NULL, 0, NULL, 0, tlas, &blas, 1, meta, 2, rows, 12);
     sgl_release(12, blas);
     assert(sgl_host_encoder_submit(host, enc));
-    uint64_t other = compactTriangle();
+    uint64_t other = compactTriangle(false);
     enc = sgl_host_encoder_new(host);
     sgl_build_accel(enc, NULL, 0, NULL, 0, NULL, 0, tlas, &other, 1, meta + 2, 2, rows + 12, 12);
     sgl_host_encoder_drop(enc);

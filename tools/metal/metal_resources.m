@@ -106,9 +106,11 @@ static SglBuffer stage(SglQueue *q, NSUInteger bytes, NSUInteger *offset) {
     if (!q->uploads) {
         sgl_metal_reclaim_uploads(q);
         q->uploads = [q->metal commandBuffer];
+    }
+    // An intervening acceleration copy ends the blit encoder only.
+    if (!q->blit) {
         q->blit = [q->uploads blitCommandEncoder];
         if (!q->blit) {
-            q->uploads = nil;
             fail(q->device, @"upload encoder allocation failed");
             return nil;
         }
