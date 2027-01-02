@@ -25,6 +25,7 @@ Each file in `specs/` defines the governing behavioral contract for its correspo
 | [velox.md](velox.md) | [`sgl.velox`](../pkg/velox/README.md) | Velox renderer behavior, custom styles and ownership contract |
 
 For `.Crystal` SSR and `.Taa` in `sgl.r3d`, use the [shared frame contract](post_fx.md).
-For Velvet SSR, MetalFX, auto exposure, bloom, local exposure, tone mapping,
-SMAA, FSR 1, depth of field and motion blur, see the
-[renderer’s pipeline guide](../docs/r3d-pipeline.md).
+For auto exposure, bloom, local exposure, tone mapping, SMAA, FSR 1, depth of
+field and motion blur, see [display.md](display.md); for MetalFX and FSR 3
+upscaling, see [upscale.md](upscale.md); for Velvet SSR and how `sgl.r3d`
+composes these stages, see the [renderer’s pipeline guide](../docs/r3d-pipeline.md).

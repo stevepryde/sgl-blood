@@ -3,9 +3,11 @@
 [`sgl.post_fx`](../pkg/post_fx/README.md) provides shared DiligentFX temporal
 middleware for screen-space reflections (SSR), temporal antialiasing (TAA)
 and blue noise. This contract applies to `.Crystal` SSR and `.Taa` in `sgl.r3d`.
-The [renderer](r3d.md) owns Velvet SSR, MetalFX integration, auto exposure,
-bloom, local exposure, tone mapping, SMAA, FSR 1, depth of field and motion
-blur. The standalone AMD FSR 3.1.4 temporal upscaler follows the
+Velvet SSR remains in the [renderer](r3d.md). Camera and display stages
+(auto exposure, bloom, local exposure, tone mapping, SMAA, FSR 1, depth of
+field and motion blur) follow the [`sgl.display` contract](display.md),
+MetalFX and FSR 3 temporal upscaling follow the [`sgl.upscale` contract](upscale.md),
+and the standalone AMD FSR 3.1.4 temporal upscaler follows the
 [`sgl.fidelity` contract](fidelity.md).
 
 Record passes into a caller-owned encoder. All operands belong to the

@@ -16,9 +16,12 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
          │      Rendering         │  │ Gameplay  │  │     Audio & Capture    │
          │  sgl.r3d   sgl.r2d     │  │ sgl.core  │  │  sgl.audio             │
          │  sgl.velox sgl.post_fx │  │ sgl.net   │  │  sgl.capture           │
-         │  sgl.fidelity          │  │ sgl.input │  └────────────────────────┘
-         └─────┬────────────┬─────┘  │ sgl.physics
-               │            │        └───────────┘
+         │  sgl.display sgl.vfx   │  │ sgl.input │  └────────────────────────┘
+         │  sgl.upscale sgl.ao    │  │ sgl.physics
+         │  sgl.sky   sgl.shadows │  └───────────┘
+         │  sgl.fidelity          │
+         └─────┬────────────┬─────┘
+               │            │
      ┌─────────▼─────────┐  │
      │ Pure-Blood Assets │  │
      │ sgl.r3d.asset     │  │
@@ -43,7 +46,7 @@ SGL for Blood is structured as a layered set of independent Blood packages rathe
 - **Zero-FFI pure Blood libraries:** `sgl.core`, `sgl.anim`, `sgl.physics`, `sgl.r3d.asset`, `gltf`, `ktx2`, `bcdec`, `font`, `mikktspace`.
 - **Capability-based pure Blood:** `sgl.net` (`.Net`, `.Random`, `.Clock`, `.Scheduler`), `sgl.capture` (`.Fs`, `.Process`).
 - **Platform-backed subsystems** include [`sgl.host`](../pkg/host/README.md) for native devices and windows, `sgl.input` for gamepads and `sgl.audio` for sound output.
-- **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.post_fx`, and `sgl.fidelity`.
+- **GPU packages:** `sgl.gpu` underpins `sgl.r2d`, `sgl.r3d`, `sgl.velox`, `sgl.shaders`, `sgl.display`, `sgl.upscale`, `sgl.ao`, `sgl.sky`, `sgl.shadows`, `sgl.vfx`, `sgl.post_fx`, and `sgl.fidelity`.
   - `sgl.r2d` builds on `sgl.gpu`, `sgl.core`, and `font`.
   - `sgl.r3d` builds on `sgl.gpu`, `sgl.core`, `sgl.post_fx`, `sgl.display`, `sgl.upscale`, `sgl.ao`, `sgl.sky`, `sgl.shadows` and `sgl.r3d.asset`. `sgl.upscale` uses `sgl.fidelity` for FSR 3.
   - [`sgl.vfx`](../pkg/vfx/README.md) draws particles and ribbons directly through `sgl.gpu`. It consumes sampled scene depth and can write the reactive mask used by `sgl.upscale`.
@@ -68,12 +71,21 @@ joint matrices and morph weights to `Scene.set_instance_deformation`.
 - [`sgl.post_fx`](../pkg/post_fx/README.md) provides shared DiligentFX temporal
   middleware for screen-space reflections (SSR), temporal antialiasing (TAA)
   and blue noise. In `sgl.r3d`, `.Crystal` SSR and `.Taa` share one context per view.
-- [`sgl.fidelity`](../pkg/fidelity/README.md) provides the standalone AMD
-  FSR 3.1.4 temporal upscaler used by `.Fsr3`. Both packages accept scene
-  buffers directly, so custom renderers can use either without `sgl.r3d`.
-- [`sgl.r3d`](r3d-pipeline.md) implements Velvet SSR, integrates MetalFX and
-  owns the camera and display stages for auto exposure, bloom, local exposure,
-  tone mapping, SMAA, FSR 1, depth of field and motion blur.
+- [`sgl.display`](../pkg/display/README.md) owns the standalone camera and
+  display stages for auto exposure, bloom, local exposure, tone mapping, SMAA,
+  FSR 1, depth of field and motion blur; `sgl.r3d` delegates those stages to it.
+- [`sgl.upscale`](../pkg/upscale/README.md) owns MetalFX and AMD FSR 3 temporal
+  upscaling, backed by the standalone AMD FSR 3.1.4 kernels in
+  [`sgl.fidelity`](../pkg/fidelity/README.md); `sgl.r3d` delegates `.MetalFx`
+  and `.Fsr3` to `sgl.upscale`.
+- [`sgl.ao`](../pkg/ao/README.md), [`sgl.sky`](../pkg/sky/README.md),
+  [`sgl.shadows`](../pkg/shadows/README.md) and [`sgl.vfx`](../pkg/vfx/README.md)
+  provide standalone screen-space ambient occlusion, atmospheric scattering and
+  probe filtering, directional/contact shadows, and GPU particles and ribbons
+  directly over `sgl.gpu`. `sgl.r3d` delegates AO, sky and directional/contact
+  shadows to them, while Velvet SSR remains in [`sgl.r3d`](r3d-pipeline.md).
+  These standalone packages accept scene buffers directly, so custom renderers
+  can compose them without `sgl.r3d`.
 
 ### Custom Game Renderers (Recommended Strategy)
 
@@ -131,7 +143,7 @@ own the final pipelines and release them with their device resources.
 
 ## Headless GPU Testing (`sgl.gpu_mock`)
 
-Because Blood extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
+Because Blood extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.shaders`, `sgl.display`, `sgl.upscale`, `sgl.ao`, `sgl.sky`, `sgl.shadows`, `sgl.vfx`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
 
 For actual pixel and depth readback, use the [native GPU scenarios](examples.md#native-3d-examples)
 or [WebGPU examples](examples.md#browser-webgpu).
