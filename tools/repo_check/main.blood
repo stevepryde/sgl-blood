@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace repo_check
+
+priv struct Error { message: str }
+
+priv const ROOT_LOCAL_NAMES: [str; 4] = [".local", ".blood", "out", "target"]
+priv const ANY_DEPTH_LOCAL_NAMES: [str; 3] = [".local", ".blood", ".DS_Store"]
+
+priv fn join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed => fail Error { message: "Invalid UTF-8 in $path" }
+        _ => fail Error { message: "Cannot read $path" }
+    }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    let full = Vec.new<str>()
+    full.push("-c")
+    full.push("core.quotePath=false")
+    if !root.is_empty() {
+        full.push("-C")
+        full.push(root.clone())
+    }
+    for arg in args { full.push(arg.clone()) }
+    cmd.args = move full
+    let result = try { std.sys.Process.run(cmd)? } catch {
+        _ => fail Error { message: "Cannot run git command" }
+    }
+    move result.stdout
+}
+
+priv fn is_root_local(segment: str) -> bool {
+    for name in ROOT_LOCAL_NAMES {
+        if segment == name { return true }
+    }
+    false
+}
+
+priv fn is_any_depth_local(segment: str) -> bool {
+    for name in ANY_DEPTH_LOCAL_NAMES {
+        if segment == name { return true }
+    }
+    false
+}
+
+priv fn is_forbidden_local_path(path: str) -> bool {
+    let normalized = path.replace("\\", "/")
+    let segments = normalized.split("/")
+    let first = true
+    for segment in segments {
+        if segment.is_empty() { continue }
+        if first {
+            if is_root_local(segment) { return true }
+            first = false
+        }
+        if is_any_depth_local(segment) { return true }
+    }
+    false
+}
+
+// Validate output of `git -c core.quotePath=false ls-files -s`.
+priv fn check_index_entries(ls_files_s: str) -> Vec<str> {
+    let violations = Vec.new<str>()
+    for raw_line in ls_files_s.lines() {
+        let line = raw_line.trim_end()
+        if line.is_empty() { continue }
+        let .Ok(pair) = try line.split_once("\t") else { continue }
+        let mode = match try pair.before.split_once(" ") {
+            .Ok(head) => head.before
+            .Err(_) => pair.before
+        }
+        let path = pair.after
+        if mode == "120000" {
+            violations.push("tracked symlink is forbidden: $path")
+        }
+        if is_forbidden_local_path(path) {
+            violations.push("tracked local-only path is forbidden: $path")
+        }
+    }
+    move violations
+}
+
+// Validate output of `git -c core.quotePath=false ls-files -c -i --exclude-standard`.
+priv fn check_ignored_tracked(ls_files_ignored: str) -> Vec<str> {
+    let violations = Vec.new<str>()
+    for raw_line in ls_files_ignored.lines() {
+        let path = raw_line.trim()
+        if path.is_empty() { continue }
+        violations.push("tracked gitignored path is forbidden: $path")
+    }
+    move violations
+}
+
+// Ensure .gitignore ignores every local-only root without a trailing slash so
+// symlinks (not only directories) cannot be committed.
+priv fn check_gitignore_rules(gitignore: str) -> Vec<str> {
+    let matched = Set.new<str>()
+    let negated = Set.new<str>()
+    for raw_line in gitignore.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        for name in ROOT_LOCAL_NAMES {
+            if line == name || line == "/$name" {
+                matched.insert(name.clone())
+                negated.remove(name)
+            } else if line == "!$name" || line == "!/$name" {
+                negated.insert(name.clone())
+            }
+        }
+    }
+    let violations = Vec.new<str>()
+    for name in ROOT_LOCAL_NAMES {
+        if !matched.contains(name) || negated.contains(name) {
+            violations.push(".gitignore must ignore '$name' or '/$name' without a trailing slash so symlinks cannot be committed")
+        }
+    }
+    move violations
+}
+
+priv fn check_repo(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let violations = Vec.new<str>()
+    let gitignore = read_text(join(root, ".gitignore"))?
+    for v in check_gitignore_rules(gitignore) { violations.push(v.clone()) }
+    let staged = git(root, ["ls-files", "-s"])?
+    for v in check_index_entries(staged) { violations.push(v.clone()) }
+    let ignored = git(root, ["ls-files", "-c", "-i", "--exclude-standard"])?
+    for v in check_ignored_tracked(ignored) { violations.push(v.clone()) }
+    move violations
+}
+
+priv fn repo_root() -> str needs { std.sys.Process } fails { Error } {
+    let root = git("", ["rev-parse", "--show-toplevel"])?.trim()
+    if root.is_empty() { fail Error { message: "Cannot locate repository root" } }
+    move root
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("Usage: repo_check [ROOT]\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let root = if args.len() == 1 {
+        args[0].clone()
+    } else if args.is_empty() {
+        repo_root() catch { Error { message } => {
+            std.sys.Stdio.eprintln("repo_check: $message")
+            return 1
+        } }
+    } else {
+        std.sys.Stdio.eprintln("Usage: repo_check [ROOT]")
+        return 1
+    }
+    let violations = check_repo(root) catch { Error { message } => {
+        std.sys.Stdio.eprintln("repo_check: $message")
+        return 1
+    } }
+    if !violations.is_empty() {
+        for v in violations {
+            std.sys.Stdio.eprintln("repo_check: $v")
+        }
+        return 1
+    }
+    0
+}
