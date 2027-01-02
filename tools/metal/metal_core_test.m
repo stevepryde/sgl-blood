@@ -777,6 +777,44 @@ static void slang(void) {
     puts("PASS Slang uniform, texture and sampler across two groups");
 }
 
+// Add a compute pipeline to a previous run's render cache. A third run
+// must be able to open and use both without replacing the archive again.
+static void archiveReuse(void) {
+    static const char source[] =
+        "//sgl:msl\n//sgl:workgroup cs 1 1 1\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 vs(uint i [[vertex_id]]) { return float4(i,0,0,1); }\n"
+        "fragment float4 fs() { return float4(0.1,0.2,0.3,1); }\n"
+        "kernel void cs() {}\n";
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    setenv("SGL_PIPELINE_CACHE", path.fileSystemRepresentation, 1);
+    NSNumber *previous = nil;
+    for (int i = 0; i < 3; i++) {
+        uint64_t h = sgl_host_gpu_open_headless();
+        uint64_t d = sgl_host_gpu_device(h);
+        uint64_t shader = sgl_shader(d, TEXT(source));
+        uint32_t target[] = {1, 0, 15}, state[10] = {1};
+        uint64_t render = sgl_pipeline_3d(d, shader, NULL, 0, TEXT("vs"), TEXT("fs"), target, 3,
+                                          state, 10, NULL, 0, NULL, 0);
+        assert(render);
+        sgl_release(8, render);
+        if (i) {
+            uint64_t compute = sgl_compute_pipeline(d, shader, 0, 0, TEXT("cs"), TEXT(""));
+            assert(compute);
+            sgl_release(9, compute);
+        }
+        sgl_release(5, shader);
+        sgl_host_gpu_close(h);
+        NSNumber *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil][NSFileSystemFileNumber];
+        assert(file);
+        if (i == 1) assert(![previous isEqual:file]);
+        if (i == 2) assert([previous isEqual:file]);
+        previous = file;
+    }
+    assert([NSFileManager.defaultManager removeItemAtPath:path error:nil]);
+    puts("PASS render and compute pipelines survive a cache update without another rewrite");
+}
+
 int main(void) {
     @autoreleasepool {
         host = sgl_host_gpu_open_headless();
@@ -805,5 +843,6 @@ int main(void) {
     }
     headlessFrames();
     sgl_host_gpu_close(host);
+    @autoreleasepool { archiveReuse(); }
     return 0;
 }

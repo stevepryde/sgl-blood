@@ -29,6 +29,7 @@ enum { MaxGroups = 4, MaxEntries = 64, MaxSizes = 32, MaxColors = 8 };
     NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
     NSCache<NSArray *, SglRuntimeLibrary *> *runtimeLibraries;
     id<MTLBinaryArchive> archive;
+    NSArray<id<MTLBinaryArchive>> *archiveSources;
     NSURL *archiveURL;
     bool archiveDirty;
     atomic_bool failed;

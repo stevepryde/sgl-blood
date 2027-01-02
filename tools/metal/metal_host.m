@@ -24,17 +24,19 @@ static void openArchive(SglDevice *d) {
                    stringByAppendingPathComponent:@".cache/sgl-blood/metal_binary_archive.metallib"];
     d->archiveURL = [NSURL fileURLWithPath:file];
     MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
-    // Match Vulkan's startup budget. Repeatedly merging historical pipelines
-    // can produce multi-GB archives that Metal opens but cannot extend reliably.
-    // The old file remains intact until a fresh archive serializes successfully.
-    unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil] fileSize];
-    if (size && size < 128 * 1024 * 1024)
-        desc.url = d->archiveURL;
+    // Read the last run's archive, but never extend it. Metal can fail to
+    // serialize a merged archive with missing vertex stages. Collect this
+    // session's pipelines in a fresh archive and publish only on a cache miss.
     d->archive = [d->metal newBinaryArchiveWithDescriptor:desc error:nil];
-    if (!d->archive && desc.url) {
-        desc.url = nil;
-        d->archive = [d->metal newBinaryArchiveWithDescriptor:desc error:nil];
+    if (!d->archive)
+        return;
+    id<MTLBinaryArchive> previous = nil;
+    unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil] fileSize];
+    if (size && size < 128 * 1024 * 1024) {
+        desc.url = d->archiveURL;
+        previous = [d->metal newBinaryArchiveWithDescriptor:desc error:nil];
     }
+    d->archiveSources = previous ? @[ d->archive, previous ] : @[ d->archive ];
 }
 
 uint64_t sgl_host_gpu_open_headless(void) {

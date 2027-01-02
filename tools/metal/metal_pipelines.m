@@ -446,15 +446,15 @@ static uint64_t compute_pipeline_impl(uint64_t device, uint64_t shader, const ui
         markImmutable(desc.buffers, layouts, count, &p->plan, NULL, 0);
         NSError *err = nil;
         if (d->archive) {
-            desc.binaryArchives = @[ d->archive ];
+            desc.binaryArchives = d->archiveSources;
             p->state = [d->metal newComputePipelineStateWithDescriptor:desc
                                                                options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                             reflection:nil
                                                                  error:nil];
-            if (!p->state) {
+            if (!p->state || d->archiveSources.count > 1) {
                 if (![d->archive addComputePipelineFunctionsWithDescriptor:desc error:&err])
                     NSLog(@"sgl.metal archive: %@", err);
-                else
+                else if (!p->state)
                     d->archiveDirty = true;
             }
         }
@@ -639,18 +639,18 @@ static uint64_t renderPipeline(uint64_t device, uint64_t shader, const uint64_t 
         // Metal's binary archive serializer rejects pipelines whose fragment
         // stage is absent or eliminated (depth-only / zero color write mask)
         // on Apple Silicon ("expecting 'fragment' stage"), discarding the
-        // entire archive on exit. Probe the archive first so warm runs never
-        // re-add existing entries or re-serialize on exit.
+        // entire archive on exit. Keep hits from the previous run in the
+        // replacement too, but never rewrite the file on a fully warm run.
         if (d->archive && desc.fragmentFunction && hasColorWrite) {
-            desc.binaryArchives = @[ d->archive ];
+            desc.binaryArchives = d->archiveSources;
             p->state = [d->metal newRenderPipelineStateWithDescriptor:desc
                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                            reflection:nil
                                                                 error:nil];
-            if (!p->state) {
+            if (!p->state || d->archiveSources.count > 1) {
                 if (![d->archive addRenderPipelineFunctionsWithDescriptor:desc error:&err])
                     NSLog(@"sgl.metal archive: %@", err);
-                else
+                else if (!p->state)
                     d->archiveDirty = true;
             }
         }
