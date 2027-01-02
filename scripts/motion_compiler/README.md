@@ -7,7 +7,7 @@ macOS Accelerate where available. Games only need the compiled assets.
 
 ## Compile the included example
 
-Build the standalone tool with Blood 0.0.30 from the repository root.
+Build the standalone tool with Blood from the repository root.
 Run `out/sgl-motion --help` for the command list. Rebuild after editing the
 tool so the hashes recorded in the reports describe the code you ran.
 

@@ -63,7 +63,7 @@ Create the paths once per device and layout. Here `layouts` is a borrowed
 let paths = sgl.r3d.low_level.TracePaths.new(device,layouts,shoot_stage(),[0,4,13,5])?
 ```
 
-After [preparing the scene and encoding ray updates](r3d-pipeline.md#layer-3c--portable-scene-rays),
+After [preparing the scene and encoding ray updates](r3d-rays.md#layer-3c--portable-scene-rays),
 record a dispatch into the host's open compute pass. This example needs
 a storage texture at least eight pixels wide.
 

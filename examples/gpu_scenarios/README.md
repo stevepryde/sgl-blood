@@ -57,5 +57,5 @@ art or reference screenshots.
 | [Capture](capture/), [canvas](canvas/), [Velox](velox/), [standalone effects](effects/) | Row pitch, sprite light masks, HUD ordering and temporal or reflection sampling |
 
 See the [R3D examples](../../docs/r3d-examples.md) for smaller starting scenes.
-Run the [Blood package tests](../../AGENTS.md#2-verification-commands) and
+Run the [Blood package tests](../../AGENTS.md#core-verification-commands) and
 [browser readbacks](../../docs/examples.md#browser-webgpu) separately.

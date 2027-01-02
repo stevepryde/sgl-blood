@@ -123,7 +123,7 @@ Edits preserve placement metadata and apply in order. An invalid edit leaves
 earlier edits applied. Workers prepare bounds, instance and ray records,
 large ray tree branches and temporal coverage. GPU calls and frame settlement
 stay on the caller. The scene retains scratch space at its high-water mark.
-Pool jobs fit Blood 0.0.30's inline storage, so dispatch needs no heap
+Pool jobs fit Blood's inline storage, so dispatch needs no heap
 allocation once the pool is warm. Small batches run serially. Both paths
 refit moving ray trees. Use `render` and individual transform updates
 without a scheduler.

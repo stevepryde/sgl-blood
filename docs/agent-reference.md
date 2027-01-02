@@ -6,7 +6,7 @@ Detailed reference tables moved out of [`AGENTS.md`](../AGENTS.md) so every turn
 
 ## 1. Repository Layout
 
-`workspace.blood` pins **Blood `0.0.30`** and includes `pkg/*`, `examples/*` and `tools/notices`.
+[workspace.blood](../workspace.blood) defines the Blood toolchain and workspace members.
 
 | Path | Contents |
 | --- | --- |
@@ -125,12 +125,12 @@ blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe && .\out\gpu_s
 
 ---
 
-## 4. Blood 0.0.30 Specifics & Platform Limits
+## 4. Blood Specifics & Platform Limits
 
 - Traits have pure methods (no effectful trait methods), so native FFI wrappers expose concrete types carrying `needs { ... }`.
 - Closures must be passed inline at the call site where required by Blood's effect/closure rules.
 - Blood has no transparent type aliases (`math.*` types are used directly or via constructors in `sgl.core`).
-- `make_*` is a constructor naming convention in Blood 0.0.30 (e.g., `Pose.convert_to_additive` instead of `make_additive`).
+- `make_*` is a constructor naming convention in Blood (e.g., `Pose.convert_to_additive` instead of `make_additive`).
 - External services cannot be implemented in pure Blood; headless GPU tests link `pkg/gpu_mock` (`record.c`) via `test_deps`.
 - In `match`, `is`, `let`, and `catch` patterns, `{ CONST }` always binds a local; write `{ CONST: CONST }` to match a const or unit variant.
 - Repeat-fill constructors (`std.Vec.filled` etc.) require `T: std.Clone`.
@@ -139,7 +139,7 @@ blood build gpu_scenarios.main --release -o out\gpu_scenarios.exe && .\out\gpu_s
 - Native FFI manifests use `Ffi.links` with optional `target` selectors (`macos`, `linux`, `windows`). Run `blood rewrite --pass ffi-links --apply` for legacy OS sections.
 - `std.sys.Poller` is move-only (share wakeups via `Poller.waker` / `Waker.share`).
 - Do not rebind a lent local while an inline slot borrow derived from it is still live (including across sibling call arguments); returning or storing a `view buf<T>` from a lent local triggers `view_escapes`.
-- TLS/crypto capabilities: Blood 0.0.30 ships `tls.Disabled`, `tls.awslc` (`tls.awslc.Sys` / `tls.awslc.Live`), and `tls.Unaudited` (never ship). `crypto.awslc` Dep/Grant entries need `caps: [.Random]`. This workspace does not perform TLS.
+- TLS/crypto capabilities: Blood ships `tls.Disabled`, `tls.awslc` (`tls.awslc.Sys` / `tls.awslc.Live`), and `tls.Unaudited` (never ship). `crypto.awslc` Dep/Grant entries need `caps: [.Random]`. This workspace does not perform TLS.
 - **Known platform limits:**
   - Linux & Windows native gamepads (#4: `pkg/input/{linux,win32}.c`) and audio (#5: `pkg/audio/{linux,win32}.c`) implemented.
   - External glTF symlink TOCTOU (#6 / `anomalyco/blood#6741`): prefer `sgl.r3d.asset.load_slice`, caller-controlled `load_with_reader`, or protected dirs.

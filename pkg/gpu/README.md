@@ -2,7 +2,7 @@
 
 [Driver](driver.blood) is the host interface used by the Blood renderer.
 The package adapts texture formats and usage flags from Anomaly Blood's
-[GPU package](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/gpu)
+[GPU package](https://github.com/anomalyco/blood/tree/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/gpu)
 under its [MIT licence](LICENSE-Blood). The hardware service is new.
 Velox and the 2D renderer share the native and browser adapters. The package
 ships independently of the upstream simulator.

@@ -84,6 +84,8 @@ joint matrices and morph weights to `Scene.set_instance_deformation`.
 2. **Lean zero-`sgl.r3d` pipeline (`sgl.gpu` + Layer-2 packages):**
    For stylized or lean arcade games that do not need `sgl.r3d`'s voxel GI, WSR/TLAS, decals, or water simulation, drive `sgl.gpu` directly alongside standalone Layer-2 packages (`sgl.shadows`, `sgl.ao`, `sgl.sky`, `sgl.vfx`, `sgl.display`, `sgl.upscale`, `sgl.post_fx`). See [`examples/layer2_smoke/main.blood`](../examples/layer2_smoke/main.blood).
 
+Keep one pipeline definition for development, capture and shipping targets. Resolve supported features from the current scene, settings and device. Use the same decisions for loading and drawing. Follow the [frame cost and invalidation guide](r3d-pipeline.md#frame-cost-and-invalidation) when adding a stage.
+
 ---
 
 ## Ownership & Frame Lifecycle
@@ -129,7 +131,7 @@ own the final pipelines and release them with their device resources.
 
 ## Headless GPU Testing (`sgl.gpu_mock`)
 
-Because Blood `0.0.30` extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
+Because Blood extern services cannot be implemented in pure Blood, GPU-dependent packages (`sgl.r2d`, `sgl.r3d`, `sgl.post_fx`, `sgl.fidelity`) link [`pkg/gpu_mock`](../pkg/gpu_mock/README.md) as a `test_deps` C recording driver. This lets `blood test` validate pass ordering, bindings, indirect draws, compute dispatches, retries, allocation failures, and handle lifetimes without requiring a live GPU or display server.
 
 For actual pixel and depth readback, use the [native GPU scenarios](examples.md#native-3d-examples)
 or [WebGPU examples](examples.md#browser-webgpu).
@@ -157,5 +159,5 @@ covers rigid geometry outside the TLAS, including on WebGPU and devices
 without ray queries. See the [renderer contract](../specs/r3d.md#platform-limits).
 
 For glTF files, use `sgl.r3d.asset.load_slice` with self-contained assets or protect
-the asset directory against concurrent changes. Blood `0.0.30` lacks
+the asset directory against concurrent changes. Blood lacks
 descriptor-relative `openat` in `std.sys.Fs` ([#6](https://github.com/stevepryde/sgl-blood/issues/6)).
